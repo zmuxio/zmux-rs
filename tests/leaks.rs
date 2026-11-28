@@ -260,6 +260,11 @@ async fn tables_at_rest(client: &Session, server: &Session, what: &str) -> (Tabl
     let last;
     let deadline = Instant::now() + Duration::from_secs(10);
     loop {
+        // A pipe's retirement can queue its events after the carriers it
+        // counted have gone: read them, as an application would, before
+        // each check. Unread events at rest would still fail.
+        drain_events(client).await;
+        drain_events(server).await;
         let (c, s) = (client.debug_tables(), server.debug_tables());
         let rest = |t: &Tables, waits: usize| {
             t.streams == 0
