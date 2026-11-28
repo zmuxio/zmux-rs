@@ -206,6 +206,30 @@
       "steps": 8
     },
     {
+      "id": "core.handshake.retired_datagram_parameter_initiator",
+      "file": "fixtures/traces/core/handshake/retired_datagram_parameter_initiator.ndjson",
+      "title": "A peer with the retired datagram parameter is accepted without datagrams",
+      "refs": [
+        "SPEC.md#5.5",
+        "EXTENSIONS.md#6.2"
+      ],
+      "findings": [],
+      "profile": "zmux-small",
+      "steps": 7
+    },
+    {
+      "id": "core.handshake.retired_datagram_parameter_responder",
+      "file": "fixtures/traces/core/handshake/retired_datagram_parameter_responder.ndjson",
+      "title": "A peer with the retired datagram parameter is accepted without datagrams",
+      "refs": [
+        "SPEC.md#5.5",
+        "EXTENSIONS.md#6.2"
+      ],
+      "findings": [],
+      "profile": "zmux-small",
+      "steps": 7
+    },
+    {
       "id": "core.handshake.missing_datagram_family_initiator",
       "file": "fixtures/traces/core/handshake/missing_datagram_family_initiator.ndjson",
       "title": "Incompatible bootstrap parameters stop coalesced stream data",
@@ -221,32 +245,6 @@
     {
       "id": "core.handshake.missing_datagram_family_responder",
       "file": "fixtures/traces/core/handshake/missing_datagram_family_responder.ndjson",
-      "title": "Incompatible bootstrap parameters stop coalesced stream data",
-      "refs": [
-        "SPEC.md#5.5",
-        "EXTENSIONS.md#6.2",
-        "SPEC.md#6.1.2"
-      ],
-      "findings": [],
-      "profile": "zmux-small",
-      "steps": 5
-    },
-    {
-      "id": "core.handshake.retired_datagram_parameter_initiator",
-      "file": "fixtures/traces/core/handshake/retired_datagram_parameter_initiator.ndjson",
-      "title": "Incompatible bootstrap parameters stop coalesced stream data",
-      "refs": [
-        "SPEC.md#5.5",
-        "EXTENSIONS.md#6.2",
-        "SPEC.md#6.1.2"
-      ],
-      "findings": [],
-      "profile": "zmux-small",
-      "steps": 5
-    },
-    {
-      "id": "core.handshake.retired_datagram_parameter_responder",
-      "file": "fixtures/traces/core/handshake/retired_datagram_parameter_responder.ndjson",
       "title": "Incompatible bootstrap parameters stop coalesced stream data",
       "refs": [
         "SPEC.md#5.5",
@@ -4769,10 +4767,10 @@
     "E1": {
       "traces": [
         "core.handshake.application_waits_for_family",
-        "core.handshake.missing_datagram_family_initiator",
-        "core.handshake.missing_datagram_family_responder",
         "core.handshake.retired_datagram_parameter_initiator",
         "core.handshake.retired_datagram_parameter_responder",
+        "core.handshake.missing_datagram_family_initiator",
+        "core.handshake.missing_datagram_family_responder",
         "core.handshake.family_carrier_early_application",
         "compat.qmux.remembered_early_data",
         "compat.qmux.receive_early_data",
@@ -4810,7 +4808,6 @@
         "datagram-sequence-4611686018427387903",
         "tp-zmux-without-family",
         "tp-zmux-family-malformed",
-        "tp-datagram-flows-retired-empty",
         "tp-datagram-flows-retired-nonempty"
       ]
     },

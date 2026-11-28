@@ -435,6 +435,8 @@ fn param_json(id: u64, value: &[u8], tp: &TransportParameters) -> Value {
     let v = match row.2.as_deref() {
         Some("varint") => json!(varint::decode(value).expect("validated").0),
         Some("empty") => Value::Null,
+        // The retired datagram flag, still decoded as an empty flag.
+        None if row.3 == "zmux-retired" && value.is_empty() => Value::Null,
         Some("role") => match tp.zmux_role.expect("validated") {
             RoleParameter::Initiator => json!({"role": "initiator"}),
             RoleParameter::Responder => json!({"role": "responder"}),

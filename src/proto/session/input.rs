@@ -1570,6 +1570,10 @@ impl SessionCore {
         ty: u64,
         pipe: u64,
     ) -> Result<(), Error> {
+        if self.features.legacy_datagrams {
+            self.count_dropped(1);
+            return Ok(());
+        }
         if !self.features.same_family {
             self.dgram_mut().counters.received += 1;
             let data = super::Chunk::copy_from_slice(d.data);

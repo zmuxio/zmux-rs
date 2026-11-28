@@ -447,6 +447,12 @@ pub struct TransportParameters {
     /// order; not a zmux parameter, sent only when the application
     /// configures `protocols`.
     pub application_protocols: Option<Vec<Vec<u8>>>,
+    /// Decoding only: the peer sent the retired `zmux_datagram_flows` of
+    /// an earlier datagram encoding. It identifies the same family, but
+    /// its datagrams cannot be interpreted, so the decoder also clears
+    /// `max_datagram_frame_size` and neither end uses datagrams. Never
+    /// encoded.
+    pub legacy_datagram_flows: bool,
 }
 
 /// A parameter value in the canonical encoding order.
@@ -705,6 +711,12 @@ impl TransportParameters {
         if has_duplicates(RawParameters::new(block).map(|p| p.map_or(0, |(pid, _)| pid))) {
             return Err(Error::transport_parameter("duplicate transport parameter"));
         }
+        if tp.legacy_datagram_flows {
+            // The same family with a different datagram encoding: no
+            // datagram is sent to this peer.
+            tp.zmux_datagram_family = true;
+            tp.max_datagram_frame_size = None;
+        }
         tp.validate()?;
         if !tp.zmux_datagram_family && !tp.is_plain_qmux() {
             return Err(Error::transport_parameter("missing zmux_datagram_family"));
@@ -751,11 +763,7 @@ impl TransportParameters {
             id::ZMUX_PREAMBLE => self.zmux_preamble = Some(varint()?),
             id::ZMUX_PRIORITY => self.zmux_priority = empty()?,
             id::ZMUX_DATAGRAM_FAMILY => self.zmux_datagram_family = empty()?,
-            id::RETIRED_ZMUX_DATAGRAM_FLOWS => {
-                return Err(Error::transport_parameter(
-                    "retired zmux_datagram_flows parameter",
-                ));
-            }
+            id::RETIRED_ZMUX_DATAGRAM_FLOWS => self.legacy_datagram_flows = empty()?,
             id::ZMUX_CARRIER_DATAGRAMS => self.zmux_carrier_datagrams = empty()?,
             id::ZMUX_CARRIER_DATAGRAM_PADDING => {
                 self.zmux_carrier_datagram_padding = empty()?;
@@ -958,8 +966,12 @@ pub struct Features {
     pub preamble: bool,
     /// `PRIORITY_UPDATE`.
     pub priority: bool,
-    /// Both endpoints advertised the current zmux family.
+    /// Both endpoints advertised the current zmux family (off for a peer
+    /// of the retired datagram encoding).
     pub same_family: bool,
+    /// The peer uses the retired datagram encoding: its datagrams are
+    /// dropped unparsed and none is sent to it.
+    pub legacy_datagrams: bool,
     /// DATAGRAM frames may go on the datagram channels of pipe carriers:
     /// both endpoints sent `zmux_carrier_datagrams` and this one
     /// announced datagram support.
@@ -1006,7 +1018,8 @@ impl Features {
         // while multipath or pipe acknowledgement is in use.
         let lanes =
             |tp: &TransportParameters| (multipath || pipe_ack) && tp.max_lanes_or_default() > 1;
-        let carrier_datagrams = local.zmux_carrier_datagrams
+        let carrier_datagrams = !peer.legacy_datagram_flows
+            && local.zmux_carrier_datagrams
             && peer.zmux_carrier_datagrams
             && local.max_datagram_frame_size.is_some_and(|m| m > 0);
         Self {
@@ -1014,7 +1027,8 @@ impl Features {
             goaway: local.zmux_goaway && peer.zmux_goaway,
             preamble: local.zmux_preamble.is_some() && peer.zmux_preamble.is_some(),
             priority: local.zmux_priority && peer.zmux_priority,
-            same_family: true,
+            same_family: !peer.legacy_datagram_flows,
+            legacy_datagrams: peer.legacy_datagram_flows,
             carrier_datagrams,
             carrier_datagram_padding: carrier_datagrams
                 && local.zmux_carrier_datagram_padding
@@ -1213,5 +1227,45 @@ mod tests {
         assert_eq!(grease_id(0), Some(27));
         assert!(is_grease_id(grease_id(1 << 40).unwrap()));
         assert_eq!(grease_id(u64::MAX / 2), None);
+    }
+
+    fn param(block: &mut Vec<u8>, pid: u64, value: &[u8]) {
+        let mut b = [0u8; 8];
+        let n = varint::encode(pid, &mut b).unwrap();
+        block.extend_from_slice(&b[..n]);
+        let n = varint::encode(value.len() as u64, &mut b).unwrap();
+        block.extend_from_slice(&b[..n]);
+        block.extend_from_slice(value);
+    }
+
+    /// A peer of the retired datagram encoding is the same family without
+    /// datagrams.
+    #[test]
+    fn retired_datagram_flows_parameter() {
+        let mut block = Vec::new();
+        param(&mut block, id::ZMUX_GOAWAY, &[]);
+        param(&mut block, id::RETIRED_ZMUX_DATAGRAM_FLOWS, &[]);
+        param(&mut block, id::MAX_DATAGRAM_FRAME_SIZE, &[0x44, 0xb0]);
+        let tp = TransportParameters::decode(&block).unwrap();
+        assert!(tp.legacy_datagram_flows && tp.zmux_datagram_family);
+        assert_eq!(tp.max_datagram_frame_size, None);
+        let local = zmux_default();
+        let features = Features::negotiate(&local, &tp);
+        assert!(features.goaway && features.legacy_datagrams && !features.same_family);
+        // Never encoded.
+        let mut buf = [0u8; 64];
+        let n = tp.encode(None, &mut buf).unwrap();
+        assert!(
+            !TransportParameters::decode(&buf[..n])
+                .unwrap()
+                .legacy_datagram_flows
+        );
+
+        let mut twice = block.clone();
+        param(&mut twice, id::RETIRED_ZMUX_DATAGRAM_FLOWS, &[]);
+        assert!(TransportParameters::decode(&twice).is_err());
+        let mut valued = Vec::new();
+        param(&mut valued, id::RETIRED_ZMUX_DATAGRAM_FLOWS, &[0]);
+        assert!(TransportParameters::decode(&valued).is_err());
     }
 }

@@ -523,7 +523,7 @@ async fn next_batch_h_attempt_completes_once_at_confirmation_or_cancellation() {
 }
 
 #[test]
-fn next_batch_e1_family_gate_rejects_legacy_evidence_and_retired_parameter() {
+fn next_batch_e1_family_gate_rejects_legacy_evidence_and_accepts_retired_parameter() {
     use zmux::proto::params::{TransportParameters, id};
     use zmux::proto::varint;
 
@@ -536,7 +536,8 @@ fn next_batch_e1_family_gate_rejects_legacy_evidence_and_retired_parameter() {
     assert!(TransportParameters::decode(&block[..n]).is_err());
     let n = varint::encode(id::RETIRED_ZMUX_DATAGRAM_FLOWS, &mut block).unwrap();
     block[n] = 0;
-    assert!(TransportParameters::decode(&block[..=n]).is_err());
+    let legacy = TransportParameters::decode(&block[..=n]).unwrap();
+    assert!(legacy.legacy_datagram_flows && legacy.zmux_datagram_family);
     assert!(TransportParameters::decode(&[]).unwrap().is_plain_qmux());
 
     let same = TransportParameters {
