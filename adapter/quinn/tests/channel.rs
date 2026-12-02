@@ -341,19 +341,27 @@ async fn sessions_sharing_a_connection_get_their_own_channel_datagrams() {
         }
         assert_eq!(client.datagrams().dropped(), 0);
         assert_eq!(server.datagrams().dropped(), 0);
-        // A closed session's pipe names no pipe any more: the peer's
-        // datagrams for it are dropped and counted by the connection.
+        // Wait for the receiving pipe's attachment to release its channel
+        // registration. Session::closed() can return while that task still
+        // owns the registration.
         let (cs, ss) = pairs.remove(0);
+        let retired_pipe = ss.pipe(zmux::PipeId::new(0)).unwrap();
         cs.close().await;
-        let _ = ss.closing().await;
-        let _ = cs.closing().await;
-        let _ = ss.closed().await;
+        assert!(matches!(
+            ss.closed().await,
+            zmux::SessionError::ApplicationClosed { remote: true, .. }
+        ));
+        let _ = retired_pipe.closed().await;
+
+        // QUIC stream 0 was the first session's bootstrap pipe. A datagram
+        // naming it must now be dropped and counted by the connection.
         client
             .connection()
-            .send_datagram(Bytes::from(zmux::proto::frame::channel::encode(
+            .send_datagram_wait(Bytes::from(zmux::proto::frame::channel::encode(
                 Some(0),
                 &[0],
             )))
+            .await
             .unwrap();
         while server.datagrams().dropped() == 0 {
             tokio::task::yield_now().await;
@@ -361,6 +369,8 @@ async fn sessions_sharing_a_connection_get_their_own_channel_datagrams() {
         let (cs, ss) = &pairs[0];
         cs.send_datagram(Bytes::from_static(b"still")).unwrap();
         assert_eq!(&ss.read_datagram().await.unwrap()[..], b"still");
+        assert_eq!(ss.stats().datagrams_received_channel, 11);
+        assert_eq!(server.datagrams().dropped(), 1);
     })
     .await
     .expect("deadline");
