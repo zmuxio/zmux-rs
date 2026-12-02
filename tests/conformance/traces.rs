@@ -199,6 +199,7 @@ fn check_references(rel: &str, trace: &Trace) {
                 (ErrorSpace::Local, CodeRef::Name(name)) => assert!(
                     [
                         "HANDSHAKE_TIMEOUT",
+                        "HANDSHAKE_FAILED",
                         "IDLE_TIMEOUT",
                         "PIPES_LOST",
                         "EARLY_DATA_REJECTED"
@@ -264,6 +265,12 @@ fn check_trace_bytes(rel: &str, trace: &Trace, totals: &mut Totals) {
     let mut inbound: HashMap<String, Inbound> = HashMap::new();
     let mut aliases: HashMap<String, String> = HashMap::new();
     let mut expects_violation = false;
+    // Every profile sends zmux_ack_time: PIPE_ACK carries ACK Time once
+    // the peer's parameters announce it with an acknowledgement feature.
+    let mut gates = Gates {
+        ack_time: false,
+        ..Gates::ALL
+    };
     for step in &trace.steps {
         let n = step.number;
         let at = format!("{rel} step {n}");
@@ -345,8 +352,11 @@ fn check_trace_bytes(rel: &str, trace: &Trace, totals: &mut Totals) {
                 let Some(reader) = state.reader.as_mut() else {
                     continue;
                 };
-                match feed(reader, &bytes, chunks.as_deref()) {
+                match feed(reader, &bytes, chunks.as_deref(), &gates) {
                     Ok(got) => {
+                        if got.iter().flatten().any(announces_ack_time) {
+                            gates.ack_time = true;
+                        }
                         for record in &got {
                             if let Some(first) = record.first()
                                 && first["type"] == "PIPE_JOIN"
@@ -367,7 +377,7 @@ fn check_trace_bytes(rel: &str, trace: &Trace, totals: &mut Totals) {
                             let got = Value::Array(got.into_iter().map(Value::Array).collect());
                             json_subset(&Value::Array(expected), &got, &at).unwrap();
                             // Whole-input decoding agrees with the chunked one.
-                            read_records(&bytes, 65_535, Gates::ALL, bytes.len())
+                            read_records(&bytes, 65_535, gates, bytes.len())
                                 .unwrap_or_else(|e| panic!("{at}: {e}"));
                             totals.compared += 1;
                         }
@@ -409,12 +419,27 @@ fn resolve_placeholders(v: &mut Value, sent: u64) {
     }
 }
 
+/// Whether `frame` is transport parameters that put ACK Time in use with
+/// the local endpoint's: `zmux_ack_time` with `zmux_pipe_ack` or
+/// `zmux_multipath`.
+fn announces_ack_time(frame: &Value) -> bool {
+    let has = |name: &str| {
+        frame["params"]
+            .as_array()
+            .is_some_and(|ps| ps.iter().any(|p| p["id"] == name))
+    };
+    frame["type"] == "QX_TRANSPORT_PARAMETERS"
+        && has("zmux_ack_time")
+        && (has("zmux_pipe_ack") || has("zmux_multipath"))
+}
+
 /// Feeds bytes in the step's chunks and returns the frames of each record
 /// that ended in this step.
 fn feed(
     reader: &mut RecordReader,
     bytes: &[u8],
     chunks: Option<&[usize]>,
+    gates: &Gates,
 ) -> Result<Vec<Vec<Value>>, zmux::proto::Error> {
     let sizes: Vec<usize> = chunks.map_or_else(|| vec![bytes.len()], <[usize]>::to_vec);
     let mut records = Vec::new();
@@ -423,7 +448,7 @@ fn feed(
     for size in sizes {
         let (mut input, tail) = rest.split_at(size.min(rest.len()));
         rest = tail;
-        while let Some(event) = reader.read(&mut input, &Gates::ALL)? {
+        while let Some(event) = reader.read(&mut input, gates)? {
             match event {
                 Event::RecordEnd { .. } => records.push(normalise(&std::mem::take(&mut current))),
                 Event::Frame(f) => current.push(wire::frame_json(&f)),
@@ -455,7 +480,11 @@ fn check_messages(at: &str, step: &Step, messages_hex: Option<&[Hex]>, totals: &
         (None, None) => unreachable!(),
     };
     totals.messages += bytes.len();
-    let Ok((records, _)) = read_messages(&bytes, 65_535, Gates::ALL) else {
+    let gates = Gates {
+        ack_time: false,
+        ..Gates::ALL
+    };
+    let Ok((records, _)) = read_messages(&bytes, 65_535, gates) else {
         return;
     };
     if let Some(expected) = step.raw.get("messages").and_then(Value::as_array) {

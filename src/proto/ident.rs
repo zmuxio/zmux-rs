@@ -261,6 +261,20 @@ pub fn alpn_alias(configured: &[u8]) -> Option<Vec<u8>> {
         .map(|parts| parts.concat())
 }
 
+/// The TLS ALPN list for a raw QUIC client or server. An empty identifier
+/// uses [`DEFAULT_ALPN`]. The identifier precedes its draft-01 alias, if any.
+#[must_use]
+pub fn next_protos(identifier: &[u8]) -> Vec<Vec<u8>> {
+    let identifier = if identifier.is_empty() {
+        DEFAULT_ALPN
+    } else {
+        identifier
+    };
+    std::iter::once(identifier.to_vec())
+        .chain(alpn_alias(identifier))
+        .collect()
+}
+
 /// The ALPN identifiers to configure on a TLS client or server for
 /// `applications`: `qmux-02` without applications,
 /// `qmux-02.<application>` for each, followed by their draft-01 aliases
@@ -404,6 +418,16 @@ mod tests {
 
     fn reject_at(bytes: &[u8]) -> Verdict {
         Classifier::bootstrap(65_535).push(bytes)
+    }
+
+    #[test]
+    fn next_protos_uses_configured_identifier_and_alias() {
+        assert_eq!(next_protos(b""), [b"qmux-02".to_vec(), b"qmux-01".to_vec()]);
+        assert_eq!(
+            next_protos(b"app-02"),
+            [b"app-02".to_vec(), b"app-01".to_vec()]
+        );
+        assert_eq!(next_protos(b"custom"), [b"custom".to_vec()]);
     }
 
     #[test]

@@ -1,12 +1,14 @@
 //! The transmit path: control state and stream data become records when a
 //! pipe can take bytes (late binding).
 
+mod group;
+
 use std::time::Instant;
 
 use bytes::Bytes;
 
 use super::ledger::Tag;
-use super::pipes::{BatchStart, OutPipe};
+use super::pipes::{Attachment, BatchStart, OutPipe};
 use super::sched::Decision;
 use super::stream::{self, RecvState, SendPart, SendState, StreamKey};
 use super::tier::{Backlog, Gate, GateInputs};
@@ -521,20 +523,29 @@ impl SessionCore {
         out: &mut TransmitBuf,
     ) -> Transmit {
         let at = at.into();
+        self.tick(now);
+        self.shape_owner_turn();
+        if self.shape.is_some()
+            && let Some(result) = self.poll_held_records(at, out)
+        {
+            return result;
+        }
+        self.build_transmit(at, now, out)
+    }
+
+    fn build_transmit(&mut self, at: LaneId, now: Instant, out: &mut TransmitBuf) -> Transmit {
         if self.close_flush.is_some() {
             // A graceful close sends its CONNECTION_CLOSE once the streams
             // passed what they can.
             self.check_close_flush(now);
         }
-        if self.holds_first_flight(at.pipe.0) {
-            self.tick(now);
+        if self.holds_first_flight(at.pipe.0) || self.holds_active(at.pipe.0) {
             out.clear();
             return Transmit::Idle;
         }
         if at.lane.0 != 0 {
             return self.poll_lane(at.pipe.0, at.lane.0, now, out);
         }
-        self.tick(now);
         out.clear();
         let id = at.pipe.0;
         self.tx = id;
@@ -565,8 +576,11 @@ impl SessionCore {
         if self.early_retains() {
             w.provisional = Some(self.bootstrap_start());
         }
-        w.cover_eligible = !parameters && !joined_first && self.cover_eligible(id);
+
+        w.allow_peer_quality = self
+            .can_offer_peer_quality(id, !parameters && !joined_first && w.provisional.is_none());
         if self.shape.is_some() {
+            w.cover_eligible = !parameters && !joined_first && self.cover_eligible(id);
             w.shape = self.shape_lend(id, 0, max_record, now);
         }
         if w.shape.is_some() {
@@ -574,7 +588,7 @@ impl SessionCore {
                 // Shaping never holds CONNECTION_CLOSE, nor pads its
                 // record.
                 self.shape_return(&mut w);
-            } else if !shutdown && w.blocked() {
+            } else if !shutdown && (parameters || joined_first || w.has_plan()) && w.blocked() {
                 // The planned record waits for its delay, and everything
                 // the pipe owes with it.
                 if let Some(o) = self.out_mut(id) {
@@ -584,18 +598,28 @@ impl SessionCore {
                 return Transmit::Idle;
             }
         }
+        // A pending report rides in a record the batch writes anyway.
+        self.offer_peer_quality(&mut w, now);
         if parameters {
             self.offer_exporter_only_with_one();
             // QX_TRANSPORT_PARAMETERS opens the first record.
             let grease = Some(config::grease_ref(&self.grease));
             let tp = self.local_parameters();
-            let n = tp.frame_len(grease);
+            // `zmux_pipe_hold` goes with `zmux_multipath` (MULTIPATH 9.1).
+            let flags: &[u64] = if tp.zmux_multipath.is_some() {
+                &[crate::proto::params::id::ZMUX_PIPE_HOLD]
+            } else {
+                &[]
+            };
+            let n = tp.frame_len_with(grease, flags);
             w.force(n);
-            w.out
-                .push_with(n, |dst| tp.encode_frame(grease, dst).unwrap_or(0));
+            w.out.push_with(n, |dst| {
+                tp.encode_frame_with(grease, flags, dst).unwrap_or(0)
+            });
             // Without a carrier RTT, a QX_PING request in the first record
             // gives auto-tuning an early sample.
             if id == 0
+                && !self.boot_tp_only(id)
                 && self.carrier_rtt.is_none()
                 && self.config.hooks.rtt.is_none()
                 && !self.config.hooks.no_first_ping
@@ -604,7 +628,25 @@ impl SessionCore {
                 self.write_ping_request(&mut w, now);
             }
         }
-        if joined_first {
+        if parameters && self.boot_tp_only(id) {
+            // An activation hold: the batch is the transport-parameters
+            // record alone, as the shaping plan builds it; everything else
+            // waits for the release.
+            w.end_record();
+            let eliciting = w.eliciting_end();
+            self.finish_sent_batch(id, &mut w, eliciting, now);
+            self.boot_tp_built();
+            return if out.is_empty() {
+                Transmit::Idle
+            } else {
+                Transmit::Data
+            };
+        }
+        // A held attachment carries only keep-alive frames (rule S1a).
+        let held = self.att(id).is_some_and(Attachment::held);
+        if joined_first && held {
+            self.write_held_frames(id, &mut w, now);
+        } else if joined_first {
             // A complete PIPE_ACK snapshot and a PIPE_PING, in that order, continuing in
             // the next record when they do not fit; a request
             // changed while JOINING goes on the attachment itself.
@@ -620,8 +662,12 @@ impl SessionCore {
             // acknowledgements the peer waits for, and in a multipath
             // session the pipe-layer frames and what a failed pipe carried.
             // Nothing new.
-            self.write_path_frames(id, &mut w, now);
-            if self.mp.is_some() {
+            if held {
+                self.write_held_frames(id, &mut w, now);
+            } else {
+                self.write_path_frames(id, &mut w, now);
+            }
+            if self.mp.is_some() && !held {
                 if self.is_control_pipe(id) {
                     self.write_stream_controls(&mut w, now);
                 }
@@ -629,9 +675,7 @@ impl SessionCore {
             }
             w.end_record();
             let eliciting = w.eliciting_end();
-            let records = self.shape_finish(&mut w);
-            self.count_sent(out.len(), records);
-            self.after_batch(id, out, eliciting, now);
+            self.finish_sent_batch(id, &mut w, eliciting, now);
             return if out.is_empty() {
                 Transmit::Idle
             } else {
@@ -665,9 +709,7 @@ impl SessionCore {
                 w.force(frame.encoded_len());
                 let _ = w.out.push_frame(&frame);
             }
-            let records = self.shape_finish(&mut w);
-            self.count_sent(out.len(), records);
-            self.after_batch(id, out, None, now);
+            self.finish_sent_batch(id, &mut w, None, now);
             if let Some(p) = self.out_mut(id) {
                 p.close_written();
             }
@@ -681,9 +723,7 @@ impl SessionCore {
         }
         if shutdown {
             // A drained pipe or a failed one.
-            let records = self.shape_finish(&mut w);
-            self.count_sent(out.len(), records);
-            self.after_batch(id, out, None, now);
+            self.finish_sent_batch(id, &mut w, None, now);
             if let Some(p) = self.out_mut(id) {
                 p.shutdown_written();
             }
@@ -699,6 +739,8 @@ impl SessionCore {
                     self.note_early_streams_sent();
                 }
             }
+        } else if held && self.state != State::Establishing {
+            self.write_held_frames(id, &mut w, now);
         } else if self.state != State::Establishing {
             self.write_path_frames(id, &mut w, now);
             self.write_datagram_acks(id, &mut w);
@@ -752,8 +794,8 @@ impl SessionCore {
         // has waited since before this batch.
         self.refresh_tiers();
         // A write opportunity that leaves the pipe writable with nothing
-        // for it is an application-limited moment; one that the limiter
-        // ends while data waits makes the pipe the bottleneck.
+        // for it is an application-limited moment; one that ends while
+        // data waits for it makes the pipe the bottleneck.
         self.opportunity_ended(id);
         if self.pipe_ack.is_some() {
             self.single_pipe_bubble();
@@ -851,7 +893,7 @@ impl SessionCore {
             w.shape = self.shape_lend(id, n, max_record, now);
             w.cover_eligible = self.cover_eligible(id);
         }
-        if w.blocked() {
+        if w.has_plan() && w.blocked() {
             // The pipe's planned record waits for its delay.
             self.shape_return(&mut w);
             return Transmit::Idle;
@@ -873,14 +915,30 @@ impl SessionCore {
     fn finish_data_batch(&mut self, pipe: u64, w: &mut Records<'_>, now: Instant) {
         w.end_record();
         let eliciting = w.eliciting_end();
-        let records = self.shape_finish(w);
-        self.count_sent(w.out.len(), records);
-        self.after_batch(pipe, w.out, eliciting, now);
+        self.finish_sent_batch(pipe, w, eliciting, now);
         if w.traffic {
             self.note_traffic(pipe, now);
         }
         // The pacing bucket pays for every byte the carrier takes.
         self.pace_sent(pipe, w.out.len() as u64, now);
+    }
+
+    fn finish_sent_batch(
+        &mut self,
+        pipe: u64,
+        w: &mut Records<'_>,
+        eliciting: Option<u64>,
+        now: Instant,
+    ) {
+        self.shape_finish(w);
+        let eliciting = if w.out.has_deferred_records() {
+            let lane = super::PipeId(pipe).lane(self.tx_lane);
+            self.park_suffix(lane, w.out, eliciting, w.traffic || w.ping)
+        } else {
+            eliciting
+        };
+        self.count_sent(w.out.len(), w.out.records().len() as u64);
+        self.after_batch(pipe, w.out, eliciting, now);
     }
 
     /// Writes the credit copies owed by frames another pipe carried, with
@@ -938,7 +996,7 @@ impl SessionCore {
     /// Records a retained frame of the current batch (multipath only).
     pub(super) fn log(&mut self, w: &Records<'_>, f: pipes::SentFrame) {
         if let Some(m) = self.batch_log() {
-            m.txlog.push((w.record_index(), f));
+            m.txlog.push((w.log_index(), f));
             m.txlog_new = false;
         }
     }
@@ -952,7 +1010,7 @@ impl SessionCore {
         let Some(m) = self.batch_log() else {
             return;
         };
-        let idx = w.record_index();
+        let idx = w.log_index();
         if let Some((
             at,
             pipes::SentFrame::Stream {
@@ -981,7 +1039,7 @@ impl SessionCore {
     /// timer).
     pub(super) fn note_activity(&mut self, w: &Records<'_>) {
         if let Some(m) = self.batch_log() {
-            let idx = w.record_index();
+            let idx = w.log_index();
             if m.txactivity.last() != Some(&idx) {
                 m.txactivity.push(idx);
             }
@@ -1033,7 +1091,7 @@ impl SessionCore {
 
     /// Writes the pending `PIPE_ABANDON` frames (only that of `only` when
     /// given).
-    fn write_abandon(&mut self, w: &mut Records<'_>, only: Option<u64>) {
+    pub(super) fn write_abandon(&mut self, w: &mut Records<'_>, only: Option<u64>) {
         let mut i = 0;
         while i < self.atts.len() {
             let a = self.atts.at(i);
@@ -1479,7 +1537,7 @@ impl SessionCore {
         if let Some(pre) = &send.preamble {
             w.out.push_bytes(&pre[pre.len() - send.preamble_left..]);
         }
-        let off = send.offset;
+        let (off, first) = (send.offset, send.state == SendState::Ready);
         if let Some(m) = send.mp_in(mp) {
             m.opening_sent(off, tx);
         }
@@ -1503,6 +1561,7 @@ impl SessionCore {
             );
             self.note_activity(w);
         }
+        self.shape_frame_written(w, id, first);
         Ok(true)
     }
 
@@ -2138,6 +2197,7 @@ impl SessionCore {
             explicit_offset: false,
             explicit_len: true,
         };
+        w.select_stream(&header, preamble.min(usize_sat(n)));
         w.stream_header(&header);
         let send = self.stream_mut(key).send.as_mut().expect("present");
         let mut at = start;
@@ -2163,9 +2223,9 @@ impl SessionCore {
                 // Held, as checked above.
                 let buf = &send.buf;
                 #[cfg(all(feature = "tokio", not(loom)))]
-                buf.visit_handoffs(off, len, |part| {
+                buf.visit_handoffs(off, len, |skip, part| {
                     w.out
-                        .track_handoff(part, super::splice_handoff::Medium::Stream);
+                        .track_handoff_at(skip, part, super::splice_handoff::Medium::Stream);
                 });
                 w.out.push_with(len, |dst| {
                     let held = buf.copy_kept(off, dst);
@@ -2227,7 +2287,7 @@ impl SessionCore {
         &mut self,
         pipe: u64,
         key: StreamKey,
-        gate: Option<&super::tier::Gate>,
+        gate: Option<&Gate>,
         w: &mut Records<'_>,
         contested: bool,
     ) -> Step {
@@ -2445,7 +2505,7 @@ impl SessionCore {
                 left -= run;
             }
         }
-        let off = send.offset;
+        let (off, first) = (send.offset, send.state == SendState::Ready);
         if let Some(m) = send.mp_in(mp) {
             m.opening_sent(off, pipe);
         }
@@ -2486,6 +2546,7 @@ impl SessionCore {
                 self.round_robin_sent(pipe, key, g, n);
             }
         }
+        self.shape_frame_written(w, id, first);
         let s = self.stream_mut(key);
         let send = s.send.as_mut().expect("sending part");
         let more = send.has_pending();
@@ -2662,7 +2723,7 @@ impl SessionCore {
         if (self.shape.is_some() || self.shape_pending.is_some())
             && let Some(id) = self.streams.get(key).and_then(|s| s.id)
         {
-            self.shape_stream(super::shaping::EventKind::StreamOpen, id);
+            self.shape_stream(super::shaping::EventKind::StreamOpen, id, true);
         }
     }
 
@@ -2732,6 +2793,7 @@ fn semantic_control(frame: &Frame<'_>) -> bool {
             | Frame::ConnectionClose(_)
             | Frame::PipeLane(_)
             | Frame::PipeAck(_)
+            | Frame::PipeQuality(_)
     )
 }
 
@@ -2763,13 +2825,26 @@ pub(super) struct Records<'a> {
     /// The pipe's shaping state, lent for the batch.
     pub(super) shape: Option<super::shape::ShapeTx>,
     record_own: u32,
+    group: Vec<group::SelectedFrame>,
+    // Virtual frame positions used by retained frame and first-frame logs.
+    mapped: Vec<(u32, u32)>,
+    mapped_open: bool,
+    pending_flush: bool,
+    preceding_flush: Option<bool>,
+    stream_extra: (u32, u32),
+    split_framing: usize,
+    split_write: bool,
     extra_start: usize,
     extra_len: usize,
+    pub(super) offered_quality: Option<super::peer_quality::OfferedBatch>,
+    pub(super) committed_quality: Option<super::peer_quality::OfferedBatch>,
     record_data: bool,
     record_control: bool,
+    pub(super) record_cover_candidate: bool,
     pub(super) provisional: Option<u32>,
-    pub(super) cover: Option<super::shape::CoverOutcome>,
+    pub(super) covers: Vec<super::shape::CoverOutcome>,
     pub(super) cover_eligible: bool,
+    pub(super) allow_peer_quality: bool,
     /// A frame that cannot be split was longer than the record limit.
     pub(super) oversized: bool,
 }
@@ -2787,13 +2862,25 @@ impl<'a> Records<'a> {
             ping: false,
             shape: None,
             record_own: 0,
+            group: Vec::new(),
+            mapped: Vec::new(),
+            mapped_open: false,
+            pending_flush: false,
+            preceding_flush: None,
+            stream_extra: (0, 0),
+            split_framing: 0,
+            split_write: false,
             extra_start: 0,
             extra_len: 0,
+            offered_quality: None,
+            committed_quality: None,
             record_data: false,
             record_control: false,
+            record_cover_candidate: false,
             provisional: None,
-            cover: None,
+            covers: Vec::new(),
             cover_eligible: false,
+            allow_peer_quality: false,
             oversized: false,
         }
     }
@@ -2805,7 +2892,13 @@ impl<'a> Records<'a> {
             // Each message is a write call; a byte stream's batch is one.
             Some(t) if !self.out.in_record() => {
                 let records = self.out.is_records();
-                t.prep(self.max_record, self.count == 0 || records, !records)
+                self.preceding_flush =
+                    (self.pending_flush && !records).then(|| t.flush_affordable());
+                let starts_write = self.count == 0
+                    || records
+                    || self.preceding_flush == Some(true)
+                    || self.out.write_boundaries().last() == Some(&self.out.len());
+                t.prep(self.max_record, starts_write, !records)
             }
             _ => self.max_record,
         }
@@ -2813,12 +2906,23 @@ impl<'a> Records<'a> {
 
     /// The next record waits for its plan's delay.
     fn closed(&self) -> bool {
-        self.shape.as_ref().is_some_and(|t| t.delayed)
+        self.shape
+            .as_ref()
+            .is_some_and(|t| t.delayed || !self.out.in_record() && self.out.has_deferred_records())
+    }
+
+    fn has_plan(&self) -> bool {
+        self.shape
+            .as_ref()
+            .is_some_and(super::shape::ShapeTx::has_plan)
     }
 
     /// Whether the record that opens next waits for its plan's delay
     /// (planned now when no record is open).
     pub(super) fn blocked(&mut self) -> bool {
+        if self.closed() {
+            return true;
+        }
         if self.shape.is_some() && !self.out.in_record() {
             self.cap();
         }
@@ -2841,7 +2945,16 @@ impl<'a> Records<'a> {
     pub(super) fn end_plain(&mut self) {
         let body = self.out.record_len();
         if self.out.end_record() {
+            if !std::mem::take(&mut self.mapped_open) && !self.mapped.is_empty() {
+                self.mapped.push((self.record_index(), self.record_index()));
+            }
+            self.record_cover_candidate = false;
             self.count += 1;
+            self.out.attribute_split(
+                std::mem::take(&mut self.split_framing),
+                std::mem::take(&mut self.split_write),
+                std::mem::take(&mut self.stream_extra),
+            );
             self.out.attribute_record(
                 std::mem::take(&mut self.record_own),
                 std::mem::take(&mut self.record_data),
@@ -2866,13 +2979,14 @@ impl<'a> Records<'a> {
     /// The frame just written to the open record elicits an
     /// acknowledgement (raw frames written directly mark it themselves).
     pub(super) fn elicit(&mut self) {
-        self.eliciting = Some(self.count);
+        self.eliciting = Some(u64::from(self.log_index()));
     }
 
     /// Where the last ack-eliciting byte of the batch ends, in the batch's
     /// byte stream, once its records are closed.
     fn eliciting_end(&self) -> Option<u64> {
-        let i = usize::try_from(self.eliciting?).ok()?;
+        let at = usize::try_from(self.eliciting?).ok()?;
+        let i = self.mapped.get(at).map_or(at, |&(_, idx)| idx as usize);
         Some(
             self.out
                 .records()
@@ -2903,11 +3017,29 @@ impl<'a> Records<'a> {
 
     /// Ends the open record, if any; the next frame starts a new one.
     pub(super) fn end_record(&mut self) {
-        self.end_shaped_layout(0);
+        if self.shape.is_some() || self.offered_quality.is_some() {
+            self.end_shaped_layout(0);
+            self.merge_cover(0);
+        }
         self.end_plain();
     }
 
     pub(super) fn end_shaped_layout(&mut self, tail: usize) {
+        if self.out.record_len() + tail > 0 {
+            self.commit_preceding_flush();
+        }
+        self.layout_group(tail);
+        self.finish_plan(tail);
+    }
+
+    fn finish_plan(&mut self, tail: usize) {
+        if self.out.record_len() + tail > 0 && self.has_plan() {
+            self.pending_flush = self
+                .shape
+                .as_ref()
+                .is_some_and(super::shape::ShapeTx::flush_requested);
+        }
+        let report_bytes = self.commit_peer_quality(tail);
         if let Some(t) = &mut self.shape
             && self.out.in_record()
         {
@@ -2916,7 +3048,7 @@ impl<'a> Records<'a> {
                 .max_record
                 .saturating_sub(len)
                 .min(self.out.room().saturating_sub(tail));
-            let pad = t.end_record(len, avail);
+            let pad = t.end_record(len, avail, report_bytes);
             self.shaping_padding(pad);
         }
     }
@@ -2925,13 +3057,17 @@ impl<'a> Records<'a> {
         if len == 0 {
             return;
         }
+        self.note_extra(len);
+        self.padding(len);
+    }
+
+    fn note_extra(&mut self, len: usize) {
         let start = self.out.record_len();
         if self.extra_len == 0 {
             self.extra_start = start;
         }
         debug_assert_eq!(start, self.extra_start + self.extra_len);
         self.extra_len += len;
-        self.padding(len);
     }
 
     /// Makes room for `n` frame bytes in one record, closing the open one
@@ -2955,6 +3091,7 @@ impl<'a> Records<'a> {
         if self.out.in_record() {
             let len = self.out.record_len() + n;
             if len <= self.cap() && self.out.room() >= n {
+                self.start_frame();
                 return true;
             }
             self.end_record();
@@ -2965,7 +3102,7 @@ impl<'a> Records<'a> {
         if self.out.room() < self.size_width() + n || self.blocked() {
             return false;
         }
-        self.out.begin_record(self.max_record);
+        self.begin_frame(self.max_record);
         true
     }
 
@@ -2981,7 +3118,7 @@ impl<'a> Records<'a> {
         {
             return false;
         }
-        self.out.begin_record(n);
+        self.begin_frame(n);
         true
     }
 
@@ -2999,6 +3136,52 @@ impl<'a> Records<'a> {
         self.elicit();
     }
 
+    /// Optional quality can only occupy room in a record already open with
+    /// other frames.
+    pub(super) fn peer_quality_room(&self, tail: usize) -> usize {
+        if !self.out.in_record() || self.out.record_len() + tail == 0 {
+            return 0;
+        }
+        let body = self.out.record_len() + tail;
+        let room = self
+            .max_record
+            .saturating_sub(body)
+            .min(self.out.room().saturating_sub(tail));
+        self.shape
+            .as_ref()
+            .map_or(room, |shape| room.min(shape.peer_quality_room(body)))
+    }
+
+    fn commit_peer_quality(&mut self, tail: usize) -> usize {
+        let Some(mut batch) = self.offered_quality.take() else {
+            return 0;
+        };
+        let fitting = batch.fitting(self.peer_quality_room(tail));
+        if fitting == 0 {
+            // A later record of the batch may have the room.
+            self.offered_quality = Some(batch);
+            return 0;
+        }
+        batch.entries.truncate(fitting);
+        let frame = Frame::PipeQuality(crate::proto::frame::PipeQuality::new(
+            batch.sequence,
+            &batch.entries,
+        ));
+        let paid = if let Some(shape) = &mut self.shape {
+            let len = frame.encoded_len();
+            shape.spend_peer_quality(self.out.record_len() + tail, len);
+            self.note_extra(len);
+            len
+        } else {
+            0
+        };
+        self.out
+            .push_frame(&frame)
+            .expect("quality frame fits the open record");
+        self.committed_quality = Some(batch);
+        paid
+    }
+
     pub(super) fn try_frame(&mut self, f: &Frame<'_>) -> bool {
         self.try_frame_with_origin(f, true)
     }
@@ -3013,6 +3196,10 @@ impl<'a> Records<'a> {
             return false;
         }
         let _ = self.out.push_frame(f);
+        self.record_cover_candidate |= !matches!(
+            f,
+            Frame::PipeAck(_) | Frame::DatagramAck(_) | Frame::Padding(_)
+        );
         if own && semantic_control(f) {
             self.note_own(frame_len, false, true);
         }
@@ -3068,7 +3255,7 @@ impl<'a> Records<'a> {
         preamble: usize,
         want: usize,
     ) -> Option<(usize, usize)> {
-        let mut cap = self.cap();
+        let cap = self.max_record;
         let limits = |records: &Self, cap| {
             let room = records
                 .shape
@@ -3093,29 +3280,41 @@ impl<'a> Records<'a> {
                 .min(self.out.room())
                 .min(gate);
             if left >= MAX_STREAM_HEADER + preferred {
+                self.start_frame();
                 return Some((left - MAX_STREAM_HEADER, least));
             }
             self.end_record();
-            cap = self.cap();
-            if self.closed() || want > 0 && (self.data_held() || self.gate_out()) {
+            if want > 0 && (self.data_held() || self.gate_out()) {
                 return None;
             }
         }
+        let physical = self.out.room().saturating_sub(self.size_width()).min(cap);
+        let (_, least, _) = limits(self, cap);
+        if physical < MAX_STREAM_HEADER + least
+            || self.blocked()
+            || want > 0 && (self.data_held() || self.gate_out())
+        {
+            return None;
+        }
         let (gate, least, _) = limits(self, cap);
-        let fits = self
-            .out
-            .room()
-            .saturating_sub(self.size_width())
-            .min(cap)
-            .min(gate);
+        let fits = physical.min(gate);
         if fits < MAX_STREAM_HEADER + least {
             return None;
         }
-        self.out.begin_record(self.max_record);
+        self.begin_frame(self.max_record);
         Some((fits - MAX_STREAM_HEADER, least))
     }
 
+    fn select_stream(&mut self, h: &StreamHeader, preamble: usize) {
+        if let Some(frame) = self.group.last_mut()
+            && !(self.provisional.is_some() && h.offset == 0)
+        {
+            frame.stream = Some((*h, preamble));
+        }
+    }
+
     fn original_stream_header(&mut self, h: &StreamHeader, payload: usize) {
+        self.select_stream(h, usize_sat(h.len) - payload);
         if payload > 0 {
             self.note_own(payload, true, false);
         } else if h.fin {
@@ -3125,6 +3324,7 @@ impl<'a> Records<'a> {
     }
 
     fn stream_header(&mut self, h: &StreamHeader) {
+        self.record_cover_candidate = true;
         self.activity = true;
         self.traffic = true;
         self.elicit();
@@ -3163,8 +3363,11 @@ mod receive_credit_tests {
         let half = 100;
         let delta = 2 * half;
         let extra = ReceiveStore::POSITION_COST * delta;
+        // Window growth leaves one local direction's funding unused.
         let ledger = Ledger::new(
-            Some(memory::minimum_listener_admission(&config) + extra),
+            Some(
+                memory::minimum_listener_admission(&config) + ReceiveStore::DIRECTION_COST + extra,
+            ),
             None,
         );
         let hold = ledger.reserve(extra / 2).unwrap();

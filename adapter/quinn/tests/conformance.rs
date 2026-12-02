@@ -9,7 +9,7 @@ use zmux_quinn::{Carrier, Options};
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn quic_pipes_keep_the_carrier_contract() {
     let (server, client) = common::endpoints(
-        vec![b"zmux".to_vec()],
+        zmux::next_protos(b""),
         Options::default().transport_config(),
         Options::default().transport_config(),
     );

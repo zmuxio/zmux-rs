@@ -43,6 +43,8 @@ mod accept;
 mod account;
 #[cfg(all(any(feature = "tokio", feature = "blocking"), not(loom)))]
 pub(crate) mod accounting;
+#[cfg(all(any(feature = "tokio", feature = "blocking"), not(loom)))]
+pub(crate) mod activation;
 #[cfg(all(feature = "tokio", not(loom)))]
 pub(crate) mod admission;
 #[cfg(all(any(feature = "tokio", feature = "blocking"), not(loom)))]
@@ -58,7 +60,7 @@ pub(crate) mod cache;
 #[cfg(all(any(feature = "tokio", feature = "blocking"), not(loom)))]
 pub(crate) mod capacity_change;
 #[cfg(all(any(feature = "tokio", feature = "blocking"), not(loom)))]
-mod carrier_stats;
+pub(crate) mod carrier_stats;
 #[cfg(all(feature = "tokio", not(loom)))]
 pub(crate) mod channel;
 #[cfg(all(any(feature = "tokio", feature = "blocking"), not(loom)))]
@@ -74,7 +76,7 @@ mod deadline;
 #[cfg(all(any(feature = "tokio", feature = "blocking"), not(loom)))]
 mod engine;
 #[cfg(all(any(feature = "tokio", feature = "blocking"), not(loom)))]
-mod events;
+pub(crate) mod events;
 #[cfg(all(any(feature = "tokio", feature = "blocking"), not(loom)))]
 pub(crate) mod handle;
 #[cfg(all(any(feature = "tokio", feature = "blocking"), not(loom)))]
@@ -89,6 +91,8 @@ mod loom;
 pub(crate) mod packet;
 #[cfg(all(feature = "tokio", not(loom)))]
 mod precise;
+#[cfg(all(any(feature = "tokio", feature = "blocking"), not(loom)))]
+pub(crate) mod present;
 #[cfg(all(any(feature = "tokio", feature = "blocking"), not(loom)))]
 pub(crate) mod resources;
 #[cfg(all(any(feature = "tokio", feature = "blocking"), not(loom)))]

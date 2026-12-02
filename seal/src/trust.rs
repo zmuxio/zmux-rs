@@ -199,7 +199,26 @@ pub enum VerifyError {
     /// The verifier could not decide now, for example its own service is unreachable: no
     /// fault of the peer.
     Unavailable(String),
+    /// The gate refused a session with an application close.
+    Refused(RefusalError),
 }
+
+/// An application close selected by [`Gate::commit`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RefusalError {
+    /// The code sent to the peer.
+    pub code: zmux::VarInt,
+    /// The reason sent to the peer, clipped at a UTF-8 boundary to 1024 bytes.
+    pub reason: String,
+}
+
+impl std::fmt::Display for RefusalError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "session refused (code {}): {}", self.code, self.reason)
+    }
+}
+
+impl std::error::Error for RefusalError {}
 
 impl VerifyError {
     /// A rejection with a reason.
@@ -215,7 +234,7 @@ impl VerifyError {
     /// Whether this is a rejection of the peer.
     #[must_use]
     pub fn is_rejection(&self) -> bool {
-        matches!(self, Self::Rejected(_))
+        matches!(self, Self::Rejected(_) | Self::Refused(_))
     }
 }
 
@@ -224,11 +243,19 @@ impl std::fmt::Display for VerifyError {
         match self {
             Self::Rejected(why) => write!(f, "peer rejected: {why}"),
             Self::Unavailable(why) => write!(f, "verification unavailable: {why}"),
+            Self::Refused(r) => r.fmt(f),
         }
     }
 }
 
-impl std::error::Error for VerifyError {}
+impl std::error::Error for VerifyError {
+    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+        match self {
+            Self::Refused(error) => Some(error),
+            _ => None,
+        }
+    }
+}
 
 /// Decides whether a peer is trusted: called once per handshake message that identifies
 /// the peer. It does not see the transcript: the handshake checks the proof the verdict
@@ -475,7 +502,10 @@ pub trait Gate: Send + Sync {
     ) -> BoxFuture<'a, Result<Option<Credential>, VerifyError>>;
 
     /// Admits a client after message 3 verified: every server state that may land only
-    /// after a handshake passed is committed here. An error closes the carrier.
+    /// after a handshake passed is committed here. If message 2 carried session
+    /// parameters, an error sends a terminal `CONNECTION_CLOSE` before closing the
+    /// carrier. [`VerifyError::Refused`] selects an application close. Other
+    /// errors send the transport code `CONNECTION_REFUSED`.
     fn commit<'a>(
         &'a self,
         admission: Admission<'a>,

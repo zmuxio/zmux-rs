@@ -2,8 +2,10 @@
 //! small payloads are copied into one reusable buffer, interleaved with
 //! larger payloads that are referenced without copying.
 
+use std::collections::VecDeque;
 use std::io::IoSlice;
 use std::sync::{Mutex, PoisonError};
+use std::time::Instant;
 
 use crate::util::CapacityPool;
 
@@ -30,6 +32,45 @@ enum Part {
     Copied { start: usize, end: usize },
     /// A referenced payload.
     Shared(Chunk),
+}
+
+impl Part {
+    fn len(&self) -> usize {
+        match self {
+            Self::Copied { start, end } => end - start,
+            Self::Shared(bytes) => bytes.len(),
+        }
+    }
+
+    fn slice(&self, start: usize, len: usize) -> Self {
+        match self {
+            Self::Copied { start: at, .. } => Self::Copied {
+                start: at + start,
+                end: at + start + len,
+            },
+            Self::Shared(bytes) => Self::Shared(bytes.slice(start..start + len)),
+        }
+    }
+}
+
+pub(super) struct RecordBody(VecDeque<Part>);
+
+impl RecordBody {
+    pub(super) fn transfer(&mut self, mut len: usize, mut out: Option<&mut TransmitBuf>) {
+        while len > 0 {
+            let mut part = self.0.pop_front().expect("selected frame bytes");
+            let n = part.len().min(len);
+            if n < part.len() {
+                self.0.push_front(part.slice(n, part.len() - n));
+                part = part.slice(0, n);
+            }
+            if let Some(dst) = out.as_deref_mut() {
+                dst.len += n;
+                dst.push_part(part);
+            }
+            len -= n;
+        }
+    }
 }
 
 /// A piece of a batch for a carrier that takes owned buffers
@@ -68,19 +109,27 @@ pub(crate) struct RecordWrite {
     pub(super) own: u32,
     pub(super) data: bool,
     pub(super) control: bool,
-    body: u32,
+    pub(super) body: u32,
     extra_start: u32,
     extra_len: u32,
+    pub(super) split_framing: u64,
+    pub(super) split_write: bool,
+    stream_header_extra: (u32, u32),
 }
 
 impl RecordWrite {
     pub(super) fn extra(self, messages: bool) -> u64 {
-        u64::from(self.extra_len) + self.extra_header(messages)
+        u64::from(self.extra_len)
+            + self.extra_header(messages)
+            + u64::from(self.stream_header_extra.1)
     }
 
     fn extra_header(self, messages: bool) -> u64 {
-        if messages || self.extra_len == 0 {
+        if messages {
             return 0;
+        }
+        if self.extra_len == 0 {
+            return self.split_framing;
         }
         let base = self.body - self.extra_len;
         let base_size = if base == 0 {
@@ -88,7 +137,7 @@ impl RecordWrite {
         } else {
             varint::len(u64::from(base))
         };
-        (varint::len(u64::from(self.body)) - base_size) as u64
+        (varint::len(u64::from(self.body)) - base_size) as u64 + self.split_framing
     }
 
     pub(super) fn progress(self, messages: bool, before: u64, after: u64) -> (u64, u64) {
@@ -97,7 +146,11 @@ impl RecordWrite {
         let pad_at = head + u64::from(self.extra_start);
         let count = |prefix: u64| {
             let growth = prefix.min(head).saturating_sub(head - extra_head);
-            prefix.saturating_sub(pad_at).min(u64::from(self.extra_len)) + growth
+            let (start, len) = self.stream_header_extra;
+            let stream = prefix
+                .saturating_sub(head + u64::from(start))
+                .min(u64::from(len));
+            prefix.saturating_sub(pad_at).min(u64::from(self.extra_len)) + growth + stream
         };
         let extra = count(after) - count(before);
         let synthetic = if messages {
@@ -114,14 +167,35 @@ pub(super) struct CoverWrite {
     pub(super) start: u64,
     pub(super) len: usize,
     pub(super) request_id: u64,
+    pub(super) owner: u32,
 }
 
 #[derive(Debug)]
 pub(super) struct ShapeWrite {
     pub(super) generation: Option<u64>,
-    pub(super) cover: Option<CoverWrite>,
+    pub(super) covers: Vec<CoverWrite>,
     pub(super) provisional: Option<u32>,
     pub(super) dispatch: super::shape_ledger::Dispatch,
+    pub(super) observation: Option<super::shape::ObservationDispatch>,
+    pub(super) overhead: u64,
+    pub(super) extra_overhead: u64,
+}
+
+/// Ordinary output only needs its original dispatch time and framing attribution.
+#[derive(Clone, Copy, Debug)]
+pub(super) struct PlainWrite {
+    pub(super) observe_join: bool,
+    pub(super) second: u64,
+    pub(super) overhead: u16,
+    pub(super) provisional: Option<u32>,
+}
+
+/// Storage retained by a writer that has used shaping, until its idle release.
+#[derive(Debug, Default)]
+struct BatchShaping {
+    write: Option<ShapeWrite>,
+    write_boundaries: Vec<usize>,
+    releases: Vec<(usize, Instant)>,
 }
 
 /// The storage of a small batch (a quiet pipe's record or two): its copied
@@ -140,7 +214,7 @@ const SMALL_SPARE: usize = 8;
 /// that an exchange between tasks on different threads allocates nothing.
 const SMALL_SHARED: usize = 64;
 
-static SHARED_SMALL: std::sync::Mutex<Vec<SmallStorage>> = std::sync::Mutex::new(Vec::new());
+static SHARED_SMALL: Mutex<Vec<SmallStorage>> = Mutex::new(Vec::new());
 
 /// The most parts a small batch's storage has room for.
 const SMALL_PARTS: usize = 16;
@@ -148,6 +222,50 @@ const SMALL_PARTS: usize = 16;
 thread_local! {
     static SMALL: std::cell::RefCell<Vec<SmallStorage>> =
         const { std::cell::RefCell::new(Vec::new()) };
+}
+
+#[cfg(all(feature = "tokio", not(loom)))]
+#[derive(Debug)]
+struct RecordHandoff {
+    record: usize,
+    offset: usize,
+    span: super::splice_handoff::HandoffSpan,
+    medium: super::splice_handoff::Medium,
+}
+
+#[cfg(all(feature = "tokio", not(loom)))]
+pub(super) struct SelectedHandoffs {
+    index: usize,
+    entries: VecDeque<RecordHandoff>,
+}
+
+#[cfg(all(feature = "tokio", not(loom)))]
+impl SelectedHandoffs {
+    pub(super) fn transfer(&mut self, dst: &mut TransmitBuf, end_index: usize, end_offset: usize) {
+        while self.index < end_index {
+            let entry = self.entries.front_mut().expect("selected handoff");
+            if entry.offset >= end_offset {
+                break;
+            }
+            let bytes = end_offset - entry.offset;
+            let record = dst.records.len();
+            if bytes < entry.span.len() {
+                dst.handoffs.push_back(RecordHandoff {
+                    record,
+                    offset: 0,
+                    span: entry.span.slice(0, bytes),
+                    medium: entry.medium,
+                });
+                entry.span = entry.span.slice(bytes, entry.span.len() - bytes);
+                entry.offset += bytes;
+                break;
+            }
+            let mut entry = self.entries.pop_front().expect("selected handoff");
+            entry.record = record;
+            dst.handoffs.push_back(entry);
+            self.index += 1;
+        }
+    }
 }
 
 /// One `poll_transmit` batch. Write it completely with
@@ -168,16 +286,13 @@ pub struct TransmitBuf {
     framing: Framing,
     /// Message lengths, for a message-framed pipe.
     messages: Vec<usize>,
+    shaping: Option<Box<BatchShaping>>,
+    pub(super) plain_write: Option<PlainWrite>,
     /// The batch's length in byte-stream form at the end of each record
     /// (positions count messages in that form).
     #[cfg(all(feature = "tokio", not(loom)))]
-    handoffs: std::collections::VecDeque<(
-        usize,
-        super::splice_handoff::HandoffSpan,
-        super::splice_handoff::Medium,
-    )>,
+    handoffs: VecDeque<RecordHandoff>,
     records: Vec<RecordWrite>,
-    pub(super) shape_write: Option<ShapeWrite>,
     /// Previously reported byte-stream prefix.
     pub(super) reported: u64,
     pub(super) finalized: bool,
@@ -226,10 +341,11 @@ impl TransmitBuf {
             record: None,
             framing: Framing::ByteStream,
             messages: Vec::new(),
+            shaping: None,
+            plain_write: None,
             records: Vec::new(),
             #[cfg(all(feature = "tokio", not(loom)))]
-            handoffs: std::collections::VecDeque::new(),
-            shape_write: None,
+            handoffs: VecDeque::new(),
             reported: 0,
             finalized: false,
             stream_len: 0,
@@ -288,7 +404,10 @@ impl TransmitBuf {
         self.records.clear();
         #[cfg(all(feature = "tokio", not(loom)))]
         self.handoffs.clear();
-        self.shape_write = None;
+        self.plain_write = None;
+        if let Some(shaping) = &mut self.shaping {
+            shaping.write = None;
+        }
         self.stream_len = 0;
         self.reported = 0;
         self.finalized = false;
@@ -299,6 +418,10 @@ impl TransmitBuf {
         self.buf.clear();
         self.parts.clear();
         self.messages.clear();
+        if let Some(shaping) = &mut self.shaping {
+            shaping.write_boundaries.clear();
+            shaping.releases.clear();
+        }
         self.len = 0;
         self.record = None;
     }
@@ -310,6 +433,243 @@ impl TransmitBuf {
         self.stream_len
     }
 
+    /// Carrier-bound volume of the closed records.
+    pub(super) fn wire_volume(&self, overhead: usize) -> u64 {
+        if self.is_records() {
+            self.messages.iter().map(|&n| (n + overhead) as u64).sum()
+        } else {
+            self.stream_len
+                + overhead as u64
+                    * (u64::from(self.records.first().is_some_and(|r| !r.split_write))
+                        + self.records.iter().filter(|r| r.split_write).count() as u64)
+        }
+    }
+
+    fn shaping_mut(&mut self) -> &mut BatchShaping {
+        self.shaping.get_or_insert_with(Box::default)
+    }
+
+    pub(super) fn shape_write(&self) -> Option<&ShapeWrite> {
+        self.shaping.as_deref()?.write.as_ref()
+    }
+
+    pub(super) fn shape_write_mut(&mut self) -> Option<&mut ShapeWrite> {
+        self.shaping.as_deref_mut()?.write.as_mut()
+    }
+
+    pub(super) fn take_shape_write(&mut self) -> Option<ShapeWrite> {
+        self.shaping.as_deref_mut()?.write.take()
+    }
+
+    pub(super) fn set_shape_write(&mut self, write: ShapeWrite) {
+        self.shaping_mut().write = Some(write);
+    }
+
+    /// Newly accepted baseline and extra bytes at this batch's original
+    /// framing and dispatch overhead. Message Size fields are synthetic.
+    pub(super) fn wire_progress(&self, accepted: u64) -> (u64, u64) {
+        let framed = self.is_records();
+        if self.plain_write.is_some_and(|w| !framed && w.overhead == 0) {
+            return (accepted - self.reported, 0);
+        }
+        let (overhead, extra_overhead) = self.plain_write.map_or_else(
+            || {
+                self.shape_write()
+                    .map_or((0, 0), |w| (w.overhead, w.extra_overhead))
+            },
+            |w| (u64::from(w.overhead), 0),
+        );
+        let first = self.records.partition_point(|r| r.end <= self.reported);
+        let mut start = first.checked_sub(1).map_or(0, |i| self.records[i].end);
+        let (mut baseline, mut extra) = (0, 0);
+        for record in &self.records[first..] {
+            let before = self.reported.saturating_sub(start);
+            let after = accepted.min(record.end) - start;
+            let step = record.progress(framed, before, after);
+            baseline += step.0;
+            extra += step.1;
+            if record.end <= accepted {
+                if record.end == self.stream_len && extra_overhead != 0 {
+                    extra += extra_overhead;
+                } else if framed || start == 0 || record.split_write {
+                    if record.split_write {
+                        extra += overhead;
+                    } else {
+                        baseline += overhead;
+                    }
+                }
+            }
+            if record.end >= accepted {
+                break;
+            }
+            start = record.end;
+        }
+        (baseline, extra)
+    }
+
+    pub(super) fn defer_record(&mut self, until: Instant) {
+        let index = self.records.len();
+        self.shaping_mut().releases.push((index, until));
+    }
+
+    pub(super) fn has_deferred_records(&self) -> bool {
+        self.shaping
+            .as_ref()
+            .is_some_and(|s| !s.releases.is_empty())
+    }
+
+    /// Divides the ordinary plaintext batch into independently receipted delivery times.
+    /// Only arena bytes are copied. Chunk views and handoffs move with their record.
+    pub(super) fn deliveries(&mut self, now: Instant) -> VecDeque<(Instant, Self)> {
+        let mut deliveries = VecDeque::new();
+        let mut at = now;
+        let mut records = std::mem::take(&mut self.records).into_iter();
+        let mut messages = std::mem::take(&mut self.messages).into_iter();
+        let mut bounds = std::mem::take(&mut self.shaping_mut().write_boundaries)
+            .into_iter()
+            .peekable();
+        let mut parts = std::mem::take(&mut self.parts).into_iter().peekable();
+        let mut covers = std::mem::take(&mut self.shape_write_mut().expect("shaped batch").covers)
+            .into_iter()
+            .peekable();
+        let mut from = 0;
+        let mut wire = 0;
+        let mut stream = 0;
+        let mut release = std::mem::take(&mut self.shaping_mut().releases);
+        release.push((records.len(), now));
+        for (to, next) in release {
+            let mut dst = Self::with_capacity(self.max_len);
+            dst.max_message = self.max_message;
+            dst.framing = self.framing;
+            for mut record in records.by_ref().take(to - from) {
+                record.end -= stream;
+                dst.records.push(record);
+            }
+            dst.stream_len = dst.records.last().expect("nonempty delivery").end;
+            let bytes = if self.is_records() {
+                dst.messages.extend(messages.by_ref().take(to - from));
+                dst.messages.iter().sum()
+            } else {
+                crate::util::usize_sat(dst.stream_len)
+            };
+            while dst.len < bytes {
+                let part = parts.peek_mut().expect("selected bytes");
+                let n = part.len().min(bytes - dst.len);
+                match part {
+                    Part::Copied { start, .. } => dst.push_bytes(&self.buf[*start..*start + n]),
+                    Part::Shared(payload) => dst.push_shared(payload.slice(..n)),
+                }
+                if n == part.len() {
+                    parts.next();
+                } else {
+                    *part = part.slice(n, part.len() - n);
+                }
+            }
+            while let Some(bound) = bounds.next_if(|&x| x <= wire + bytes) {
+                if bound < wire + bytes {
+                    dst.shaping_mut().write_boundaries.push(bound - wire);
+                }
+            }
+            #[cfg(all(feature = "tokio", not(loom)))]
+            while let Some(mut entry) = self.handoffs.pop_front_if(|e| e.record < to) {
+                entry.record -= from;
+                dst.handoffs.push_back(entry);
+            }
+            let original = self.shape_write_mut().expect("shaped batch");
+            let mut selected = Vec::new();
+            while let Some(mut cover) = covers.next_if(|c| c.start < stream + dst.stream_len) {
+                cover.start -= stream;
+                selected.push(cover);
+            }
+            let last_overhead = if records.len() == 0 {
+                original.extra_overhead
+            } else {
+                0
+            };
+            let extra = dst
+                .records
+                .iter()
+                .map(|r| r.extra(dst.is_records()) + u64::from(r.split_write) * original.overhead)
+                .sum::<u64>()
+                + last_overhead;
+            dst.set_shape_write(ShapeWrite {
+                generation: original.generation,
+                covers: selected,
+                provisional: original.provisional,
+                dispatch: original.dispatch.take_prefix(extra),
+                observation: None,
+                overhead: original.overhead,
+                extra_overhead: last_overhead,
+            });
+            stream += dst.stream_len;
+            wire += bytes;
+            from = to;
+            deliveries.push_back((at, dst));
+            at = next;
+        }
+        deliveries
+    }
+
+    /// Materializes an admitted cover in ordinary plaintext immediately before
+    /// handoff. Shared STREAM pieces and record-relative handoffs stay in place.
+    pub(super) fn insert_cover(&mut self, index: usize, insert: usize, pad: usize) -> u64 {
+        if index == self.records.len() {
+            let start = self.stream_len + varint::len(pad as u64) as u64;
+            self.begin_record(pad);
+            self.grow(pad).fill(0);
+            self.end_record();
+            self.attribute_record(0, false, false, pad, 0, pad);
+            return start;
+        }
+        let old = self.records[index];
+        let before = old.body as usize;
+        let body = before + pad;
+        let start = index.checked_sub(1).map_or(0, |i| self.records[i].end);
+        let offset = if self.is_records() {
+            self.messages[..index].iter().sum()
+        } else {
+            crate::util::usize_sat(start)
+        };
+        let head = self.size_width(body);
+        let old_head = self.size_width(before);
+        let mut pieces = RecordBody(std::mem::take(&mut self.parts).into());
+        let tail = self.len - offset - old_head - insert;
+        self.len = 0;
+        pieces.transfer(offset, Some(self));
+        pieces.transfer(old_head, None);
+        if head > 0 {
+            let _ = varint::encode(body as u64, self.grow(head));
+        } else {
+            self.messages[index] = body;
+        }
+        pieces.transfer(insert, Some(self));
+        self.grow(pad).fill(0);
+        pieces.transfer(tail, Some(self));
+
+        let added = pad + head - old_head;
+        for bound in self
+            .shaping_mut()
+            .write_boundaries
+            .iter_mut()
+            .filter(|b| **b > offset)
+        {
+            *bound += added;
+        }
+        let record = &mut self.records[index];
+        record.body = u32::try_from(body).expect("bounded record");
+        if record.extra_len == 0 {
+            record.extra_start = u32::try_from(insert).expect("bounded record");
+        }
+        record.extra_len += u32::try_from(pad).expect("bounded padding");
+        let size = varint::len(body as u64);
+        let growth = (pad + size - varint::len(before as u64)) as u64;
+        for record in &mut self.records[index..] {
+            record.end += growth;
+        }
+        self.stream_len += growth;
+        start + (size + insert) as u64
+    }
+
     /// Record boundaries and protocol-owned byte attribution.
     pub(crate) fn records(&self) -> &[RecordWrite] {
         &self.records
@@ -317,7 +677,21 @@ impl TransmitBuf {
 
     #[cfg(all(any(feature = "tokio", feature = "blocking"), not(loom)))]
     pub(crate) fn has_committed_cover(&self) -> bool {
-        self.shape_write.as_ref().is_some_and(|s| s.cover.is_some())
+        self.shape_write().is_some_and(|s| !s.covers.is_empty())
+    }
+
+    /// Interior byte offsets where shaping ends a carrier write. Each
+    /// offset measures wire bytes in the batch's framing, like [`Self::len`].
+    #[must_use]
+    pub fn write_boundaries(&self) -> &[usize] {
+        self.shaping
+            .as_deref()
+            .map_or(&[], |s| s.write_boundaries.as_slice())
+    }
+
+    pub(super) fn mark_write_boundary(&mut self) {
+        let start = self.record.map_or(self.len, |(_, _, _, at)| at);
+        self.shaping_mut().write_boundaries.push(start);
     }
 
     /// On a message-framed pipe, the length of each
@@ -353,6 +727,11 @@ impl TransmitBuf {
         self.buf.capacity()
             + self.parts.capacity() * size_of::<Part>()
             + self.messages.capacity() * size_of::<usize>()
+            + self.shaping.as_deref().map_or(0, |s| {
+                size_of::<BatchShaping>()
+                    + s.write_boundaries.capacity() * size_of::<usize>()
+                    + s.releases.capacity() * size_of::<(usize, Instant)>()
+            })
             + self.records.capacity() * size_of::<RecordWrite>()
     }
 
@@ -372,6 +751,7 @@ impl TransmitBuf {
         let parts = std::mem::take(&mut self.parts);
         let ends = std::mem::take(&mut self.records);
         self.messages = Vec::new();
+        self.shaping = None;
         if buf.capacity() > 0 && buf.capacity() <= FIRST_COPY && parts.capacity() <= SMALL_PARTS {
             // The thread's own first, then the shared ones; a thread being
             // torn down keeps nothing.
@@ -760,6 +1140,41 @@ impl TransmitBuf {
         true
     }
 
+    /// Detaches the open body for a selected re-encoding. Copied ranges keep
+    /// referring to the existing arena and shared chunks retain their backing.
+    pub(super) fn take_body(&mut self) -> RecordBody {
+        let (_, _, width, at) = self.record.take().expect("open record");
+        let mut body = VecDeque::new();
+        let mut left = self.len - at - width;
+        while left > 0 {
+            let mut part = self.parts.pop().expect("record body");
+            if let Part::Copied { start, end } = &mut part
+                && *end - *start > left
+            {
+                let cut = *end - left;
+                self.parts.push(Part::Copied {
+                    start: *start,
+                    end: cut,
+                });
+                *start = cut;
+            }
+            left -= part.len();
+            body.push_front(part);
+        }
+        if width != 0 {
+            self.parts.pop();
+        }
+        self.len = at;
+        RecordBody(body)
+    }
+
+    pub(super) fn attribute_split(&mut self, framing: usize, write: bool, stream: (u32, u32)) {
+        let record = self.records.last_mut().expect("closed record");
+        record.split_framing = framing as u64;
+        record.split_write = write;
+        record.stream_header_extra = stream;
+    }
+
     pub(super) fn attribute_record(
         &mut self,
         own: u32,
@@ -839,25 +1254,52 @@ impl TransmitBuf {
     }
 
     #[cfg(all(feature = "tokio", not(loom)))]
+    pub(super) fn handoff_count(&self) -> usize {
+        self.handoffs.len()
+    }
+
+    #[cfg(all(feature = "tokio", not(loom)))]
+    pub(super) fn take_handoffs(&mut self, index: usize) -> SelectedHandoffs {
+        SelectedHandoffs {
+            index,
+            entries: self.handoffs.split_off(index),
+        }
+    }
+
+    #[cfg(all(feature = "tokio", not(loom)))]
     pub(super) fn track_handoff(
         &mut self,
         handoff: super::splice_handoff::HandoffSpan,
         medium: super::splice_handoff::Medium,
     ) {
+        self.track_handoff_at(0, handoff, medium);
+    }
+
+    #[cfg(all(feature = "tokio", not(loom)))]
+    pub(super) fn track_handoff_at(
+        &mut self,
+        skip: usize,
+        handoff: super::splice_handoff::HandoffSpan,
+        medium: super::splice_handoff::Medium,
+    ) {
         debug_assert!(self.record.is_some());
-        self.handoffs
-            .push_back((self.records.len(), handoff, medium));
+        self.handoffs.push_back(RecordHandoff {
+            record: self.records.len(),
+            offset: self.record_len() + skip,
+            span: handoff,
+            medium,
+        });
     }
 
     #[cfg(all(feature = "tokio", not(loom)))]
     pub(super) fn settle_handoffs(&mut self, accepted: u64, final_result: bool) {
-        while self.handoffs.front().is_some_and(|(index, _, _)| {
+        while self.handoffs.front().is_some_and(|e| {
             self.records
-                .get(*index)
+                .get(e.record)
                 .is_some_and(|record| record.end <= accepted)
         }) {
-            let (_, handoff, medium) = self.handoffs.pop_front().expect("proved handoff");
-            handoff.handed_off(medium);
+            let entry = self.handoffs.pop_front().expect("proved handoff");
+            entry.span.handed_off(entry.medium);
         }
         if final_result {
             self.handoffs.clear();

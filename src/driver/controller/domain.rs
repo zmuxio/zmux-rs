@@ -19,6 +19,9 @@ struct State {
     openers: usize,
     cleanup: usize,
     closed: bool,
+    /// A fixture holds every grant (feature `test-hooks`).
+    #[cfg(all(feature = "test-hooks", feature = "tokio"))]
+    grants_held: bool,
 }
 
 pub(in crate::driver) struct Domain {
@@ -38,6 +41,8 @@ impl Domain {
                 openers: 0,
                 cleanup: 0,
                 closed: false,
+                #[cfg(all(feature = "test-hooks", feature = "tokio"))]
+                grants_held: false,
             }),
             changed: watch::Sender::new(()),
         })
@@ -76,6 +81,25 @@ impl Domain {
         state.closed = true;
         state.pending.clear();
         self.changed.send_replace(());
+    }
+
+    /// Holds (`true`) or releases every grant of the domain: held, a ready
+    /// owner keeps its queue position and waits as for shared permits.
+    #[cfg(all(feature = "test-hooks", feature = "tokio"))]
+    pub(in crate::driver) fn fixture_hold_grants(&self, held: bool) {
+        lock(&self.state).grants_held = held;
+        self.changed.send_replace(());
+    }
+
+    #[cfg(all(feature = "test-hooks", feature = "tokio"))]
+    pub(in crate::driver) fn fixture_view(&self) -> DomainView {
+        let state = lock(&self.state);
+        DomainView {
+            limits: self.limits.clone(),
+            pending_owners: state.pending.len(),
+            openers: state.openers,
+            cleanup: state.cleanup,
+        }
     }
 
     fn release(&self, bill: &Usage, opener: bool, cleanup: usize) {
@@ -242,6 +266,14 @@ impl Owner {
         if state.pending[index].1.replace(demand) != Some(demand) {
             self.domain.changed.send_replace(());
         }
+        #[cfg(all(feature = "test-hooks", feature = "tokio"))]
+        if state.grants_held {
+            return Err(if demand.opener {
+                ControllerBlock::Execution
+            } else {
+                ControllerBlock::Cleanup
+            });
+        }
         if demand.opener && openers == 0 {
             return Err(ControllerBlock::Execution);
         }
@@ -292,6 +324,76 @@ impl Owner {
 impl Drop for Owner {
     fn drop(&mut self) {
         self.withdraw();
+    }
+}
+
+/// A controller domain's resolved limits, queue and charged permits at one
+/// observation (feature `test-hooks`).
+#[cfg(all(feature = "test-hooks", feature = "tokio"))]
+#[derive(Debug, Clone)]
+pub struct DomainView {
+    /// Resolved limits.
+    pub limits: ControllerLimits,
+    /// Pending ready or blocked owner entries.
+    pub pending_owners: usize,
+    /// Opener slots charged to executing host calls.
+    pub openers: usize,
+    /// Charged attachment cleanup permits.
+    pub cleanup: usize,
+}
+
+/// One owner entry of a controller domain's queue that takes opener and
+/// cleanup permits as one grant, for arbitration fixtures (feature
+/// `test-hooks`). Dropping it releases its permits and its entry.
+#[cfg(all(feature = "test-hooks", feature = "tokio"))]
+pub struct PermitProbe {
+    owner: Owner,
+    grant: Option<Grant>,
+}
+
+#[cfg(all(feature = "test-hooks", feature = "tokio"))]
+impl std::fmt::Debug for PermitProbe {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("PermitProbe")
+            .field("owner", &self.owner.id)
+            .field("held", &self.grant.is_some())
+            .finish()
+    }
+}
+
+#[cfg(all(feature = "test-hooks", feature = "tokio"))]
+impl PermitProbe {
+    pub(in crate::driver) fn new(domain: &Arc<Domain>) -> Self {
+        Self {
+            owner: domain.owner(),
+            grant: None,
+        }
+    }
+
+    /// Requests the permits at this owner's queue position.
+    ///
+    /// # Errors
+    ///
+    /// The permit class the domain cannot grant yet. The owner keeps its
+    /// queue position and demand.
+    pub fn request(&mut self, opener: bool, cleanup: usize) -> Result<(), ControllerBlock> {
+        let grant = self.owner.grant(Demand { opener, cleanup }, false)?;
+        self.grant = Some(grant);
+        Ok(())
+    }
+
+    /// Releases the held permits and withdraws the pending demand. Returns
+    /// whether permits were held.
+    pub fn release(&mut self) -> bool {
+        let held = self.grant.take().is_some();
+        self.owner.withdraw();
+        held
+    }
+
+    /// Whether the probe holds granted permits.
+    #[must_use]
+    pub fn held(&self) -> bool {
+        self.grant.is_some()
     }
 }
 

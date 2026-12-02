@@ -458,9 +458,13 @@ fn run_negatives(all: &Value) {
 fn receiver_establish() {
     let all = load("receiver");
     let all = all["establish"].as_array().unwrap();
+    let mut failures = Vec::new();
     for v in all {
-        steps(v).unwrap_or_else(|e| panic!("{}: {e}", v["name"]));
+        if let Err(e) = steps(v) {
+            failures.push(format!("{}: {e}", v["name"]));
+        }
     }
+    assert!(failures.is_empty(), "{}", failures.join("\n"));
     println!("receiver establish: {} vectors", all.len());
 }
 

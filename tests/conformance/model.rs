@@ -133,6 +133,7 @@ pub struct ParamSpec {
 pub enum PipeStatusName {
     Available,
     Standby,
+    Held,
 }
 
 #[derive(Debug, Clone, Deserialize, PartialEq, Eq)]
@@ -142,6 +143,33 @@ pub struct AckEntrySpec {
     pub lane: u64,
     pub position: Int,
     pub delay: u64,
+}
+
+#[derive(Debug, Clone, Deserialize, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
+pub struct QualityEntrySpec {
+    pub pipe: u64,
+    pub interval_us: u64,
+    #[serde(deserialize_with = "uint")]
+    pub report_delay_us: u64,
+    pub delivered: u64,
+    pub load: u64,
+    pub flags: u64,
+    pub sent: Option<u64>,
+    pub lost: Option<u64>,
+}
+
+fn uint<'de, D: serde::Deserializer<'de>>(deserializer: D) -> Result<u64, D::Error> {
+    #[derive(Deserialize)]
+    #[serde(untagged)]
+    enum Uint {
+        Number(u64),
+        Decimal(String),
+    }
+    match Uint::deserialize(deserializer)? {
+        Uint::Number(n) => Ok(n),
+        Uint::Decimal(s) => s.parse().map_err(serde::de::Error::custom),
+    }
 }
 
 fn yes() -> bool {
@@ -242,6 +270,13 @@ pub enum FrameSpec {
     },
     PipeAck {
         entries: Vec<AckEntrySpec>,
+        /// ACK Time, written when present (`zmux_ack_time` in use).
+        ack_time: Option<u64>,
+    },
+    PipeQuality {
+        #[serde(deserialize_with = "uint")]
+        batch_sequence: u64,
+        entries: Vec<QualityEntrySpec>,
     },
     PipeLane {
         lane_key: Hex,
@@ -287,7 +322,9 @@ impl FrameSpec {
     /// Whether the frame contains a `$sent` placeholder.
     pub fn has_placeholder(&self) -> bool {
         match self {
-            Self::PipeAck { entries } => entries.iter().any(|e| matches!(e.position, Int::Sent(_))),
+            Self::PipeAck { entries, .. } => {
+                entries.iter().any(|e| matches!(e.position, Int::Sent(_)))
+            }
             Self::Repeat { frame, .. } => frame.has_placeholder(),
             _ => false,
         }
@@ -311,6 +348,7 @@ pub struct Config {
     pub keep_alive_period: Option<u64>,
     pub handshake_timeout: Option<u64>,
     pub enable_datagrams: Option<bool>,
+    pub peer_quality: Option<bool>,
     pub role: Option<RoleName>,
     pub max_pipes: Option<u32>,
     pub scheduler: Option<String>,
@@ -496,6 +534,23 @@ pub enum FramingName {
     Records,
 }
 
+/// A carrier attached before its handshake completed (TRACES.md, `pipe_up`).
+#[derive(Debug, Clone, Copy, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum CarrierHandshake {
+    /// TLS 1.3 or QUIC with half-RTT data.
+    Pending,
+    /// A secure carrier Establish in which the local endpoint is the server.
+    Seal,
+}
+
+/// The carrier's verdict on the local initiator's early data.
+#[derive(Debug, Clone, Copy, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum EarlyVerdict {
+    Rejected,
+}
+
 #[derive(Debug, Clone, Copy, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "snake_case")]
 pub enum DownHow {
@@ -572,6 +627,16 @@ pub enum Op {
         #[serde(default)]
         channel: bool,
         remembered_plain: Option<BTreeMap<String, Option<ParamValue>>>,
+        handshake: Option<CarrierHandshake>,
+    },
+    CarrierHandshakeDone {
+        pipe: Option<u64>,
+        carrier: Option<String>,
+        early_data: Option<EarlyVerdict>,
+    },
+    CarrierHandshakeFailed {
+        pipe: Option<u64>,
+        carrier: Option<String>,
     },
     PipeDown {
         pipe: Option<u64>,
@@ -1047,6 +1112,8 @@ pub enum Feature {
     DatagramFlows,
     Multipath,
     PipeAck,
+    AckTime,
+    PeerQuality,
     Resume,
 }
 
@@ -1185,6 +1252,7 @@ pub struct FramePattern {
     pub lane_key: Option<ValuePattern>,
     pub lane: Option<ValuePattern>,
     pub entries: Option<Vec<EntryPattern>>,
+    pub ack_time: Option<ValuePattern>,
     pub status: Option<ValuePattern>,
     pub priority: Option<ValuePattern>,
     pub params_include: Option<BTreeMap<String, ParamPattern>>,

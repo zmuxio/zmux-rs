@@ -24,7 +24,6 @@ fn authorization_update(
     authorize: zmux::AuthorizeJoin,
 ) -> zmux::SessionPolicy {
     policy.revision += 1;
-    policy.auth_generation += 1;
     policy.authorize_join = Some(authorize);
     policy
 }
@@ -112,7 +111,7 @@ fn next_batch_h_join_denial_leaves_epoch_and_id_untouched() {
     assert_eq!(pair.b.pipe_ids(), [P0]);
     let mut next = pair.b.session_policy().clone();
     next.revision += 1;
-    next.auth_generation += 1;
+    next.revoke_join_authorization = true;
     pair.b.set_session_policy(next, pair.now).unwrap();
     assert!(matches!(
         pair.b.claim_hello(
@@ -177,7 +176,7 @@ fn authorization_changes_after_reply_keep_claimed_id_and_epoch() {
 
     let mut policy = pair.b.session_policy().clone();
     policy.revision += 1;
-    policy.auth_generation += 1;
+    policy.revoke_join_authorization = true;
     pair.b.set_session_policy(policy, pair.now).unwrap();
     assert!(matches!(
         pair.b.confirm_join(*join, &carrier, pair.now),
@@ -333,24 +332,25 @@ async fn next_batch_h_rust_driver_rechecks_revocation_and_reports_denial() {
     use tokio::sync::oneshot;
 
     tokio::time::timeout(Duration::from_secs(60), async {
-        let config = Config::multipath(PipeAuth::psk([23; 32]).with_end_to_end());
-        let listener =
-            zmux::Listener::new(config.clone(), zmux::ListenerConfig::default()).unwrap();
-        let (client_io, server_io) = tokio::io::duplex(1 << 16);
-        let acceptor = listener.clone();
-        let bootstrap = tokio::spawn(async move {
-            acceptor
-                .handle_pipe(zmux::PipeIo::new(server_io), zmux::PipeHint::default())
+        for (replace, revoke) in [(false, false), (true, false), (true, true)] {
+            let mut config = Config::multipath(PipeAuth::psk([23; 32]).with_end_to_end());
+            config.epoch_policy = EpochPolicy::MANUAL;
+            let listener =
+                zmux::Listener::new(config.clone(), zmux::ListenerConfig::default()).unwrap();
+            let (client_io, server_io) = tokio::io::duplex(1 << 16);
+            let acceptor = listener.clone();
+            let bootstrap = tokio::spawn(async move {
+                acceptor
+                    .handle_pipe(zmux::PipeIo::new(server_io), zmux::PipeHint::default())
+                    .await
+            });
+            let client = zmux::Session::connect(zmux::PipeIo::new(client_io), config)
                 .await
-        });
-        let client = zmux::Session::connect(zmux::PipeIo::new(client_io), config)
-            .await
-            .unwrap();
-        let server = listener.accept().await.unwrap();
-        bootstrap.await.unwrap().unwrap();
-        client.established().await.unwrap();
+                .unwrap();
+            let server = listener.accept().await.unwrap();
+            bootstrap.await.unwrap().unwrap();
+            client.established().await.unwrap();
 
-        for revoked in [false, true] {
             let (entered, request) = oneshot::channel();
             let (complete, verdict) = oneshot::channel();
             let gate = Mutex::new(Some((entered, verdict)));
@@ -386,29 +386,69 @@ async fn next_batch_h_rust_driver_rechecks_revocation_and_reports_denial() {
             assert_eq!(request.join_epoch, 0);
             assert_eq!(request.sources, sources);
             assert_eq!(request.first_batch, zmux::JoinFirstBatch::default());
-            assert_eq!(
-                request.auth_generation,
-                server.session_policy().auth_generation
-            );
+            assert_eq!(request.auth_generation, server.capacity().auth_generation);
             assert_eq!(server.pipes().len(), 1);
             let capacity = server.capacity();
             assert_eq!(capacity.authorizing_peer_joins, 1);
             assert_eq!(capacity.pending_peer_joins, 0);
             assert_eq!(capacity.local_carriers, 2);
-            if revoked {
-                server
-                    .set_session_policy(authorization_update(
-                        server.session_policy(),
-                        zmux::AuthorizeJoin::new(|_| false),
-                    ))
-                    .unwrap();
+            if replace {
+                let mut policy = authorization_update(
+                    server.session_policy(),
+                    zmux::AuthorizeJoin::new(|_| false),
+                );
+                policy.revoke_join_authorization = revoke;
+                server.set_session_policy(policy.clone()).unwrap();
+                assert!(!server.session_policy().revoke_join_authorization);
+                assert_eq!(
+                    server.capacity().auth_generation,
+                    request.auth_generation + u64::from(revoke)
+                );
+                assert!(matches!(
+                    server.set_session_policy(policy),
+                    Err(zmux::SessionPolicyError::Conflict { .. })
+                ));
+                assert_eq!(
+                    server.capacity().auth_generation,
+                    request.auth_generation + u64::from(revoke)
+                );
             }
-            complete.send(revoked).unwrap();
-            assert!(join.await.unwrap().is_err());
-            assert!(pipe.joined().await.is_err());
+            complete.send(replace).unwrap();
+            if replace && !revoke {
+                join.await.unwrap().unwrap();
+                pipe.joined().await.unwrap();
+
+                // The replacement is already in effect for the next Join.
+                let (near, far) = tokio::io::duplex(1 << 16);
+                let denied = client
+                    .test_begin_join(zmux::PipeIo::new(near), PipeOptions::new())
+                    .unwrap();
+                assert!(
+                    listener
+                        .handle_pipe(zmux::PipeIo::new(far), zmux::PipeHint::default())
+                        .await
+                        .is_err()
+                );
+                assert!(denied.joined().await.is_err());
+                assert_eq!(server.pipes().len(), 2);
+
+                let mut policy = server.session_policy();
+                policy.revision += 1;
+                policy.revoke_join_authorization = true;
+                server.set_session_policy(policy).unwrap();
+                assert_eq!(
+                    server.capacity().auth_generation,
+                    request.auth_generation + 1
+                );
+                assert!(pipe.closed().await.is_ok());
+                assert!(server.pipe(zmux::PipeId::new(0)).is_some());
+            } else {
+                assert!(join.await.unwrap().is_err());
+                assert!(pipe.joined().await.is_err());
+                assert_eq!(server.pipes().len(), 1);
+            }
             assert_eq!(server.capacity().authorizing_peer_joins, 0);
             assert_eq!(server.epoch(), Some(0));
-            assert_eq!(server.pipes().len(), 1);
         }
     })
     .await
@@ -523,7 +563,7 @@ async fn next_batch_h_attempt_completes_once_at_confirmation_or_cancellation() {
 }
 
 #[test]
-fn next_batch_e1_family_gate_rejects_legacy_evidence_and_accepts_retired_parameter() {
+fn next_batch_e1_family_gate_accepts_legacy_peers_without_datagrams() {
     use zmux::proto::params::{TransportParameters, id};
     use zmux::proto::varint;
 
@@ -533,11 +573,12 @@ fn next_batch_e1_family_gate_rejects_legacy_evidence_and_accepts_retired_paramet
     };
     let mut block = [0; 32];
     let n = params.encode(None, &mut block).unwrap();
-    assert!(TransportParameters::decode(&block[..n]).is_err());
+    let legacy = TransportParameters::decode(&block[..n]).unwrap();
+    assert!(legacy.legacy_datagrams && legacy.zmux_datagram_family);
     let n = varint::encode(id::RETIRED_ZMUX_DATAGRAM_FLOWS, &mut block).unwrap();
     block[n] = 0;
     let legacy = TransportParameters::decode(&block[..=n]).unwrap();
-    assert!(legacy.legacy_datagram_flows && legacy.zmux_datagram_family);
+    assert!(legacy.legacy_datagrams && legacy.zmux_datagram_family);
     assert!(TransportParameters::decode(&[]).unwrap().is_plain_qmux());
 
     let same = TransportParameters {
@@ -1161,7 +1202,7 @@ fn next_batch_h_blocking_driver_rejects_a_superseded_policy() {
 
     let (near, far) = UnixStream::pair().unwrap();
     let joiner =
-        std::thread::spawn(move || client.test_join(pipe(near), PipeOptions::new()).map(|_| ()));
+        std::thread::spawn(move || client.add_pipe(pipe(near), PipeOptions::new()).map(|_| ()));
     let acceptor = listener.clone();
     let accepting =
         std::thread::spawn(move || acceptor.handle_pipe(pipe(far), blocking::PipeHint::default()));
@@ -1172,12 +1213,10 @@ fn next_batch_h_blocking_driver_rejects_a_superseded_policy() {
             .record_mode,
         RecordMode::Sealed
     );
-    server
-        .set_session_policy(authorization_update(
-            server.session_policy(),
-            zmux::AuthorizeJoin::new(|_| false),
-        ))
-        .unwrap();
+    let mut policy = server.session_policy();
+    policy.revision += 1;
+    policy.revoke_join_authorization = true;
+    server.set_session_policy(policy).unwrap();
     complete.send(true).unwrap();
     assert!(accepting.join().unwrap().is_err());
     assert!(joiner.join().unwrap().is_err());

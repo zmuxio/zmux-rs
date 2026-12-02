@@ -225,12 +225,12 @@ impl Drop for Registration {
 }
 
 #[derive(Default)]
-pub(super) struct Cache(Mutex<CacheState>);
+pub(crate) struct Cache(Mutex<CacheState>);
 
 pub(super) const LOSS_VALIDITY: Duration = Duration::from_mins(1);
 
 impl Cache {
-    pub(super) fn loss(&self, now: Instant) -> Option<CarrierLoss> {
+    pub(crate) fn loss(&self, now: Instant) -> Option<CarrierLoss> {
         self.lock()
             .loss
             .as_deref()
@@ -267,7 +267,6 @@ impl Cache {
                 provider,
                 epoch: state.epoch,
                 now,
-                submitted: Instant::now(),
             })
         } else {
             None
@@ -280,8 +279,8 @@ pub(super) struct Refresh {
     cache: Arc<Cache>,
     provider: Arc<Query>,
     epoch: u64,
+    /// When the reader requested the counters, on the session's clock.
     now: Instant,
-    submitted: Instant,
 }
 
 impl Refresh {
@@ -321,13 +320,11 @@ impl Refresh {
             state.source.expect("selected provider")
         };
         let counts = self.provider.observe();
-        let at = self
-            .now
-            .checked_add(self.submitted.elapsed())
-            .unwrap_or(self.now);
+        // The worker has no session clock: the counters are dated by their
+        // request, which also paces the next one.
         let mut state = self.cache.lock();
         if state.epoch == self.epoch {
-            state.publish(at, source, counts);
+            state.publish(self.now, source, counts);
         }
     }
 }
@@ -568,6 +565,99 @@ fn extend(previous: u64, current: u64) -> Option<u64> {
         ((previous & !MASK) | current).checked_add(MODULUS)
     } else {
         None
+    }
+}
+
+/// Test-only access to the sample cache of one connection shared by several
+/// pipes, with its refreshes held until the fixture completes them.
+#[cfg(all(feature = "test-hooks", feature = "tokio"))]
+pub(crate) mod probe {
+    use std::sync::{Arc, Mutex, PoisonError};
+    use std::time::Instant;
+
+    use super::{Refresh, Registration, Source};
+    use crate::{CarrierConnId, CarrierCounts, CarrierLoss, CarrierSample, CarrierSource};
+
+    /// The shared cache of one connection, read as `Pipe::stats` reads it.
+    pub struct CarrierSampleProbe {
+        _connection: Arc<()>,
+        paths: Vec<Registration>,
+        held: Option<Refresh>,
+        counts: Arc<Mutex<Option<CarrierCounts>>>,
+        requests: u64,
+    }
+
+    impl std::fmt::Debug for CarrierSampleProbe {
+        fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+            f.debug_struct("CarrierSampleProbe")
+                .field("paths", &self.paths.len())
+                .field("requests", &self.requests)
+                .finish_non_exhaustive()
+        }
+    }
+
+    impl CarrierSampleProbe {
+        /// Attaches `paths` pipes to one connection whose provider reports
+        /// the counters a fixture supplies.
+        #[must_use]
+        pub fn new(provider: CarrierSource, paths: usize, now: fn() -> Instant) -> Self {
+            let connection = Arc::new(());
+            let counts = Arc::new(Mutex::new(None));
+            let paths = (0..paths)
+                .filter_map(|_| {
+                    let counts = counts.clone();
+                    let mut source = Source::new(provider, move || {
+                        *counts.lock().unwrap_or_else(PoisonError::into_inner)
+                    });
+                    source.set_connection(Some(CarrierConnId::new(&connection)));
+                    source.attach(now)
+                })
+                .collect();
+            Self {
+                _connection: connection,
+                paths,
+                held: None,
+                counts,
+                requests: 0,
+            }
+        }
+
+        /// Reads a pipe's sample and loss interval at `now`; a refresh the
+        /// read requests is held.
+        ///
+        /// # Panics
+        /// Panics for an unknown path, or a second refresh while one is held.
+        pub fn read(
+            &mut self,
+            path: usize,
+            now: Instant,
+        ) -> (Option<CarrierSample>, Option<CarrierLoss>) {
+            let cache = &self.paths[path].cache;
+            let (sample, refresh) = cache.read(now);
+            if let Some(refresh) = refresh {
+                assert!(self.held.is_none(), "single flight");
+                self.held = Some(refresh);
+                self.requests += 1;
+            }
+            (sample, cache.loss(now))
+        }
+
+        /// Completes the held refresh with the provider's counters; `false`
+        /// without one.
+        pub fn complete(&mut self, counts: CarrierCounts) -> bool {
+            let Some(refresh) = self.held.take() else {
+                return false;
+            };
+            *self.counts.lock().unwrap_or_else(PoisonError::into_inner) = Some(counts);
+            refresh.run();
+            true
+        }
+
+        /// The provider queries requested so far.
+        #[must_use]
+        pub fn requests(&self) -> u64 {
+            self.requests
+        }
     }
 }
 

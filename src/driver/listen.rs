@@ -20,6 +20,7 @@ use super::account::{Account, AccountLink};
 use super::admission::{AdmitIo, Fallback, FirstMessage, discard, read_message, read_more};
 use super::deadline::{earlier, sleep, timeout};
 use super::handle::{self, Shared};
+use super::present::Presented;
 use super::resources::{Kind, Live};
 use super::sealed::{read_unit, seal_carrier, until};
 use super::setup::{Authority, CommitError, ListenerLock, Owner, Setup, SlotTable, Transfer};
@@ -40,7 +41,7 @@ use crate::proto::listener::{
 use crate::proto::listener::{RejectAction, RejectInfo, SessionConfigFn};
 use crate::proto::oob::PAIRING_TOKEN_LEN;
 use crate::proto::record::Framing;
-use crate::proto::session::{Config, PipeId, Role};
+use crate::proto::session::{CLOSE_HANDOFF_LIMIT, Config, PipeId, Role};
 use crate::util::{HmacSha256, random_u64};
 
 /// What a carrier came with besides its bytes.
@@ -80,6 +81,8 @@ pub struct PipeHint {
     value: Option<AdmittedValue>,
     clock: crate::ClockDomain,
     transform_deadline: Option<Instant>,
+    /// The presenter the listener offers its inbound transform.
+    presenter: Mutex<Option<Box<Presenter>>>,
 }
 
 /// A foreign event loop's synchronous cancellation of an ordinary carrier setup.
@@ -180,6 +183,21 @@ impl PipeHint {
     #[must_use]
     pub const fn transform_deadline(&self) -> Option<Instant> {
         self.transform_deadline
+    }
+
+    /// For an inbound transform whose handshake carries the server's first
+    /// bytes (the secure carrier's message 2): the presenter of the session
+    /// the carrier would start, set by the listener before the transform
+    /// runs, when it would start one on this carrier; taken out. The
+    /// transform hands it back with its carrier ([`PipeIo::with_presenter`])
+    /// once it wrote its first flight, or drops it to have the parameters
+    /// written after the handshake.
+    pub fn presenter(&self) -> Option<Presenter> {
+        self.presenter
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .take()
+            .map(|p| *p)
     }
 
     /// With the carrier's source ([`PipeHint::source`]).
@@ -286,14 +304,7 @@ impl AdmissionCounts {
     fn count_variant(&self, variant: Option<&Arc<str>>, bump: impl FnOnce(&mut VariantStats)) {
         if let Some(v) = variant {
             let mut m = self.variants.lock().unwrap_or_else(PoisonError::into_inner);
-            let m = &mut *m;
-            if let Some(s) = m.variants.get_mut(v) {
-                bump(s);
-            } else if m.variants.len() < MAX_ADMISSION_VARIANTS {
-                bump(m.variants.entry(v.clone()).or_default());
-            } else {
-                bump(&mut m.overflow);
-            }
+            bump(m.variants.entry(v.clone()).or_default());
         }
     }
 }
@@ -316,20 +327,13 @@ pub struct VariantStats {
     pub closed: u64,
 }
 
-/// How many distinct [`crate::AdmissionDecision::variant`] labels a listener counts
-/// apart; further ones share [`AdmissionVariants::overflow`]. Labels are
-/// meant to be a few constants of the host, never derived from the peer's
-/// bytes.
-pub const MAX_ADMISSION_VARIANTS: usize = 64;
-
 /// The admission's verdicts per label ([`Listener::variant_stats`]), a copy.
+/// Labels are supplied by the host.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 #[non_exhaustive]
 pub struct AdmissionVariants {
-    /// Per label, at most [`MAX_ADMISSION_VARIANTS`] of them.
+    /// Verdict counts for each label.
     pub variants: HashMap<Arc<str>, VariantStats>,
-    /// The labels past that bound together.
-    pub overflow: VariantStats,
 }
 
 pub(crate) use crate::proto::listener::HandleError;
@@ -413,6 +417,7 @@ pub(super) struct ListenShared {
     transform: Option<InboundTransform>,
     /// [`ListenerConfig::on_reject`].
     on_reject: Option<crate::proto::listener::OnReject>,
+    on_pipe_attached: Option<crate::OnPipeAttached>,
     /// The longest stall of a refused Establish: the admission's, or drawn.
     stall_max: Duration,
     /// [`ListenerConfig::logger`].
@@ -737,6 +742,27 @@ impl Entry {
         )
     }
 
+    /// A presenter of the session this carrier would start, for a carrier
+    /// adapter whose handshake lets it write before the handshake completes
+    /// (TLS 1.3 half-RTT data): with it the server's parameters leave with
+    /// its first handshake flight (SPEC.md Section 6.1, carrier handshake
+    /// completion, rule 4). `None` when the carrier must reach the listener
+    /// before any zmux byte (an admission, [`ListenerConfig::admission`], or
+    /// an inbound transform is configured) or the listener is closed.
+    #[must_use]
+    pub fn presenter(&self) -> Option<Presenter> {
+        let listener = Listener {
+            shared: self.shared.clone(),
+        };
+        if self.shared.lock().closed
+            || listener.adapter().admission().is_some()
+            || self.shared.transform.is_some()
+        {
+            return None;
+        }
+        Some(Presenter::new(listener, Some(self.source), Some(self.peer)))
+    }
+
     /// The carrier's source.
     #[must_use]
     pub fn source(&self) -> SocketAddr {
@@ -980,7 +1006,7 @@ impl Entry {
     /// upgraded.
     pub async fn admit_first<F>(&mut self, info: CarrierInfo, first: F) -> Option<PipeIo>
     where
-        F: Future<Output = std::io::Result<AdmitIo>>,
+        F: Future<Output = io::Result<AdmitIo>>,
     {
         self.admit_first_with_info(async { Ok((info, first.await?)) })
             .await
@@ -990,7 +1016,7 @@ impl Entry {
     #[doc(hidden)]
     pub async fn admit_first_with_info<F>(&mut self, first: F) -> Option<PipeIo>
     where
-        F: Future<Output = std::io::Result<(CarrierInfo, AdmitIo)>>,
+        F: Future<Output = io::Result<(CarrierInfo, AdmitIo)>>,
     {
         let use_peek = !self.admitted && self.shared.admission.is_some();
         let deadline = if use_peek {
@@ -1157,9 +1183,9 @@ impl Entry {
 
     /// Completes an upgrade within the deadline of its pending admission.
     #[doc(hidden)]
-    pub async fn upgrade_step<F, T>(&mut self, work: F) -> Option<std::io::Result<T>>
+    pub async fn upgrade_step<F, T>(&mut self, work: F) -> Option<io::Result<T>>
     where
-        F: Future<Output = std::io::Result<T>>,
+        F: Future<Output = io::Result<T>>,
     {
         if self.admitted || self.shared.admission.is_none() {
             return self.setup_step(work).await;
@@ -1287,12 +1313,12 @@ impl Entry {
         admission: &Admission,
         prefix: Vec<u8>,
         request: bool,
-        suppress_legacy_fallback: bool,
+        suppress_timeout_fallback: bool,
     ) -> Admit {
         if let Some((_, reject)) = admission.ticket_verifier() {
             self.finish(reject.verdict(), None, info, prefix, request)
         } else {
-            self.late_outcome(prefix, suppress_legacy_fallback, None)
+            self.late_outcome(prefix, suppress_timeout_fallback, None)
         }
     }
 
@@ -2282,6 +2308,7 @@ impl Listener {
         let fallback = limits.fallback.clone();
         let transform = limits.inbound_transform.clone();
         let on_reject = limits.on_reject.clone();
+        let on_pipe_attached = limits.on_pipe_attached.clone();
         let logger = limits.logger.clone();
         let account = Account::new(
             limits.limits,
@@ -2322,6 +2349,7 @@ impl Listener {
             fallback,
             transform,
             on_reject,
+            on_pipe_attached,
             stall_max,
             logger,
             _live: Live::new(Kind::Listener),
@@ -2446,9 +2474,6 @@ impl Listener {
         // its carrier task and this listener alive for as long as its
         // peer.
         let unaccepted = std::mem::take(&mut st.accept);
-        for _ in 0..unaccepted.len() {
-            st.core.release_unaccepted();
-        }
         // Woken and dropped (each takes its session's lock) after the
         // listener's lock.
         let establishing = st.live.establishing();
@@ -2496,9 +2521,6 @@ impl Listener {
             st.core.begin_shutdown(reason);
             st.accept_waiters.wake_all(&mut wakes);
             let unaccepted = std::mem::take(&mut st.accept);
-            for _ in 0..unaccepted.len() {
-                st.core.release_unaccepted();
-            }
             let live = st.live.accepted();
             let establishing = st.live.establishing();
             (live, unaccepted, establishing)
@@ -2616,10 +2638,10 @@ impl Listener {
         carrier: P,
     ) where
         A: FnMut() -> AF,
-        AF: Future<Output = std::io::Result<(T, SocketAddr)>>,
+        AF: Future<Output = io::Result<(T, SocketAddr)>>,
         T: AsyncRead + Unpin + Send + 'static,
         S: Fn(T) -> SF + Send + Sync + 'static,
-        SF: Future<Output = std::io::Result<C>> + Send + 'static,
+        SF: Future<Output = io::Result<C>> + Send + 'static,
         C: AsyncRead + AsyncWrite + Unpin + Send + 'static,
         I: Fn(&C) -> CarrierInfo + Send + Sync + 'static,
         P: Fn(C) -> PipeIo + Send + Sync + 'static,
@@ -2693,7 +2715,7 @@ impl Listener {
         serve: H,
     ) where
         A: FnMut() -> AF,
-        AF: Future<Output = Option<std::io::Result<T>>>,
+        AF: Future<Output = Option<io::Result<T>>>,
         S: Fn(T) -> SF,
         SF: Future<Output = Result<C, E>> + Send + 'static,
         C: Send + 'static,
@@ -2805,6 +2827,14 @@ impl Listener {
         }
     }
 
+    /// Resolves once at least `n` joins wait for the registration of a
+    /// session whose Locator went out with its presented parameters.
+    #[cfg(feature = "test-hooks")]
+    #[doc(hidden)]
+    pub async fn joins_waiting(&self, n: usize) {
+        self.shared.locators.pending.joins_waiting(n).await;
+    }
+
     /// The admission's verdicts on the carriers it labelled, per label.
     pub fn variant_stats(&self) -> AdmissionVariants {
         self.shared
@@ -2871,25 +2901,60 @@ impl Listener {
             entry.setup.exempt()?;
             entry.admitted = true;
             entry.handshaken = true;
+        } else if entry.setup.slot().is_none() {
+            self.reserve(entry)?;
+            entry.admitted = hint.connection.is_some();
+        }
+        // A carrier that is still in its handshake (half-RTT data) has the
+        // parameters leave at once, when nothing reads it before
+        // classification. Others write them once classified as a new
+        // session: a write here would block classification on a peer that
+        // does not read.
+        let early_present = pipe.carrier_pending()
+            && !pipe.has_presenter()
+            && hint.pair.is_none()
+            && exempt.is_none()
+            && self.adapter().admission().is_none()
+            && shared.transform.is_none();
+        let presented = if early_present {
+            self.present(pipe, &hint).await
         } else {
-            if entry.setup.slot().is_none() {
-                self.reserve(entry)?;
-                entry.admitted = hint.connection.is_some();
+            None
+        };
+        // Nothing is read before the carrier's handshake completed (SPEC.md
+        // Section 6.1, carrier handshake completion): the carrier holds its
+        // slots meanwhile, and a split half is paired only after it.
+        if let Some(done) = pipe.carrier_complete() {
+            let completed = self
+                .accept_or_close(timeout(
+                    &shared.config.clock_domain,
+                    self.handshake_deadline(),
+                    done,
+                ))
+                .await;
+            match completed {
+                None => return Err(HandleError::Refused),
+                // Timed out or failed: a handshake failure, no session.
+                Some(None) => return Err(HandleError::SetupFailed),
+                Some(Some(())) if pipe.carrier_handshake_failed() => {
+                    return Err(HandleError::SetupFailed);
+                }
+                Some(Some(())) => {}
             }
-            if !entry.admitted {
-                let admitted = incoming
-                    .prepare(async |entry, pipe| {
-                        entry
-                            .admission_result(CarrierInfo::new(), pipe.into())
-                            .await
-                            .map_err(HandleError::from)
-                    })
-                    .await?;
-                let Some(accepted) = admitted.transpose() else {
-                    return Ok(());
-                };
-                incoming = accepted;
-            }
+        }
+        if exempt.is_none() && !entry.admitted {
+            let admitted = incoming
+                .prepare(async |entry, pipe| {
+                    entry
+                        .admission_result(CarrierInfo::new(), pipe.into())
+                        .await
+                        .map_err(HandleError::from)
+                })
+                .await?;
+            let Some(accepted) = admitted.transpose() else {
+                return Ok(());
+            };
+            incoming = accepted;
         }
         let (entry, pipe) = incoming.parts();
         let mut evidence = entry.admission_evidence.take();
@@ -2915,10 +2980,29 @@ impl Listener {
         if let Some(token) = hint.pair.take() {
             return self.handle_paired(incoming, hint, &token).await;
         }
+        // A transform whose handshake carries the server's first bytes
+        // presents the session there (the secure carrier's message 2).
+        if exempt.is_none()
+            && shared.transform.is_some()
+            && pipe.reader.is_some()
+            && pipe.writer.is_some()
+            && !pipe.split_bootstrap
+            && !pipe.has_presenter()
+        {
+            let peer = hint.peer;
+            hint.presenter = Mutex::new(Some(Box::new(
+                Presenter::new(self.clone(), hint.source.or(peer), peer).for_transform(pipe),
+            )));
+        }
         let mut incoming = incoming
             .prepare(async |entry, pipe| self.prepare(pipe, &mut hint, entry).await)
             .await?;
+        hint.presenter = Mutex::default();
         let (_, pipe) = incoming.parts();
+        let presented = match pipe.take_presenter() {
+            Some(p) => self.adopt(p, pipe, exempt.is_none())?,
+            None => presented,
+        };
         let now = shared.config.clock_domain.now();
         let (limits, id) = {
             let mut st = shared.lock();
@@ -2936,7 +3020,16 @@ impl Listener {
         // Leaves the pending carriers and gives its slots back however this
         // ends, a dropped handler included.
         let incoming = incoming.register(|entry| Pending::new(shared, id, entry));
-        Box::pin(self.classify(incoming, hint, Origin::Single(exempt), &limits)).await
+        let present = !early_present && exempt.is_none();
+        Box::pin(self.classify(
+            incoming,
+            hint,
+            Origin::Single(exempt),
+            &limits,
+            presented,
+            present,
+        ))
+        .await
     }
 
     async fn prepare(
@@ -2971,21 +3064,108 @@ impl Listener {
         hint: PipeHint,
         origin: Origin,
         limits: &ListenerConfig,
+        presented: Option<Result<Presented, HandleError>>,
+        present: bool,
     ) -> Result<(), HandleError> {
         let (pending, pipe) = setup.parts();
         let shared = &self.shared;
         let clock = &shared.config.clock_domain;
-        let classified = until(
+        // The parameters go out while the first record is read: a peer
+        // that does not read yet never holds the classification up.
+        // A carrier whose adapter answers on its own once the listener takes
+        // it (an HTTP request, whose refusal or fallback is its own status)
+        // gets nothing before: its success head goes out once it starts a
+        // session, the parameters right behind it (SPEC.md Section 6.1,
+        // carrier handshake completion, rule 4).
+        let alongside = presented.is_none()
+            && present
+            && pipe.taken.is_none()
+            && pipe.reader.is_some()
+            && pipe.writer.is_some()
+            && !pipe.split_bootstrap;
+        let carrier = Self::session_carrier(pipe, (hint.source, hint.peer));
+        let bootstrap = alongside.then(|| pipe.bootstrap_pipe());
+        let atomic = pipe.handshake_framing() == Framing::Records;
+        let mut writer = if alongside { pipe.writer.take() } else { None };
+        let started = AtomicBool::new(false);
+        let mut presented = presented;
+        let read = until(
             self.closed_or_evicted(Some(pending.registration.id)),
             timeout(
                 clock,
                 clock.now().checked_add(limits.limits.first_record_timeout),
                 Self::first_record(shared, pending.registration.id, pipe),
             ),
-        )
-        .await
-        .ok_or(HandleError::Refused)?
-        .ok_or(HandleError::TimedOut)?;
+        );
+        let read = {
+            let presenting = async {
+                match &bootstrap {
+                    Some(b) => {
+                        self.present_with(carrier, b, atomic, &mut writer, &started)
+                            .await
+                    }
+                    None => std::future::pending().await,
+                }
+            };
+            let mut presenting = std::pin::pin!(presenting);
+            let mut read = std::pin::pin!(read);
+            let mut done = false;
+            let result = loop {
+                tokio::select! {
+                    r = &mut read => break r,
+                    p = &mut presenting, if !done => {
+                        done = true;
+                        presented = p;
+                    }
+                }
+            };
+            let session = matches!(result, Some(Some(Classified::NewSession { .. })));
+            let join = matches!(result, Some(Some(Classified::Join { .. })));
+            if started.load(Relaxed) && !matches!(result, Some(Some(_))) {
+                // Dropped before a session exists, its parameters written or
+                // being written: they end with the close.
+                if !done {
+                    // Closing, it wrote the close itself.
+                    done = matches!(presenting.as_mut().await, Some(Ok(_)));
+                }
+            }
+            if !done && bootstrap.is_some() && (session || join) {
+                // A session needs it, and a join has the parameters ahead of
+                // its Reply, as every new carrier does. A carrier refused
+                // here is done with: its write is dropped with it.
+                presented = presenting.await;
+            }
+            (result, done)
+        };
+        let (read, presented_whole) = read;
+        if alongside {
+            pipe.writer = writer;
+        }
+        if presented_whole
+            && started.load(Relaxed)
+            && !matches!(read, Some(Some(_)))
+            && let Some(w) = pipe.writer.as_mut()
+        {
+            // Dropped before a session exists, its parameters written: they
+            // end with the close.
+            self.close_presented(w, atomic).await;
+        }
+        let classified = read
+            .ok_or(HandleError::Refused)?
+            .ok_or(HandleError::TimedOut)?;
+        if started.load(Relaxed)
+            && matches!(
+                classified,
+                Classified::NewSession { .. } | Classified::Join { .. }
+            )
+            && matches!(presented, Some(Err(HandleError::SetupFailed)))
+        {
+            // The carrier took part of the parameters at most.
+            return Err(HandleError::SetupFailed);
+        }
+        // Only a new session uses the presented core: dropped otherwise, with
+        // the memory it holds.
+        let presented = presented.filter(|_| matches!(classified, Classified::NewSession { .. }));
         let exempt = match origin {
             Origin::Single(exempt) => exempt,
             Origin::Pair => match classified {
@@ -3027,7 +3207,7 @@ impl Listener {
         match classified {
             Classified::NewSession { first } => {
                 pipe.prefix = first;
-                self.start_session(setup, (hint.source, hint.peer)).await
+                Box::pin(self.start_session(setup, (hint.source, hint.peer), presented)).await
             }
             Classified::Lane {
                 lane_key,
@@ -3306,7 +3486,7 @@ impl Listener {
             .lock()
             .core
             .set_framing(pending.registration.id, io.framing);
-        Box::pin(self.classify(setup, hint, Origin::Pair, limits)).await
+        Box::pin(self.classify(setup, hint, Origin::Pair, limits, None, false)).await
     }
 
     /// Reads until the listener classified the carrier.
@@ -3333,7 +3513,236 @@ impl Listener {
             peer,
             tls: pipe.terminated_tls(),
             admitted: pipe.admitted_value().cloned(),
+            psk_identity: pipe.psk_identity.clone(),
         }
+    }
+
+    /// Each session of the listener has its own locator unless one is
+    /// configured.
+    fn own_locator(&self, config: &Config) -> Option<Vec<u8>> {
+        super::present::own_locator(config, &self.shared.instance_id)
+    }
+
+    /// Writes the parameters of the session that `pipe`, a bidirectional
+    /// carrier not classified yet, would start (SPEC.md Section 6.1, carrier
+    /// handshake completion, rule 4, and Section 13.2 rule 7): a listener
+    /// that accepts new sessions does so on every such carrier, and a joiner
+    /// discards them. Awaited before anything is read: for a carrier still
+    /// in its handshake, whose bytes wait for its completion anyway.
+    async fn present(
+        &self,
+        pipe: &mut PipeIo,
+        hint: &PipeHint,
+    ) -> Option<Result<Presented, HandleError>> {
+        if pipe.reader.is_none()
+            || pipe.writer.is_none()
+            || pipe.split_bootstrap
+            || pipe.taken.is_some()
+        {
+            return None;
+        }
+        let carrier = Self::session_carrier(pipe, (hint.source, hint.peer));
+        let bootstrap = pipe.bootstrap_pipe();
+        let atomic = pipe.handshake_framing() == Framing::Records;
+        let started = AtomicBool::new(false);
+        let mut writer = pipe.writer.take();
+        let presented = self
+            .present_with(carrier, &bootstrap, atomic, &mut writer, &started)
+            .await;
+        pipe.writer = writer;
+        presented
+    }
+
+    /// The parameters [`Self::present`] writes, on the carrier's `writer`
+    /// taken out of it, so that the carrier's first record can be read
+    /// meanwhile: `started` once the write began (it is then run to its
+    /// end). `None` when nothing is presented: the listener refuses new
+    /// sessions. `Some(Err)` when the session's configuration hook refused
+    /// (the carrier is still classified: a join does not need it) or the
+    /// write failed. A presented session without a core wrote nothing (a
+    /// hook holds its first flight, or its core cannot be had now): it then
+    /// writes them itself once the carrier is classified.
+    async fn present_with(
+        &self,
+        carrier: crate::SessionCarrier,
+        bootstrap: &super::present::BootstrapPipe,
+        atomic: bool,
+        writer: &mut Option<super::tokio::Writer>,
+        started: &AtomicBool,
+    ) -> Option<Result<Presented, HandleError>> {
+        let mut presented = match self.presentable(carrier).await? {
+            Ok(p) => p,
+            Err(e) => return Some(Err(e)),
+        };
+        let Some(units) = self.present_core(&mut presented, bootstrap) else {
+            return Some(Ok(presented));
+        };
+        let clock = &self.shared.config.clock_domain;
+        let total: usize = units.iter().map(Vec::len).sum();
+        if total != 0 {
+            let Some(w) = writer.as_mut() else {
+                presented.core = None;
+                return Some(Ok(presented));
+            };
+            started.store(true, Relaxed);
+            let write = async {
+                for unit in &units {
+                    super::sealed::write_writer_unit(w, atomic, unit, &mut 0, &mut false).await?;
+                }
+                Ok::<(), io::Error>(())
+            };
+            let closed = {
+                let mut write = std::pin::pin!(timeout(clock, self.handshake_deadline(), write));
+                tokio::select! {
+                    r = &mut write => match r {
+                        Some(Ok(())) => false,
+                        _ => return Some(Err(HandleError::SetupFailed)),
+                    },
+                    () = self.adapter().closed() => {
+                        // The peer may take the session for established once it
+                        // has them: they go out whole, then the close.
+                        let limit = clock.now().checked_add(CLOSE_HANDOFF_LIMIT);
+                        if !matches!(timeout(clock, limit, &mut write).await, Some(Some(Ok(())))) {
+                            return Some(Err(HandleError::Refused));
+                        }
+                        true
+                    }
+                }
+            };
+            if closed || self.shared.lock().closed {
+                self.close_presented(w, atomic).await;
+                return Some(Err(HandleError::Refused));
+            }
+            super::present::first_flight_written(&mut presented, total as u64, clock.now());
+        }
+        Some(Ok(presented))
+    }
+
+    /// Ends a carrier the listener wrote its parameters on and drops before
+    /// a session exists (it shuts down, or the first record did not come):
+    /// `CONNECTION_CLOSE` with `NO_ERROR` first, as the session it presented
+    /// would, within the close hand-off bound.
+    async fn close_presented(&self, writer: &mut super::tokio::Writer, atomic: bool) {
+        let framing = if atomic {
+            Framing::Records
+        } else {
+            Framing::ByteStream
+        };
+        let mut out = [0; 64];
+        let record = super::present::close_record(framing, &mut out);
+        let clock = &self.shared.config.clock_domain;
+        let (mut at, mut ended) = (0, false);
+        let write = super::sealed::write_writer_unit(writer, atomic, record, &mut at, &mut ended);
+        let _ = timeout(clock, clock.now().checked_add(CLOSE_HANDOFF_LIMIT), write).await;
+    }
+
+    /// The session a new carrier described by `carrier` would start, its
+    /// core not made yet: `None` when the listener would refuse a new
+    /// session now, `Some(Err)` when the session's configuration hook
+    /// refused the carrier.
+    async fn presentable(
+        &self,
+        carrier: crate::SessionCarrier,
+    ) -> Option<Result<Presented, HandleError>> {
+        {
+            // A listener that would refuse a new session now writes its
+            // refusal instead, once the carrier is classified.
+            let st = self.shared.lock();
+            if !super::present::presents(
+                &st.core,
+                st.closed,
+                self.shared.account.pressure(),
+                st.accept.len(),
+            ) {
+                return None;
+            }
+        }
+        let config = match self.session_config(carrier).await {
+            Ok(config) => config,
+            Err(e) => return Some(Err(e)),
+        };
+        let locator = self.own_locator(&config);
+        Some(Ok(Presented {
+            core: None,
+            config,
+            locator,
+            pressure: false,
+            flight: None,
+            pending: None,
+        }))
+    }
+
+    /// [`super::present::present_core`] on this listener's ledger.
+    fn present_core(
+        &self,
+        presented: &mut Presented,
+        bootstrap: &super::present::BootstrapPipe,
+    ) -> Option<Vec<Vec<u8>>> {
+        super::present::present_core::<Tokio>(
+            presented,
+            bootstrap,
+            (
+                self.shared.account.ledger.clone(),
+                &self.shared.locators.pending,
+            ),
+            self.shared.account.pressure(),
+            self.shared.config.clock_domain.now(),
+        )
+    }
+
+    /// The session `presenter` presented on `pipe` before it was handed
+    /// over, its first flight marked written and the Establish receipts of
+    /// the carrier taken. `Ok(None)` when it presented nothing.
+    fn adopt(
+        &self,
+        presenter: Presenter,
+        pipe: &PipeIo,
+        usable: bool,
+    ) -> Result<Option<Result<Presented, HandleError>>, HandleError> {
+        if !Arc::ptr_eq(&presenter.listener.shared, &self.shared) {
+            return Err(HandleError::SetupFailed);
+        }
+        let written: usize = presenter.units.iter().map(Vec::len).sum();
+        let Some(mut session) = presenter.presented.map(|p| *p) else {
+            return Ok(None);
+        };
+        if !usable {
+            // A carrier that takes no session of its own (a lane, a half)
+            // carries parameters it must not.
+            return if written == 0 {
+                Ok(None)
+            } else {
+                Err(HandleError::SetupFailed)
+            };
+        }
+        if let Ok(p) = &mut session
+            && p.core.is_some()
+        {
+            let actual = pipe.bootstrap_pipe();
+            if !presenter
+                .bootstrap
+                .as_ref()
+                .is_some_and(|b| b.same_shape(&actual))
+            {
+                if written != 0 {
+                    return Err(HandleError::SetupFailed);
+                }
+                p.core = None;
+                return Ok(Some(session));
+            }
+            if written != 0 {
+                let now = self.shared.config.clock_domain.now();
+                super::present::first_flight_written(p, written as u64, now);
+            }
+            let receipts = actual.establish_receipts();
+            if receipts.iter().any(Option::is_some)
+                && let Some(core) = p.core.as_mut()
+            {
+                core.complete_establish(receipts)
+                    .map_err(|_| HandleError::SetupFailed)?;
+            }
+        }
+        Ok(Some(session))
     }
 
     /// The configuration of a new session on the carrier `carrier` describes.
@@ -3367,35 +3776,63 @@ impl Listener {
         &self,
         setup: Setup<Pending, PipeIo>,
         addrs: (Option<SocketAddr>, Option<SocketAddr>),
+        presented: Option<Result<Presented, HandleError>>,
     ) -> Result<(), HandleError> {
-        let admission = {
-            let mut st = self.shared.lock();
-            let closed = st.closed;
-            st.core
-                .bootstrap_admission(closed, self.shared.account.pressure())
+        // A session presented before classification holds its memory
+        // already: the pressure is the one it found.
+        let pressure = match &presented {
+            Some(Ok(p)) if p.core.is_some() => p.pressure,
+            _ => self.shared.account.pressure(),
         };
-        let mut place = super::setup::QueuePlace::new(
-            || self.shared.lock().core.release_unaccepted(),
-            admission.is_ok(),
-        );
+        let presented_core = matches!(&presented, Some(Ok(p)) if p.core.is_some());
+        let admission = {
+            let st = self.shared.lock();
+            let closed = st.closed;
+            if presented_core {
+                // Its parameters went out while the listener took new
+                // sessions: a later drain does not refuse it (the drain
+                // decision is taken once, as for any bootstrap).
+                st.core
+                    .admit_session(closed, pressure)
+                    .map_err(crate::proto::listener::BootstrapRefusal::Capacity)
+            } else {
+                st.core.bootstrap_admission(closed, pressure)
+            }
+        };
         let setup = setup
             .prepare(async |_, pipe| {
-                let config = self
-                    .session_config(Self::session_carrier(&pipe, addrs))
-                    .await?;
-                // Each session of the listener has its own locator unless one is
-                // configured.
-                let own = (config.offers_multipath() && config.own_locator().is_empty())
-                    .then(|| crate::proto::listener::random_locator(&self.shared.instance_id));
+                // The hold on a presented Locator ends once the session is
+                // registered: its waiting joins find it then.
+                let mut hold = None;
+                let (config, own, core) = match presented {
+                    // The hook was asked already, before classification.
+                    Some(Err(e)) => return Err(e),
+                    Some(Ok(mut p)) => {
+                        hold = p.pending.take();
+                        (p.config, p.locator, p.core)
+                    }
+                    None => {
+                        let config = self
+                            .session_config(Self::session_carrier(&pipe, addrs))
+                            .await?;
+                        let own = self.own_locator(&config);
+                        (config, own, None)
+                    }
+                };
                 let mut pipe = Some(pipe);
-                let shared = Shared::create(
+                let shared = Shared::create_on(
                     &mut pipe,
                     config,
                     Role::Server,
                     Some(Role::Server),
                     own.as_deref(),
                     Some(self.shared.account.ledger.clone()),
-                    |shared| Some(self.register_session(shared, admission.is_ok())),
+                    core,
+                    |shared| {
+                        let registered = self.register_session(shared, admission.is_ok());
+                        drop(hold);
+                        Some(registered)
+                    },
                 );
                 let shared = match shared {
                     Ok(shared) => shared,
@@ -3451,7 +3888,8 @@ impl Listener {
                 Ok(session)
             })
             .await?;
-        setup.publish(|s| {
+        setup.publication()?.finish_with_authority(|s, authority| {
+            let attached = self.attached_handle(&s, PipeId(0));
             let mut wakes = WakeList::default();
             let mut st = self.shared.lock();
             if st.closed || st.core.shutting_down() {
@@ -3461,15 +3899,44 @@ impl Listener {
                 s.shared().close_unaccepted();
                 return Err(HandleError::Refused);
             }
+            if st.core.accept_queue_full(st.accept.len()) {
+                drop(st);
+                s.shared().refuse("accept queue full".into());
+                return Err(HandleError::Refused);
+            }
             st.live.queue(s.shared().id)?;
+            authority.release_published_slot(|slot| st.core.release(slot));
             st.accept.push_back(s);
-            // The queued session holds the place until it is taken.
-            place.queued();
             self.shared.counts.commit(|counts| &counts.sessions);
             st.accept_waiters.wake_all(&mut wakes);
             drop(st);
+            Self::notify_pipe_attached(attached);
             Ok(())
         })
+    }
+
+    fn attached_handle(
+        &self,
+        session: &Session,
+        id: PipeId,
+    ) -> Option<(crate::OnPipeAttached, Session, crate::Pipe)> {
+        let callback = self.shared.on_pipe_attached.clone()?;
+        Some((callback, session.clone(), session.pipe(id)?))
+    }
+
+    fn join_attachment_handle(
+        &self,
+        session: &Arc<Shared<Tokio>>,
+        id: PipeId,
+    ) -> Option<(crate::OnPipeAttached, Session, crate::Pipe)> {
+        self.shared.on_pipe_attached.as_ref()?;
+        self.attached_handle(&session.application_handle(), id)
+    }
+
+    fn notify_pipe_attached(attached: Option<(crate::OnPipeAttached, Session, crate::Pipe)>) {
+        if let Some((callback, session, pipe)) = attached {
+            tokio::task::spawn_blocking(move || callback.call(session, pipe));
+        }
     }
 
     // Called synchronously by Shared::create before any bootstrap I/O.
@@ -3487,6 +3954,31 @@ impl Listener {
         Arc::downgrade(&self.shared)
     }
 
+    /// A Locator whose parameters went out before its session registers:
+    /// the join waits, within its timeout, for the registration or the
+    /// presentation's end (SPEC.md Section 6.1, after carrier handshake
+    /// completion rule 4). Before, it names no session. `Err` when the
+    /// listener closes or evicts the join meanwhile.
+    async fn await_presented(&self, locator: &[u8], id: CarrierId) -> Result<(), HandleError> {
+        let presented = &self.shared.locators.pending;
+        if !presented.is_pending(locator) {
+            return Ok(());
+        }
+        let _waiting = presented.waiting();
+        let clock = &self.shared.config.clock_domain;
+        until(
+            self.closed_or_evicted(Some(id)),
+            timeout(
+                clock,
+                clock.now().checked_add(self.shared.config.join_timeout),
+                presented.settled(locator),
+            ),
+        )
+        .await
+        .map(drop)
+        .ok_or(HandleError::Refused)
+    }
+
     /// Processes a Hello from its Locator lookup to Confirmed and, once
     /// Confirmed, hands the session the carrier.
     #[allow(clippy::too_many_arguments)]
@@ -3499,6 +3991,8 @@ impl Listener {
     ) -> Result<(), HandleError> {
         use super::accept::{AcceptStep, JoinAccept, JoinCarrier};
         let (pending, pipe) = setup.parts();
+        self.await_presented(locator, pending.registration.id)
+            .await?;
         let session = self.shared.locators.get(locator);
         // A stream carrier of a session that runs over this one is refused once the join is
         // authenticated, so that a joiner that cannot see the loop backs off.
@@ -3665,12 +4159,12 @@ impl Listener {
             let mut input = Vec::new();
             loop {
                 match acc.confirm(&mut input) {
-                    Ok(true) => return Ok::<_, std::io::Error>(input),
+                    Ok(true) => return Ok::<_, io::Error>(input),
                     Ok(false) => {}
-                    Err(()) => return Err(std::io::ErrorKind::InvalidData.into()),
+                    Err(()) => return Err(io::ErrorKind::InvalidData.into()),
                 }
                 if read_unit(pipe, &mut input).await? == 0 {
-                    return Err(std::io::ErrorKind::UnexpectedEof.into());
+                    return Err(io::ErrorKind::UnexpectedEof.into());
                 }
             }
         };
@@ -3691,6 +4185,9 @@ impl Listener {
         if acc.sends_on_pipe() {
             pipe.register_carrier_stats();
         }
+        // A pipe held for its activation hook: installed after the hook.
+        let mut held = None;
+        let mut callback = None;
         setup
             .publication()
             .map_err(|e| acc.commit_failed(e))?
@@ -3702,6 +4199,7 @@ impl Listener {
                     want_out,
                 } = acc.attach()?;
                 let attached = install.id();
+                callback = self.join_attachment_handle(&session, attached);
                 // A pipe of its session now, no longer taking a source slot.
                 pipe.prefix = rest;
                 pipe.resolve_lanes();
@@ -3724,14 +4222,39 @@ impl Listener {
                     // ZMUX_PIPE_RESOURCE_LIMIT.
                     return Err(install.resource_limit());
                 }
+                if session.lock().core.holds_active(attached.0) {
+                    held = Some((install, pipe));
+                    return Ok(());
+                }
                 // A session closing meanwhile takes no new pipe (the guard forgets it).
                 session
                     .attach_task(attached.0, pipe)
                     .map_err(|e| acc.failed(e.into()))?;
                 install.installed().map_err(|e| acc.failed(e.into()))
             })?;
+        if let Some((install, pipe)) = held {
+            // The carrier stays here, untouched by the engine, until the hook
+            // returns; the listener's close does not cancel it.
+            let id = install.id();
+            let admitted = session.lock().core.pipe_admitted(id);
+            if super::activation::activate(session.clone(), id, false, admitted)
+                .await
+                .is_err()
+            {
+                drop(pipe);
+                acc.failed(crate::JoinError::Refused);
+                return Err(HandleError::Refused);
+            }
+            super::activation::release(&session, id);
+            session
+                .attach_task(id.0, pipe)
+                .map_err(|e| acc.failed(e.into()))?;
+            install.installed().map_err(|e| acc.failed(e.into()))?;
+        }
         // Counted once attached.
         self.shared.counts.commit(|counts| &counts.joins);
+        acc.report_success();
+        Self::notify_pipe_attached(callback);
         drop(session);
         Ok(())
     }
@@ -3922,7 +4445,6 @@ impl Future for Accept<'_> {
         let ready = match st.accept.pop_front() {
             Some(s) => {
                 st.live.accept(s.shared().id);
-                st.core.release_unaccepted();
                 Some(Some(s))
             }
             None => (st.closed || st.core.shutting_down()).then_some(None),
@@ -4067,7 +4589,7 @@ impl Drop for SetupGuard {
 /// accepted is no reason to wait; anything else (no file descriptors or
 /// memory left) is retried after 100 ms, so that an accept loop does not
 /// spin.
-async fn accept_failed(e: &std::io::Error) {
+async fn accept_failed(e: &io::Error) {
     if super::accept_backs_off(e) {
         tokio::time::sleep(super::ACCEPT_BACKOFF).await;
     }
@@ -4492,5 +5014,162 @@ mod setup_bound_tests {
         })
         .await
         .expect("setup bound test watchdog");
+    }
+}
+
+/// The session a listener's carrier would start, presented before the
+/// carrier reaches the listener: its first flight (its parameters) goes out
+/// with the carrier's own handshake, ahead of its completion (SPEC.md
+/// Section 6.1, carrier handshake completion, rule 4). From
+/// [`Entry::presenter`] for a carrier adapter, or
+/// [`PipeHint::presenter`] for an inbound transform.
+///
+/// [`Presenter::configure`] asks the listener's session configuration
+/// ([`ListenerConfig::session_config`]) with what the carrier is known to be
+/// by then; [`Presenter::first_flight`] makes the session's core for the
+/// carrier and gives the bytes to write. The carrier then goes to
+/// [`Listener::handle_pipe`] with the presenter ([`PipeIo::with_presenter`]):
+/// a new session starts on that core, its parameters written already; a
+/// joiner discards them, and a refused carrier drops the core. A presenter
+/// dropped instead leaves the parameters to the listener, written once the
+/// carrier is classified.
+pub struct Presenter {
+    listener: Listener,
+    source: Option<SocketAddr>,
+    peer: Option<SocketAddr>,
+    tls: Option<crate::proto::exporter::TlsState>,
+    admitted: Option<AdmittedValue>,
+    psk_identity: Option<Vec<u8>>,
+    /// What [`Self::configure`] found.
+    presented: Option<Box<Result<Presented, HandleError>>>,
+    /// The carrier the core was made for.
+    bootstrap: Option<Box<super::present::BootstrapPipe>>,
+    units: Vec<Vec<u8>>,
+}
+
+impl std::fmt::Debug for Presenter {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Presenter")
+            .field("source", &self.source)
+            .field("peer", &self.peer)
+            .field("units", &self.units.len())
+            .finish_non_exhaustive()
+    }
+}
+
+impl Presenter {
+    fn new(listener: Listener, source: Option<SocketAddr>, peer: Option<SocketAddr>) -> Self {
+        Self {
+            listener,
+            source,
+            peer,
+            tls: None,
+            admitted: None,
+            psk_identity: None,
+            presented: None,
+            bootstrap: None,
+            units: Vec::new(),
+        }
+    }
+
+    /// With the carrier's TLS handshake as it stands once its client hello
+    /// was read: the server name the client asked for and the application
+    /// protocol the server will choose. The session configuration sees them
+    /// ([`crate::SessionCarrier::tls`]).
+    #[must_use]
+    pub fn with_tls(mut self, tls: crate::proto::exporter::TlsState) -> Self {
+        self.tls = Some(tls);
+        self
+    }
+
+    /// With the PSK identity (the Handle) of the secure-carrier Establish
+    /// running on the carrier, once its message 1 authenticated: the
+    /// session configuration sees it ([`crate::SessionCarrier::psk_identity`]),
+    /// as it does for the finished carrier ([`PipeIo::with_psk_identity`]).
+    #[must_use]
+    pub fn with_psk_identity(mut self, identity: Vec<u8>) -> Self {
+        self.psk_identity = Some(identity);
+        self
+    }
+
+    /// Asks the listener whether it would start a new session now, and the
+    /// session configuration for one ([`ListenerConfig::session_config`]),
+    /// within the listener's handshake timeout: true when a first flight
+    /// can be presented. False when the listener refuses new sessions (a
+    /// drain, its capacity), the configuration refused the carrier, or a
+    /// hook holds the first flight (`before_active`): the listener then
+    /// writes what it writes once the carrier is classified.
+    pub async fn configure(&mut self) -> bool {
+        let carrier = crate::SessionCarrier {
+            source: self.source,
+            peer: self.peer,
+            tls: self.tls.clone(),
+            admitted: self.admitted.clone(),
+            psk_identity: self.psk_identity.clone(),
+        };
+        self.presented = self.listener.presentable(carrier).await.map(Box::new);
+        self.units.clear();
+        self.bootstrap = None;
+        matches!(self.presented.as_deref(), Some(Ok(p)) if p.config.before_active.is_none())
+    }
+
+    /// Makes the core of the session for the carrier `like` describes (a
+    /// pipe input with the same capabilities as the one handed to the
+    /// listener: the same exporter, framing, record limit, socket and
+    /// lanes; its I/O is not used) and gives its first flight, split into
+    /// carrier messages or shaped writes, empty when none can be presented
+    /// ([`Self::configure`] not true, or no core can be had now). Write the
+    /// units as the carrier's first bytes, in order.
+    pub fn first_flight(&mut self, like: &PipeIo) -> &[Vec<u8>] {
+        self.flight_for(like.bootstrap_pipe());
+        &self.units
+    }
+
+    /// [`Self::configure`] and [`Self::first_flight`] for a carrier still in
+    /// an Establish in record mode `mode`, as `before` stands: the session is
+    /// configured with what the carrier is known to be before the Establish
+    /// ends (its TLS, hidden in Sealed, and the admission's value, not the
+    /// one the Establish's gate commits), and its core is made for the
+    /// carrier the finished Establish gives, taking its receipts when the
+    /// listener is handed it.
+    pub fn established_first_flight(
+        &mut self,
+        before: &PipeIo,
+        mode: crate::proto::seal::RecordMode,
+    ) -> impl Future<Output = &[Vec<u8>]> + Send + '_ {
+        if mode == crate::proto::seal::RecordMode::Sealed {
+            self.tls = None;
+        }
+        let bootstrap = before
+            .bootstrap_pipe()
+            .established(mode, crate::proto::memory::WriteWorkspace::COST);
+        async move {
+            if self.configure().await {
+                self.flight_for(bootstrap);
+            }
+            &*self.units
+        }
+    }
+
+    /// For a transform: the carrier as the session configuration sees it
+    /// from the start, before the transform ran.
+    fn for_transform(mut self, pipe: &PipeIo) -> Self {
+        self.tls = pipe.terminated_tls();
+        self.admitted = pipe.admitted_value().cloned();
+        self
+    }
+
+    fn flight_for(&mut self, bootstrap: super::present::BootstrapPipe) {
+        self.units.clear();
+        self.bootstrap = None;
+        let Some(Ok(p)) = self.presented.as_deref_mut() else {
+            return;
+        };
+        p.core = None;
+        let Some(units) = self.listener.present_core(p, &bootstrap) else {
+            return;
+        };
+        self.units = units;
+        self.bootstrap = Some(Box::new(bootstrap));
     }
 }

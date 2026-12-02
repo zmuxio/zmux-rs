@@ -199,6 +199,7 @@ impl ServerOptions {
     ) -> Result<(), zmux::InvalidConfig> {
         self.shaping_limits = Some(crate::establish::session_shaping_limits(
             session,
+            zmux::Role::Server,
             self.shaping_limits,
         )?);
         Ok(())
@@ -296,6 +297,15 @@ impl ServerConfig {
     /// The transform of a `ListenerConfig`: a carrier whose first byte is 02 is a Join and a
     /// carrier that begins a record a lane; they pass on untouched. Establish runs on the
     /// others, a split carrier's once its halves are paired.
+    ///
+    /// In Profiles 1 and 3, message 2 carries the parameters of the session the carrier
+    /// would start as its carrier first bytes (secure-carrier/SPEC.md Section 6.3), when the
+    /// listener would start one and they fit within the message's 8192 bytes; otherwise,
+    /// and in Profiles 4 and 5, they follow once message 3 verified. The session is then
+    /// configured ([`zmux::ListenerConfig::session_config`]) before message 2, with what
+    /// the carrier is known to be by then: its source, the admission's value, and the TLS
+    /// below unless the records are Sealed, not the value the gate commits. Its Locator is
+    /// registered, and the session started, only once message 3 verified.
     #[must_use]
     pub fn transform(self) -> InboundTransform {
         let this = Arc::new(self);
@@ -304,7 +314,8 @@ impl ServerConfig {
             let source = hint.source.or(hint.peer);
             let clock = hint.clock_domain().clone();
             let deadline = hint.transform_deadline();
-            async move { this.accept(p, source, &clock, deadline).await }
+            let presenter = hint.presenter();
+            async move { Box::pin(this.accept_presenting(p, source, &clock, deadline, presenter)).await }
         })
     }
 
@@ -327,6 +338,7 @@ impl ServerConfig {
 
     /// Establish on `p`: a refusal hands the carrier back with its [`RejectError`], so
     /// that the listener can stall it.
+    #[cfg(any(feature = "blocking", test))]
     pub(crate) async fn accept<C: Carrier + 'static>(
         &self,
         p: C,
@@ -334,10 +346,26 @@ impl ServerConfig {
         clock: &zmux::ClockDomain,
         deadline: Option<std::time::Instant>,
     ) -> io::Result<C> {
+        let mut p = p;
+        let presenter = p.take_presenter();
+        self.accept_presenting(p, source, clock, deadline, presenter)
+            .await
+    }
+
+    /// [`Self::accept`], with the listener's presenter of the session the carrier would
+    /// start: in Profiles 1 and 3 its first flight is message 2's carrier first bytes.
+    async fn accept_presenting<C: Carrier + 'static>(
+        &self,
+        p: C,
+        source: Option<SocketAddr>,
+        clock: &zmux::ClockDomain,
+        deadline: Option<std::time::Instant>,
+        presenter: Option<C::Presenter>,
+    ) -> io::Result<C> {
         let mut slot = Some(p);
         let result = tokio::select! {
             biased;
-            result = self.accept_in(&mut slot, source, clock, deadline) => result,
+            result = self.accept_in(&mut slot, source, clock, deadline, presenter) => result,
             () = clock.sleep_until(deadline) => Err(reject(None, None, "handshake_timeout")),
         };
         match result {
@@ -361,6 +389,7 @@ impl ServerConfig {
         source: Option<SocketAddr>,
         clock: &zmux::ClockDomain,
         deadline: Option<std::time::Instant>,
+        mut presenter: Option<C::Presenter>,
     ) -> io::Result<C> {
         let Some(p) = slot.as_mut() else {
             return Err(io::ErrorKind::NotConnected.into());
@@ -448,7 +477,7 @@ impl ServerConfig {
             .try_reply(!with_psk)
             .ok_or_else(|| refuse("handshake_capacity"))?;
         let permit = Arc::new(permit);
-        let mut app_data: Vec<AppData> = AppData::of(1, first.app_data()).into_iter().collect();
+        let app_data: Vec<AppData> = AppData::of(1, first.app_data()).into_iter().collect();
         let known = VerifyInput {
             role: zmux::Role::Client,
             profile,
@@ -490,14 +519,16 @@ impl ServerConfig {
             "reply",
         )
         .await;
-        let stream = framing == Framing::ByteStream;
-        let over = usize::from(p.overhead());
-        let (payload, mut receipt) = shaped_payload(
+        // Embed parameters only when the PSK client offered to receive them.
+        let (payload, mut receipt, presented_parameters) = reply_payload(
+            p,
+            &mut presenter,
             &plan,
-            (1, profile),
-            &message_items(&value, &own, &proof),
-            (|noise| message_len(stream, noise, over), over),
+            (profile, with_psk.then_some(&handle[..]), mode),
+            with_psk && first.accepts_first_bytes(),
+            [&value, &own, &proof],
         )
+        .await
         .map_err(|e| refuse(e.class()))?;
         let (msg, wait) = match &self.options.signer {
             None => reply.write_reply(&payload).map_err(|e| refuse(e.class()))?,
@@ -534,6 +565,76 @@ impl ServerConfig {
             .await
             .map_err(|e| framing_refusal(e).map_or_else(|e| e, refuse))?;
         let (complete, payload) = wait.read_finish(&finish).map_err(|e| refuse(e.class()))?;
+        let peer = self
+            .verify_finish(
+                &complete,
+                &payload,
+                with_psk.then_some(&handle),
+                (profile, mode),
+                app_data,
+            )
+            .await?;
+        let value = if let Some(allow) = &self.options.allow_record_mode
+            && !allow.allows(mode, &peer).await
+        {
+            Err(("record_mode", None))
+        } else {
+            guarded(
+                || {
+                    self.gate.commit(
+                        Admission {
+                            handle: &handle,
+                            peer: &peer,
+                        },
+                        source,
+                    )
+                },
+                host_panicked,
+            )
+            .await
+            .map_err(|e| ("commit", Some(e)))
+        };
+        if deadline.is_some_and(|at| clock.now() >= at) {
+            return Err(refuse("handshake_timeout"));
+        }
+        let value = match value {
+            Ok(value) => value,
+            Err((reason, cause)) => {
+                if presented_parameters {
+                    let mut carrier = take(slot)?.finish(rest, complete, mode);
+                    let app = match &cause {
+                        Some(VerifyError::Refused(app)) => Some(app),
+                        _ => None,
+                    };
+                    if carrier
+                        .write(&refusal_record(carrier.framing(), app))
+                        .await
+                        .is_ok()
+                    {
+                        carrier.shutdown_write().await;
+                    }
+                }
+                return Err(cause.map_or_else(|| refuse(reason), |e| gate_error(reason, e)));
+            }
+        };
+        // A Locator in the first bytes is registered with the session the listener
+        // starts on this carrier, now that message 3 verified (Section 5 rule 4).
+        Ok(take(slot)?
+            .finish(rest, complete, mode)
+            .with_establish_receipts([Some(receipt), None])
+            .admitted(value)
+            .psk_identity(with_psk.then_some(handle))
+            .presented(presenter))
+    }
+
+    async fn verify_finish(
+        &self,
+        complete: &zmux_seal_proto::Complete,
+        payload: &zmux_seal_proto::Payload,
+        handle: Option<&[u8]>,
+        (profile, mode): (Profile, RecordMode),
+        mut app_data: Vec<AppData>,
+    ) -> io::Result<Peer> {
         let client = complete.peer_static().unwrap_or_default().to_vec();
         app_data.extend(AppData::of(3, payload.app_data()));
         let refuse_credentials = |error: CredentialFailure| {
@@ -550,7 +651,7 @@ impl ServerConfig {
                     role: zmux::Role::Client,
                     profile,
                     peer_static: &client,
-                    psk_identity: with_psk.then_some(handle.as_slice()),
+                    psk_identity: handle,
                     credential: credential.map(|e| (e.kind, e.credential)),
                     peer_app_data: &app_data,
                     local_context: &self.options.local_context,
@@ -574,45 +675,109 @@ impl ServerConfig {
             &mut app_data,
         )
         .map_err(refuse_credentials)?;
-        let peer = Peer {
-            static_key: client.clone(),
+        Ok(Peer {
+            static_key: client,
             credential: payload
                 .credential()
                 .map(|e| (e.kind, e.credential.to_vec())),
-            verdict: verdict.clone(),
+            verdict,
             profile: profile.value(),
             record_mode: mode,
-            app_data: app_data.clone(),
+            app_data,
             pq_confidential: profile.pq_confidentiality(),
             pq_authenticated,
-        };
-        if let Some(allow) = &self.options.allow_record_mode
-            && !allow.allows(mode, &peer).await
-        {
-            return Err(refuse("record_mode"));
-        }
-        let value = guarded(
-            || {
-                self.gate.commit(
-                    Admission {
-                        handle: &handle,
-                        peer: &peer,
-                    },
-                    source,
-                )
-            },
-            host_panicked,
-        )
-        .await
-        .map_err(|e| gate_error("gate_error", e))?;
-        if deadline.is_some_and(|at| clock.now() >= at) {
-            return Err(refuse("handshake_timeout"));
-        }
-        Ok(take(slot)?
-            .finish(rest, complete, mode)
-            .with_establish_receipts([Some(receipt), None])
-            .admitted(value))
+        })
     }
+}
+
+fn refusal_record(framing: Framing, refusal: Option<&crate::RefusalError>) -> Vec<u8> {
+    use zmux::proto::frame::{ConnectionClose, Frame};
+    use zmux::proto::varint;
+    let (code, reason) =
+        refusal.map_or((zmux::TransportErrorCode::CONNECTION_REFUSED.0, ""), |r| {
+            (
+                r.code.into_inner(),
+                &r.reason[..r.reason.floor_char_boundary(1024)],
+            )
+        });
+    let frame = Frame::ConnectionClose(ConnectionClose {
+        application: refusal.is_some(),
+        error_code: code,
+        frame_type: 0,
+        reason: reason.as_bytes(),
+    });
+    let len = frame.encoded_len();
+    let width = if framing == Framing::ByteStream {
+        varint::len(len as u64)
+    } else {
+        0
+    };
+    let mut record = vec![0; width + len];
+    if width != 0 {
+        varint::encode(len as u64, &mut record).expect("record header fits");
+    }
+    frame
+        .encode(&mut record[width..])
+        .expect("close frame fits");
+    record
+}
+
+/// The carrier first bytes of a message 2 in Profiles 1 and 3: the first flight of the
+/// session the listener presents on the carrier (Section 6.3), whole, when it `fits` in the
+/// message. Otherwise none, and the presenter is dropped: the listener writes the
+/// parameters after the handshake. A carrier with Sealed records, or one of messages, takes
+/// them as its first record.
+async fn first_bytes<C: Carrier>(
+    p: &mut C,
+    presenter: &mut Option<C::Presenter>,
+    (accepts_first_bytes, mode): (bool, RecordMode),
+    fits: impl Fn(&[u8]) -> bool,
+) -> Vec<u8> {
+    let Some(presenting) = presenter.as_mut().filter(|_| accepts_first_bytes) else {
+        *presenter = None;
+        return Vec::new();
+    };
+    let units = p.first_flight(presenting, mode).await;
+    let mut units = units.into_iter();
+    let first = units.next().unwrap_or_default();
+    if units.next().is_some() || !fits(&first) {
+        *presenter = None;
+        return Vec::new();
+    }
+    first
+}
+
+/// The payload of message 2 with its items `[credential, application data, proof]`, the
+/// carrier first bytes ([`first_bytes`]) among them, and its receipt.
+async fn reply_payload<C: Carrier>(
+    p: &mut C,
+    presenter: &mut Option<C::Presenter>,
+    plan: &zmux::shaping::UnitPlan,
+    (profile, identity, mode): (Profile, Option<&[u8]>, RecordMode),
+    accepts_first_bytes: bool,
+    [credential, app_data, proof]: [&[u8]; 3],
+) -> Result<(Vec<u8>, zmux::shaping::EstablishReceipt, bool), Error> {
+    let framing = p.framing();
+    let stream = framing == Framing::ByteStream;
+    let over = usize::from(p.overhead());
+    let fits = |first: &[u8]| {
+        let items = message_items(credential, app_data, first, proof);
+        let noise = profile.empty_message_len(1) + zmux::proto::seal::encode_payload(&items).len();
+        message_len(stream, noise, over).saturating_sub(over)
+            <= zmux::proto::seal::HANDSHAKE_MESSAGE_FLOOR
+    };
+    // The session is configured with what message 1 told: its PSK identity.
+    if let (Some(id), Some(presenting)) = (identity, presenter.take()) {
+        *presenter = Some(C::identify(presenting, id.to_vec()));
+    }
+    let first = first_bytes(p, presenter, (accepts_first_bytes, mode), fits).await;
+    let (payload, receipt) = shaped_payload(
+        plan,
+        (1, profile),
+        &message_items(credential, app_data, &first, proof),
+        (|noise| message_len(stream, noise, over), over),
+    )?;
+    Ok((payload, receipt, !first.is_empty()))
 }
 
 async fn sign_reply(
@@ -765,6 +930,7 @@ mod tests {
         fn replay(self, _: Vec<u8>) -> Self {
             self
         }
+        type Presenter = ();
     }
 
     struct OneKey(Vec<u8>);
@@ -1051,7 +1217,7 @@ mod tests {
                 .get_ref()
                 .and_then(|e| e.downcast_ref::<CredentialFailure>())
                 .expect("a credential failure without a carrier refusal");
-            assert_eq!(failure.class(), crate::Error::CredentialsFailed);
+            assert_eq!(failure.class(), Error::CredentialsFailed);
             assert_eq!(failure.reason, Reason::Verifier);
             assert_eq!(
                 std::error::Error::source(failure).and_then(|e| e.downcast_ref::<VerifyError>()),

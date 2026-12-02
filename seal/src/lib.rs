@@ -22,8 +22,8 @@ pub use server::{
 };
 pub use trust::{
     Admission, AppData, AppDataRequest, AppDataSource, BoxFuture, ConfigError, Credential, Gate,
-    KeySigner, PinVerifier, Principal, Signer, Verifier, VerifyError, VerifyInput, VerifyVerdict,
-    static_key_id,
+    KeySigner, PinVerifier, Principal, RefusalError, Signer, Verifier, VerifyError, VerifyInput,
+    VerifyVerdict, static_key_id,
 };
 pub use zmux_seal_proto::{
     DEFAULT_MAX_APP_DATA, Error, HandlePsk, KEYALG_MLDSA44, KEYALG_X25519, KeyAlg, KeyId, KeyUse,
@@ -57,14 +57,19 @@ pub(crate) fn exporter_of(
 /// Type 2 of a handshake payload: application data.
 pub(crate) const APP_DATA_ITEM: u64 = 2;
 
+/// Type 3 of a handshake payload: carrier first bytes, the start of the sender's zmux
+/// byte stream.
+pub(crate) const FIRST_BYTES_ITEM: u64 = 3;
+
 /// Type 8 of a handshake payload: a proof.
 pub(crate) const PROOF_ITEM: u64 = 8;
 
 /// The items of a message besides padding, in the order of their types: the credential,
-/// the application data and the proof, each when present.
+/// the application data, the carrier first bytes and the proof, each when present.
 pub(crate) fn message_items<'a>(
     credential: &'a [u8],
     app_data: &'a [u8],
+    first: &'a [u8],
     proof: &'a [u8],
 ) -> Vec<(u64, &'a [u8])> {
     let mut items = Vec::new();
@@ -73,6 +78,9 @@ pub(crate) fn message_items<'a>(
     }
     if !app_data.is_empty() {
         items.push((APP_DATA_ITEM, app_data));
+    }
+    if !first.is_empty() {
+        items.push((FIRST_BYTES_ITEM, first));
     }
     if !proof.is_empty() {
         items.push((PROOF_ITEM, proof));

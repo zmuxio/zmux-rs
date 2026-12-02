@@ -400,6 +400,11 @@ impl SessionCore {
     /// FIN or a reset still to be written again counts as uncovered while
     /// a live pipe can carry it.
     pub(super) fn close_covered(&self) -> bool {
+        // Once every inbound pipe has ended no acknowledgement can arrive:
+        // nothing more becomes covered.
+        if self.inbound_ended_everywhere() {
+            return true;
+        }
         if !self.is_multipath() {
             return self
                 .out_ref(0)
@@ -415,6 +420,14 @@ impl SessionCore {
             .filter_map(Attachment::out)
             .filter(|o| o.state() != OutState::Failed)
             .all(|o| o.zero_covered() && o.lanes().is_none_or(OutLanes::others_covered))
+    }
+
+    /// Whether every inbound pipe has ended (also when there is none).
+    pub(super) fn inbound_ended_everywhere(&self) -> bool {
+        self.atts
+            .iter()
+            .filter_map(Attachment::inp)
+            .all(|p| p.state() == super::InState::Ended)
     }
 
     /// Whether reinjected stream data, a FIN or a `RESET_STREAM` waits to

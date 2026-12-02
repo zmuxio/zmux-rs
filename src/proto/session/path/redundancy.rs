@@ -49,7 +49,8 @@ impl ReplicaBudget {
         *counter = counter.saturating_add(bytes);
     }
 
-    fn room(&self, second: u64, percent: u8, burst: u64) -> u64 {
+    /// The original and extra bytes that count at `second`.
+    fn window(&self, second: u64) -> (u128, u128) {
         let (mut original, mut extra) = (0u128, 0u128);
         for slot in &self.buckets {
             let age = second.saturating_sub(slot.second);
@@ -60,6 +61,11 @@ impl ReplicaBudget {
                 extra += u128::from(slot.extra);
             }
         }
+        (original, extra)
+    }
+
+    fn room(&self, second: u64, percent: u8, burst: u64) -> u64 {
+        let (original, extra) = self.window(second);
         let allowance = original * u128::from(percent) / 100 + u128::from(burst);
         u64::try_from(allowance.saturating_sub(extra)).unwrap_or(u64::MAX)
     }
@@ -95,6 +101,24 @@ impl SessionCore {
             .map_or(mp.replica_burst, |budget| {
                 budget.room(second, percent, mp.replica_burst)
             })
+    }
+
+    /// The original and charged extra bytes in the admission window, and
+    /// the room for the next extra.
+    #[cfg(all(
+        feature = "test-hooks",
+        any(feature = "tokio", feature = "blocking"),
+        not(loom)
+    ))]
+    pub(crate) fn replica_balance(&self) -> (u64, u64, u64) {
+        let second = self.now.saturating_duration_since(self.started).as_secs();
+        let (original, extra) = self
+            .mp
+            .as_deref()
+            .and_then(|mp| mp.replica_budget.as_ref())
+            .map_or((0, 0), |budget| budget.window(second));
+        let narrow = |bytes: u128| u64::try_from(bytes).unwrap_or(u64::MAX);
+        (narrow(original), narrow(extra), self.replica_room())
     }
 
     pub(in crate::proto::session) fn next_replica_tier(&self, first: u64) -> Option<u64> {

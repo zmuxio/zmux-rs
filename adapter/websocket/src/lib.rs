@@ -1284,10 +1284,15 @@ impl Options {
 /// `max_record_size` reaches it as the record above the limit that it is
 /// (`FRAME_ENCODING_ERROR`) rather than as a carrier failure. The session's
 /// read buffer holds every message this lets through.
+///
+/// Writes are not buffered beyond the frame being written: every message
+/// goes to the socket as it is sent, so that the socket's low-water mark,
+/// not a library buffer the session cannot see, bounds what the carrier
+/// holds unsent.
 pub(crate) fn ws_config() -> WebSocketConfig {
     WebSocketConfig::default()
         .read_buffer_size(WS_READ_BUFFER)
-        .write_buffer_size(WS_READ_BUFFER)
+        .write_buffer_size(0)
         .max_write_buffer_size(WS_MAX_WRITE)
         .max_message_size(Some(WS_MESSAGE))
         .max_frame_size(Some(WS_MESSAGE))
@@ -1304,7 +1309,8 @@ const WS_MESSAGE: usize = {
     size
 };
 const WS_READ_BUFFER: usize = 2 * WS_MESSAGE;
-const WS_MAX_WRITE: usize = 3 * WS_MESSAGE + 256;
+/// One frame: the largest message and its header.
+const WS_MAX_WRITE: usize = WS_MESSAGE + 14;
 // Space for buffer growth and the frame being decoded, assembled or written.
 const WS_WORKSPACE: u64 = (2 * WS_READ_BUFFER + 4 * WS_MESSAGE + 2 * WS_MAX_WRITE) as u64;
 
@@ -1557,6 +1563,17 @@ pub(crate) fn header_fields(parts: &http::request::Parts, each: &mut dyn FnMut(&
 #[cfg(test)]
 mod tests {
     use super::Options;
+
+    /// The library holds no more than the frame being written: a write
+    /// buffer the socket's low-water mark cannot see would let the carrier
+    /// queue that much beyond it.
+    #[test]
+    fn the_library_buffers_no_more_than_one_frame() {
+        let c = super::ws_config();
+        assert_eq!(c.write_buffer_size, 0);
+        assert!(c.max_write_buffer_size <= super::WS_MESSAGE + 14);
+        assert!(c.max_write_buffer_size > super::WS_MESSAGE);
+    }
 
     fn offer(v: &[&str]) -> Vec<String> {
         v.iter().map(|s| (*s).to_owned()).collect()

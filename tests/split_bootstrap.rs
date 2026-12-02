@@ -258,7 +258,7 @@ async fn refused_split_join_retains_token_through_reply_drain() {
     let session = Session::connect(ordinary(), config).await.unwrap();
     let _server = listener.accept().await.unwrap();
     let _first = session
-        .test_join(ordinary(), zmux::PipeOptions::new())
+        .add_pipe(ordinary(), zmux::PipeOptions::new())
         .await
         .unwrap();
     let (client, up, down) = carriers();

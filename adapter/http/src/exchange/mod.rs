@@ -69,28 +69,20 @@ const MIN_PIECE_LIMIT: usize = 1 << 20;
 
 /// The exchange carrier's options (both ends; each uses its own). The two
 /// ends must agree on [`psk`](Self::psk) and [`encoding`](Self::encoding);
-/// everything else is local. A carrier is authenticated unless
-/// [`unauthenticated`](Self::unauthenticated) says otherwise: without a
-/// PSK and without that choice, [`dial_exchange`](dial_exchange)
-/// and the other dials, and [`ExchangeServer::new`](ExchangeServer::new),
-/// fail.
+/// everything else is local. A carrier is always authenticated: without a
+/// PSK, [`dial_exchange`](dial_exchange) and the other dials, and
+/// [`ExchangeServer::new`](ExchangeServer::new), fail.
 #[derive(Clone)]
 #[non_exhaustive]
 pub struct ExchangeOptions {
     /// The pre-shared key that authenticates requests and responses (none
-    /// by default, which must be set unless
-    /// [`unauthenticated`](Self::unauthenticated) is).
+    /// by default; it must be set).
     pub psk: Vec<u8>,
     /// Client: the credential whose header ([`zmux::CarrierCredential::header`])
     /// accompanies the request that creates the exchange, for server admission
     /// ([`zmux::ListenerConfig::admission`]; none by default).
     /// Exchange uses its own request envelope and rejects `zmux::PrefixAuth`.
     pub carrier_credential: Option<std::sync::Arc<dyn zmux::CarrierCredential>>,
-    /// Runs without a PSK, explicitly (false by default): the MACs then
-    /// only bind responses to requests, and the carrier ID is a bearer
-    /// secret. On the wire it is the empty PSK. Set with a PSK, it is an
-    /// error.
-    pub unauthenticated: bool,
     /// The body encoding (default binary).
     pub encoding: BodyEncoding,
     /// Client: the request path. `{instance}` is replaced by a random
@@ -201,7 +193,6 @@ impl std::fmt::Debug for ExchangeOptions {
         f.debug_struct("ExchangeOptions")
             .field("psk", &if self.psk.is_empty() { "none" } else { "set" })
             .field("carrier_credential", &self.carrier_credential.is_some())
-            .field("unauthenticated", &self.unauthenticated)
             .field("encoding", &self.encoding)
             .field("path", &self.path)
             .field("query", &self.query)
@@ -216,7 +207,6 @@ impl Default for ExchangeOptions {
         Self {
             psk: Vec::new(),
             carrier_credential: None,
-            unauthenticated: false,
             encoding: BodyEncoding::Binary,
             path: "/zmux/exchange".into(),
             down_path: Cap::Auto,
@@ -312,28 +302,16 @@ impl ExchangeOptions {
         self
     }
 
-    /// Without authentication ([`unauthenticated`](Self::unauthenticated)).
-    #[must_use]
-    pub fn with_unauthenticated(mut self) -> Self {
-        self.unauthenticated = true;
-        self
-    }
-
-    /// The PSK the MACs are keyed with (empty when unauthenticated), or an
-    /// error ([`io::ErrorKind::InvalidInput`]) when the options neither set
-    /// one nor explicitly run without one, or do both.
+    /// The PSK the MACs are keyed with, or an error
+    /// ([`io::ErrorKind::InvalidInput`]) when the options set none.
     pub(crate) fn mac_psk(&self) -> io::Result<&[u8]> {
-        match (self.psk.is_empty(), self.unauthenticated) {
-            (false, false) | (true, true) => Ok(&self.psk),
-            (true, false) => Err(io::Error::new(
+        if self.psk.is_empty() {
+            return Err(io::Error::new(
                 io::ErrorKind::InvalidInput,
-                "exchange carrier without a PSK: set one, or choose unauthenticated",
-            )),
-            (false, true) => Err(io::Error::new(
-                io::ErrorKind::InvalidInput,
-                "exchange carrier both with a PSK and unauthenticated",
-            )),
+                "exchange carrier without a PSK",
+            ));
         }
+        Ok(&self.psk)
     }
 
     /// With this time window ([`time_window`](Self::time_window)).

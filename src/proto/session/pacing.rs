@@ -4,11 +4,18 @@
 
 use std::time::{Duration, Instant};
 
+use super::PipeId;
 use super::SessionCore;
 use super::estimator::AckSample;
 use super::limiter::{AckEvent, Params};
 use super::pipes::OutPipe;
 use crate::proto::params::{DEFAULT_ACK_THRESHOLD, DEFAULT_MAX_ACK_DELAY_MS};
+use crate::util::f64_of;
+
+/// The re-check of a gated backlog-bound carrier comes 1 to 20 ms after it
+/// filled.
+const BACKLOG_RECHECK_MIN: Duration = Duration::from_millis(1);
+const BACKLOG_RECHECK_MAX: Duration = Duration::from_millis(20);
 
 impl SessionCore {
     /// The limiter's view of the session: B, the peer's acknowledgement
@@ -49,7 +56,7 @@ impl SessionCore {
                 out.set_paced(false, now);
                 self.set_pacing_deadline(id, None);
             }
-            return None;
+            return self.backlog_room(id, now);
         }
         self.out_mut(id)?.set_paced(true, now);
         let o = self.out_ref(id)?;
@@ -60,11 +67,51 @@ impl SessionCore {
         )
     }
 
+    /// The room of a backlog-bound carrier: the low-water mark less what it
+    /// holds (its last unsent count plus the write calls in progress, which
+    /// no count includes yet, so a stale count never lets it take more);
+    /// `None` for any other carrier. With no room the pipe is held until a
+    /// re-check, when about half the mark should have drained at `R_p` (1
+    /// to 20 ms); a lower count reported before then lifts it at once
+    /// ([`SessionCore::set_pipe_unsent`]).
+    pub(super) fn backlog_room(&mut self, id: u64, now: Instant) -> Option<u64> {
+        let o = self.out_ref(id)?;
+        if !o.backlog_bound() {
+            return None;
+        }
+        let mark = self.notsent_lowat(PipeId(id));
+        let (held, rate, gated) = (o.queued(), o.est().rate, o.gated());
+        if held < mark {
+            if gated {
+                self.out_mut(id)?.set_gated(false);
+                self.set_pacing_deadline(id, None);
+            }
+            return Some(mark - held);
+        }
+        let wait = if rate > 0 {
+            Duration::from_secs_f64(f64_of(held - mark / 2) / f64_of(rate))
+        } else {
+            BACKLOG_RECHECK_MAX
+        };
+        self.out_mut(id)?.set_gated(true);
+        self.set_pacing_deadline(
+            id,
+            Some(now + wait.clamp(BACKLOG_RECHECK_MIN, BACKLOG_RECHECK_MAX)),
+        );
+        Some(0)
+    }
+
     /// Feeds an acknowledgement of pipe `id` to its limiter, after the
     /// estimator took the samples: the one call per acknowledgement, from
     /// a multipath session's `PIPE_ACK` and from the single pipe's; then the
     /// quality reports judge the new estimates.
     pub(super) fn pace_ack(&mut self, id: u64, sample: &AckSample, now: Instant) {
+        if sample.delivery {
+            self.observe_delivery(id);
+        }
+        if sample.rtt.is_some_and(|rtt| rtt.first) {
+            self.push_event(super::CoreEvent::PipeFirstRtt(PipeId(id)));
+        }
         let p = self.pacing_params();
         let Some(i) = self.att_index(id) else {
             return;
@@ -130,6 +177,14 @@ impl SessionCore {
         }
         let params = self.pacing_params();
         while let Some((_, id)) = self.pacing_timers.as_mut().and_then(|q| q.take_due(now)) {
+            if let Some(out) = self.out_mut(id)
+                && out.limiter().is_none()
+            {
+                // The re-check of a gated backlog-bound carrier: its next
+                // write opportunity recomputes the room from a newer count.
+                out.set_gated(false);
+                continue;
+            }
             let deadline = self
                 .out_mut(id)
                 .filter(|out| !out.writes_ended())

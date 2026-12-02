@@ -71,12 +71,14 @@ fn early_resume() -> Config {
 }
 
 fn server_tls(t: &Tls) -> rustls::ServerConfig {
-    rustls::ServerConfig::builder_with_provider(provider())
+    let mut config = rustls::ServerConfig::builder_with_provider(provider())
         .with_protocol_versions(&[&rustls::version::TLS13])
         .unwrap()
         .with_no_client_auth()
         .with_single_cert(vec![t.der.clone()], PrivateKeyDer::Pkcs8(t.key.clone_key()))
-        .unwrap()
+        .unwrap();
+    config.alpn_protocols = zmux::next_protos(b"");
+    config
 }
 
 fn server_config(t: &Tls, opts: &Options) -> quinn::ServerConfig {
@@ -112,11 +114,12 @@ fn server(
 fn client(t: &Tls, opts: &Options) -> quinn::Endpoint {
     let mut roots = rustls::RootCertStore::empty();
     roots.add(t.der.clone()).unwrap();
-    let tls = rustls::ClientConfig::builder_with_provider(provider())
+    let mut tls = rustls::ClientConfig::builder_with_provider(provider())
         .with_protocol_versions(&[&rustls::version::TLS13])
         .unwrap()
         .with_root_certificates(roots)
         .with_no_client_auth();
+    tls.alpn_protocols = zmux::next_protos(b"");
     let mut ep = quinn::Endpoint::client("127.0.0.1:0".parse().unwrap()).unwrap();
     ep.set_default_client_config(zmux_quinn::client_config(tls, opts).unwrap());
     ep
@@ -286,12 +289,7 @@ fn sharing_servers(
     });
     let resumed = store.resumed.clone();
     let make = |early: bool| {
-        let mut tls = rustls::ServerConfig::builder_with_provider(provider())
-            .with_protocol_versions(&[&rustls::version::TLS13])
-            .unwrap()
-            .with_no_client_auth()
-            .with_single_cert(vec![t.der.clone()], PrivateKeyDer::Pkcs8(t.key.clone_key()))
-            .unwrap();
+        let mut tls = server_tls(t);
         tls.session_storage = store.clone();
         tls.max_early_data_size = if early { u32::MAX } else { 0 };
         let crypto = quinn::crypto::rustls::QuicServerConfig::try_from(tls).unwrap();
@@ -566,4 +564,61 @@ async fn prefix_ticket_refuses_quic_early_data_after_the_handshake() {
     })
     .await
     .unwrap();
+}
+
+/// The session configuration sees the server name and application protocol of
+/// every carrier, one taken in 0-RTT before its handshake completed included.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn the_session_configuration_sees_sni_and_alpn_in_0rtt() {
+    let t = tls();
+    let memory = ParameterMemory::new();
+    let opts = Options::default().with_zero_rtt(memory.clone());
+    let mut server_tls = server_tls(&t);
+    server_tls.alpn_protocols = vec![b"zmux".to_vec()];
+    let endpoint = quinn::Endpoint::server(
+        zmux_quinn::server_config(server_tls, &opts).unwrap(),
+        "127.0.0.1:0".parse().unwrap(),
+    )
+    .unwrap();
+    let seen: Arc<std::sync::Mutex<Vec<Option<zmux::TlsState>>>> = Arc::default();
+    let s = seen.clone();
+    let mut limits = ListenerConfig::default();
+    limits.session_config = Some(zmux::SessionConfigFn::new(move |carrier| {
+        s.lock().unwrap().push(carrier.tls.clone());
+        Ok(None)
+    }));
+    let listener = Listener::new(plain_early(), limits).expect("valid listener configuration");
+    let serving = tokio::spawn(zmux_quinn::serve(
+        listener.clone(),
+        endpoint.clone(),
+        opts.clone(),
+    ));
+    let addr = endpoint.local_addr().unwrap();
+    let mut roots = rustls::RootCertStore::empty();
+    roots.add(t.der.clone()).unwrap();
+    let mut client_tls = rustls::ClientConfig::builder_with_provider(provider())
+        .with_protocol_versions(&[&rustls::version::TLS13])
+        .unwrap()
+        .with_root_certificates(roots)
+        .with_no_client_auth();
+    client_tls.alpn_protocols = vec![b"zmux".to_vec()];
+    let mut c_ep = quinn::Endpoint::client("127.0.0.1:0".parse().unwrap()).unwrap();
+    c_ep.set_default_client_config(zmux_quinn::client_config(client_tls, &opts).unwrap());
+    for msg in [&b"first"[..], b"second, in 0-RTT"] {
+        let (c, _) =
+            zmux_quinn::connect_with_report(&c_ep, addr, "localhost", &opts, plain_early())
+                .await
+                .unwrap();
+        exchange(&c, &listener, msg).await;
+        c.close().await;
+    }
+    let seen = seen.lock().unwrap().clone();
+    assert_eq!(seen.len(), 2);
+    for tls in seen {
+        let tls = tls.expect("the carrier's handshake");
+        assert_eq!(tls.server_name.as_deref(), Some("localhost"));
+        assert_eq!(tls.alpn.as_deref(), Some(&b"zmux"[..]));
+    }
+    listener.close();
+    serving.await.unwrap();
 }

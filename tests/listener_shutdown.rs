@@ -76,7 +76,7 @@ async fn shutdown_takes_joins_until_the_sessions_end() {
         let joins = listener.stats().joins;
         let (dial, arrival) = tokio::io::duplex(65536);
         let (joined, setup) = tokio::join!(
-            client.test_join(PipeIo::new(dial), PipeOptions::default()),
+            client.add_pipe(PipeIo::new(dial), PipeOptions::default()),
             listener.handle_pipe(PipeIo::new(arrival), zmux::PipeHint::default())
         );
         joined.unwrap();
@@ -183,7 +183,7 @@ async fn bootstrap_keeps_its_drain_decision_through_the_handshake() {
                 let server = listener.accept().await.unwrap();
                 let (a, b) = tokio::io::duplex(65536);
                 let (joined, handled) = tokio::join!(
-                    client.test_join(PipeIo::new(a), PipeOptions::default()),
+                    client.add_pipe(PipeIo::new(a), PipeOptions::default()),
                     listener.handle_pipe(PipeIo::new(b), zmux::PipeHint::default())
                 );
                 handled.unwrap();
@@ -231,8 +231,11 @@ async fn shutdown_assigns_the_application_code_only_to_accepted_sessions() {
     .unwrap();
 }
 
-// HS-35. Hold the establishing session's first parameters until the accepted
-// client's protocol close proves that shutdown has chosen both close codes.
+// HS-35. Hold the listener's first write, the parameters it sends before it
+// classifies the carrier (SPEC.md Section 13.2 rule 7), until the accepted
+// client's protocol close proves that shutdown has chosen its close code. No
+// session exists for the held carrier yet: shutdown completes the parameters,
+// then closes it with CONNECTION_CLOSE(NO_ERROR) within the close bound.
 #[tokio::test]
 async fn shutdown_while_the_first_parameter_write_is_blocked() {
     use std::io;
@@ -333,8 +336,8 @@ async fn shutdown_while_the_first_parameter_write_is_blocked() {
         assert!(
             matches!(
                 ended,
-                zmux::SessionError::ApplicationClosed {
-                    code: VarInt::ZERO,
+                zmux::SessionError::TransportClosed {
+                    code: zmux::TransportErrorCode::NO_ERROR,
                     remote: true,
                     ..
                 }
@@ -370,7 +373,7 @@ async fn a_refused_bootstrap_cannot_replace_a_live_join_route() {
         assert_eq!(refused, Err(zmux::HandleError::Refused));
         let (a, b) = tokio::io::duplex(65536);
         let (joined, handled) = tokio::join!(
-            client.test_join(PipeIo::new(a), PipeOptions::default()),
+            client.add_pipe(PipeIo::new(a), PipeOptions::default()),
             listener.handle_pipe(PipeIo::new(b), zmux::PipeHint::default())
         );
         handled.unwrap();

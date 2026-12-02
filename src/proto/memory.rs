@@ -331,6 +331,7 @@ impl Ledger {
                 ledger: self.clone(),
                 initial: bytes,
                 bytes,
+                keep: 0,
             },
         ))
     }
@@ -866,6 +867,8 @@ pub(crate) struct ReceiveWindow {
     ledger: Arc<Ledger>,
     initial: u64,
     bytes: u64,
+    /// Ledger room that growth leaves to the owner's other admissions.
+    keep: u64,
 }
 
 impl ReceiveWindow {
@@ -873,8 +876,16 @@ impl ReceiveWindow {
         self.bytes
     }
 
+    /// Growth leaves `bytes` of the ledger's room unused.
+    pub(crate) fn keep_free(&mut self, bytes: u64) {
+        self.keep = bytes;
+    }
+
     fn room(&self, state: &LedgerState) -> u64 {
-        let room = self.ledger.growth_room(state.snapshot);
+        let room = self
+            .ledger
+            .growth_room(state.snapshot)
+            .saturating_sub(self.keep);
         state.receive_growth.as_ref().map_or(room, |growth| {
             room.min(growth.room(state.snapshot, self.initial, self.bytes))
         })

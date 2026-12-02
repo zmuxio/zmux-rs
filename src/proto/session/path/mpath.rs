@@ -248,7 +248,11 @@ pub enum DeliveryLoad {
     /// A credited, queued byte remained available to this unrestricted path throughout.
     Backlogged,
     /// The estimator observed a limited delivery interval.
-    Limited,
+    ApplicationLimited,
+    /// Peer receive credit constrained this interval.
+    CreditLimited,
+    /// Shaping or another local limit constrained this interval.
+    LocallyLimited,
     /// At least one of credit, shaping, backlog or scheduling share was unproven.
     Unknown,
 }
@@ -455,6 +459,12 @@ pub struct PipeOptions {
     /// The fate group: pipes expected to fail together share one; 0 (the
     /// default) is independent.
     pub fate_group: u64,
+    /// Joins the attachment held (MULTIPATH Section 9.1): its Hello carries
+    /// Status 2 and no first batch, and it carries only keep-alive frames
+    /// until released ([`SessionCore::set_pipe_hold`]). Adding a
+    /// held pipe fails with [`PipeError::NotNegotiated`] when hold is not
+    /// negotiated.
+    pub hold: bool,
 }
 
 impl PipeOptions {
@@ -497,6 +507,13 @@ impl PipeOptions {
     #[must_use]
     pub fn with_receive_priority(mut self, priority: u64) -> Self {
         self.receive_priority = Change::Set(priority);
+        self
+    }
+
+    /// Joins the attachment held ([`PipeOptions::hold`]).
+    #[must_use]
+    pub fn with_hold(mut self, hold: bool) -> Self {
+        self.hold = hold;
         self
     }
 
@@ -599,6 +616,7 @@ impl Default for PipeOptions {
             quality_band: Change::Keep,
             label: None,
             fate_group: 0,
+            hold: false,
         }
     }
 }
@@ -710,8 +728,30 @@ pub struct PipeFinal {
     reason = "public statistics: each bool reports an independent pipe condition"
 )]
 pub struct PipeStats {
+    /// How ongoing shaping overhead was funded.
+    pub grants: crate::shaping::GrantStats,
+    /// Cover requests committed.
+    pub injection_accepted_requests: u64,
+    /// Optional record boundaries admitted by shaping.
+    pub record_splits: u64,
+    /// Optional boundaries refused by the ongoing overhead allowance.
+    pub record_split_rejected_overhead_limit: u64,
+    /// Cover requests refused for one of the five counted reasons.
+    pub injection_rejected_requests: u64,
+    /// Volume targets met by proved output without a cover submission.
+    pub injection_target_met_requests: u64,
+    /// Cover requests refused because cover was disabled.
+    pub injection_rejected_disabled: u64,
+    /// Cover requests refused because of the rate limit.
+    pub injection_rejected_rate_limit: u64,
+    /// Cover requests refused because the available room was insufficient.
+    pub injection_rejected_clipped_room: u64,
+    /// Cover requests refused because cover credit was insufficient.
+    pub injection_rejected_insufficient_cover_credit: u64,
+    /// Cover requests refused because of the overhead limit.
+    pub injection_rejected_overhead_limit: u64,
     /// The committed directional health of the attachment.
-    pub health: super::super::PipeHealth,
+    pub health: super::PipeHealth,
     /// In-service and retired-lane totals when accounting is enabled.
     pub accounting: Option<crate::PipeAccounting>,
     /// The pipe ID.
@@ -758,6 +798,11 @@ pub struct PipeStats {
     pub standby: bool,
     /// Where it comes from.
     pub standby_source: PrioritySource,
+    /// Whether the attachment is held (MULTIPATH Section 9.1): it carries
+    /// only keep-alive frames in both directions.
+    pub held: bool,
+    /// Who holds it.
+    pub held_by: crate::proto::session::HoldSource,
     /// The priority requested of the peer for its outbound direction.
     pub receive_priority: u64,
     /// Whether the peer is asked to use its direction only on failover.
@@ -787,6 +832,8 @@ pub struct PipeStats {
     pub protocol_min_rtt: Option<(Instant, Duration, Duration)>,
     /// Most recent local outbound delivery interval in the current service generation.
     pub ack_delivery: Option<AckDelivery>,
+    /// Quality projected on the local receive direction.
+    pub receive_quality: Option<crate::ReceiveQuality>,
     #[cfg_attr(not(any(feature = "tokio", feature = "blocking")), allow(dead_code))]
     pub(crate) delivery_version: u64,
     /// Smoothed RTT of the outbound pipe (estimate); `None` before the
@@ -943,7 +990,10 @@ type PipeStates = (u64, Option<OutboundState>, Option<InboundState>);
 /// behind its own operations.
 #[derive(Debug)]
 pub(crate) struct Mp {
-    pub(in crate::proto::session) counters: super::super::MultipathCounters,
+    /// Proved output since Join observation began, until a shaper takes it over.
+    pub(in crate::proto::session) join_wire:
+        Option<std::collections::BTreeMap<u64, crate::proto::session::shape::JoinWire>>,
+    pub(in crate::proto::session) counters: super::MultipathCounters,
     #[cfg(all(feature = "blocking", not(loom)))]
     redial_attempts: u64,
     pub(in crate::proto::session) replica_burst: u64,
@@ -1023,9 +1073,9 @@ pub(crate) struct Mp {
 #[derive(Debug, Default)]
 pub(super) struct JoinControl {
     pub(super) pending: super::join::PendingPeers,
-    pub(super) peer_sources: std::collections::HashMap<u64, super::super::CarrierHalfSources>,
-    physical_failures: super::super::health::PhysicalFailures,
-    members: std::collections::HashMap<PipeId, super::super::capacity::MemberBinding>,
+    pub(super) peer_sources: std::collections::HashMap<u64, super::CarrierHalfSources>,
+    physical_failures: super::health::PhysicalFailures,
+    members: std::collections::HashMap<PipeId, super::capacity::MemberBinding>,
     #[cfg(all(any(feature = "tokio", feature = "blocking"), not(loom)))]
     rotation: std::collections::HashMap<crate::MemberId, MemberRotation>,
     #[cfg(all(any(feature = "tokio", feature = "blocking"), not(loom)))]
@@ -1033,7 +1083,7 @@ pub(super) struct JoinControl {
     #[cfg(all(any(feature = "tokio", feature = "blocking"), not(loom)))]
     pub(super) receive_changed: bool,
     /// Only accessible during the core commit that applies the report.
-    applying_failure: Option<std::sync::Arc<super::super::CarrierFailureEvent>>,
+    applying_failure: Option<Arc<super::CarrierFailureEvent>>,
 }
 
 #[cfg(all(any(feature = "tokio", feature = "blocking"), not(loom)))]
@@ -1188,7 +1238,7 @@ impl Mp {
             + self
                 .replica_budget
                 .as_ref()
-                .map_or(0, |b| std::mem::size_of_val(&**b))
+                .map_or(0, |b| size_of_val(&**b))
     }
 
     /// The session is closing: no more pipe-layer state changes matter.
@@ -1245,6 +1295,16 @@ impl Mp {
     #[inline]
     pub(crate) fn ping_slots(&self, now: Instant) -> usize {
         self.pings.available(now)
+    }
+
+    /// The `PIPE_PING` limit, for the replay fixtures' scripted controls.
+    #[cfg(all(
+        feature = "test-hooks",
+        any(feature = "tokio", feature = "blocking"),
+        not(loom)
+    ))]
+    pub(crate) fn fixture_pings(&mut self) -> &mut crate::proto::session::pipes::RateLimiter<8> {
+        &mut self.pings
     }
 
     /// A `PIPE_PING` was written at `now`.
@@ -1404,7 +1464,7 @@ impl SessionCore {
         peer: &TransportParameters,
         now: Instant,
     ) {
-        debug_assert!(self.features.same_family);
+        debug_assert!(self.features.multipath);
         let (Some(l), Some(p)) = (&local.zmux_multipath, &peer.zmux_multipath) else {
             return;
         };
@@ -1506,14 +1566,15 @@ impl SessionCore {
         let local_mad = Duration::from_millis(self.local_tp().max_ack_delay());
         let threshold = self.local_tp().ack_threshold();
         let mp = Mp {
-            counters: super::super::MultipathCounters::default(),
+            join_wire: None,
+            counters: super::MultipathCounters::default(),
             #[cfg(all(feature = "blocking", not(loom)))]
             redial_attempts: 0,
             replica_burst: sequenced_datagram_replica_burst(
                 self.local_tp().max_datagram_frame_size(),
                 self.peer_tp
                     .as_ref()
-                    .map_or(0, super::super::tp::TpValues::max_datagram_frame_size),
+                    .map_or(0, super::tp::TpValues::max_datagram_frame_size),
             ),
             replica_budget: None,
             pass_states: None,
@@ -1564,7 +1625,7 @@ impl SessionCore {
         self.mp = Some(Box::new(mp));
         // Every stream counts in the ledger from now on.
         self.streams.track();
-        let detection = self.detection(0, None);
+        let detection = self.detection(0, self.att(0).and_then(Attachment::options));
         if let Some(a) = self.atts.first_mut()
             && a.id() == 0
         {
@@ -1705,6 +1766,12 @@ impl SessionCore {
         }
     }
 
+    /// Whether an authenticated peer Join claimed this identifier.
+    #[cfg(all(feature = "test-hooks", feature = "tokio", not(loom)))]
+    pub(crate) fn fixture_peer_join_claimed(&self, id: PipeId) -> bool {
+        self.mp.is_some() && (self.att(id.0).is_some() || self.is_retired(id.0))
+    }
+
     /// Whether a pipe ID of the local parity was taken by a local join;
     /// the bootstrap pair is the initiator's attachment 0. A frame naming
     /// one that was not is a `PROTOCOL_VIOLATION`.
@@ -1773,7 +1840,7 @@ impl SessionCore {
             return true;
         }
         self.state == State::Suspended
-            && (inbound && !self.atts.any_in_live() || outbound && !self.atts.any_out_live())
+            && (inbound && !self.atts.any_in_serving() || outbound && !self.atts.any_out_serving())
             && self.displaceable(local)
     }
 
@@ -1793,8 +1860,8 @@ impl SessionCore {
             return false;
         }
         // `inbound`/`outbound` are the directions the join gives us.
-        let lacks_in = !self.atts.any_in_live();
-        let lacks_out = !self.atts.any_out_live();
+        let lacks_in = !self.atts.any_in_serving();
+        let lacks_out = !self.atts.any_out_serving();
         if !(inbound && lacks_in || outbound && lacks_out) {
             return false;
         }
@@ -1888,7 +1955,7 @@ impl SessionCore {
         if self.state == State::Establishing {
             return Err(PipeError::NotEstablished);
         }
-        if self.mp.is_none() {
+        if self.mp.is_none() || (opts.hold && !self.hold_negotiated()) {
             return Err(PipeError::NotNegotiated);
         }
         if self.join_pending() {
@@ -2091,6 +2158,7 @@ impl SessionCore {
         let id = a.id();
         self.set_pacing_deadline(id, None);
         self.recv_lane_gone(id);
+        self.peer_quality_retired(id);
         let mp = self.mp_mut();
         mp.end_deferred(id);
         mp.end_local_join(id);
@@ -2281,6 +2349,15 @@ impl SessionCore {
         Ok(())
     }
 
+    #[cfg(all(feature = "tokio", not(loom)))]
+    pub(crate) fn set_bootstrap_carrier_defaults(&mut self, fate_group: u64, live: PipeLiveness) {
+        if let Some(bootstrap) = self.att_mut(0) {
+            bootstrap.set_fate_group(fate_group);
+        }
+        // A pool validates the policy before issuing a lease.
+        let _ = self.set_pipe_liveness(PipeId(0), &live);
+    }
+
     /// Replaces a pipe's own liveness settings as a whole; fields left at
     /// [`Inherit::Session`] follow the session's. Invalid ones are
     /// [`PipeError::InvalidOptions`] and change nothing. Nothing is sent.
@@ -2315,7 +2392,7 @@ impl SessionCore {
     pub(in crate::proto::session) fn member_binding(
         &self,
         pipe: PipeId,
-    ) -> Option<&super::super::capacity::MemberBinding> {
+    ) -> Option<&super::capacity::MemberBinding> {
         self.mp.as_ref()?.join_control.as_ref()?.members.get(&pipe)
     }
 
@@ -2374,28 +2451,28 @@ impl SessionCore {
             entry.received = entry.received.saturating_add(n);
         }
         if !was_due && entry.due() {
-            self.push_event(super::super::CoreEvent::MemberRotationDue);
+            self.push_event(CoreEvent::MemberRotationDue);
         }
     }
 
     #[cfg(all(any(feature = "tokio", feature = "blocking"), not(loom)))]
-    pub(crate) fn allocate_member(&mut self) -> super::super::MemberId {
-        super::super::MemberId(self.next_att_seq() + 1)
+    pub(crate) fn allocate_member(&mut self) -> super::MemberId {
+        super::MemberId(self.next_att_seq() + 1)
     }
 
     #[cfg(all(any(feature = "tokio", feature = "blocking"), not(loom)))]
     pub(crate) fn assign_member(
         &mut self,
         pipe: PipeId,
-        id: super::super::MemberId,
-        candidate: Option<super::super::CandidateId>,
-        expected: super::super::Directions,
+        id: super::MemberId,
+        candidate: Option<super::CandidateId>,
+        expected: super::Directions,
         attachments: usize,
     ) {
         if self.mp.is_some() {
             let exclusion = candidate
                 .as_ref()
-                .map_or_else(super::super::DirectionExclusion::default, |candidate| {
+                .map_or_else(super::DirectionExclusion::default, |candidate| {
                     self.session_policy().exclusion(candidate)
                 });
             self.mp_mut()
@@ -2404,7 +2481,7 @@ impl SessionCore {
                 .members
                 .insert(
                     pipe,
-                    super::super::capacity::MemberBinding {
+                    super::capacity::MemberBinding {
                         id,
                         candidate,
                         expected,
@@ -2489,7 +2566,7 @@ impl SessionCore {
     pub fn report_carrier_failure(
         &mut self,
         pipe: PipeId,
-        report: super::super::CarrierFailureReport,
+        report: super::CarrierFailureReport,
         now: Instant,
     ) -> Result<bool, PipeError> {
         self.tick(now);
@@ -2538,7 +2615,7 @@ impl SessionCore {
             .collect();
         let kind = report.kind;
         let control = self.mp_mut().join_control.as_mut().expect("recorded round");
-        control.applying_failure = Some(std::sync::Arc::new(super::super::CarrierFailureEvent {
+        control.applying_failure = Some(Arc::new(super::CarrierFailureEvent {
             report,
             at: now,
             retry_at,
@@ -2557,7 +2634,7 @@ impl SessionCore {
 
     pub(in crate::proto::session) fn applying_carrier_failure(
         &self,
-    ) -> Option<&std::sync::Arc<super::super::CarrierFailureEvent>> {
+    ) -> Option<&Arc<super::CarrierFailureEvent>> {
         self.mp
             .as_ref()?
             .join_control
@@ -2753,6 +2830,12 @@ impl SessionCore {
             return;
         }
         self.atts.at_mut(i).set_failure(cause);
+        if self.atts.at(i).out().is_some() {
+            self.push_event(CoreEvent::PipeSendEnded {
+                pipe: PipeId(id),
+                failure: Some(cause),
+            });
+        }
         self.mp_mut().last_failure = Some(cause);
         self.mp_mut().counters.pipe_failures += 1;
         self.probation_failed(i, now);
@@ -2763,7 +2846,7 @@ impl SessionCore {
             self.reinject(id, now);
             let report = self.atts.at_mut(i).out_mut().expect("present").fail();
             self.set_pacing_deadline(id, None);
-            if self.shape.is_some() {
+            if self.shape.is_some() || self.mp().join_wire.is_some() {
                 self.shape_pipe_failed(id);
             }
             self.unsettle(id);
@@ -2939,6 +3022,7 @@ impl SessionCore {
             }
         }
         self.recv_lane_gone(id);
+        self.peer_quality_retired(id);
         let peer = !a.joiner_local();
         if let Some(o) = a.out().filter(|o| o.close_unreported()) {
             self.push_event(CoreEvent::ClosePipe {
@@ -3132,6 +3216,10 @@ impl SessionCore {
         // PIPE_ABANDON may be on this pipe).
         self.reinject(id, now);
         self.out_mut(id).expect("present").close_drained();
+        self.push_event(CoreEvent::PipeSendEnded {
+            pipe: PipeId(id),
+            failure: None,
+        });
         self.cancel_pipe_lane_open(id);
         self.set_pacing_deadline(id, None);
         self.pipe_event(id, PipeHalf::Outbound);
@@ -3148,12 +3236,15 @@ impl SessionCore {
             return;
         }
         self.check_standby_takeover();
+        // Serving: live and not held (MULTIPATH Section 8.5).
         let live_out = self.atts.any_out_live();
-        let live_in = self.atts.any_in_live();
+        let serving_out = self.atts.any_out_serving();
+        let serving_in = self.atts.any_in_serving();
         // Acknowledgement detection resumes with an inbound pipe, with t_ref
         // reset.
+        let live_in = self.atts.any_in_live();
         self.mp_mut().inbound(live_in, now);
-        if live_out && live_in {
+        if serving_out && serving_in {
             if self.state == State::Suspended {
                 self.check_resume(now);
             }
@@ -3497,7 +3588,21 @@ impl SessionCore {
             .min()
             .unwrap_or(now);
         let health = self.pipe_health(PipeId(a.id())).unwrap_or_default();
+        let cover = self.pipe_injection_counts(a.id());
+        let (record_splits, record_split_rejected_overhead_limit) =
+            self.record_split_counts(Some(a.id()));
         PipeStats {
+            grants: self.shape_grant_stats(Some(a.id())),
+            record_splits,
+            record_split_rejected_overhead_limit,
+            injection_accepted_requests: cover.accepted,
+            injection_rejected_requests: cover.rejected(),
+            injection_target_met_requests: cover.target_met,
+            injection_rejected_disabled: cover.disabled,
+            injection_rejected_rate_limit: cover.rate_limit,
+            injection_rejected_clipped_room: cover.clipped_room,
+            injection_rejected_insufficient_cover_credit: cover.insufficient_cover_credit,
+            injection_rejected_overhead_limit: cover.overhead_limit,
             health,
             accounting: a.accounting().map(|ledger| ledger.snapshot()),
             record_mode: self.pipe_record_mode(PipeId(a.id())),
@@ -3520,6 +3625,8 @@ impl SessionCore {
             send_priority_source,
             standby: a.standby(),
             standby_source: tier.standby().1,
+            held: tier.held(),
+            held_by: crate::proto::session::HoldSource::of(tier.hold_sources()),
             receive_priority: tier.receive_priority(),
             receive_standby: tier.receive_standby(),
             request_seq: tier.seq(),
@@ -3536,19 +3643,47 @@ impl SessionCore {
             } else {
                 gate.is_some_and(|g| g.admits(a))
             },
+            receive_quality: i.map(|_| self.receive_quality(a, now)),
             rtt_source: rtt.source,
             protocol_rtt: acked.and_then(|o| {
                 let est = o.est();
                 let at = est.last_sample?;
-                (now.saturating_duration_since(at) < super::estimator::RTT_EVIDENCE_WINDOW
+                let validity = self
+                    .config
+                    .rtt_evidence_validity
+                    .unwrap_or(super::estimator::RTT_EVIDENCE_WINDOW);
+                #[cfg(all(feature = "test-hooks", feature = "tokio", not(loom)))]
+                let validity = est
+                    .fixture
+                    .as_ref()
+                    .and_then(|f| f.fixture_rtt_validity)
+                    .unwrap_or(validity);
+                (now.saturating_duration_since(at) < validity
                     && health.send_evidence.is_some_and(|e| at >= e.since))
-                .then_some((at, est.srtt, super::estimator::RTT_EVIDENCE_WINDOW))
+                .then_some((at, est.srtt, validity))
             }),
             protocol_min_rtt: acked.and_then(|o| {
-                let (at, value) = o.est().min_rtt.observation()?;
-                (now.saturating_duration_since(at) < super::filter::LOOP_SPAN
+                let estimated = || {
+                    let (at, value) = o.est().min_rtt.observation()?;
+                    let validity = self
+                        .config
+                        .min_rtt_evidence_validity
+                        .unwrap_or(super::filter::LOOP_SPAN);
+                    Some((at, value, validity))
+                };
+                #[cfg(all(feature = "test-hooks", feature = "tokio", not(loom)))]
+                let sample = o
+                    .est()
+                    .fixture
+                    .as_ref()
+                    .and_then(|f| f.fixture_baseline_rtt)
+                    .or_else(estimated);
+                #[cfg(not(all(feature = "test-hooks", feature = "tokio", not(loom))))]
+                let sample = estimated();
+                let (at, value, validity) = sample?;
+                (now.saturating_duration_since(at) < validity
                     && health.send_evidence.is_some_and(|e| at >= e.since))
-                .then_some((at, value, super::filter::LOOP_SPAN))
+                .then_some((at, value, validity))
             }),
             ack_delivery: acked
                 .and_then(|o| o.est().ack_delivery)
@@ -3663,6 +3798,10 @@ impl SessionCore {
             o.unpace(now);
             self.set_pacing_deadline(pipe, None);
             self.quality_sample(pipe, now);
+        }
+        if self.out_ref(pipe).is_some_and(OutPipe::gated) {
+            // A lower count may lift the bound before its re-check.
+            self.backlog_room(pipe, now);
         }
     }
 
@@ -4018,6 +4157,12 @@ impl SessionCore {
     fn probe_due(&self, a: &Attachment, o: &OutPipe, now: Instant) -> Option<Instant> {
         let last = o.last_eliciting();
         let idle = self.probe_wait(a, o);
+        if a.held() {
+            // A held direction is probed every `standby_probe`, busy or not,
+            // even with standby probing off (MULTIPATH Section 9.1).
+            let held = self.held_probe();
+            return last.checked_add(idle.map_or(held, |i| i.min(held)));
+        }
         if let Some(backup) = self.config.standby_probe()
             && idle.is_none_or(|i| backup < i)
             && now < self.mp().busy_until
@@ -4209,6 +4354,13 @@ impl SessionCore {
         Some(l_in)
     }
 
+    /// Current inbound-silence deadline, isolated from other path timers.
+    #[cfg(all(feature = "test-hooks", feature = "tokio", not(loom)))]
+    pub(crate) fn fixture_silence_deadline(&self, pipe: PipeId) -> Option<Instant> {
+        let a = self.att(pipe.0)?;
+        a.inp()?.last_progress().checked_add(self.silence_limit(a)?)
+    }
+
     /// The next multipath deadline.
     pub(in crate::proto::session) fn mp_deadline(&self) -> Option<Instant> {
         let mp = self.mp.as_deref()?;
@@ -4243,7 +4395,7 @@ impl SessionCore {
         for a in &self.atts {
             if let Some(t) = a
                 .health()
-                .and_then(|h| h.deadline(self.config.stability.hold_for))
+                .and_then(|h| h.deadline(self.config.session_policy.stability.hold_for))
             {
                 next = Some(next.map_or(t, |n| n.min(t)));
             }
@@ -4438,6 +4590,11 @@ impl SessionCore {
                     .checked_add(limit)
                     .is_some_and(|t| now >= t)
             {
+                #[cfg(all(feature = "test-hooks", feature = "tokio", not(loom)))]
+                self.driver_work.update(|mut work| {
+                    work.dependency_deadline_fires += 1;
+                    work
+                });
                 self.fail_attachment(id, PipeFailure::Stalled, now);
                 self.after_pipe_change(now);
             }

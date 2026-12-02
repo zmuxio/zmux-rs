@@ -35,13 +35,11 @@ use crate::body::{PipeBody, collect};
 /// for both directions).
 ///
 /// Returns at once, without a round trip; must be called inside a tokio
-/// runtime. Fails only on options without authentication that do not
-/// choose it ([`ExchangeOptions::unauthenticated`]).
+/// runtime. Fails only on options without a PSK.
 ///
 /// # Errors
 ///
-/// `InvalidInput` on options without a PSK that do not choose to run
-/// unauthenticated, or that set both.
+/// `InvalidInput` on options without a PSK.
 pub fn dial_exchange(addr: &str, options: &ExchangeOptions) -> io::Result<PipeIo> {
     let e = ExchangeEndpoint::tcp(addr);
     dial_exchange_split(e.clone(), e, options)
@@ -75,8 +73,7 @@ pub fn dial_exchange(addr: &str, options: &ExchangeOptions) -> io::Result<PipeIo
 ///
 /// # Errors
 ///
-/// `InvalidInput` on options without a PSK that do not choose to run
-/// unauthenticated, or that set both.
+/// `InvalidInput` on options without a PSK.
 pub fn dial_exchange_with<C, F, IO>(
     connect: C,
     authority: &str,
@@ -158,13 +155,11 @@ impl ExchangeEndpoint {
 /// request has had no result for [`ExchangeOptions::deadline`], or the
 /// server answers GONE; zmux then sees a carrier failure. Must be called
 /// inside a tokio runtime. Fails ([`io::ErrorKind::InvalidInput`]) on
-/// options without a PSK that do not choose to run unauthenticated
-/// ([`ExchangeOptions::unauthenticated`]), or that set both.
+/// options without a PSK.
 ///
 /// # Errors
 ///
-/// `InvalidInput` on options without a PSK that do not choose to run
-/// unauthenticated, or that set both.
+/// `InvalidInput` on options without a PSK.
 pub fn dial_exchange_split(
     up: ExchangeEndpoint,
     down: ExchangeEndpoint,
@@ -241,11 +236,13 @@ pub fn dial_exchange_split(
         down_limit: o.down_requests.max(1),
     };
     let abort = shared.clone();
+    let backlog = shared.clone();
     let mut io = PipeIo::from_halves(Reader(shared.clone()), Writer(shared, o.up_piece_size()))
         .with_abort(move || {
             abort.lock().aborted = true;
             abort.driver.notify_one();
         })
+        .with_unsent(move || Some(backlog.lock().unsent()))
         .with_carrier(zmux::CarrierKind::Exchange);
     let worker = io.worker_guard();
     tokio::spawn(async move {
@@ -302,6 +299,16 @@ struct HalfState {
     aborted: bool,
     /// The carrier failed.
     failed: bool,
+}
+
+impl HalfState {
+    /// The bytes zmux wrote that no UP request carries yet: those no piece
+    /// holds. The driver makes a piece, and starts its request, in the
+    /// step that takes the bytes out, so the count is exact; a piece the
+    /// transport holds is not counted.
+    fn unsent(&self) -> u64 {
+        self.up.len() as u64
+    }
 }
 
 impl Halves {
@@ -1037,5 +1044,47 @@ impl Driver {
             w.wake();
         }
         None
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::task::Waker;
+
+    /// The count follows the bytes zmux wrote that no piece took: it grows
+    /// with each write, falls when the driver cuts a piece from them (the
+    /// step of `Driver::pump`), and is empty after a failure.
+    #[test]
+    fn the_uplink_reports_the_bytes_no_piece_holds() {
+        let halves = Arc::new(Halves::default());
+        let mut w = Writer(halves.clone(), 64);
+        let mut cx = Context::from_waker(Waker::noop());
+        let count = || halves.lock().unsent();
+        assert_eq!(count(), 0);
+        assert!(matches!(
+            Pin::new(&mut w).poll_write(&mut cx, &[1; 40]),
+            Poll::Ready(Ok(40))
+        ));
+        assert_eq!(count(), 40);
+        // The piece holds at most its size: the rest waits for the driver.
+        assert!(matches!(
+            Pin::new(&mut w).poll_write(&mut cx, &[2; 40]),
+            Poll::Ready(Ok(24))
+        ));
+        assert_eq!(count(), 64);
+        assert!(Pin::new(&mut w).poll_write(&mut cx, &[3; 1]).is_pending());
+        assert_eq!(count(), 64);
+        // The driver takes a piece: handed to the transport.
+        let piece = halves.lock().up.split_to(64).freeze();
+        assert_eq!(piece.len(), 64);
+        assert_eq!(count(), 0);
+        assert!(matches!(
+            Pin::new(&mut w).poll_write(&mut cx, &[4; 10]),
+            Poll::Ready(Ok(10))
+        ));
+        assert_eq!(count(), 10);
+        halves.lock().up = BytesMut::new();
+        assert_eq!(count(), 0);
     }
 }

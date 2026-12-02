@@ -31,6 +31,7 @@
 //! else sees one pipe.
 
 pub(crate) mod accounting;
+mod active;
 mod api;
 mod app_event;
 mod capacity;
@@ -59,9 +60,12 @@ pub(crate) use memory::JoinWork;
 pub(crate) use memory::minimum_listener_admission;
 mod output;
 mod pacing;
+mod packet_send;
 mod path;
-use path::{ack, epoch, join, ledger, mpath, opp, redundancy, resume, sched, tier};
+pub use hold::HoldSource;
+use path::{ack, epoch, hold, join, ledger, mpath, opp, redundancy, resume, sched, tier};
 pub use tier::PipeUpdate;
+pub(crate) mod peer_quality;
 mod pipe_ack;
 mod pipes;
 mod policy;
@@ -93,6 +97,7 @@ use bytes::Bytes;
 
 use crate::proto::frame::{Dir, Priority};
 use crate::proto::ident::Classifier;
+use crate::proto::memory::Ledger as MemoryLedger;
 use crate::proto::meter::{Count, Meter};
 pub use crate::proto::params::Role;
 use crate::proto::params::{Features, TransportParameters};
@@ -126,8 +131,8 @@ pub use config::{
     RecordPolicyInput,
 };
 pub use config::{
-    Cap, Change, Config, DEFAULT_HANDSHAKE_TIMEOUT, DEFAULT_JOIN_TIMEOUT,
-    DEFAULT_KEEP_ALIVE_PERIOD, DEFAULT_LATENCY_BUDGET, DEFAULT_MAX_BACKOFF,
+    Cap, Change, Config, DEFAULT_DATAGRAM_STREAM_BYTES, DEFAULT_HANDSHAKE_TIMEOUT,
+    DEFAULT_JOIN_TIMEOUT, DEFAULT_KEEP_ALIVE_PERIOD, DEFAULT_LATENCY_BUDGET, DEFAULT_MAX_BACKOFF,
     DEFAULT_MAX_IDLE_TIMEOUT, DEFAULT_MEMORY_BUDGET, DEFAULT_MIN_BACKOFF, DEFAULT_OVERFLOW_DELAY,
     DEFAULT_PROBE_INTERVAL, DEFAULT_PROBE_JITTER, DEFAULT_STANDBY_PROBE, DEFAULT_SUSPECT_FLOOR,
     DeadTimeout, EarlyData, Inherit, Liveness, LogFn, LogLevel, Logger, MAX_STREAM_CREDIT,
@@ -135,6 +140,7 @@ pub use config::{
     STREAM_WINDOW_FLOOR, UniCredit, WindowIncrease,
 };
 pub(crate) use config::{Period, STAGED_UNI_STREAMS};
+pub(crate) use datagram::PacketRepresentation;
 #[cfg(all(feature = "tokio", not(loom)))]
 pub(crate) use datagram::ResolvedDatagramOptions;
 pub use datagram::{
@@ -142,13 +148,18 @@ pub use datagram::{
     DatagramDrop, DatagramDrops, DatagramPath, DatagramReplicaDegradation, DatagramSendOptions,
     DatagramStats, SendPolicy,
 };
-pub(crate) use datagram::{PacketAdmission, PacketRepresentation};
 #[cfg(all(
     feature = "test-hooks",
     any(feature = "tokio", feature = "blocking"),
     not(loom)
 ))]
 pub(crate) use datagram::{datagram_replica_credit, datagram_send_state};
+#[cfg(all(
+    feature = "test-hooks",
+    any(feature = "tokio", feature = "blocking"),
+    not(loom)
+))]
+pub(crate) use datagram_feedback::deliver_datagram_ack;
 pub use datagram_feedback::{
     DatagramArrivals, DatagramEvidenceSource, DatagramFeedback, DatagramLossSample,
     DatagramLossSourceExpired,
@@ -167,6 +178,8 @@ pub use health::{
     DirectionHealth, PipeHealth, PipeHealthChange, PipeHealthReason, PipeHealthState,
     PipeProofKind, StabilityPolicy,
 };
+#[cfg(all(any(feature = "tokio", feature = "blocking"), not(loom)))]
+pub(crate) use join::ReplyVerifier;
 pub use join::{
     ClaimedHello, ConfirmedJoin, JOIN_READ_BOUND, JoinFinished, JoinRecords, JoinStep, OpenedHello,
     PeerCarrier, PeerJoin,
@@ -177,6 +190,12 @@ pub use mpath::{
     AckDelivery, CarrierConnId, CarrierCounts, CarrierLoss, CarrierLossUnit, CarrierSample,
     CarrierSource, DeliveryLoad, LaneStats, Multipath, PipeDirection, PipeFinal, PipeLiveness,
     PipeOptions, PipeStats, PipeWrite, RttSource,
+};
+#[cfg(all(feature = "tokio", not(loom)))]
+pub(crate) use packet_send::{CapsuleOutcome, PacketSendCounts, PacketSendError, PacketSent};
+pub use peer_quality::{
+    PeerDelivery, PeerPhysicalLoss, PeerQualityStats, QualityObservation, QualitySource,
+    ReceiveQuality, ReceiveQueueDelay,
 };
 pub use pipes::{DirectionState, InboundState, OutboundState, PipeHalf, PrioritySource};
 pub use policy::{FrameInfo, Pick, PickAnswer, PickRequest, PipeSnapshot, Scheduler};
@@ -390,6 +409,28 @@ pub enum State {
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 #[non_exhaustive]
 pub struct SessionStats {
+    /// How ongoing shaping overhead was funded.
+    pub grants: shaping::GrantStats,
+    /// Cover requests committed.
+    pub injection_accepted_requests: u64,
+    /// Optional record boundaries admitted by shaping.
+    pub record_splits: u64,
+    /// Optional boundaries refused by the ongoing overhead allowance.
+    pub record_split_rejected_overhead_limit: u64,
+    /// Cover requests refused for one of the five counted reasons.
+    pub injection_rejected_requests: u64,
+    /// Volume targets met by proved output without a cover submission.
+    pub injection_target_met_requests: u64,
+    /// Cover requests refused because cover was disabled.
+    pub injection_rejected_disabled: u64,
+    /// Cover requests refused because of the rate limit.
+    pub injection_rejected_rate_limit: u64,
+    /// Cover requests refused because the available room was insufficient.
+    pub injection_rejected_clipped_room: u64,
+    /// Cover requests refused because cover credit was insufficient.
+    pub injection_rejected_insufficient_cover_credit: u64,
+    /// Cover requests refused because of the overhead limit.
+    pub injection_rejected_overhead_limit: u64,
     /// The carrier kind a carrier mode chose, the
     /// latest after a switch; `None` for a session not dialed in a mode.
     pub carrier: Option<CarrierKind>,
@@ -403,6 +444,8 @@ pub struct SessionStats {
     pub records_sent: u64,
     /// Records received.
     pub records_received: u64,
+    /// Peer receive-quality report reception counters.
+    pub peer_quality: PeerQualityStats,
     /// Payload bytes the application wrote to the session's streams: the
     /// session [`Meter`]'s counter, not a second count.
     pub bytes_written: u64,
@@ -499,6 +542,10 @@ pub struct SessionStats {
     pub join_refusals: u64,
     /// Times the session entered SUSPENDED.
     pub suspensions: u64,
+    /// Frames that arrived on a held attachment although a held direction
+    /// does not carry them: sent before the hold took effect at the peer
+    /// (MULTIPATH Section 9.1); processed normally, diagnostic only.
+    pub held_arrivals: u64,
     /// Custom scheduler answers that fell back to `affinity` (stale,
     /// invalid, or a panic).
     pub scheduler_fallbacks: u64,
@@ -553,6 +600,7 @@ struct MultipathCounters {
     join_refusals: u64,
     suspensions: u64,
     suspended_time: Duration,
+    held_arrivals: u64,
 }
 
 /// A stream's runtime settings, the ones its sending and receiving parts
@@ -712,6 +760,24 @@ static NO_GOAWAY: GoAwayState = GoAwayState {
     resend: None,
 };
 
+/// Work performed by the Tokio driver and its core.
+#[cfg(all(feature = "test-hooks", feature = "tokio", not(loom)))]
+#[derive(Debug, Clone, Copy, Default)]
+pub struct DriverWork {
+    /// Session task polls, including stale wakes.
+    pub polls: u64,
+    /// Batch builds entered after claiming write work.
+    pub batch_rents: u64,
+    /// Carrier callbacks that sampled unsent bytes.
+    pub unsent_queries: u64,
+    /// Scheduler tier gates constructed.
+    pub gate_builds: u64,
+    /// Rebuilds of the shared path views used for topology and control routing.
+    pub empty_path_scans: u64,
+    /// Receive-only legs whose silence dependency reached its deadline.
+    pub dependency_deadline_fires: u64,
+}
+
 impl SessionCore {
     fn goaway(&self) -> &GoAwayState {
         self.goaway.as_deref().unwrap_or(&NO_GOAWAY)
@@ -745,6 +811,11 @@ pub(super) struct DatagramState {
     /// limits: for the memory accounting only.
     stream_bytes: usize,
     stream_expiry: BTreeSet<(Instant, StreamKey)>,
+    /// Backing bytes of every stream's queued capsules, for the memory
+    /// accounting only.
+    capsule_bytes: usize,
+    /// The streams with queued capsules.
+    capsule_streams: Vec<StreamKey>,
     /// Received datagrams held for the receive limiter, which the driver
     /// asks outside the lock.
     held: VecDeque<ReceivedDatagram>,
@@ -857,6 +928,8 @@ impl DatagramState {
             + self.waiting.heap_bytes()
             + self.recv_bytes
             + self.stream_bytes
+            + self.capsule_bytes
+            + self.capsule_streams.capacity() * size_of::<StreamKey>()
             + self.stream_expiry.len() * 2 * size_of::<(Instant, StreamKey)>()
             + self.held_bytes
             + self
@@ -874,6 +947,8 @@ static NO_DGRAM: DatagramState = DatagramState {
     recv_bytes: 0,
     stream_bytes: 0,
     stream_expiry: BTreeSet::new(),
+    capsule_bytes: 0,
+    capsule_streams: Vec::new(),
     held: VecDeque::new(),
     held_bytes: 0,
     waiting: datagram::WaitingDatagrams::new(),
@@ -1109,8 +1184,11 @@ struct ClosingFrame {
 )]
 #[derive(Debug)]
 pub struct SessionCore {
+    #[cfg(all(feature = "test-hooks", feature = "tokio", not(loom)))]
+    pub(crate) driver_work: std::cell::Cell<DriverWork>,
     /// Shared by the sessions of a listener; `set_scheduler` copies it.
     config: Arc<Config>,
+    auth_generation: u64,
     /// The transport role of pipe 0 (`None` on a symmetric carrier).
     transport_role: Option<Role>,
     /// The local role: the transport role (or a placeholder) until
@@ -1135,6 +1213,9 @@ pub struct SessionCore {
     mp: Option<Box<mpath::Mp>>,
     /// Pipe acknowledgement state, while it is in use.
     pipe_ack: Option<pipe_ack::PipeAckState>,
+    /// The epoch of the session's clock as `PIPE_ACK` ACK Time carries it,
+    /// and as the forward delay samples read the send times.
+    clock_epoch: Instant,
     /// The inbound pipe whose records are being processed.
     rx: u64,
     /// The index of the lane of `rx` whose records are being processed
@@ -1145,8 +1226,12 @@ pub struct SessionCore {
     rx_channel: bool,
     recv_refs: RecvRefs,
     receive: recv_store::ReceiveStore,
-    write_blocked_at: Option<u64>,
+    /// The budget's release epoch when a writer or an opener last found
+    /// it short; both retry after the next release.
+    memory_blocked_at: Option<u64>,
     memory_writers: Vec<StreamKey>,
+    /// A bidirectional open found no receive funding.
+    memory_opener: bool,
     receive_credit: Option<memory::ReceiveCredit>,
     #[cfg(all(any(feature = "tokio", feature = "blocking"), not(loom)))]
     read_loans: std::sync::OnceLock<Arc<recv_buf::ReadLoans>>,
@@ -1186,6 +1271,7 @@ pub struct SessionCore {
     /// Quality bands and the capacity floor, boxed
     /// once the application sets one: a session without holds none.
     quality: Option<Box<quality::Quality>>,
+    peer_quality: Option<Box<peer_quality::PeerQuality>>,
     budget: NoEffectBudget,
     events: VecDeque<CoreEvent>,
     /// Boxed: an open session has neither.
@@ -1199,7 +1285,7 @@ pub struct SessionCore {
     /// The credit-loop minimum RTT over 300 s, `QX_PING` samples included.
     loop_min: filter::MinFilter,
     /// `allow_connection_window_increase` proposals.
-    window_increase: credit::IncreaseState,
+    window_increase: Option<Box<credit::IncreaseState>>,
     /// The rate bytes are handed to the carrier (single pipe).
     send_rate: filter::IntervalRate,
     /// The limit of probe requests (at most
@@ -1215,6 +1301,9 @@ pub struct SessionCore {
     /// the release or this time; `Some(None)`: no timeout. Boxed: rarely
     /// used, and every session holds the field.
     first_held: Option<Box<Option<Instant>>>,
+    /// The responder's bootstrap pipe waits for the host's activation hook
+    /// after its transport parameters ([`active`]).
+    boot_hold: Option<active::BootHold>,
     idle_deadline: Option<Instant>,
     keep_alive_deadline: Option<Instant>,
     /// The last activity (`restart_idle`), which the keep-alive wait counts
@@ -1263,7 +1352,7 @@ pub struct SessionCore {
     /// Shaping, once a shaper is set (`shape.rs`).
     shape: Option<Box<shape::Shaping>>,
     /// Stream events for the shapers while a batch holds their state.
-    shape_pending: Option<Vec<(shaping::EventKind, u64)>>,
+    shape_pending: Option<Vec<(shaping::EventKind, u64, bool)>>,
     /// What Joins counted of their handshake plans.
     join_shaping: JoinShaping,
     /// Time 0 of the session clock shapers see.
@@ -1332,11 +1421,13 @@ impl SessionCore {
         role: Role,
         transport_role: Option<Role>,
         now: Instant,
-        ledger: Option<Arc<crate::proto::memory::Ledger>>,
+        ledger: Option<Arc<MemoryLedger>>,
         carrier_memory: u64,
     ) -> Result<Self, crate::ConnectError> {
-        if config.initial_capacity.is_some() {
-            Arc::make_mut(&mut config).initial_capacity = None;
+        if config.initial_capacity.is_some() || config.session_policy.revoke_join_authorization {
+            let config = Arc::make_mut(&mut config);
+            config.initial_capacity = None;
+            config.session_policy.revoke_join_authorization = false;
         }
         let keep_alive_rng = config
             .hooks
@@ -1364,7 +1455,7 @@ impl SessionCore {
         let ledger = ledger.or_else(|| {
             config
                 .memory_budget()
-                .map(|limit| crate::proto::memory::Ledger::new(Some(limit), None))
+                .map(|limit| MemoryLedger::new(Some(limit), None))
         });
         let mut local_tp = config.transport_parameters(role_nonce, session_nonce, lane_key);
         if let Some(value) = local_tp.initial_max_data.as_mut() {
@@ -1443,10 +1534,12 @@ impl SessionCore {
         }
         let start_timeout = now.checked_add(config.handshake_wait());
         let mut session = Self {
+            auth_generation: 0,
             early: None,
             // With the first flight held it runs from the release.
             handshake_deadline: start_timeout.filter(|_| !hold),
             first_held: hold.then(|| Box::new(start_timeout)),
+            boot_hold: None,
             config,
             transport_role,
             role: transport_role.unwrap_or(Role::Client),
@@ -1458,14 +1551,18 @@ impl SessionCore {
             atts: Attachments::default(),
             mp: None,
             pipe_ack: None,
+            clock_epoch: now,
             rx: 0,
+            #[cfg(all(feature = "test-hooks", feature = "tokio", not(loom)))]
+            driver_work: std::cell::Cell::default(),
             rx_lane: 0,
             rx_channel: false,
             recv_refs: RecvRefs::default(),
             receive: recv_store::ReceiveStore::default(),
             receive_credit,
-            write_blocked_at: None,
+            memory_blocked_at: None,
             memory_writers: Vec::new(),
+            memory_opener: false,
             #[cfg(all(any(feature = "tokio", feature = "blocking"), not(loom)))]
             read_loans: std::sync::OnceLock::new(),
             tx: 0,
@@ -1488,6 +1585,7 @@ impl SessionCore {
             goaway: None,
             dgram: None,
             quality: None,
+            peer_quality: None,
             budget: NoEffectBudget::new(),
             events: VecDeque::new(),
             error: None,
@@ -1496,7 +1594,7 @@ impl SessionCore {
             srtt,
             carrier_rtt: None,
             loop_min: filter::MinFilter::default(),
-            window_increase: credit::IncreaseState::default(),
+            window_increase: None,
             send_rate: filter::IntervalRate::default(),
             requests: pipes::TokenBucket::default(),
             last_rtt_probe: None,
@@ -1530,13 +1628,7 @@ impl SessionCore {
             shape_ledger: shape_ledger::Ledger::default(),
         };
         if let Some(factory) = session.config.shaper.clone() {
-            let budget = session
-                .config
-                .shaping_budget
-                .as_ref()
-                .map(shaping::ShapingBudget::ask)
-                .transpose()?
-                .unwrap_or_default();
+            let budget = session.config.ask_shaping_budget(role)?;
             session.set_shaper_budgeted(Some(factory), budget)?;
         }
         Ok(session)
@@ -1705,9 +1797,11 @@ impl SessionCore {
             return;
         }
         if on {
-            self.window_increase.proposal = None;
-            self.window_increase.offered = false;
-            self.window_increase.wanted = 0;
+            if let Some(w) = &mut self.window_increase {
+                w.proposal = None;
+                w.offered = false;
+                w.wanted = 0;
+            }
             let floor = self.streams.recv_flow().initial_window;
             self.streams.set_session_window(floor);
             self.reclaim_receive_space(false);
@@ -1902,7 +1996,7 @@ impl SessionCore {
 
     #[cfg(all(any(feature = "tokio", feature = "blocking"), not(loom)))]
     pub(crate) fn set_pipe_connection(&mut self, id: PipeId, connection: CarrierConnId) {
-        if self.config.offers_multipath()
+        if (self.config.offers_multipath() || self.config.peer_quality)
             && let Some(attachment) = self.att_mut(id.0)
         {
             let replaced = attachment
@@ -1945,10 +2039,10 @@ impl SessionCore {
         sources: CarrierHalfSources,
     ) -> Result<(), std::io::ErrorKind> {
         let connection = sources.send.connection.clone();
-        if let Some(ledger) = self.pipe_ledger(id)
-            && !ledger.switch(sources)
-        {
-            return Err(std::io::ErrorKind::PermissionDenied);
+        if let Some(ledger) = self.pipe_ledger(id) {
+            ledger
+                .switch(sources)
+                .map_err(|_| std::io::ErrorKind::PermissionDenied)?;
         }
         if let Some(connection) = connection {
             self.set_pipe_connection(id, connection);
@@ -2014,6 +2108,8 @@ impl SessionCore {
                     o.carrier_closed();
                     self.views_changed();
                 }
+                // No acknowledgement can arrive any more.
+                self.recheck_close_wait();
                 self.maybe_closed(now);
             }
             _ if self.write_failure.is_some() => self.finish_write_failure_linger(),
@@ -2101,7 +2197,15 @@ impl SessionCore {
     /// taken here), so an event left queued holds back the next one of its
     /// stream.
     pub fn poll_event(&mut self) -> Option<CoreEvent> {
-        self.wake_memory_writers();
+        self.wake_memory_waiters();
+        if self
+            .dgram
+            .as_ref()
+            .is_some_and(|d| !d.capsule_streams.is_empty())
+        {
+            self.close_all_capsules();
+        }
+        self.flush_cover_reports();
         let e = self.events.pop_front()?;
         match &e {
             CoreEvent::StreamReadable(k) => {
@@ -2110,9 +2214,13 @@ impl SessionCore {
                 }
             }
             CoreEvent::StreamWritable(k) => {
-                if let Some(s) = self.streams.get_mut(*k) {
+                let k = *k;
+                if let Some(s) = self.streams.get_mut(k) {
                     s.notified_writable = false;
                 }
+                // Room, sent bytes or the stream's end: the capsule queue
+                // moves first, so a woken writer sees its outcome.
+                self.dispatch_capsules(k);
             }
             _ => {}
         }
@@ -2168,10 +2276,8 @@ impl SessionCore {
     /// Fires every timer due at `now`.
     pub fn handle_timeout(&mut self, now: Instant) {
         self.fire_timers(now);
+        self.shape_owner_turn();
         self.native_shape_timeout();
-        if self.shape.is_some() && self.state != State::Closed {
-            self.shape_timeout(now);
-        }
         // Last: the quality reports read the estimates and pipe views as
         // the other timers left them.
         self.quality_timeout(now);
@@ -2535,15 +2641,21 @@ impl SessionCore {
         // Protocol rule: a single pipe's inbound side ends with its
         // outbound one; a multipath pipe's are apart.
         let single = !self.is_multipath();
-        let done = self.atts.iter().all(|a| {
-            let out_closed = a.out().is_some_and(OutPipe::out_closed);
-            let in_done =
-                a.inp().is_none_or(|p| p.state() == InState::Ended) || (single && out_closed);
-            let out_done = a.out().is_none_or(|out| {
-                out.write_done() && (self.close.is_none() || out.close_handed_off())
+        // A pipe held for activation is not waited for: its carrier
+        // closes once the hook returns.
+        let done = self
+            .atts
+            .iter()
+            .filter(|a| !self.holds_active(a.id()))
+            .all(|a| {
+                let out_closed = a.out().is_some_and(OutPipe::out_closed);
+                let in_done =
+                    a.inp().is_none_or(|p| p.state() == InState::Ended) || (single && out_closed);
+                let out_done = a.out().is_none_or(|out| {
+                    out.write_done() && (self.close.is_none() || out.close_handed_off())
+                });
+                in_done && out_done
             });
-            in_done && out_done
-        });
         if !done {
             return;
         }
@@ -2710,6 +2822,19 @@ impl SessionCore {
         }
     }
 
+    /// The handshake of the bootstrap carrier failed before it completed
+    /// (SPEC.md Section 6.1, carrier handshake completion): the session,
+    /// which never processed the peer's input, is closed without
+    /// `CONNECTION_CLOSE` with [`SessionError::HandshakeFailed`]. Nothing
+    /// happens to an established session.
+    pub fn carrier_handshake_failed(&mut self, now: Instant) {
+        self.tick(now);
+        if self.state == State::Establishing {
+            self.set_error(SessionError::HandshakeFailed);
+            self.closed_now();
+        }
+    }
+
     /// Closes the session gracefully with an application `CONNECTION_CLOSE`:
     /// the stream data written and not yet sent goes out first, as far as
     /// flow control and the carriers allow within the hand-off limit (data
@@ -2770,6 +2895,7 @@ impl SessionCore {
     /// The session is closing: the write side of every live pipe is shut
     /// down after `CONNECTION_CLOSE`.
     pub(super) fn shut_down_outs(&mut self) {
+        self.cancel_held_writes();
         for o in self.atts.outs_mut() {
             o.shut_down();
         }
@@ -2883,7 +3009,13 @@ impl SessionCore {
     // ---- establishment -------------------------------------------------
 
     /// Processes the peer's transport parameters.
-    fn on_peer_parameters(&mut self, tp: &TransportParameters, now: Instant) -> Result<(), Error> {
+    /// `peer_hold`: the block held `zmux_pipe_hold`.
+    fn on_peer_parameters(
+        &mut self,
+        tp: &TransportParameters,
+        peer_hold: bool,
+        now: Instant,
+    ) -> Result<(), Error> {
         // The parameters this endpoint sends (or sent) offer E only with
         // the bootstrap exporter.
         self.offer_exporter_only_with_one();
@@ -2891,7 +3023,9 @@ impl SessionCore {
         let role =
             crate::proto::params::resolve_role(local.zmux_role, tp.zmux_role, self.transport_role)?;
         self.role = role;
-        self.features = Features::negotiate(&local, tp);
+        // `zmux_pipe_hold` is sent whenever `zmux_multipath` is.
+        self.features = Features::negotiate(&local, tp)
+            .with_pipe_hold(local.zmux_multipath.is_some(), peer_hold);
         self.early_outcome(tp)?;
         self.keep_to_remember(tp);
         let protocol = match (&self.config.protocols, &tp.application_protocols) {

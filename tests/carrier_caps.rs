@@ -20,14 +20,22 @@ use zmux::{Config, PipeIo, Session};
 const LIMIT: Duration = Duration::from_secs(10);
 
 /// Records what it sees; plans nothing.
-struct Seen(Arc<Mutex<Vec<bool>>>);
+struct Seen(Arc<Mutex<Vec<bool>>>, Vec<bool>);
 
 impl Shaper for Seen {
     fn capabilities(&self) -> zmux::shaping::Caps {
         zmux::shaping::Caps::PLAN
     }
-    fn plan(&mut self, v: &RecordView, _: &mut RecordPlan) {
-        self.0.lock().unwrap().push(v.write_start);
+    fn sample_record(&mut self, v: &RecordView) -> RecordPlan {
+        let plan = RecordPlan::default();
+        self.1.push(v.write_start);
+        plan
+    }
+    fn finish_records(&mut self, accepted: usize) {
+        self.0
+            .lock()
+            .unwrap()
+            .extend(self.1.drain(..).take(accepted));
     }
 }
 
@@ -39,7 +47,7 @@ async fn the_write_overhead_reaches_the_shaper_factory() {
         let (p, s) = (pipes.clone(), starts.clone());
         let factory: Arc<dyn Factory> = Arc::new(move |pipe: &ShapedPipe| {
             p.lock().unwrap().push(pipe.write_overhead);
-            Some(Box::new(Seen(s.clone())) as Box<dyn Shaper>)
+            Some(Box::new(Seen(s.clone(), Vec::new())) as Box<dyn Shaper>)
         });
         let mut config = Config::default();
         config.shaper = Some(factory);
@@ -150,7 +158,7 @@ async fn receive_only_pipes_never_register_or_query() {
             let mut options = PipeOptions::default();
             options.direction = direction;
             let (added, setup) = tokio::join!(
-                client.test_join(near, options),
+                client.add_pipe(near, options),
                 listener.handle_pipe(far, PipeHint::default()),
             );
             setup.unwrap();

@@ -36,6 +36,8 @@
 pub mod admission;
 pub(crate) mod decision;
 pub use decision::{Decision, LaterFuture};
+#[cfg(all(feature = "tokio", not(loom)))]
+pub(crate) mod capsule;
 mod codec;
 pub mod draft;
 pub mod error;

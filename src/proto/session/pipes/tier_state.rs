@@ -6,6 +6,25 @@ use std::collections::VecDeque;
 use std::time::Duration;
 
 use super::PrioritySource;
+
+/// The Status of a request for the peer's outbound direction: the values of
+/// `PIPE_STATUS` and of the join pipe item, held included (MULTIPATH
+/// Section 9.1).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum RequestStatus {
+    Available,
+    Standby,
+    Held,
+}
+
+impl From<crate::proto::frame::PipeStatusValue> for RequestStatus {
+    fn from(v: crate::proto::frame::PipeStatusValue) -> Self {
+        match v {
+            crate::proto::frame::PipeStatusValue::Available => Self::Available,
+            crate::proto::frame::PipeStatusValue::Standby => Self::Standby,
+        }
+    }
+}
 use crate::proto::session::{Cap, Inherit};
 
 /// A probation setting: the session's, or the pipe's own (`None`: off).
@@ -13,6 +32,10 @@ pub(crate) type Probation = Inherit<Option<Cap<Duration>>>;
 
 /// An attachment's tier settings.
 #[derive(Debug, Clone)]
+#[allow(
+    clippy::struct_excessive_bools,
+    reason = "independent flags of the request state: standby, takeover and the two holds"
+)]
 pub(crate) struct TierState {
     /// Local settings of the outbound direction; `None` follows the peer's
     /// request, else the default.
@@ -31,7 +54,11 @@ pub(crate) struct TierState {
     /// owed: each change is one frame with the next number, and a lost
     /// frame is sent again only if it is the latest.
     seq: u64,
-    owed: VecDeque<(u64, bool, u64)>,
+    owed: VecDeque<(u64, RequestStatus, u64)>,
+    /// The local host holds the attachment (MULTIPATH Section 9.1).
+    hold_local: bool,
+    /// The peer's latest request holds it.
+    hold_peer: bool,
     /// The outbound direction's weight (local).
     weight: u64,
     /// The base of the outbound direction's probation; `None` for the
@@ -65,6 +92,8 @@ impl TierState {
             peer_seq: 0,
             seq: 0,
             owed: VecDeque::new(),
+            hold_local: false,
+            hold_peer: false,
             weight: 1,
             probation: Inherit::Session,
         }
@@ -72,7 +101,7 @@ impl TierState {
 
     /// Heap bytes held.
     pub(super) fn heap_bytes(&self) -> usize {
-        self.owed.capacity() * size_of::<(u64, bool, u64)>()
+        self.owed.capacity() * size_of::<(u64, RequestStatus, u64)>()
     }
 
     // ---- reading -------------------------------------------------------------------
@@ -153,9 +182,9 @@ impl TierState {
         self.probation
     }
 
-    /// The oldest `PIPE_STATUS` owed: sequence, standby, priority.
+    /// The oldest `PIPE_STATUS` owed: sequence, status, priority.
     #[inline]
-    pub(crate) fn owed(&self) -> Option<(u64, bool, u64)> {
+    pub(crate) fn owed(&self) -> Option<(u64, RequestStatus, u64)> {
         self.owed.front().copied()
     }
 
@@ -217,10 +246,34 @@ impl TierState {
         self.probation = probation;
     }
 
+    /// Whether the attachment is held, in both directions: either end
+    /// holds it.
+    #[inline]
+    pub(crate) fn held(&self) -> bool {
+        self.hold_local || self.hold_peer
+    }
+
+    /// Who holds the attachment: the local host, the peer.
+    #[inline]
+    pub(crate) fn hold_sources(&self) -> (bool, bool) {
+        (self.hold_local, self.hold_peer)
+    }
+
+    /// Sets or clears the local hold; `false` when it is unchanged.
+    pub(crate) fn set_hold_local(&mut self, hold: bool) -> bool {
+        let changed = self.hold_local != hold;
+        self.hold_local = hold;
+        changed
+    }
+
     /// The joiner's initial request for our outbound direction, carried
-    /// by its Hello with sequence number 0.
-    pub(crate) fn join_request(&mut self, standby: bool, priority: u64) {
-        self.peer = Some((standby, priority));
+    /// by its Hello with sequence number 0: Status 2 holds the attachment
+    /// and leaves the underlying request at its default.
+    pub(crate) fn join_request(&mut self, status: RequestStatus, priority: u64) {
+        match status {
+            RequestStatus::Held => self.hold_peer = true,
+            s => self.peer = Some((s == RequestStatus::Standby, priority)),
+        }
     }
 
     /// Whether a `PIPE_STATUS` with sequence number `seq` is newer than the
@@ -229,10 +282,18 @@ impl TierState {
         seq > self.peer_seq
     }
 
-    /// The peer's `PIPE_STATUS` request with sequence number `seq`.
-    pub(crate) fn peer_status(&mut self, seq: u64, standby: bool, priority: u64) {
+    /// The peer's `PIPE_STATUS` request with sequence number `seq`:
+    /// Status 2 holds the attachment and keeps the underlying request
+    /// (its Priority is ignored); Status 0 or 1 releases the peer's hold
+    /// and states the request.
+    pub(crate) fn peer_status(&mut self, seq: u64, status: RequestStatus, priority: u64) {
         self.peer_seq = seq;
-        self.peer = Some((standby, priority));
+        if status == RequestStatus::Held {
+            self.hold_peer = true;
+        } else {
+            self.hold_peer = false;
+            self.peer = Some((status == RequestStatus::Standby, priority));
+        }
     }
 
     /// Announces or ends a standby takeover.
@@ -240,10 +301,17 @@ impl TierState {
         self.takeover = takeover;
     }
 
-    /// The standby flag the request carries now: the configured one,
-    /// except during a takeover.
-    fn requested_standby(&self) -> bool {
-        self.receive_standby && !self.takeover
+    /// The Status the request carries now: held while the local host
+    /// holds the attachment, else the configured standby flag, except
+    /// during a takeover.
+    pub(crate) fn requested_status(&self) -> RequestStatus {
+        if self.hold_local {
+            RequestStatus::Held
+        } else if self.receive_standby && !self.takeover {
+            RequestStatus::Standby
+        } else {
+            RequestStatus::Available
+        }
     }
 
     /// The current request as a new `PIPE_STATUS` with the next sequence
@@ -254,14 +322,14 @@ impl TierState {
             self.owed.pop_front();
         }
         self.owed
-            .push_back((self.seq, self.requested_standby(), self.receive_priority));
+            .push_back((self.seq, self.requested_status(), self.receive_priority));
     }
 
     /// The latest request again, after its frame was lost.
     pub(crate) fn request_again(&mut self, seq: u64) {
         if seq == self.seq && !self.owed.iter().any(|e| e.0 == seq) {
             self.owed
-                .push_back((seq, self.requested_standby(), self.receive_priority));
+                .push_back((seq, self.requested_status(), self.receive_priority));
         }
     }
 

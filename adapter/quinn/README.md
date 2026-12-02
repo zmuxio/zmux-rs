@@ -1,5 +1,10 @@
 # zmux-quinn
 
+Configure raw QUIC TLS on both sides with `zmux::next_protos(b"")`. This
+uses `qmux-02` and accepts its draft-01 alias `qmux-01`. Configure custom
+identifiers in the host TLS settings. Use `h3` for zmux over HTTP/3 or
+WebTransport.
+
 QUIC connections as [zmux](../../README.md) carriers over `quinn`.
 
 A `Carrier` uses an established `quinn::Connection`. A pipe is one

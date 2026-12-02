@@ -372,6 +372,15 @@ fn verifier_checks_skew_and_ticket_header_configuration() {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_single_use_ticket_can_be_claimed_by_only_one_worker() {
+    concurrent_claims(true, [4, 5]).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn concurrent_reusable_ticket_claims_reject_a_repeated_nonce() {
+    concurrent_claims(false, [4, 4]).await;
+}
+
+async fn concurrent_claims(single_use: bool, nonces: [u8; 2]) {
     let id = [1; 16];
     let store = Arc::new(
         MemoryPrefixStore::new(
@@ -382,18 +391,18 @@ async fn a_single_use_ticket_can_be_claimed_by_only_one_worker() {
         .unwrap(),
     );
     store
-        .add_ticket(PrefixTicket::new(id, [3; 32], 1, 0..=100, true))
+        .add_ticket(PrefixTicket::new(id, [3; 32], 1, 0..=100, single_use))
         .unwrap();
     let ready = Arc::new(std::sync::Barrier::new(2));
     let handle = tokio::runtime::Handle::current();
-    let claim = |nonce| {
+    let claim = |nonce, commit_id| {
         let (ready, store, handle) = (ready.clone(), store.clone(), handle.clone());
         tokio::task::spawn_blocking(move || {
             let attempt = PrefixDeadline::new(ClockDomain::default(), None);
             let claim = PrefixClaim {
                 id,
                 nonce: [nonce; 16],
-                commit_id: [nonce; 16],
+                commit_id: [commit_id; 16],
                 version: 1,
                 schedule: store.local_schedule().0.version(),
                 generation: 0,
@@ -405,7 +414,7 @@ async fn a_single_use_ticket_can_be_claimed_by_only_one_worker() {
             handle.block_on(store.claim(attempt, claim)).unwrap()
         })
     };
-    let (a, b) = tokio::join!(claim(4), claim(5));
+    let (a, b) = tokio::join!(claim(nonces[0], 4), claim(nonces[1], 5));
     assert_ne!(a.unwrap(), b.unwrap());
 }
 

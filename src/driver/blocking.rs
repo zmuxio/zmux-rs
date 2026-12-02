@@ -350,6 +350,12 @@ pub struct PipeIo {
     /// The value of the peer a transform authenticated.
     admitted: Option<crate::AdmittedValue>,
     pub(crate) attachment: Option<Arc<super::attachment::Attachment>>,
+    /// The PSK identity of the Establish the carrier ran
+    /// ([`PipeIo::with_psk_identity`]).
+    pub(crate) psk_identity: Option<Vec<u8>>,
+    /// The session a listener presents on the carrier through its inbound
+    /// transform ([`PipeIo::take_presenter`]).
+    pub(crate) presenter: Option<Box<super::blocking_listen::Presenter>>,
 }
 
 impl PipeIo {
@@ -608,6 +614,69 @@ impl PipeIo {
         self.admitted.as_ref()
     }
 
+    /// For secure-carrier transforms: the PSK identity (the Handle) of the
+    /// Establish the carrier ran, which a listener's session configuration
+    /// sees (`SessionCarrier::psk_identity`).
+    #[must_use]
+    pub fn with_psk_identity(mut self, identity: Vec<u8>) -> Self {
+        self.psk_identity = Some(identity);
+        self
+    }
+
+    /// For inbound transforms whose handshake carries the server's first
+    /// bytes (the secure carrier's message 2): the presenter of the session
+    /// the carrier would start, which the listener gives the carrier before
+    /// the transform runs, when it would start one; taken out. Hand it back
+    /// with the transformed carrier ([`PipeIo::with_presenter`]) once its
+    /// first flight was written, or drop it to have the parameters written
+    /// after the handshake.
+    pub fn take_presenter(&mut self) -> Option<super::blocking_listen::Presenter> {
+        self.presenter.take().map(|p| *p)
+    }
+
+    /// The carrier with the session presented on it ([`PipeIo::take_presenter`]).
+    #[must_use]
+    pub fn with_presenter(mut self, presenter: super::blocking_listen::Presenter) -> Self {
+        self.presenter = Some(Box::new(presenter));
+        self
+    }
+
+    /// What of this carrier the core of a session on it takes
+    /// ([`super::present::bootstrap_core`]).
+    pub(crate) fn bootstrap_pipe(&self) -> super::present::BootstrapPipe {
+        super::present::BootstrapPipe {
+            shape: handle::BootstrapShape {
+                exporter: self.exporter.is_some(),
+                max_record: self.max_record,
+                memory: Some(0),
+                first_mode: self.first_mode,
+                establish_receipts: self.establish_receipts,
+                inbound: self.reader.is_some().then_some(self.framing),
+                outbound: self.writer.is_some().then_some(self.framing),
+            },
+            kind: self.carrier,
+            variant: self.variant.clone(),
+            write_overhead: self.write_overhead,
+            reports_failure: self.reports_failure,
+            admitted: self.admitted.clone(),
+            low_water: self.low_water,
+            lanes: false,
+            #[cfg(feature = "tokio")]
+            channel: None,
+        }
+    }
+
+    /// The writing half, taken out for a write the listener runs beside the
+    /// carrier's first read ([`PipeIo::put_writer`]).
+    pub(crate) fn take_writer(&mut self) -> Option<Box<dyn Write + Send>> {
+        self.writer.take()
+    }
+
+    /// The writing half of [`PipeIo::take_writer`], back.
+    pub(crate) fn put_writer(&mut self, writer: Option<Box<dyn Write + Send>>) {
+        self.writer = writer;
+    }
+
     pub(crate) fn overhead(&self) -> u16 {
         self.write_overhead
     }
@@ -647,7 +716,7 @@ impl PipeIo {
 
     /// Ends the writing half gracefully: what is written is flushed, then
     /// the half is shut down (a carrier without a closer drops it).
-    pub(crate) fn shutdown_write(&mut self) {
+    pub fn shutdown_write(&mut self) {
         if let Some(w) = self.writer.as_mut() {
             let _ = w.flush();
         }
@@ -708,6 +777,8 @@ impl PipeIo {
             wait: HandshakeWait::default(),
             attachment: None,
             admitted: None,
+            psk_identity: None,
+            presenter: None,
             reader: Some(Reader::Io(Box::new(SharedTcp(stream.clone())))),
             writer: Some(Box::new(SharedTcp(stream))),
             closer: Some(Box::new(move |how| shut_down(&control, how))),
@@ -775,6 +846,8 @@ impl PipeIo {
             wait: HandshakeWait::default(),
             attachment: None,
             admitted: None,
+            psk_identity: None,
+            presenter: None,
             low_water: false,
         }
     }
@@ -1199,8 +1272,8 @@ impl Driver for Blocking {
         Session::prepare(
             &mut Some(io),
             config,
-            Role::Client,
-            Some(Role::Client),
+            (Role::Client, Some(Role::Client)),
+            None,
             None,
             None,
             |_| {},
@@ -1234,7 +1307,7 @@ impl Driver for Blocking {
     }
 
     async fn sleep_until(deadline: Instant) {
-        let (send, receive) = ::tokio::sync::oneshot::channel();
+        let (send, receive) = tokio::sync::oneshot::channel();
         let mut send = Some(send);
         let _ = session_timer::spawn(move |waker| {
             let sender = send.as_mut().expect("live timer");
@@ -1323,7 +1396,6 @@ impl Driver for Blocking {
 
     fn carrier_info(carrier: &mut PipeIo) -> CarrierInfo {
         CarrierInfo {
-            connection_memory: 0,
             #[cfg(feature = "tokio")]
             writer_memory: 0,
             attachment: carrier.attachment.get_or_insert_default().clone(),
@@ -1339,11 +1411,9 @@ impl Driver for Blocking {
             variant: carrier.variant.take(),
             write_overhead: carrier.write_overhead,
             max_record: carrier.max_record,
-            establish_receipts: carrier.establish_receipts,
             secure: carrier.secure,
             reports_failure: carrier.reports_failure,
             split: carrier.split,
-            first_mode: carrier.first_mode,
             admitted: carrier.admitted.take(),
             bound_prefix: None,
         }
@@ -1432,7 +1502,7 @@ struct Redialer {
     session: handle::WeakSession<Blocking>,
     hook: crate::Redial,
     retry: super::retry::PrivateRetry,
-    host: Option<tokio::sync::watch::Receiver<()>>,
+    host: Option<watch::Receiver<()>>,
     /// The pipe in use, while it serves; a failed one is dropped.
     member: Option<Pipe>,
     pending: Option<PendingRedial>,
@@ -1636,7 +1706,7 @@ impl Redialer {
                         .begin_redial(&self.hook, crate::PipeDirection::Bidi, cause);
                 let request = report.request();
                 let dial = self.hook.as_blocking().expect("this runtime").clone();
-                let (host, returned) = tokio::sync::watch::channel(());
+                let (host, returned) = watch::channel(());
                 self.host = Some(returned);
                 let opener = CarrierOpener::blocking(move |_| {
                     let _physical = &host;
@@ -1911,13 +1981,13 @@ impl Watchdog {
 
     /// Moves the deadline to `timeout` from now in the current clock domain.
     pub fn reset(&self, timeout: Duration) {
-        self.0.send_if_modified(|state| {
-            let WatchState::Armed(bound) = state else {
-                return false;
-            };
-            *bound = BlockingDeadline::after(&bound.clock, timeout);
-            true
-        });
+        reset_watch(&self.0, timeout);
+    }
+
+    /// A handle that moves this watchdog's deadline from another thread,
+    /// as [`Self::reset`] does; it neither keeps the watch armed nor ends it.
+    pub(super) fn bound(&self) -> WatchdogBound {
+        WatchdogBound(self.0.clone())
     }
 
     pub(super) fn reset_at(&self, clock: &ClockDomain, at: Option<Instant>) {
@@ -1978,6 +2048,27 @@ impl Watchdog {
             .wait_for(|state| !matches!(state, WatchState::Armed(_)))
             .await;
     }
+}
+
+/// Moves a [`Watchdog`]'s deadline from another thread: [`Watchdog::bound`].
+#[derive(Debug)]
+pub(super) struct WatchdogBound(watch::Sender<WatchState>);
+
+impl WatchdogBound {
+    /// [`Watchdog::reset`].
+    pub(super) fn reset(&self, timeout: Duration) {
+        reset_watch(&self.0, timeout);
+    }
+}
+
+fn reset_watch(watch: &watch::Sender<WatchState>, timeout: Duration) {
+    watch.send_if_modified(|state| {
+        let WatchState::Armed(bound) = state else {
+            return false;
+        };
+        *bound = BlockingDeadline::after(&bound.clock, timeout);
+        true
+    });
 }
 
 impl Drop for Watchdog {
@@ -2266,7 +2357,12 @@ fn spawn_registered(
     // Bootstrap transfers stop responsibility after registration but before
     // the first protocol write. A concurrently closing session owns its flush.
     registered();
-    if let Some(r) = reader {
+    if let Some(mut r) = reader {
+        if let Reader::Sealed(reader) = &mut r
+            && let Some(ledger) = shared.lock().core.pipe_ledger(PipeId(id))
+        {
+            reader.records.set_accounting(ledger.clone());
+        }
         let s = shared.clone();
         let lease = attachment.clone();
         let late_exporter = exporter.filter(|_| id == 0);
@@ -2513,7 +2609,11 @@ fn reader_thread(
         }
         let done = match (record, result) {
             (Some(record), _) => {
-                st.core.receive_message(id, record, now);
+                if matches!(reader, Reader::Sealed(_)) {
+                    st.core.receive_sealed_message(id, record, now);
+                } else {
+                    st.core.receive_message(id, record, now);
+                }
                 st.core.state() == CoreState::Closed
             }
             (None, Ok(0)) => {
@@ -2583,7 +2683,7 @@ fn write_batch(
         } else {
             let mut slices = [IoSlice::new(&[]); MAX_SLICES];
             let max = limit(out);
-            let n = out.slices(max, &mut slices);
+            let n = out.slices(out.clamp_write(max), &mut slices);
             match writer.write_vectored(&slices[..n]) {
                 Ok(0) => return Err(io::ErrorKind::WriteZero.into()),
                 Ok(w) => w,
@@ -2591,7 +2691,9 @@ fn write_batch(
                 Err(e) => return Err(e),
             }
         };
-        out.written(written);
+        if written != 0 && !out.written(written) && out.at_write_boundary() {
+            writer.flush()?;
+        }
     }
     writer.flush()
 }
@@ -2654,7 +2756,7 @@ fn writer_thread(
                 st.after_command();
                 continue;
             }
-            if st.core.wake_memory_writers() {
+            if st.core.wake_memory_waiters() {
                 st.dispatch();
             }
             if st.core.watch_receive_budget(&mut memory_wait, &me) {
@@ -2928,17 +3030,22 @@ impl Session {
         config: Arc<Config>,
         locator: Option<&[u8]>,
         listener_budget: Option<Arc<crate::proto::memory::Ledger>>,
+        presented: Option<crate::proto::session::SessionCore>,
         register: impl FnOnce(&Arc<Shared<Blocking>>),
     ) -> Result<Session, WaitError<ConnectError>> {
-        Self::start(
+        if on_driver_thread() {
+            return Err(WaitError::OnDriverThread);
+        }
+        let shared = Self::prepare(
             pipe,
             config,
-            Role::Server,
-            Some(Role::Server),
+            (Role::Server, Some(Role::Server)),
             locator,
             listener_budget,
+            presented,
             register,
-        )
+        )?;
+        call(shared.established())
     }
 
     fn start(
@@ -2957,22 +3064,24 @@ impl Session {
         let shared = Self::prepare(
             pending,
             config.into(),
-            role,
-            transport,
+            (role, transport),
             locator,
             listener_budget,
+            None,
             register,
         )?;
         call(shared.established())
     }
 
+    /// Starts the session on the core a listener presented on the carrier
+    /// (`presented`, [`super::present::bootstrap_core`]) or on a new one.
     fn prepare(
         pending: &mut Option<PipeIo>,
         config: Arc<Config>,
-        role: Role,
-        transport: Option<Role>,
+        (role, transport): (Role, Option<Role>),
         locator: Option<&[u8]>,
         listener_budget: Option<Arc<crate::proto::memory::Ledger>>,
+        presented: Option<crate::proto::session::SessionCore>,
         register: impl FnOnce(&Arc<Shared<Blocking>>),
     ) -> Result<Arc<Shared<Blocking>>, ConnectError> {
         let pipe = pending.as_mut().expect("bootstrap carrier owned by setup");
@@ -2983,6 +3092,16 @@ impl Session {
                 .now_with(Blocking::now)
                 .checked_add(config.handshake_wait()),
         );
+        let core = match presented {
+            Some(core) => core,
+            None => super::present::bootstrap_core::<Blocking>(
+                &pipe.bootstrap_pipe(),
+                config,
+                (role, transport),
+                locator,
+                listener_budget,
+            )?,
+        };
         pipe.register_carrier_stats();
         let carrier = Blocking::carrier_info(pipe);
         let io = Io {
@@ -2994,18 +3113,8 @@ impl Session {
             timer: None,
             account: None,
         };
-        let shared = Arc::new(Shared::new(
-            State::new(
-                config,
-                role,
-                transport,
-                locator,
-                carrier,
-                io,
-                listener_budget,
-            )?,
-            (),
-        ));
+        let state = State::with_core(core, transport, carrier, io)?;
+        let shared = Arc::new(Shared::new(state, ()));
         let pipe = pending.take().expect("admitted bootstrap carrier");
         session_timer::spawn(timer_task(shared.clone()))
             .map_err(|e| ConnectError::Io(Arc::new(e)))?;
@@ -3018,6 +3127,12 @@ impl Session {
 
     /// Opens a bidirectional stream, waiting for stream credit; waiting
     /// openers get credit first come, first served.
+    ///
+    /// The peer can accept this stream only after its first frame is sent:
+    /// data, FIN, or an explicit flush (`io::Write::flush` on the send part
+    /// sends the opening frame even with nothing written, as does
+    /// `SendStream::pin_id`). A stream that is opened but never written
+    /// stays invisible to the peer.
     pub fn open_bi(&self) -> Result<(SendStream, RecvStream), WaitError<OpenError>> {
         call(self.open_bi_wait(None))
     }
@@ -3050,7 +3165,9 @@ impl Session {
         call_timeout(Some(timeout), self.open_bi_wait(Some(preamble)))
     }
 
-    /// Opens a unidirectional stream, waiting for stream credit.
+    /// Opens a unidirectional stream, waiting for stream credit; the peer
+    /// can accept it only after its first frame is sent (see
+    /// [`open_bi`](blocking::Session#method.open_bi)).
     pub fn open_uni(&self) -> Result<SendStream, WaitError<OpenError>> {
         call(self.open_uni_wait(None))
     }
@@ -3172,14 +3289,13 @@ impl Session {
         run(self.capacity_changed_op(observed), None).ok_or(WaitError::TimedOut)
     }
 
-    /// Runs a raw Join for protocol fixtures until the peer confirms it.
-    #[cfg(feature = "test-hooks")]
-    #[doc(hidden)]
+    /// Adds a carrier to the session and returns its attachment once the peer confirms it.
+    /// The attachment can be used to wait for its first protocol RTT.
     #[allow(
         clippy::needless_pass_by_value,
-        reason = "matches the asynchronous fixture"
+        reason = "matches the asynchronous binding"
     )]
-    pub fn test_join(&self, pipe: PipeIo, opts: PipeOptions) -> Result<Pipe, WaitError<PipeError>> {
+    pub fn add_pipe(&self, pipe: PipeIo, opts: PipeOptions) -> Result<Pipe, WaitError<PipeError>> {
         if on_driver_thread() {
             return Err(WaitError::OnDriverThread);
         }
@@ -3403,6 +3519,17 @@ impl Session {
 }
 
 impl Pipe {
+    /// Waits for the first protocol RTT sample of this attachment's send direction.
+    /// Returns [`PipeError::NotNegotiated`] if pipe acknowledgements are not in use.
+    pub fn wait_first_rtt(&self) -> Result<(), WaitError<PipeError>> {
+        call(self.first_rtt_op())
+    }
+
+    /// Waits at most `timeout` for the first protocol RTT sample.
+    pub fn wait_first_rtt_timeout(&self, timeout: Duration) -> Result<(), WaitError<PipeError>> {
+        call_timeout(Some(timeout), self.first_rtt_op())
+    }
+
     /// Waits until the pipe's join is confirmed or failed (see
     /// `zmux::Pipe::joined`).
     pub fn joined(&self) -> Result<(), WaitError<PipeError>> {

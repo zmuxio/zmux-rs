@@ -529,3 +529,96 @@ fn a_host_future_past_the_handshake_timeout_is_dropped() {
     l.close();
     let _ = client.join();
 }
+
+/// A relay that passes the server's bytes at once and holds the client's
+/// once the server answered (message 3 and after), until released.
+struct HeldRelay {
+    state: Arc<std::sync::Mutex<(bool, bool, Vec<u8>)>>,
+    to_server: TcpStream,
+}
+
+impl HeldRelay {
+    fn new(server: SocketAddr) -> (Self, SocketAddr) {
+        use std::io::{Read, Write};
+        let front = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = front.local_addr().unwrap();
+        let state = Arc::new(std::sync::Mutex::new((false, false, Vec::new())));
+        let back = TcpStream::connect(server).unwrap();
+        let to_server = back.try_clone().unwrap();
+        let (s, mut back_r, mut back_w) = (state.clone(), back.try_clone().unwrap(), back);
+        std::thread::spawn(move || {
+            let (client, _) = front.accept().unwrap();
+            let (mut client_r, mut client_w) = (client.try_clone().unwrap(), client);
+            let seen = s.clone();
+            std::thread::spawn(move || {
+                let mut buf = vec![0; 1 << 16];
+                while let Ok(n) = back_r.read(&mut buf) {
+                    if n == 0 {
+                        return;
+                    }
+                    seen.lock().unwrap().0 = true;
+                    if client_w.write_all(&buf[..n]).is_err() {
+                        return;
+                    }
+                }
+            });
+            let mut buf = vec![0; 1 << 16];
+            while let Ok(n) = client_r.read(&mut buf) {
+                if n == 0 {
+                    return;
+                }
+                let mut st = s.lock().unwrap();
+                if st.0 && !st.1 {
+                    st.2.extend_from_slice(&buf[..n]);
+                } else if back_w.write_all(&buf[..n]).is_err() {
+                    return;
+                }
+            }
+        });
+        (Self { state, to_server }, addr)
+    }
+
+    fn release(&mut self) {
+        use std::io::Write;
+        let mut st = self.state.lock().unwrap();
+        st.1 = true;
+        let held = std::mem::take(&mut st.2);
+        self.to_server.write_all(&held).unwrap();
+    }
+}
+
+/// The std driver's listener puts the session's parameters in message 2 of Profile 1:
+/// the client's session starts while its message 3 is held, and the session
+/// configuration saw the PSK identity of message 1.
+#[test]
+fn message_2_carries_the_parameters_on_threads() {
+    let seen = Arc::new(std::sync::Mutex::new(Vec::new()));
+    let s = seen.clone();
+    let mut limits = ListenerConfig::default();
+    limits.session_config = Some(zmux::SessionConfigFn::new(move |carrier| {
+        s.lock().unwrap().push(carrier.psk_identity.clone());
+        Ok(None)
+    }));
+    let (l, addr, t) = serving(
+        Some(server(keys().psk.to_vec()).blocking_transform()),
+        limits,
+    );
+    let (mut relay, front) = HeldRelay::new(addr);
+    let tcp = TcpStream::connect(front).unwrap();
+    let (p, _) = zmux_seal::blocking::establish(
+        PipeIo::from_tcp(tcp),
+        &client_config(),
+        Some(Duration::from_secs(5)),
+    )
+    .unwrap();
+    // Message 3 is held: the parameters came in message 2.
+    let c = blocking::Session::connect(p, config()).unwrap();
+    assert_eq!(l.stats().sessions, 0);
+    relay.release();
+    let s = l.accept().unwrap();
+    echo(&c, &s, b"first bytes");
+    assert_eq!(*seen.lock().unwrap(), vec![Some(keys().handle)]);
+    c.close();
+    l.close();
+    t.join().unwrap();
+}

@@ -83,10 +83,26 @@ impl Pending {
             return Err(Error::InvalidConfig);
         }
         let mut payload = self.payload;
-        let at = payload.len() - sig.len();
-        payload[at..].copy_from_slice(sig);
+        // The signature ends the proof item, wherever it is in the payload.
+        let at = proof_sig_end(&payload).ok_or(Error::InvalidConfig)? - sig.len();
+        payload[at..at + sig.len()].copy_from_slice(sig);
         engine.write_payload(self.tokens, &payload, self.room)
     }
+}
+
+/// The end of the proof item's value (its signature ends it) in an encoded payload.
+fn proof_sig_end(payload: &[u8]) -> Option<usize> {
+    let mut at = 0;
+    while at < payload.len() {
+        let (kind, n) = zmux::proto::seal::get_item_varint(&payload[at..]).ok()?;
+        at += n;
+        let (len, n) = zmux::proto::seal::get_item_varint(&payload[at..]).ok()?;
+        at += n + usize::try_from(len).ok()?;
+        if kind == zmux::proto::seal::Proof::ITEM {
+            return (at <= payload.len()).then_some(at);
+        }
+    }
+    None
 }
 
 /// The core's check of a received proof against the verdict.
@@ -607,6 +623,12 @@ pub struct ResponderReply {
 }
 
 impl ResponderReply {
+    /// The handshake hash `h` after message 1.
+    #[must_use]
+    pub fn handshake_hash(&self) -> &[u8] {
+        self.engine.h()
+    }
+
     /// Checks the public encapsulation key, if present, before beginning
     /// the work to construct message 2.
     ///
@@ -870,5 +892,22 @@ impl HandshakeExporter {
     /// longer than 65535 bytes, or `len` beyond what the hash can expand.
     pub fn export(&self, label: &[u8], context: &[u8], len: usize) -> Result<Vec<u8>, Error> {
         export(self.hash, &self.secret, label, context, len)
+    }
+}
+
+#[cfg(test)]
+mod proof_tests {
+    use super::proof_sig_end;
+    use zmux::proto::seal::{Proof, encode_payload};
+
+    #[test]
+    fn the_signature_ends_the_proof_item_wherever_it_is() {
+        let proof = [9u8; 5];
+        // An item after the proof (an even type a later feature may add).
+        let with = encode_payload(&[(Proof::ITEM, &proof), (14, &[1])]);
+        assert_eq!(proof_sig_end(&with), Some(with.len() - 3));
+        let without = encode_payload(&[(Proof::ITEM, &proof)]);
+        assert_eq!(proof_sig_end(&without), Some(without.len()));
+        assert_eq!(proof_sig_end(&encode_payload(&[(2, b"x")])), None);
     }
 }

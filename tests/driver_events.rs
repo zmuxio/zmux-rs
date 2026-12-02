@@ -335,7 +335,7 @@ async fn a_refused_join_reports_the_refusal_after_its_retirement() {
     let _server = listener.accept().await.unwrap();
     // The bootstrap pipe and this one fill the acceptor's cap.
     client
-        .test_join(carrier(&listener), PipeOptions::default())
+        .add_pipe(carrier(&listener), PipeOptions::default())
         .await
         .unwrap();
     // The acceptor reads this join only once the second handle is taken:
@@ -368,7 +368,7 @@ async fn a_refused_join_reports_the_refusal_after_its_retirement() {
         Err(PipeError::Failed(zmux::PipeFailure::JoinRefused))
     ));
     let added = client
-        .test_join(carrier(&listener), PipeOptions::default())
+        .add_pipe(carrier(&listener), PipeOptions::default())
         .await;
     assert!(matches!(
         added.err(),

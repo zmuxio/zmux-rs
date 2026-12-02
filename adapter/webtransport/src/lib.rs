@@ -32,9 +32,10 @@
 //! carrier, handed to the [`Listener`] given, or else a lane to
 //! [`zmux::adapter::handle_lane`] and a pipe to [`Carrier::accept_pipe`];
 //! zmux routes lanes by their Lane Key and checks that they are on the
-//! session of their pipe, whose identity is the carrier. One WebTransport
-//! session owns its QUIC connection, so the session's streams belong to
-//! zmux.
+//! session of their pipe, whose identity is the carrier. For a shared
+//! HTTP/3 connection, the host can give zmux a single CONNECT through
+//! [`Request::from_host`], commit its response through [`ResponseCommit`],
+//! and route the session's traffic through [`SessionIncoming`].
 //!
 //! What the session gives zmux:
 //!
@@ -99,7 +100,10 @@ mod streams;
 
 pub use streams::{RecvStream, SendStream};
 
-pub use protocol::{ALPN, Client, ConnectRejected, ConnectRequest, Request, Session, SessionEnd};
+pub use protocol::{
+    ALPN, Client, ConnectRejected, ConnectRequest, Request, ResponseCommit, Session, SessionEnd,
+    SessionIncoming,
+};
 use zmux::adapter::{Admit, Entry};
 use zmux::adapter::{CarrierConnId, ChannelDemux, MemoryCharge};
 use zmux::proto::ApplicationErrorCode;
@@ -225,7 +229,7 @@ pub async fn dial(
 
 /// [`dial`] on `conn`, an established QUIC connection with the ALPN
 /// identifier `h3` and nothing else on it: the credential is given the
-/// connection's metadata ([`zmux_quinn::Handshake::carrier_info`]), its
+/// connection's metadata ([`Handshake::carrier_info`]), its
 /// exporter for a bound one among them.
 ///
 /// # Errors
@@ -333,11 +337,14 @@ pub async fn serve(listener: Listener, endpoint: quinn::Endpoint, options: Optio
 
 /// Decides on a session request by the listener's admission
 /// ([`zmux::ListenerConfig::admission`]) and serves it until it ends;
-/// `entry` is the connection's entry into the listener
-/// ([`ListenerAdapter::enter`](zmux::adapter::ListenerAdapter::enter), taken before its QUIC handshake). Nothing is
-/// answered before the decision. The decision on the head
+/// Take an entry into the listener
+/// ([`ListenerAdapter::enter`](zmux::adapter::ListenerAdapter::enter)) before the
+/// QUIC handshake for a dedicated connection, or for each dispatched CONNECT
+/// on a host-owned connection. A peer reset of the CONNECT, a stop of its
+/// response, or connection loss cancels a pending head decision or response
+/// commit. Nothing is answered before the decision. The decision on the head
 /// ([`Entry::decide_upgrade`]) has no prefix; its metadata
-/// is the connection's ([`zmux_quinn::Handshake::carrier_info`]), with the
+/// is the connection's ([`Handshake::carrier_info`]), with the
 /// request ([`ConnectRequest`] as the [`CarrierInfo::with_request`]
 /// value, its header fields as [`CarrierInfo::for_each_header`] gives
 /// them), the head stage and [`CarrierInfo::upgrade`], so that
@@ -362,9 +369,11 @@ pub async fn serve(listener: Listener, endpoint: quinn::Endpoint, options: Optio
 ///   adapter has no HTTP handler for: a server that serves other requests
 ///   routes them before [`admit`]);
 /// - `Stall`: nothing is answered; once a stall's duration has passed, or
-///   the connection closed, the request is ended without a response and
-///   the connection closed;
-/// - `Close`: the connection is closed at once.
+///   the connection closed, the request is ended without a response;
+/// - `Close`: the request is ended at once.
+///
+/// Ending a request without a response closes a dedicated connection and
+/// resets only CONNECT on a host-owned connection ([`Request::from_host`]).
 ///
 /// Without an admission, every request is accepted. A request that an
 /// intermediary forwarded from TLS early data (`Early-Data: 1`) is
@@ -374,7 +383,8 @@ pub async fn serve(listener: Listener, endpoint: quinn::Endpoint, options: Optio
 /// # Errors
 ///
 /// Returns `InvalidInput` if the actual receive window is missing or invalid,
-/// or ticket admission lacks QUIC early-data provenance tracking.
+/// or ticket admission lacks QUIC early-data provenance tracking. A response
+/// write or flush failure is returned before any session traffic is served.
 /// Ticket admission checks the bytes of the associated CONNECT stream.
 pub async fn admit(
     request: Request,
@@ -385,14 +395,13 @@ pub async fn admit(
     let window = options.windows.established_receive_window()?;
     let Ok(charge) = listener.adapter().reserve_memory(window) else {
         entry.release();
-        refuse(request, http::StatusCode::SERVICE_UNAVAILABLE, listener).await;
-        return Ok(());
+        return refuse(request, http::StatusCode::SERVICE_UNAVAILABLE, listener).await;
     };
     admit_reserved(request, entry, listener, options, charge).await
 }
 
 async fn admit_reserved(
-    request: Request,
+    mut request: Request,
     mut entry: Entry,
     listener: &Listener,
     options: &Options,
@@ -402,33 +411,40 @@ async fn admit_reserved(
     let handshake = Handshake::of(request.conn());
     let info = handshake.server_carrier_info(request.conn(), Some(request.id()));
     if info.is_early_data() || zmux::adapter::forwarded_early_data(&connect.headers) {
-        let _ = entry
+        return entry
             .setup_step(request.reject(http::StatusCode::TOO_EARLY))
-            .await;
-        return Ok(());
+            .await
+            .unwrap_or(Ok(()));
     }
     if let Err(error) = handshake.require_ticket_provenance(listener) {
-        request.conn().close(VarInt::from_u32(0), b"");
+        request.abort();
         return Err(error);
     }
     let source = source_of(request.conn().remote_address(), connect, listener);
     if !entry.set_source(source) {
-        request.conn().close(VarInt::from_u32(0), b"");
+        request.abort();
         return Ok(());
     }
     let decided = {
         let info = info.with_request_head(Arc::new(connect.clone()), |c, each| {
             zmux::adapter::visit_fields(&c.headers, each);
         });
-        entry.decide_upgrade(info).await
+        zmux::adapter::while_open(request.cancelled(), entry.decide_upgrade(info)).await
     };
-    let conn = request.conn().clone();
+    let Some(decided) = decided else {
+        return Ok(());
+    };
     match decided {
-        Admit::Accept(_) => {
-            let admitted = listener.adapter().admission().and(entry.admitted());
-            let Some(Ok(session)) = entry.setup_step(request.ok()).await else {
+        Admit::Accept(_) | Admit::Defer | Admit::TakeOver(_) => {
+            let Some(result) = entry.upgrade_step(request.ok()).await else {
                 return Ok(());
             };
+            let session = result?;
+            if !matches!(decided, Admit::Accept(_)) {
+                admit_first_stream(session, entry, listener, options, charge).await;
+                return Ok(());
+            }
+            let admitted = listener.adapter().admission().and(entry.admitted());
             if entry.hand_off_connection().is_err() {
                 return Ok(());
             }
@@ -439,21 +455,17 @@ async fn admit_reserved(
             });
             service.admission_stopped().await;
         }
-        Admit::Defer | Admit::TakeOver(_) => {
-            admit_first_stream(request, entry, listener, options, charge).await;
-        }
         Admit::Fallback(_) => {
             entry.complete_request_fallback(false);
             drop(entry);
-            refuse(request, http::StatusCode::NOT_FOUND, listener).await;
+            return refuse(request, http::StatusCode::NOT_FOUND, listener).await;
         }
         Admit::Stall => {
-            let stall = entry.stall_request(None::<tokio::io::Empty>, move |_| async move {
-                request.conn().close(VarInt::from_u32(0), b"");
-            });
-            zmux::adapter::while_open(conn.closed(), stall).await;
+            let stall = entry.stall(None::<&mut tokio::io::Empty>);
+            zmux::adapter::while_open(request.cancelled(), stall).await;
+            request.abort();
         }
-        _ => conn.close(VarInt::from_u32(0), b""),
+        _ => request.abort(),
     }
     Ok(())
 }
@@ -461,14 +473,15 @@ async fn admit_reserved(
 /// The session of a request whose head deferred the decision ([`admit`]):
 /// answered, and admitted on its first bidirectional stream.
 async fn admit_first_stream(
-    request: Request,
+    session: Session,
     entry: Entry,
     listener: &Listener,
     options: &Options,
     charge: MemoryCharge,
 ) {
-    let closing = request.conn().clone();
-    let returned = closing.clone();
+    let ended = session.ended();
+    let closing = session.clone();
+    let returned = session.clone();
     let listener = listener.clone();
     let options = options.clone();
     let service = parts::ConnectionService::start(|delivery| {
@@ -476,8 +489,7 @@ async fn admit_first_stream(
             listener,
             entry,
             move |first| async move {
-                let session = request.ok().await.map_err(io::Error::other)?;
-                let (send, recv) = session.accept_bi().await.map_err(io::Error::other)?;
+                let (send, recv) = session.accept_bi().await?;
                 let carrier_session = session.clone();
                 let stalled = session.clone();
                 let io = first
@@ -490,13 +502,22 @@ async fn admit_first_stream(
                     .with_stall_until(async move {
                         let _ = stalled.closed().await;
                     })
-                    .with_on_return(move || returned.close(VarInt::from_u32(0), b""));
+                    .with_on_return(move || returned.close_unclaimed());
                 Ok((CarrierInfo::new(), io))
             },
-            move || closing.close(VarInt::from_u32(0), b""),
+            move || closing.close_unclaimed(),
         )
     });
-    service.admission_stopped().await;
+    // A deferred decider can still be pending after the first stream arrived.
+    // Stop it through its owner when the CONNECT ends, then join its cleanup.
+    let mut stopped = std::pin::pin!(service.admission_stopped());
+    if zmux::adapter::while_open(ended, &mut stopped)
+        .await
+        .is_none()
+    {
+        service.stop_admission();
+        stopped.await;
+    }
 }
 
 /// The WebTransport session of a stream the listener's fallback took over
@@ -530,13 +551,15 @@ fn source_of(
 }
 
 /// Rejects a request whose setup slot has already been released.
-async fn refuse(request: Request, status: http::StatusCode, listener: &Listener) {
+async fn refuse(request: Request, status: http::StatusCode, listener: &Listener) -> io::Result<()> {
     let adapter = listener.adapter();
-    let _ = zmux::adapter::while_open(
+    zmux::adapter::while_open(
         adapter.closed(),
         tokio::time::timeout(adapter.handshake_timeout(), request.reject(status)),
     )
-    .await;
+    .await
+    .and_then(Result::ok)
+    .unwrap_or(Ok(()))
 }
 
 /// A WebTransport session whose streams carry zmux pipes and lanes (see
@@ -659,9 +682,11 @@ impl Carrier {
         own_charge: u64,
     ) -> Self {
         // The HTTP/3 control and QPACK streams stay open beside the lanes.
-        conn.set_max_concurrent_uni_streams(VarInt::from_u32(
-            options.windows.lanes.saturating_add(H3_UNI_STREAMS),
-        ));
+        if conn.is_dedicated() {
+            conn.set_max_concurrent_uni_streams(VarInt::from_u32(
+                options.windows.lanes.saturating_add(H3_UNI_STREAMS),
+            ));
+        }
         let inner = Arc::new(Inner {
             conn: conn.clone(),
             id: OnceLock::new(),

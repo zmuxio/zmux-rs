@@ -75,13 +75,33 @@ pub(super) const RATE_WINDOW: Duration = Duration::from_secs(10);
 const RATE_ROUNDS: u64 = 10;
 pub(super) const RTT_EVIDENCE_WINDOW: Duration = Duration::from_secs(30);
 
-#[cfg(test)]
+/// Scripted path estimates of the outbound-stall replay fixtures: they
+/// pin SRTT and RTTVAR across samples and replace the ETA inputs.
+#[cfg(any(test, feature = "test-hooks"))]
 #[derive(Debug, Clone, Copy)]
 pub(super) struct ReplayEstimates {
     pub(super) srtt: Duration,
     pub(super) rttvar: Duration,
     pub(super) eta: Duration,
     pub(super) deviation: Duration,
+}
+
+/// Overrides exist only on paths driven by a replay fixture.
+#[cfg(any(test, feature = "test-hooks"))]
+#[derive(Debug, Clone, Default)]
+pub(crate) struct FixtureEstimates {
+    pub(super) replay: Option<ReplayEstimates>,
+    #[cfg(all(feature = "test-hooks", feature = "tokio", not(loom)))]
+    pub(crate) fixture_rtt_validity: Option<Duration>,
+    #[cfg(all(feature = "test-hooks", feature = "tokio", not(loom)))]
+    pub(crate) fixture_baseline_rtt: Option<(Instant, Duration, Duration)>,
+}
+
+impl Estimator {
+    #[cfg(any(test, feature = "test-hooks"))]
+    pub(super) fn replay(&self) -> Option<ReplayEstimates> {
+        self.fixture.as_ref()?.replay
+    }
 }
 
 /// RTT and delivery-rate estimates of an outbound pipe.
@@ -92,8 +112,8 @@ pub(super) struct ReplayEstimates {
 #[derive(Debug, Clone)]
 pub(crate) struct Estimator {
     pub(crate) srtt: Duration,
-    #[cfg(test)]
-    pub(super) replay: Option<ReplayEstimates>,
+    #[cfg(any(test, feature = "test-hooks"))]
+    pub(crate) fixture: Option<Box<FixtureEstimates>>,
     pub(crate) rttvar: Duration,
     pub(crate) latest: Option<Duration>,
     /// `min_rtt`: the minimum over the last 300 s, kept while no sample was
@@ -125,6 +145,8 @@ pub(crate) struct Estimator {
     pub(super) delivery_version: u64,
     pub(super) delivery_restricted_through: u64,
     pub(super) ack_delivery: Option<super::AckDelivery>,
+    /// The delivery-rate window: per round trip its largest sample, when
+    /// taken, its round and value; `R_p` is their maximum.
     rate_window: VecDeque<(Instant, u64, u64)>,
     pub(crate) round: u64,
     pub(crate) round_end: u64,
@@ -133,11 +155,16 @@ pub(crate) struct Estimator {
 }
 
 impl Estimator {
+    #[cfg(feature = "tokio")]
+    pub(crate) fn release_idle(&mut self) {
+        self.rate_window.shrink_to_fit();
+    }
+
     pub(crate) fn new(initial_rtt: Duration, now: Instant) -> Self {
         Self {
             srtt: initial_rtt,
-            #[cfg(test)]
-            replay: None,
+            #[cfg(any(test, feature = "test-hooks"))]
+            fixture: None,
             rttvar: initial_rtt / 2,
             latest: None,
             min_rtt: super::filter::MinFilter::default(),
@@ -174,6 +201,10 @@ impl Estimator {
     ) -> Duration {
         self.latest = Some(latest);
         self.last_sample = Some(now);
+        #[cfg(all(feature = "test-hooks", feature = "tokio", not(loom)))]
+        if let Some(fixture) = &mut self.fixture {
+            fixture.fixture_rtt_validity = None;
+        }
         if !quiet || self.min_rtt.get().is_none() {
             self.min_rtt.sample(now, latest, super::filter::LOOP_SPAN);
         }
@@ -186,8 +217,8 @@ impl Estimator {
         let prev = self.sampled.then_some((self.srtt, self.rttvar));
         (self.srtt, self.rttvar) =
             super::filter::smooth_rtt(prev.map(|p| p.0), prev.map(|p| p.1), adjusted, latest);
-        #[cfg(test)]
-        if let Some(replay) = self.replay {
+        #[cfg(any(test, feature = "test-hooks"))]
+        if let Some(replay) = self.replay() {
             self.srtt = replay.srtt;
             self.rttvar = replay.rttvar;
         }
@@ -201,10 +232,20 @@ impl Estimator {
         if app_limited && rate <= self.rate {
             return;
         }
-        while self.rate_window.back().is_some_and(|&(_, _, r)| r <= rate) {
-            self.rate_window.pop_back();
+        // One entry per round trip, its largest sample and when it was
+        // taken: a smaller sample of the round
+        // can never be the maximum; one whose round's entry already left
+        // the window by time starts a new entry.
+        match self.rate_window.back_mut() {
+            Some((t, rd, r))
+                if *rd == self.round && now.saturating_duration_since(*t) <= RATE_WINDOW =>
+            {
+                if rate > *r {
+                    (*t, *r) = (now, rate);
+                }
+            }
+            _ => self.rate_window.push_back((now, self.round, rate)),
         }
-        self.rate_window.push_back((now, self.round, rate));
         self.rate_sampled = true;
         self.expire_rates(now);
     }
@@ -236,8 +277,8 @@ impl Estimator {
             return;
         }
         // An empty window keeps the maximum it had: the filter's value,
-        // not the limiter's bound on it.
-        if let Some(&(_, _, r)) = self.rate_window.front() {
+        // not the limiter's bound on it. At most 11 entries (one a round).
+        if let Some(r) = self.rate_window.iter().map(|&(_, _, r)| r).max() {
             self.peak = r;
         }
         self.bound();
@@ -255,8 +296,8 @@ impl Estimator {
     pub(super) fn confirmation_return(&self, peer_mad: Duration) -> Duration {
         let half_rtt = self.srtt / 2;
         let deviation = self.rttvar;
-        #[cfg(test)]
-        let deviation = self.replay.map_or(deviation, |replay| replay.deviation);
+        #[cfg(any(test, feature = "test-hooks"))]
+        let deviation = self.replay().map_or(deviation, |replay| replay.deviation);
         half_rtt
             .saturating_add(deviation.min(half_rtt))
             .saturating_add(peer_mad)
@@ -271,6 +312,8 @@ impl Estimator {
 /// An RTT sample.
 #[derive(Debug, Clone, Copy)]
 pub(crate) struct RttSample {
+    /// The estimator had no earlier protocol RTT sample.
+    pub(super) first: bool,
     /// `latest_rtt`: from handing the batch to the carrier to the
     /// acknowledgement.
     pub(crate) latest: Duration,
@@ -283,6 +326,10 @@ pub(crate) struct RttSample {
     pub(crate) unsent_ahead: u64,
     /// When the sampled byte was handed to the carrier.
     pub(crate) sent_at: Instant,
+    /// With `zmux_ack_time` in use: the sampled byte's one-way delay plus
+    /// the unknown offset of the peer's clock from ours, in nanoseconds
+    /// (ACK Time - ACK Delay - the send time).
+    pub(crate) fwd: Option<i64>,
 }
 
 /// What one advance of an outbound pipe's acknowledged position measured: the
@@ -307,6 +354,46 @@ pub(crate) struct AckSample {
 mod tests {
     use super::*;
 
+    /// The delivery-rate window vector shared across implementations: (round, time in ms, sample in MB/s, `R_p`
+    /// after it), every sample a bottleneck sample.
+    #[test]
+    fn the_rate_window_keeps_each_rounds_largest_for_10_rounds_or_10_s() {
+        let t0 = Instant::now();
+        let mut est = Estimator::new(INITIAL_RTT, t0);
+        let steps: [(u64, u64, u64, u64); 8] = [
+            (0, 0, 100, 100),
+            (0, 10, 150, 150),
+            (1, 100, 80, 150),
+            (11, 1100, 50, 80),
+            (12, 1200, 60, 60),
+            (12, 1250, 55, 60),
+            (12, 11_300, 10, 10),
+            (13, 11_400, 20, 20),
+        ];
+        for (i, (round, ms, mb, want)) in steps.into_iter().enumerate() {
+            est.round = round;
+            est.rate_sample(mb * 1_000_000, false, t0 + Duration::from_millis(ms));
+            assert_eq!(est.rate, want * 1_000_000, "step {i}");
+            assert!(est.rate_window.len() <= 11, "step {i}");
+        }
+    }
+
+    /// A smaller sample of a round is never kept: when the round's largest
+    /// leaves the window by time, nothing of the round is left (and an
+    /// empty window keeps the last `R_p`).
+    #[test]
+    fn a_round_keeps_only_its_largest_sample() {
+        let t0 = Instant::now();
+        let mut est = Estimator::new(INITIAL_RTT, t0);
+        est.round = 5;
+        est.rate_sample(60, false, t0);
+        est.rate_sample(55, false, t0 + Duration::from_millis(100));
+        assert_eq!(est.rate_window.len(), 1);
+        est.expire_rates(t0 + Duration::from_millis(10_050));
+        assert!(est.rate_window.is_empty());
+        assert_eq!(est.rate, 60);
+    }
+
     /// A sample that left the window is gone for good: once the old
     /// maximum of a pipe that slowed down ages out, `R_p` is the maximum of
     /// the samples left, and dropping the limiter's rate bound then does
@@ -316,6 +403,8 @@ mod tests {
         let t0 = Instant::now();
         let mut est = Estimator::new(INITIAL_RTT, t0);
         est.rate_sample(12_500_000, false, t0);
+        // A later round's (the window keeps one sample a round).
+        est.round = 1;
         est.rate_sample(2_500_000, false, t0 + Duration::from_secs(2));
         est.set_rate_lo(Some(2_500_000));
         assert_eq!(est.rate, 2_500_000);

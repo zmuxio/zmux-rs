@@ -149,6 +149,9 @@ pub(crate) struct OutPipe {
     state: OutState,
     /// `QX_TRANSPORT_PARAMETERS` written (bootstrap pipes; true elsewhere).
     tp_sent: bool,
+    /// Held for the host's activation hook: no data, control or close is
+    /// placed on it, and it writes nothing.
+    active_held: bool,
     /// The largest record plaintext of the carrier, local.
     max_record: Option<usize>,
     close_sent: bool,
@@ -201,6 +204,9 @@ pub(crate) struct OutPipe {
     eliciting_end: u64,
     /// Carrier bytes not yet transmitted, as the adapter reports them.
     carrier_unsent: u64,
+    /// A backlog-bound carrier holds a mark's worth unsent: the pipe waits
+    /// for a re-check ([`SessionCore::pacing_room`]).
+    gated: bool,
     /// The carrier's own RTT estimate, as the adapter reports it.
     carrier_rtt: Option<Duration>,
     /// Bumped whenever the pipe is seen as the bottleneck: it held the
@@ -337,9 +343,8 @@ struct OutMp {
     /// acknowledged, and when that advance arrived: the pace of the path
     /// that a suspicion's `PIPE_PING` is checked against.
     prev_ack: Option<(Instant, Instant)>,
-    /// The records with a `PIPE_PING` not acknowledged yet: their lane and
-    /// the lane's position at their end, in order per lane.
-    pings_unanswered: Vec<(u64, u64, u64)>,
+    /// Probes awaiting a cumulative acknowledgement or a same-pair return.
+    probes: Vec<SentProbe>,
     /// A `PIPE_PING` arrived on the attachment's inbound pipe: the `PIPE_ACK`
     /// that answers it also goes on this pipe.
     answer_ping: bool,
@@ -350,6 +355,14 @@ struct OutMp {
     /// the bytes of new data still to be copied after an idle period.
     copies: VecDeque<QueuedCopy>,
     idle_copy: u64,
+}
+
+#[derive(Debug)]
+struct SentProbe {
+    lane: u64,
+    end: u64,
+    sequence: u64,
+    acknowledged: bool,
 }
 
 /// The detection settings of a multipath outbound pipe: the `T_suspect`
@@ -428,7 +441,7 @@ impl OutMp {
             probe_in_batch: false,
             probe_ends: Vec::new(),
             prev_ack: None,
-            pings_unanswered: Vec::new(),
+            probes: Vec::new(),
             answer_ping: false,
             revalidating: None,
             delivery_proof: DeliveryProof::default(),
@@ -465,6 +478,7 @@ impl OutPipe {
             framing,
             state,
             tp_sent: true,
+            active_held: false,
             max_record: None,
             close_sent: false,
             shutdown: false,
@@ -490,6 +504,7 @@ impl OutPipe {
             unsent_reported: false,
             eliciting_end: 0,
             carrier_unsent: 0,
+            gated: false,
             carrier_rtt: None,
             bottleneck_epoch: 0,
             bubble: None,
@@ -549,7 +564,13 @@ impl OutPipe {
 
     /// Heap bytes the pipe holds.
     pub(crate) fn heap_bytes(&self) -> usize {
-        self.batches.capacity() * size_of::<Batch>()
+        #[cfg(any(test, feature = "test-hooks"))]
+        let fixture_bytes = self.est.fixture.as_deref().map_or(0, size_of_val);
+        #[cfg(not(any(test, feature = "test-hooks")))]
+        let fixture_bytes = 0;
+        fixture_bytes
+            + self.est.min_rtt.heap_bytes()
+            + self.batches.capacity() * size_of::<Batch>()
             + self.channel.as_ref().map_or(0, |_| size_of::<Channel>())
             + self.lanes.as_deref().map_or(0, OutLanes::heap_bytes)
             + self
@@ -587,10 +608,26 @@ impl OutPipe {
 
     // ---- the carrier queue limiter --------------------
 
-    /// Whether the carrier queue limiter holds the pipe back.
+    /// Whether the carrier queue limiter, or the bound of a backlog-bound
+    /// carrier, holds the pipe back.
     #[inline]
     pub(crate) fn limiter_held(&self) -> bool {
-        self.limiter.as_ref().is_some_and(|l| l.held())
+        self.gated || self.limiter.as_ref().is_some_and(|l| l.held())
+    }
+
+    /// The carrier reports its unsent bytes but has no low-water mark: the
+    /// core applies its own backlog bound.
+    pub(crate) fn backlog_bound(&self) -> bool {
+        self.unsent_reported && !self.low_water
+    }
+
+    /// Whether a backlog-bound carrier waits for a re-check.
+    pub(crate) fn gated(&self) -> bool {
+        self.gated
+    }
+
+    pub(crate) fn set_gated(&mut self, gated: bool) {
+        self.gated = gated;
     }
 
     /// The limiter, if the pipe is paced, with the estimator it reads.
@@ -653,7 +690,34 @@ impl OutPipe {
     /// Usable for new stream data: never before its handshake.
     #[inline]
     pub(crate) fn takes_new_data(&self) -> bool {
-        self.state == OutState::Active && !self.out_closed && !self.shutdown
+        self.state == OutState::Active && !self.out_closed && !self.shutdown && !self.active_held
+    }
+
+    /// Held for the host's activation hook.
+    #[inline]
+    pub(crate) fn active_held(&self) -> bool {
+        self.active_held
+    }
+
+    #[cfg(all(any(feature = "tokio", feature = "blocking"), not(loom)))]
+    pub(crate) fn hold_active(&mut self) {
+        self.active_held = true;
+    }
+
+    /// The hold ends: liveness clocks start now, and the first record
+    /// carries a complete snapshot and a `PIPE_PING`, as at attachment.
+    #[cfg(all(any(feature = "tokio", feature = "blocking"), not(loom)))]
+    pub(crate) fn release_active(&mut self, now: Instant) {
+        self.active_held = false;
+        self.last_advance = now;
+        let reinject_hold = now + self.est.srtt;
+        if let Some(m) = self.mp.as_deref_mut() {
+            m.joined_at = now;
+            m.usable_at = now;
+            m.ping_wanted = Some(now);
+            m.snapshot_first = true;
+            m.reinject_hold = Some(reinject_hold);
+        }
     }
 
     /// The write side is to be shut down with the next batch (drained or
@@ -728,7 +792,7 @@ impl OutPipe {
     /// JOINING, SUSPECT, DRAINING, DRAINING marked suspect.
     #[inline]
     pub(crate) fn control_rank(&self) -> Option<u8> {
-        if !self.is_live() || self.shutdown {
+        if !self.is_live() || self.shutdown || self.active_held {
             return None;
         }
         Some(match self.state {
@@ -748,6 +812,7 @@ impl OutPipe {
     #[inline]
     pub(crate) fn usable(&self, probation_ok: bool) -> bool {
         self.state == OutState::Active
+            && !self.active_held
             && !self.out_closed
             && !self.shutdown
             && self.mp.as_deref().is_none_or(|m| {
@@ -1118,7 +1183,12 @@ impl OutPipe {
         let ping = std::mem::take(&mut m.ping_in_batch);
         let probe = std::mem::take(&mut m.probe_in_batch);
         if ping {
-            m.pings_unanswered.push((lane, lane_end, m.pings_sent));
+            m.probes.push(SentProbe {
+                lane,
+                end: lane_end,
+                sequence: m.pings_sent,
+                acknowledged: false,
+            });
             if m.revalidating == Some(Revalidation::PingOwed) {
                 m.revalidating = Some(Revalidation::Until(sent));
             }
@@ -1239,9 +1309,9 @@ impl OutPipe {
         self.acked.saturating_sub(delivered) >= self.est.delivery_restricted_through
     }
 
-    pub(in crate::proto::session) fn confirm_delivery_load(&mut self) {
+    pub(in crate::proto::session) fn qualify_delivery_load(&mut self, load: crate::DeliveryLoad) {
         if let Some(sample) = &mut self.est.ack_delivery {
-            sample.load = crate::DeliveryLoad::Backlogged;
+            sample.load = load;
         }
     }
 
@@ -1274,12 +1344,6 @@ impl OutPipe {
     #[inline]
     pub(crate) fn min_rtt(&self) -> Option<Duration> {
         self.carrier_rtt.or(self.est.min_rtt.get())
-    }
-
-    /// An RTT sample from a `QX_PING` round trip on the single pipe, taken
-    /// with no ACK Delay.
-    pub(crate) fn ping_rtt_sample(&mut self, rtt: Duration, now: Instant) {
-        self.est.rtt_sample(rtt, Duration::ZERO, false, now);
     }
 
     // ---- the batches in flight ----------------------------
@@ -1339,9 +1403,9 @@ impl OutPipe {
     #[cfg(feature = "tokio")]
     pub(crate) fn release_idle(&mut self) {
         if let Some(mp) = &mut self.mp
-            && mp.pings_unanswered.is_empty()
+            && mp.probes.is_empty()
         {
-            mp.pings_unanswered = Vec::new();
+            mp.probes = Vec::new();
         }
         // On a single pipe, trailing ACK-only or padding batches can give
         // an RTT sample only while an earlier ack-eliciting batch is still
@@ -1351,6 +1415,16 @@ impl OutPipe {
             || (self.mp.is_none() && self.batches.iter().all(|b| !b.eliciting))
         {
             self.forget_batches();
+        } else {
+            self.batches.shrink_to_fit();
+        }
+        self.est.release_idle();
+        if let Some(mp) = &mut self.mp {
+            // An idle attachment keeps its unacknowledged entries. Return
+            // the unused capacity from the burst that delivered them.
+            mp.log.shrink_to_fit();
+            mp.activity_ends.shrink_to_fit();
+            mp.copies.shrink_to_fit();
         }
     }
 
@@ -1499,15 +1573,18 @@ impl OutPipe {
             if ack_delay <= peer_mad || stale {
                 let latest = now.saturating_duration_since(b.time);
                 let min_rtt = self.est.min_rtt.get();
+                let first = !self.est.sampled;
                 let adjusted = self
                     .est
                     .rtt_sample(latest, ack_delay.min(peer_mad), quiet, now);
                 s.min_moved = self.est.min_rtt.get() != min_rtt;
                 s.rtt = Some(RttSample {
+                    first,
                     latest,
                     adjusted,
                     unsent_ahead: b.unsent_ahead,
                     sent_at: b.time,
+                    fwd: None,
                 });
             }
         }
@@ -1576,16 +1653,18 @@ impl OutPipe {
                     || b.in_bubble
                     || self.bottleneck_epoch == b.bottleneck_epoch)
                     && !proven(&b);
-                if !ack.is_zero() {
+                let start = self.est.delivered_time;
+                let interval = now.saturating_duration_since(start);
+                if !interval.is_zero() {
                     s.delivery = true;
                     self.capacity_credited = false;
                     self.est.ack_delivery = Some(crate::proto::session::AckDelivery {
-                        start: b.delivered_time,
+                        start,
                         end: now,
-                        delivered: pos - b.delivered,
-                        bytes_per_second: u64_sat(f64_of(pos - b.delivered) / ack.as_secs_f64()),
+                        delivered: pos - old,
+                        bytes_per_second: u64_sat(f64_of(pos - old) / interval.as_secs_f64()),
                         load: if app_limited {
-                            crate::proto::session::DeliveryLoad::Limited
+                            crate::proto::session::DeliveryLoad::ApplicationLimited
                         } else {
                             crate::proto::session::DeliveryLoad::Unknown
                         },
@@ -1906,21 +1985,43 @@ impl OutPipe {
         }
     }
 
-    /// The acknowledged position of lane `lane` reached `pos`: the records
-    /// with a `PIPE_PING` it covers are answered, each once.
-    pub(crate) fn pings_acked(&mut self, lane: u64, pos: u64) -> Option<u64> {
-        let m = self.mp.as_deref_mut()?;
+    /// Reports the most recent newly acknowledged probe and the newest one
+    /// proved on its own pair. While the receive round needs proof, retain
+    /// the first cross-acknowledged probe per lane so an equal or older
+    /// same-pair snapshot can still prove that round.
+    pub(crate) fn pings_acked(
+        &mut self,
+        lane: u64,
+        pos: u64,
+        matched_return: bool,
+        receive_floor: Option<u64>,
+    ) -> (Option<u64>, Option<u64>) {
+        let Some(m) = self.mp.as_deref_mut() else {
+            return (None, None);
+        };
         let mut latest = None;
-        m.pings_unanswered.retain(|&(l, end, seq)| {
-            if l != lane || end > pos {
-                true
-            } else {
-                latest = latest.max(Some(seq));
-                m.pings_answered += 1;
-                false
+        let mut returned = None;
+        let mut retained = false;
+        m.probes.retain_mut(|probe| {
+            let current = receive_floor.is_some_and(|floor| probe.sequence > floor);
+            if probe.lane != lane || probe.end > pos {
+                return !probe.acknowledged || current;
             }
+            if !probe.acknowledged {
+                probe.acknowledged = true;
+                latest = latest.max(Some(probe.sequence));
+                m.pings_answered += 1;
+            }
+            if !current {
+                return false;
+            }
+            if matched_return {
+                returned = returned.max(Some(probe.sequence));
+                return false;
+            }
+            !std::mem::replace(&mut retained, true)
         });
-        latest
+        (latest, returned)
     }
 
     pub(crate) fn pings_sent(&self) -> u64 {
@@ -2176,14 +2277,19 @@ impl OutPipe {
         }
     }
 
-    /// A write opportunity ended: with nothing more to send it is an
-    /// application-limited moment (`waiting` false); one that the limiter
-    /// ended while data waited makes the pipe the bottleneck.
+    /// When a write opportunity ends with nothing
+    /// more for the pipe, empty or not, the pipe is application limited
+    /// (`waiting` false); one that ended while data waited for the pipe
+    /// (its batch bound reached, a capped frame, the limiter holding it)
+    /// makes the pipe the bottleneck. Taking a waiting end for neither left
+    /// the bytes in flight of a pipe loaded in both directions, whose
+    /// writer arriving data wakes while it is held, without a bottleneck
+    /// sample.
     pub(crate) fn opportunity_ended(&mut self, waiting: bool) {
-        if !waiting {
-            self.bubble = Some(self.sent);
-        } else if self.limiter_held() {
+        if waiting {
             self.bottleneck_epoch += 1;
+        } else {
+            self.bubble = Some(self.sent);
         }
     }
 
@@ -2603,6 +2709,20 @@ impl OutPipe {
         }
     }
 
+    /// Withdraws an owed probation probe, keeping one that suspicion asked
+    /// for (the replay fixtures suppress periodic probes).
+    #[cfg(all(
+        feature = "test-hooks",
+        any(feature = "tokio", feature = "blocking"),
+        not(loom)
+    ))]
+    pub(crate) fn fixture_drop_probation_ping(&mut self) {
+        let m = self.mp_mut();
+        if m.probation.active() && !m.suspect_ping {
+            m.ping_wanted = None;
+        }
+    }
+
     /// When the next probation probe is due, every `every`.
     pub(crate) fn next_probation_probe(&self, every: Duration, now: Instant) -> Instant {
         self.mp().probation.next_probe(every, now)
@@ -2766,16 +2886,16 @@ mod tests {
         }
         assert_eq!(o.mp().pings_sent, 2);
         // A position inside the first record answers nothing.
-        o.pings_acked(0, 99);
+        o.pings_acked(0, 99, false, None);
         assert_eq!(o.mp().pings_answered, 0);
         // The first record's end answers the first ping only.
-        o.pings_acked(0, 100);
+        o.pings_acked(0, 100, false, None);
         assert_eq!(o.mp().pings_answered, 1);
         // Another lane's position answers none of lane 0's.
-        o.pings_acked(1, 1000);
+        o.pings_acked(1, 1000, false, None);
         assert_eq!(o.mp().pings_answered, 1);
-        o.pings_acked(0, 200);
-        o.pings_acked(0, 300);
+        o.pings_acked(0, 200, false, None);
+        o.pings_acked(0, 300, false, None);
         assert_eq!(o.mp().pings_answered, 2);
     }
 
@@ -2939,6 +3059,49 @@ mod tests {
         let ack = sample(&mut o, 140, now + MS * 40);
         assert!(ack.rtt.is_none() && ack.rate.is_none());
         assert_eq!(o.acked(), 140);
+    }
+
+    /// The rate sample of a second 1000-byte batch, sent after one write
+    /// opportunity ended with `waiting` data, acknowledged 10 ms later: its
+    /// value and whether it was application limited.
+    fn sample_after_opportunity(waiting: bool) -> (u64, bool) {
+        let now = Instant::now();
+        let mut o = OutPipe::new(Framing::ByteStream, OutState::Active, MS * 100, now);
+        let entries = crate::proto::session::pipe_ack::SAMPLE_ENTRIES;
+        let sample = |o: &mut OutPipe, pos, at| {
+            assert_eq!(o.ack_lane(0, pos, at), (true, Some(pos)));
+            o.sample_ack(
+                pos,
+                Duration::ZERO,
+                MS * 25,
+                true,
+                false,
+                |_| true,
+                |_| true,
+                at,
+            )
+        };
+        o.batch_sent(0, 1000, 1, Some(1000));
+        o.record_single_batch(0, true, entries, now);
+        sample(&mut o, 1000, now + MS * 10);
+        o.batch_sent(0, 1000, 1, Some(1000));
+        o.record_single_batch(0, true, entries, now + MS * 10);
+        // The writer's turn ends: the batch bound reached while more data
+        // waits (no limiter here), or with nothing more.
+        o.opportunity_ended(waiting);
+        sample(&mut o, 2000, now + MS * 20)
+            .rate
+            .expect("a rate sample")
+    }
+
+    #[test]
+    fn an_opportunity_that_ends_while_data_waits_is_a_bottleneck_moment() {
+        // Pending data makes the pipe the bottleneck regardless of why the turn ended.
+        let (_, app_limited) = sample_after_opportunity(true);
+        assert!(!app_limited);
+        // With nothing more for the pipe it is application limited.
+        let (_, app_limited) = sample_after_opportunity(false);
+        assert!(app_limited);
     }
 
     /// A slow path of 20 kB/s and 20 ms behind a deep carrier buffer: a

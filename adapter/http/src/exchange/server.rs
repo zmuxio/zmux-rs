@@ -135,14 +135,12 @@ impl Answer {
 
 impl ExchangeServer {
     /// A server whose carriers are handed to `listener`. Fails
-    /// ([`io::ErrorKind::InvalidInput`]) on options without a PSK
-    /// that do not choose to run unauthenticated
-    /// ([`ExchangeOptions::unauthenticated`]), or that set both.
+    /// ([`io::ErrorKind::InvalidInput`]) on options without a PSK.
     ///
     /// # Errors
     ///
-    /// `InvalidInput` on options without a PSK that do not choose to run
-    /// unauthenticated, or that set both, and on an `idle_timeout` of zero.
+    /// `InvalidInput` on options without a PSK, and on an `idle_timeout` of
+    /// zero.
     /// Use a listener for the exchange envelope when other carrier types
     /// at this HTTP endpoint require prefix tickets.
     pub fn new(listener: &Listener, options: ExchangeOptions) -> io::Result<Self> {
@@ -739,6 +737,10 @@ impl Shared {
                 let c = carrier.clone();
                 move || c.fail()
             })
+            .with_unsent({
+                let c = carrier.clone();
+                move || Some(c.lock().unsent())
+            })
             .with_carrier(zmux::CarrierKind::Exchange);
         let _ = carrier.worker.set(Box::new(io.worker_guard()));
         let l = self.listener.clone();
@@ -883,6 +885,14 @@ enum Step {
 }
 
 impl State {
+    /// The bytes zmux wrote that no response carries yet: those no
+    /// assigned piece holds. A piece is cut from them, and answered, in the
+    /// step that assigns it, so the count is exact; an assigned piece
+    /// kept for a repetition is not counted.
+    fn unsent(&self) -> u64 {
+        self.pending.len() as u64
+    }
+
     fn fail(&mut self) -> Effects {
         if self.failed {
             return Effects::default();
@@ -1462,7 +1472,7 @@ mod tests {
     fn server(o: ExchangeOptions) -> (Listener, ExchangeServer) {
         let listener = Listener::new(zmux::Config::default(), zmux::ListenerConfig::default())
             .expect("valid listener configuration");
-        let server = ExchangeServer::new(&listener, o.with_unauthenticated()).unwrap();
+        let server = ExchangeServer::new(&listener, o.with_psk(*b"test PSK")).unwrap();
         (listener, server)
     }
 
@@ -1476,7 +1486,7 @@ mod tests {
         nonce: [u8; 8],
         data: &[u8],
     ) -> (Outgoing, Request<PipeBody>) {
-        let key = Key::new(b"", cid);
+        let key = Key::new(b"test PSK", cid);
         let out = Outgoing::new(&key, cid, kind, flags, seq, 0, time, nonce, data);
         let mut body = BytesMut::from(&out.header[..]);
         body.extend_from_slice(data);
@@ -1507,7 +1517,7 @@ mod tests {
         assert_eq!(resp.status(), StatusCode::OK);
         let body = collect(resp.into_body(), 1 << 20).await.unwrap().unwrap();
         let r = Response::parse(body).unwrap();
-        assert!(out.verifies(&Key::new(b"", cid), cid, kind, &r));
+        assert!(out.verifies(&Key::new(b"test PSK", cid), cid, kind, &r));
         r
     }
 
@@ -1555,7 +1565,7 @@ mod tests {
             }));
             let listener = Listener::new(zmux::Config::default(), limits).unwrap();
             let server =
-                ExchangeServer::new(&listener, ExchangeOptions::default().with_unauthenticated())
+                ExchangeServer::new(&listener, ExchangeOptions::default().with_psk(*b"test PSK"))
                     .unwrap();
             let cid = [17; 16];
             let (out, req) = request(&cid, Kind::Up, 0, 0, wire::unix_time(), [9; 8], b"hello");
@@ -1677,7 +1687,7 @@ mod tests {
         let listener =
             Listener::new(zmux::Config::default(), limits).expect("valid listener configuration");
         let server =
-            ExchangeServer::new(&listener, ExchangeOptions::default().with_unauthenticated())
+            ExchangeServer::new(&listener, ExchangeOptions::default().with_psk(*b"test PSK"))
                 .unwrap();
         // A carrier holds one place; its own requests pass through the
         // other, again and again.
@@ -1743,7 +1753,7 @@ mod tests {
         limits.limits.memory_budget = Some(1);
         let listener = Listener::new(zmux::Config::default(), limits).unwrap();
         let server =
-            ExchangeServer::new(&listener, ExchangeOptions::default().with_unauthenticated())
+            ExchangeServer::new(&listener, ExchangeOptions::default().with_psk(*b"test PSK"))
                 .unwrap();
         let nonce = NONCES.fetch_add(1, Ordering::Relaxed).to_be_bytes();
         let (_, req) = request(&[2; 16], Kind::Up, 0, 0, wire::unix_time(), nonce, b"x");
@@ -1779,7 +1789,7 @@ mod tests {
         let listener =
             Listener::new(zmux::Config::default(), limits).expect("valid listener configuration");
         let server =
-            ExchangeServer::new(&listener, ExchangeOptions::default().with_unauthenticated())
+            ExchangeServer::new(&listener, ExchangeOptions::default().with_psk(*b"test PSK"))
                 .unwrap();
         // A new carrier keeps the one slot.
         assert_eq!(send(&server, &[1; 16], Kind::Up, 0, 0, b"").await.flags, 0);
@@ -1833,7 +1843,7 @@ mod tests {
 
     #[tokio::test]
     async fn completion_waits_for_the_last_exchange_acknowledgement() {
-        let options = ExchangeOptions::default().with_unauthenticated();
+        let options = ExchangeOptions::default().with_psk(*b"test PSK");
         let (listener, exchange) = server(options.clone());
         let socket = tokio::net::TcpListener::bind((std::net::Ipv4Addr::LOCALHOST, 0))
             .await
@@ -1940,7 +1950,7 @@ mod tests {
         assert_eq!(resp.status(), StatusCode::OK);
         let body = collect(resp.into_body(), 1 << 10).await.unwrap().unwrap();
         let r = Response::parse(body).unwrap();
-        assert!(out.verifies(&Key::new(b"", &cid), &cid, Kind::Up, &r));
+        assert!(out.verifies(&Key::new(b"test PSK", &cid), &cid, Kind::Up, &r));
         assert_eq!(r.flags, BUSY);
         assert_eq!(server.carriers(), 0);
     }
@@ -1967,7 +1977,7 @@ mod tests {
     #[tokio::test]
     async fn failures_after_authentication_are_400() {
         let wait = Duration::from_secs(65);
-        let (clock, domain) = super::test_clock::ManualClock::domain(Duration::from_secs(120));
+        let (clock, domain) = test_clock::ManualClock::domain(Duration::from_secs(120));
         let mut timers = clock.registrations();
         let mut limits = zmux::ListenerConfig::default();
         limits.handshake_timeout = wait;
@@ -1975,7 +1985,7 @@ mod tests {
         config.clock_domain = domain.clone();
         let listener = Listener::new(config, limits).expect("valid listener configuration");
         let server =
-            ExchangeServer::new(&listener, ExchangeOptions::default().with_unauthenticated())
+            ExchangeServer::new(&listener, ExchangeOptions::default().with_psk(*b"test PSK"))
                 .unwrap();
         let cid = [3; 16];
         assert_eq!(send(&server, &cid, Kind::Up, 0, 0, b"a").await.flags, 0);
@@ -2065,7 +2075,7 @@ mod tests {
         let listener =
             Listener::new(zmux::Config::default(), limits).expect("valid listener configuration");
         let server =
-            ExchangeServer::new(&listener, ExchangeOptions::default().with_unauthenticated())
+            ExchangeServer::new(&listener, ExchangeOptions::default().with_psk(*b"test PSK"))
                 .unwrap();
         for _ in 0..3 {
             let nonce = NONCES.fetch_add(1, Ordering::Relaxed).to_be_bytes();
@@ -2113,7 +2123,7 @@ mod tests {
     #[tokio::test]
     async fn a_late_header_is_handed_back() {
         let wait = Duration::from_secs(60);
-        let (clock, domain) = super::test_clock::ManualClock::domain(Duration::from_secs(120));
+        let (clock, domain) = test_clock::ManualClock::domain(Duration::from_secs(120));
         let mut timers = clock.registrations();
         let deadline = domain.now() + wait;
         let mut limits = zmux::ListenerConfig::default();
@@ -2122,7 +2132,7 @@ mod tests {
         config.clock_domain = domain;
         let listener = Listener::new(config, limits).expect("valid listener configuration");
         let server =
-            ExchangeServer::new(&listener, ExchangeOptions::default().with_unauthenticated())
+            ExchangeServer::new(&listener, ExchangeOptions::default().with_psk(*b"test PSK"))
                 .unwrap();
         let (tx, body) = tokio::sync::mpsc::channel::<Bytes>(1);
         let req = Request::post("/zmux/exchange")
@@ -2215,7 +2225,7 @@ mod tests {
 
     #[tokio::test]
     async fn attachment_waits_for_an_authenticated_down_request_after_retirement() {
-        let opts = ExchangeOptions::default().with_unauthenticated();
+        let opts = ExchangeOptions::default().with_psk(*b"test PSK");
         let (listener, exchange) = server(opts.clone());
         let tcp = tokio::net::TcpListener::bind((std::net::Ipv4Addr::LOCALHOST, 0))
             .await
@@ -2451,6 +2461,52 @@ mod tests {
             big
         );
         assert_eq!(server.carriers(), 0);
+        listener.close();
+    }
+
+    /// The downlink's count follows the bytes zmux wrote that no piece
+    /// holds: it grows with each write, falls when a request assigns the
+    /// piece, and is empty after a failure.
+    #[test]
+    fn the_downlink_reports_the_bytes_no_piece_holds() {
+        use tokio::io::AsyncWrite;
+        let listener = Listener::new(zmux::Config::default(), zmux::ListenerConfig::default())
+            .expect("valid listener configuration");
+        let mut o = ExchangeOptions::default().with_psk(*b"test PSK");
+        o.down_piece = zmux::Cap::Fixed(64);
+        let cid = [3; 16];
+        let carrier = Arc::new(
+            Carrier::new(cid, Key::new(b"test PSK", &cid), Weak::new(), &o, &listener).unwrap(),
+        );
+        let mut w = DownWriter(carrier.clone());
+        let mut cx = Context::from_waker(Waker::noop());
+        let count = || carrier.lock().unsent();
+        assert_eq!(count(), 0);
+        assert!(matches!(
+            Pin::new(&mut w).poll_write(&mut cx, &[1; 40]),
+            Poll::Ready(Ok(40))
+        ));
+        assert_eq!(count(), 40);
+        assert!(matches!(
+            Pin::new(&mut w).poll_write(&mut cx, &[2; 40]),
+            Poll::Ready(Ok(24))
+        ));
+        assert_eq!(count(), 64);
+        // A request assigns piece 0: handed to the response.
+        let (piece, _) = {
+            let mut st = carrier.lock();
+            st.assign(0, Instant::now(), &carrier.limits)
+        };
+        assert_eq!(piece.data.len(), 64);
+        assert_eq!(count(), 0);
+        // The assigned piece stays for repetitions and is not counted again.
+        assert!(matches!(
+            Pin::new(&mut w).poll_write(&mut cx, &[3; 10]),
+            Poll::Ready(Ok(10))
+        ));
+        assert_eq!(count(), 10);
+        drop(carrier.lock().fail());
+        assert_eq!(count(), 0);
         listener.close();
     }
 }

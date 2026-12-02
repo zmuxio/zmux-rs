@@ -298,8 +298,8 @@ impl SessionCore {
 
     /// What `ETA_p(L)` needs of a pipe now.
     pub(in crate::proto::session) fn eta_inputs(&self, a: &Attachment, o: &OutPipe) -> Eta {
-        #[cfg(test)]
-        if let Some(replay) = o.est().replay {
+        #[cfg(any(test, feature = "test-hooks"))]
+        if let Some(replay) = o.est().replay() {
             return Eta {
                 queued: 0,
                 rate: u64::MAX,
@@ -1715,6 +1715,110 @@ impl SessionCore {
             .max(self.config.send_buffer)
             .max(1 << 20);
         budget.clamp(1 << 20, max)
+    }
+}
+
+/// Scripted inputs and probes of the outbound-stall replay fixtures, which
+/// drive a detached core with the path estimates and ACK positions they
+/// name.
+#[cfg(all(
+    feature = "test-hooks",
+    any(feature = "tokio", feature = "blocking"),
+    not(loom)
+))]
+impl SessionCore {
+    pub(crate) fn fixture_replay_estimates(
+        &mut self,
+        pipe: PipeId,
+        srtt: Duration,
+        rttvar: Duration,
+        eta: Duration,
+        deviation: Option<Duration>,
+    ) {
+        let Some(out) = self.out_mut(pipe.get()) else {
+            return;
+        };
+        let est = out.est_mut();
+        est.srtt = srtt;
+        est.rttvar = rttvar;
+        let deviation =
+            deviation.unwrap_or_else(|| est.replay().map_or(rttvar, |prior| prior.deviation));
+        est.fixture.get_or_insert_with(Box::default).replay =
+            Some(crate::proto::session::estimator::ReplayEstimates {
+                srtt,
+                rttvar,
+                eta,
+                deviation,
+            });
+        self.views_changed();
+    }
+
+    pub(crate) fn fixture_want_ping(&mut self, pipe: PipeId, now: Instant) {
+        if let Some(out) = self.out_mut(pipe.get()) {
+            out.want_ping(now);
+        }
+    }
+
+    pub(crate) fn fixture_drop_probation_ping(&mut self, pipe: PipeId) {
+        if let Some(out) = self.out_mut(pipe.get()) {
+            out.fixture_drop_probation_ping();
+        }
+    }
+
+    /// Runs `hand_off` with the `PIPE_PING` limits set aside: what it
+    /// writes neither waits for nor spends the session's probe slots.
+    pub(crate) fn fixture_outside_ping_limits<T>(
+        &mut self,
+        hand_off: impl FnOnce(&mut Self) -> T,
+    ) -> T {
+        let pings = self
+            .mp
+            .as_deref_mut()
+            .map(|mp| std::mem::take(mp.fixture_pings()));
+        let requests = std::mem::take(&mut self.requests);
+        let result = hand_off(self);
+        self.requests = requests;
+        if let (Some(mp), Some(pings)) = (self.mp.as_deref_mut(), pings) {
+            *mp.fixture_pings() = pings;
+        }
+        result
+    }
+
+    pub(crate) fn fixture_sent(&self, pipe: PipeId) -> Option<u64> {
+        self.out_ref(pipe.get()).map(OutPipe::sent)
+    }
+
+    /// A `PIPE_ACK` for lane 0 of `pipe`, arriving on `pipe`, without ACK Delay.
+    pub(crate) fn fixture_ack(&mut self, pipe: PipeId, pos: u64, now: Instant) {
+        self.tick(now);
+        self.rx = pipe.get();
+        self.process_ack(pipe.get(), 0, pos, Duration::ZERO, None, now);
+    }
+
+    /// The latest copy of a stream's data: its pipe, stream range and pipe position.
+    pub(crate) fn fixture_last_copy(&self, key: StreamKey) -> Option<(PipeId, u64, u64, u64)> {
+        let copy = self.streams.send(key)?.mp().copies.back()?;
+        Some((PipeId::new(copy.pipe), copy.off, copy.end, copy.pos))
+    }
+
+    pub(crate) fn fixture_delivery_fresh(&self, pipe: PipeId, now: Instant) -> bool {
+        let Some(out) = self.out_ref(pipe.get()) else {
+            return false;
+        };
+        let cost = out.stall_cost(self.mp().peer_mad());
+        out.delivery_proof_at(now, cost).is_some()
+    }
+
+    pub(crate) fn fixture_peer_max_ack_delay(&self) -> Duration {
+        self.mp().peer_mad()
+    }
+
+    pub(crate) fn fixture_preamble_len(&self, key: StreamKey) -> usize {
+        self.preamble_len(key)
+    }
+
+    pub(crate) fn fixture_tick(&mut self, now: Instant) {
+        self.tick(now);
     }
 }
 

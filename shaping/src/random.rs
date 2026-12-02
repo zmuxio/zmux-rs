@@ -5,11 +5,15 @@ use rand_chacha::rand_core::{Rng, SeedableRng};
 
 /// A source of uniformly distributed 64-bit values.
 pub trait Source: Send {
+    /// An independent snapshot at the current draw position.
+    fn fork(&self) -> Box<dyn Source>;
+
     /// The next value.
     fn next_u64(&mut self) -> u64;
 }
 
 /// `ChaCha8` seeded from the operating system.
+#[derive(Clone)]
 pub(crate) struct OsSeeded(ChaCha8Rng);
 
 impl OsSeeded {
@@ -29,6 +33,9 @@ impl OsSeeded {
 }
 
 impl Source for OsSeeded {
+    fn fork(&self) -> Box<dyn Source> {
+        Box::new(self.clone())
+    }
     fn next_u64(&mut self) -> u64 {
         self.0.next_u64()
     }

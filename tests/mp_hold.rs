@@ -1,0 +1,428 @@
+//! Held attachments (MULTIPATH Section 9.1) sans IO: two cores joined by
+//! in-memory pipes on a paused clock, every frame each end puts on each
+//! pipe decoded at the carrier exit and counted by type.
+
+#![allow(
+    clippy::cast_possible_truncation,
+    reason = "test values are small and bounded"
+)]
+
+use std::time::Duration;
+
+#[path = "common/mp_net.rs"]
+mod mp_net;
+
+use mp_net::{A, B, MpNet, Observe};
+use zmux::proto::frame::{Dir, Frame, Gates};
+use zmux::proto::record::{Event as Rec, RecordReader};
+use zmux::proto::session::{
+    Config, CoreEvent, PipeAuth, PipeError, PipeId, PipeOptions, PipeUpdate, Scheduler, State,
+    StreamKey,
+};
+
+/// What one end put on one pipe.
+#[derive(Default, Debug)]
+struct Counts {
+    stream: usize,
+    pings: usize,
+    acks: usize,
+    close: usize,
+    /// `PIPE_STATUS`: (pipe, held).
+    statuses: Vec<(u64, bool)>,
+    /// `PIPE_ABANDON` pipes.
+    abandons: Vec<u64>,
+    /// Every other frame type, padding excluded.
+    other: Vec<u64>,
+}
+
+impl Counts {
+    fn add(&mut self, f: &Frame<'_>) {
+        match f {
+            Frame::Stream(_) => self.stream += 1,
+            Frame::PipePing => self.pings += 1,
+            Frame::PipeAck(_) => self.acks += 1,
+            Frame::ConnectionClose(_) => self.close += 1,
+            Frame::PipeStatus(s) => self.statuses.push((s.pipe_id, false)),
+            Frame::PipeHold(s) => self.statuses.push((s.pipe_id, true)),
+            Frame::PipeAbandon(a) => self.abandons.push(a.pipe_id),
+            Frame::Padding(_) => {}
+            other => self.other.push(other.frame_type().0),
+        }
+    }
+
+    /// Only what a held direction of attachment `pipe` carries.
+    fn only_keepalive(&self, pipe: u64) -> bool {
+        self.stream == 0
+            && self.other.is_empty()
+            && self.statuses.iter().all(|s| s.0 == pipe)
+            && self.abandons.iter().all(|&p| p == pipe)
+    }
+}
+
+struct Seen {
+    a_reader: RecordReader,
+    b_reader: RecordReader,
+    a: Counts,
+    b: Counts,
+}
+
+impl Default for Seen {
+    fn default() -> Self {
+        Self {
+            a_reader: RecordReader::new(1 << 20),
+            b_reader: RecordReader::new(1 << 20),
+            a: Counts::default(),
+            b: Counts::default(),
+        }
+    }
+}
+
+impl Observe for Seen {
+    fn a_batch(&mut self, mut input: &[u8]) {
+        while let Ok(Some(ev)) = self.a_reader.read(&mut input, &Gates::ALL) {
+            if let Rec::Frame(f) = ev {
+                self.a.add(&f);
+            }
+        }
+    }
+
+    fn b_batch(&mut self, mut input: &[u8]) {
+        while let Ok(Some(ev)) = self.b_reader.read(&mut input, &Gates::ALL) {
+            if let Rec::Frame(f) = ev {
+                self.b.add(&f);
+            }
+        }
+    }
+}
+
+type Net = MpNet<Seen, Vec<StreamKey>>;
+
+fn config(edit: &impl Fn(&mut Config)) -> Config {
+    let mut c = Config::default();
+    c.session_policy.limits.steady_attachments = 16;
+    c.pipe_auth = PipeAuth::psk(*b"0123456789abcdef0123456789abcdef").with_end_to_end();
+    c.scheduler = Scheduler::SpreadRoundRobin;
+    c.max_idle_timeout = Some(Duration::from_secs(120));
+    c.initial_stream_receive_window = 16 << 20;
+    c.initial_connection_receive_window = 24 << 20;
+    c.send_buffer = 64 << 20;
+    c.probation = None;
+    c.liveness.probe_jitter = 0.0;
+    c.liveness.keep_alive_period = None;
+    edit(&mut c);
+    c
+}
+
+fn net(edit: impl Fn(&mut Config)) -> Net {
+    let mut b_cfg = config(&edit);
+    b_cfg.test_hooks().locator = b"server".to_vec();
+    let mut n = Net::new(config(&edit), b_cfg, Vec::new());
+    n.strict_joins = true;
+    for _ in 0..8 {
+        n.step(usize::MAX);
+    }
+    assert!(n.ends[A].is_multipath() && n.ends[B].is_multipath());
+    assert!(n.ends[A].hold_negotiated() && n.ends[B].hold_negotiated());
+    n
+}
+
+impl Net {
+    fn read_b(&mut self) {
+        while let Ok(Some(k)) = self.ends[B].accept(Dir::Bidi) {
+            self.s.push(k);
+        }
+        let mut buf = vec![0u8; 1 << 16];
+        for &k in &self.s {
+            while let Ok(Some((n, _))) = self.ends[B].read(k, &mut buf) {
+                if n == 0 {
+                    break;
+                }
+            }
+        }
+    }
+
+    fn run_for(&mut self, ms: u64) {
+        for _ in 0..ms / 5 {
+            self.step(usize::MAX);
+            self.read_b();
+            self.advance(5);
+        }
+        self.step(usize::MAX);
+        self.read_b();
+    }
+
+    fn reset_counts(&mut self) {
+        for l in self.links.values_mut() {
+            l.x.a = Counts::default();
+            l.x.b = Counts::default();
+        }
+    }
+
+    /// Two-way traffic: A writes `len` bytes on a new stream, B echoes
+    /// `len` bytes back on it.
+    fn traffic(&mut self, len: usize) {
+        let k = self.ends[A].open(Dir::Bidi).unwrap();
+        let data = vec![0x5au8; len];
+        assert_eq!(self.ends[A].write(k, &data).unwrap(), len);
+        self.run_for(20);
+        let b = *self.s.last().expect("B accepted the stream");
+        assert_eq!(self.ends[B].write(b, &data).unwrap(), len);
+        self.run_for(300);
+    }
+
+    fn hold(&mut self, side: usize, pipe: u64, hold: bool) -> Result<(), PipeError> {
+        self.ends[side].set_pipe_hold(PipeId::new(pipe), hold)
+    }
+
+    fn held(&self, side: usize, pipe: u64) -> (bool, bool, bool) {
+        let i = self.ends[side].pipe_info(PipeId::new(pipe)).unwrap();
+        (i.held, i.held_by.local, i.held_by.peer)
+    }
+}
+
+/// Pipe 0 and pipe 2, both joined and carrying traffic.
+fn two_pipes(edit: impl Fn(&mut Config)) -> Net {
+    let mut n = net(edit);
+    assert_eq!(n.add_pipe(&PipeOptions::default()), Some(2));
+    n.run_for(200);
+    n.traffic(64 * 1024);
+    assert!(
+        n.links[&2].a.stream > 0,
+        "pipe 2 carries data before the hold"
+    );
+    n
+}
+
+#[test]
+fn a_held_attachment_carries_only_keepalive_frames_both_ways() {
+    let mut n = two_pipes(|_| {});
+    n.hold(A, 2, true).unwrap();
+    n.run_for(50);
+    assert_eq!(n.held(A, 2), (true, true, false));
+    assert_eq!(n.held(B, 2), (true, false, true), "the peer's hold binds B");
+    // The hold went out as PIPE_STATUS Status 2 for pipe 2.
+    let sent: Vec<_> = n
+        .links
+        .values()
+        .flat_map(|l| l.a.statuses.clone())
+        .collect();
+    assert!(sent.contains(&(2, true)), "{sent:?}");
+    // B's own settings never override the peer's hold.
+    n.ends[B]
+        .update_pipe(
+            PipeId::new(2),
+            &PipeUpdate {
+                send_priority: zmux::Change::Set(0),
+                send_standby: zmux::Change::Set(false),
+                weight: zmux::Change::Set(8),
+                ..PipeUpdate::default()
+            },
+        )
+        .unwrap();
+    n.run_for(20);
+    n.reset_counts();
+    n.traffic(256 * 1024);
+    let l2 = &n.links[&2];
+    assert!(l2.a.only_keepalive(2), "A on held pipe 2: {:?}", l2.a);
+    assert!(l2.b.only_keepalive(2), "B on held pipe 2: {:?}", l2.b);
+    assert!(n.links[&0].a.stream > 0 && n.links[&0].b.stream > 0);
+    // The held member covers no direction and is listed apart.
+    let m = n.ends[A]
+        .members()
+        .into_iter()
+        .find(|m| m.pipes.contains(&PipeId::new(2)))
+        .unwrap();
+    assert_eq!(m.held, vec![PipeId::new(2)]);
+    assert_eq!(m.covered, zmux::proto::session::Directions::NONE);
+    assert!(n.events[A].iter().any(|e| matches!(
+        e,
+        CoreEvent::PipeHold { pipe, held: true, .. } if *pipe == PipeId::new(2)
+    )));
+}
+
+#[test]
+fn a_held_pipe_is_probed_while_the_session_is_idle() {
+    // Idle probes every 30 s; standby probing off: a held pipe is still
+    // probed at the default standby_probe cadence.
+    let mut n = two_pipes(|c| {
+        c.liveness.probe_interval = Some(Duration::from_secs(30));
+        c.liveness.standby_probe = None;
+    });
+    n.hold(A, 2, true).unwrap();
+    n.run_for(50);
+    n.reset_counts();
+    n.run_for(5_000);
+    let l2 = &n.links[&2];
+    assert!(l2.a.pings >= 3, "A probes the held pipe: {:?}", l2.a);
+    assert!(l2.b.pings >= 3, "B probes the held pipe: {:?}", l2.b);
+    assert!(l2.a.only_keepalive(2) && l2.b.only_keepalive(2));
+    // Each PIPE_ACK on the held pipe answers a PIPE_PING on it.
+    assert!(l2.b.acks <= l2.a.pings && l2.a.acks <= l2.b.pings);
+    assert!(n.alive());
+}
+
+#[test]
+fn only_the_holder_releases_and_release_restores_the_pipe() {
+    let mut n = two_pipes(|_| {});
+    n.hold(A, 2, true).unwrap();
+    n.run_for(50);
+    // B cannot release A's hold: its own hold is already clear.
+    n.hold(B, 2, false).unwrap();
+    n.run_for(50);
+    assert_eq!(n.held(B, 2), (true, false, true));
+    // Both hold: A's release leaves B's hold in force.
+    n.hold(B, 2, true).unwrap();
+    n.run_for(50);
+    n.hold(A, 2, false).unwrap();
+    n.run_for(50);
+    assert_eq!(n.held(A, 2), (true, false, true));
+    assert_eq!(n.held(B, 2), (true, true, false));
+    n.hold(B, 2, false).unwrap();
+    n.run_for(50);
+    assert_eq!(n.held(A, 2), (false, false, false));
+    assert_eq!(n.held(B, 2), (false, false, false));
+    // Repeating the current value sends nothing.
+    n.reset_counts();
+    n.hold(A, 2, false).unwrap();
+    n.run_for(50);
+    assert!(n.links.values().all(|l| l.a.statuses.is_empty()));
+    n.traffic(256 * 1024);
+    assert!(n.links[&2].a.stream > 0, "released pipe 2 takes data again");
+}
+
+#[test]
+fn ordinary_join_observation_follows_its_original_writer() {
+    let mut n = two_pipes(|_| {});
+    n.hold(A, 2, true).unwrap();
+    n.run_for(50);
+    let pipe = PipeId::new(0);
+    let core = &mut n.ends[A];
+    let stream = core.open(Dir::Bidi).unwrap();
+    core.write(stream, b"ordinary output on the bootstrap pipe")
+        .unwrap();
+    let mut out = zmux::proto::session::TransmitBuf::default();
+    core.poll_transmit(pipe, n.now, &mut out);
+    let bytes = out.stream_len();
+    assert!(bytes > 2);
+    let before = core.shaping_meters().wire_out;
+    core.transmit_progress(pipe.into(), &mut out, 1, false, n.now);
+    assert_eq!(core.shaping_meters().wire_out, before + 1);
+    // Import the observation into full policy state while this batch is in flight.
+    core.set_shaping_limits(zmux::shaping::Limits::default())
+        .unwrap();
+    core.transmit_progress(pipe.into(), &mut out, 2, false, n.now);
+    assert_eq!(core.shaping_meters().wire_out, before + 2);
+    // Replacing the instance retires its outstanding observation.
+    core.set_shaper(None).unwrap();
+    core.transmit_progress(pipe.into(), &mut out, bytes, true, n.now);
+    core.pipe_written(pipe, bytes, n.now);
+    assert_eq!(core.shaping_meters().wire_out, 0);
+}
+
+#[test]
+fn holding_the_last_serving_pipe_suspends_and_release_resumes() {
+    let mut n = net(|c| c.resume_timeout = Some(Duration::from_secs(30)));
+    let pipe = PipeId::new(0);
+    let core = &mut n.ends[A];
+    core.set_shaper(Some(std::sync::Arc::new(
+        |_: &zmux::shaping::ShapedPipe| None,
+    )))
+    .unwrap();
+    let stream = core.open(Dir::Bidi).unwrap();
+    core.write(stream, b"before suspend").unwrap();
+    let mut out = zmux::proto::session::TransmitBuf::default();
+    core.poll_transmit(pipe, n.now, &mut out);
+    let bytes = out.stream_len();
+    assert!(bytes > 0);
+    core.transmit_progress(pipe.into(), &mut out, bytes, true, n.now);
+    core.pipe_written(pipe, bytes, n.now);
+    let mut wire = Vec::new();
+    out.copy_to_vec(&mut wire);
+    n.feed(0, B, &wire);
+    assert_eq!(n.ends[A].shaping_meters().wire_out, bytes);
+
+    n.hold(A, 0, true).unwrap();
+    n.run_for(50);
+    assert_eq!(n.ends[A].state(), State::Suspended);
+    assert_eq!(
+        n.ends[B].state(),
+        State::Suspended,
+        "the peer's hold suspends B"
+    );
+    assert!(n.events[A].contains(&CoreEvent::Suspended));
+    n.reset_counts();
+    n.run_for(3_000);
+    // Suspended and held: probes go on, nothing else.
+    let l0 = &n.links[&0];
+    assert!(l0.a.pings > 0 && l0.a.only_keepalive(0), "{:?}", l0.a);
+    n.hold(A, 0, false).unwrap();
+    n.run_for(100);
+    assert_eq!(n.ends[A].state(), State::Active);
+    assert_eq!(n.ends[B].state(), State::Active);
+    assert!(n.events[A].contains(&CoreEvent::Resumed));
+    assert_eq!(n.ends[A].shaping_meters().wire_out, bytes);
+}
+
+#[test]
+fn holding_the_last_serving_pipe_without_resume_closes_with_no_viable_path() {
+    let mut n = net(|_| {});
+    n.reset_counts();
+    n.hold(A, 0, true).unwrap();
+    assert!(n.ends[A].state() >= State::Closing);
+    n.run_for(50);
+    // CONNECTION_CLOSE goes on the held pipe.
+    assert_eq!(n.links[&0].a.close, 1);
+    assert!(n.links[&0].a.only_keepalive(0), "{:?}", n.links[&0].a);
+}
+
+#[test]
+fn a_held_join_has_status_2_and_no_first_batch() {
+    let mut n = net(|_| {});
+    // Data waits while the join goes: a first batch would carry it.
+    let k = n.ends[A].open(Dir::Bidi).unwrap();
+    n.ends[A].write(k, &[7u8; 4096]).unwrap();
+    let id = n.add_pipe(&PipeOptions::default().with_hold(true)).unwrap();
+    n.run_for(200);
+    assert_eq!(n.held(A, id), (true, true, false));
+    assert_eq!(
+        n.held(B, id),
+        (true, false, true),
+        "the Hello's Status 2 holds it"
+    );
+    let l = &n.links[&id];
+    assert!(l.a.only_keepalive(id), "{:?}", l.a);
+    assert!(l.b.only_keepalive(id), "{:?}", l.b);
+    assert_eq!(n.ends[B].stats().join_batch_dropped, 0);
+}
+
+#[test]
+fn frames_in_flight_when_the_hold_takes_effect_are_processed_and_counted() {
+    let mut n = two_pipes(|_| {});
+    // B's next batches on pipe 2 are in flight for 100 ms.
+    n.links.get_mut(&2).unwrap().flows[B].delay = Duration::from_millis(100);
+    n.reset_counts();
+    let b = *n.s.last().unwrap();
+    n.ends[B].write(b, &vec![1u8; 128 * 1024]).unwrap();
+    n.step(usize::MAX);
+    assert!(n.links[&2].b.stream > 0, "B put data on pipe 2");
+    n.hold(A, 2, true).unwrap();
+    n.run_for(300);
+    assert!(n.ends[A].stats().held_arrivals > 0);
+    assert!(n.alive());
+}
+
+#[test]
+fn hold_needs_multipath_and_both_ends() {
+    // Without pipe authentication the session is not multipath.
+    let mut c = Config::default();
+    c.pipe_auth = PipeAuth::default();
+    let mut n = Net::new(c.clone(), c, Vec::new());
+    for _ in 0..8 {
+        n.step(usize::MAX);
+    }
+    assert!(!n.ends[A].hold_negotiated());
+    assert!(matches!(
+        n.ends[A].set_pipe_hold(PipeId::new(0), true),
+        Err(PipeError::NotNegotiated)
+    ));
+}

@@ -596,7 +596,8 @@ impl SessionCore {
         let mut stable = Directions::NONE;
         for a in &self.atts {
             let id = PipeId(a.id());
-            if except.contains(&id) {
+            // A held attachment serves no direction (MULTIPATH Section 9.1).
+            if except.contains(&id) || a.held() {
                 continue;
             }
             let Some(h) = self.pipe_health(id) else {
@@ -763,7 +764,7 @@ impl SessionCore {
             for i in 0..self.atts.len() {
                 let a = self.atts.at(i);
                 if a.health()
-                    .and_then(|h| h.deadline(self.config.stability.hold_for))
+                    .and_then(|h| h.deadline(self.config.session_policy.stability.hold_for))
                     .is_some_and(|due| due <= self.now)
                 {
                     self.sync_pipe_health(a.id());
@@ -772,9 +773,34 @@ impl SessionCore {
         }
     }
 
-    pub(super) fn health_proof(&mut self, id: u64, half: PipeHalf, acked_ping: Option<u64>) {
+    pub(super) fn receive_probe_floor(&self, id: u64) -> Option<u64> {
+        let attachment = self.att(id)?;
+        let [_, receive] = attachment
+            .health()?
+            .rounds(attachment.out().is_some(), attachment.inp().is_some());
+        receive
+            .filter(|round| !round.proved())
+            .map(Round::previous_pings)
+    }
+
+    #[cfg(all(feature = "test-hooks", feature = "tokio", not(loom)))]
+    pub(crate) fn fixture_prove_stability(&mut self, pipe: PipeId, at: Instant) {
+        self.tick(at);
+        let Some(pings) = self.out_ref(pipe.0).map(OutPipe::pings_sent) else {
+            return;
+        };
+        let probe = Some(pings + 1);
+        self.record_health_proof(pipe.0, PipeHalf::Outbound, [probe, probe], false);
+    }
+
+    pub(super) fn record_health_proof(
+        &mut self,
+        id: u64,
+        half: PipeHalf,
+        acked_probes: [Option<u64>; 2],
+        revalidated: bool,
+    ) {
         let now = self.now;
-        let matched_return = self.rx == id;
         let Some(a) = self.att_mut(id) else { return };
         let (send, receive) = (a.out().is_some(), a.inp().is_some());
         let Some(health) = a.health_mut() else { return };
@@ -791,8 +817,11 @@ impl SessionCore {
                     changed = true;
                 }
                 PipeHalf::Outbound
-                    if (i == 0 || matched_return)
-                        && acked_ping.is_some_and(|ping| ping > round.previous_pings()) =>
+                    if acked_probes[i].is_some_and(|ping| {
+                        // The revalidation ACK starts this round and is its first proof.
+                        ping > round.previous_pings()
+                            || revalidated && ping == round.previous_pings()
+                    }) =>
                 {
                     round.mark_proved();
                     changed = true;
@@ -885,18 +914,18 @@ impl SessionCore {
             AttachmentPhase::Observing
         };
         let inputs = |round: Option<Round>, revalidating| {
-            let evidence = match round
-                .and_then(|round| Some((round.since, round.proof(out.is_some())?)))
-            {
-                Some((since, proof))
-                    if now.saturating_duration_since(since) >= self.config.stability.hold_for =>
-                {
-                    Evidence::Settled(proof)
-                }
-                Some((_, proof)) => Evidence::Current(proof),
-                None if since_join < OBSERVATION_GRACE => Evidence::Initial,
-                None => Evidence::Idle,
-            };
+            let evidence =
+                match round.and_then(|round| Some((round.since, round.proof(out.is_some())?))) {
+                    Some((since, proof))
+                        if now.saturating_duration_since(since)
+                            >= self.config.session_policy.stability.hold_for =>
+                    {
+                        Evidence::Settled(proof)
+                    }
+                    Some((_, proof)) => Evidence::Current(proof),
+                    None if since_join < OBSERVATION_GRACE => Evidence::Initial,
+                    None => Evidence::Idle,
+                };
             DirectionInputs {
                 round: round.map(|r| DirectionEvidence {
                     generation: r.generation,

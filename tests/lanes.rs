@@ -24,8 +24,8 @@ use std::time::{Duration, Instant};
 use zmux::proto::frame::Dir;
 use zmux::proto::record::Framing;
 use zmux::proto::session::{
-    Config, CoreEvent, LaneAccept, LaneId, PipeId, Role, SessionCore, State, StreamKey, Transmit,
-    TransmitBuf,
+    Config, CoreEvent, LaneAccept, LaneId, PipeEnd, PipeId, Role, SessionCore, State, StreamKey,
+    Transmit, TransmitBuf,
 };
 
 const P0: PipeId = PipeId::new(0);
@@ -520,10 +520,12 @@ impl zmux::shaping::Shaper for DelayAll {
         zmux::shaping::Caps::PLAN
     }
 
-    fn plan(&mut self, view: &zmux::shaping::RecordView, plan: &mut zmux::shaping::RecordPlan) {
+    fn sample_record(&mut self, view: &zmux::shaping::RecordView) -> zmux::shaping::RecordPlan {
+        let mut plan = zmux::shaping::RecordPlan::default();
         let _ = view;
         plan.delay = Duration::from_millis(5);
         plan.pad_to = 400;
+        plan
     }
 
     fn on_event(&mut self, _: &zmux::shaping::Event, _: &mut zmux::shaping::Effects) {}
@@ -685,4 +687,50 @@ fn a_simultaneous_close_with_lanes_ends_both_waits_at_once() {
             at - start
         );
     }
+}
+
+/// Once every inbound lane of the pipe has ended no `PIPE_ACK` can arrive,
+/// so a close waiting for its lanes' data to be acknowledged stops waiting
+/// at once and writes `CONNECTION_CLOSE`: the clock does not move after
+/// the close.
+#[test]
+fn the_last_inbound_end_during_the_close_wait_ends_its_wait() {
+    let mut cfg = Config::default();
+    cfg.test_hooks().linger_timeout = Some(Duration::from_secs(10));
+    let mut p = LanePair::new(cfg.clone(), cfg);
+    p.reverse = false;
+    const LEN: usize = 192 * 1024;
+    for j in 0..4 {
+        let k = p.a.open(Dir::Uni).unwrap();
+        assert!(p.a.write(k, &pattern(j, LEN)).unwrap() > 0);
+        p.a.finish(k).ok();
+    }
+    p.run(Duration::from_millis(2));
+    assert!(p.a.pipe_info(P0).unwrap().lanes_out > 1);
+    // More data on the lanes, which B receives but never acknowledges.
+    for j in 4..8 {
+        let k = p.a.open(Dir::Uni).unwrap();
+        assert!(p.a.write(k, &pattern(j, LEN)).unwrap() > 0);
+        p.a.finish(k).ok();
+    }
+    let pump = |p: &mut LanePair| {
+        for _ in 0..64 {
+            p.events();
+            if p.send(true) == 0 {
+                break;
+            }
+        }
+    };
+    pump(&mut p);
+    let now = p.now;
+    p.a.close(zmux::proto::VarInt::from_u32(1), b"", now);
+    pump(&mut p);
+    assert!(p.shut[0].is_none(), "the close waits for the lanes' data");
+    p.a.pipe_ended(P0.lane(0), PipeEnd::Eof, now);
+    pump(&mut p);
+    assert_eq!(
+        p.shut[0],
+        Some(now),
+        "CONNECTION_CLOSE was not written with every inbound lane ended"
+    );
 }

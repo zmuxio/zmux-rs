@@ -129,6 +129,10 @@ pub enum SessionError {
     },
     /// The peer's parameters did not arrive in time.
     HandshakeTimeout,
+    /// The carrier's own handshake (TLS, QUIC, an Establish) failed before
+    /// it completed: no session existed, nothing of the peer's early input
+    /// was processed, and no `CONNECTION_CLOSE` was sent.
+    HandshakeFailed,
     /// The endpoint sent early data and the peer's parameters show that it
     /// cannot take it (not a zmux endpoint, or no bidirectional streams
     /// accepted): the peer processed none of it. The streams may be opened
@@ -227,6 +231,7 @@ impl SessionError {
             | Self::IdleTimeout { remote }
             | Self::ResumeFailed { remote, .. } => *remote,
             Self::HandshakeTimeout
+            | Self::HandshakeFailed
             | Self::EarlyDataRejected
             | Self::ResumeTimeout { .. }
             | Self::PipesLost { .. } => false,
@@ -290,6 +295,7 @@ impl SessionError {
             // A session's end is never an operation's timeout.
             Self::IdleTimeout { .. }
             | Self::HandshakeTimeout
+            | Self::HandshakeFailed
             | Self::ResumeTimeout { .. }
             | Self::EarlyDataRejected => io::ErrorKind::ConnectionAborted,
             Self::PipesLost { .. } | Self::ResumeFailed { .. } => io::ErrorKind::ConnectionReset,
@@ -331,6 +337,7 @@ impl fmt::Display for SessionError {
             }
             Self::IdleTimeout { remote } => write!(f, "idle timeout ({})", side(*remote)),
             Self::HandshakeTimeout => f.write_str("handshake timeout"),
+            Self::HandshakeFailed => f.write_str("carrier handshake failed"),
             Self::EarlyDataRejected => f.write_str(
                 "early data rejected: the peer processed none of it; retry on a new session without early data",
             ),
@@ -544,7 +551,8 @@ pub enum OpenError {
     /// No stream credit now; wait for [`super::CoreEvent::StreamsAvailable`]
     /// (the drivers' waiting opens do), or try later.
     Blocked,
-    /// The budget cannot admit the receiving half of a bidirectional stream.
+    /// The budget cannot admit the receiving half of a bidirectional stream
+    /// now. Waiting opens wait for the budget's next release instead.
     MemoryBudget,
     /// The peer sent GOAWAY, or the session is shutting down; the stream
     /// may be opened on another session.
@@ -743,7 +751,7 @@ pub enum PipeError {
     CallerCancelled(Option<std::sync::Arc<io::Error>>),
     /// Every wire pipe ID of the local endpoint's parity has been used.
     IdExhausted,
-    /// Multipath is not in use in this session.
+    /// The feature required by this operation is not in use in this session.
     NotNegotiated,
     /// The session is not established yet.
     NotEstablished,
@@ -752,6 +760,8 @@ pub enum PipeError {
     Deferred,
     /// No such pipe (it was retired).
     UnknownPipe,
+    /// The attachment has no sending direction.
+    WrongDirection,
     /// A planned drain would leave the session without a required direction.
     NoDirectionCoverage,
     /// The memory budget could not reserve this carrier's working space.
@@ -816,12 +826,13 @@ impl fmt::Display for PipeError {
             Self::CallerCancelled(Some(error)) => error.fmt(f),
             Self::CallerCancelled(None) => f.write_str("join cancelled"),
             Self::IdExhausted => f.write_str("pipe ID space exhausted"),
-            Self::NotNegotiated => f.write_str("multipath not in use"),
+            Self::NotNegotiated => f.write_str("feature not in use"),
             Self::JoinPending(m) => write!(f, "join pending: {m}"),
             Self::JoinSecretSet => f.write_str("join secret already set"),
             Self::NotEstablished => f.write_str("session not established"),
             Self::Deferred => f.write_str("joining is deferred"),
             Self::UnknownPipe => f.write_str("unknown pipe"),
+            Self::WrongDirection => f.write_str("pipe has no sending direction"),
             Self::NoDirectionCoverage => {
                 f.write_str("planned drain would leave a direction uncovered")
             }
@@ -863,6 +874,7 @@ impl From<PipeError> for io::Error {
             }
             PipeError::JoinSecretSet => io::ErrorKind::AlreadyExists,
             PipeError::UnknownPipe => io::ErrorKind::NotFound,
+            PipeError::WrongDirection => io::ErrorKind::InvalidInput,
             PipeError::InvalidArgument | PipeError::InvalidOptions(_) | PipeError::CarrierLoop => {
                 io::ErrorKind::InvalidInput
             }

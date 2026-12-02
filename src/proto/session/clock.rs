@@ -72,7 +72,7 @@ impl ClockDomain {
         self.now_with(|| {
             #[cfg(feature = "tokio")]
             {
-                ::tokio::time::Instant::now().into_std()
+                tokio::time::Instant::now().into_std()
             }
             #[cfg(not(feature = "tokio"))]
             Instant::now()

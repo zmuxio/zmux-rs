@@ -8,7 +8,7 @@ use crate::proto::frame::{DatagramAck, DatagramChannelKind, Frame};
 use crate::proto::varint;
 
 use super::output::Records;
-use super::{PipeId, SessionCore};
+use super::{PipeError, PipeId, SessionCore};
 
 const TUPLE_INTERVAL: Duration = Duration::from_millis(25);
 const RATE_WINDOW: Duration = Duration::from_secs(1);
@@ -37,9 +37,10 @@ impl AdaptivePair {
 pub struct DatagramLossSample {
     /// Local monotonic observation time.
     pub observed_at: Instant,
-    /// Positive source generation scoped to this pipe and representation.
-    /// Use a strictly higher generation to announce a replacement, with zero
-    /// finalized attempts if outcomes are not yet available.
+    /// Positive source generation scoped to this pipe and representation,
+    /// the one `set_datagram_source_generation` installs. A strictly higher
+    /// generation replaces the source; with zero finalized attempts it only
+    /// announces it, and announcing the first source keeps the evidence.
     pub source_generation: u64,
     /// Original attempts for which the provider knows the final outcome.
     pub finalized: u64,
@@ -167,36 +168,25 @@ fn fresh(at: Instant, now: Instant) -> bool {
 
 #[derive(Debug)]
 struct Loss {
-    sample: DatagramLossSample,
+    observed_at: Instant,
+    finalized: u64,
+    lost: u64,
     since: Instant,
     alternative_since: Instant,
 }
 
-#[derive(Debug)]
-enum LossSource {
-    Current(Loss),
-    Expired(u64),
-}
-
-impl LossSource {
-    fn generation(&self) -> u64 {
-        match self {
-            Self::Current(loss) => loss.sample.source_generation,
-            Self::Expired(generation) => *generation,
-        }
-    }
-
-    fn current(&self) -> Option<&Loss> {
-        match self {
-            Self::Current(loss) => Some(loss),
-            Self::Expired(_) => None,
-        }
-    }
+/// The provider source of one outbound path's evidence. Generation 0 is no
+/// source yet; `expired` marks a generation whose path identity the engine
+/// replaced.
+#[derive(Clone, Copy, Debug, Default)]
+struct Source {
+    generation: u64,
+    expired: bool,
 }
 
 impl Loss {
     fn evidence(&self, now: Instant) -> Option<&Self> {
-        (self.sample.finalized >= 32 && fresh(self.sample.observed_at, now)).then_some(self)
+        (self.finalized >= 32 && fresh(self.observed_at, now)).then_some(self)
     }
 
     fn qualifies_as_alternative(&self, now: Instant) -> bool {
@@ -204,8 +194,7 @@ impl Loss {
     }
 
     fn compare(&self, percent: u8) -> std::cmp::Ordering {
-        (u128::from(self.sample.lost) * 100)
-            .cmp(&(u128::from(self.sample.finalized) * u128::from(percent)))
+        (u128::from(self.lost) * 100).cmp(&(u128::from(self.finalized) * u128::from(percent)))
     }
 }
 
@@ -234,7 +223,8 @@ fn latch(
 struct Dispatches {
     recent: VecDeque<Dispatch>,
     timing: Option<Timing>,
-    loss: Option<LossSource>,
+    source: Source,
+    loss: Option<Loss>,
     revision: u64,
 }
 
@@ -346,15 +336,50 @@ impl Feedback {
             .retain(|&a, (b, _)| a != path && *b != path);
     }
 
-    fn reset_outbound(&mut self, path: Path) {
+    /// Starts a new evidence sequence on `path`: its dispatch history, loss
+    /// and timing evidence and the pairings that depend on them end.
+    fn restart(&mut self, path: Path, source: Source) {
         let dispatches = self.dispatched.entry(path).or_default();
         dispatches.revision += 1;
         dispatches.recent.clear();
         dispatches.timing = None;
-        if let Some(source) = &mut dispatches.loss {
-            *source = LossSource::Expired(source.generation());
-        }
+        dispatches.loss = None;
+        dispatches.source = source;
         self.clear_pairings(path);
+    }
+
+    /// The engine replaced the identity of `path`: its registered source
+    /// generation expires.
+    fn reset_outbound(&mut self, path: Path) {
+        let generation = self.source(path).generation;
+        self.restart(
+            path,
+            Source {
+                generation,
+                expired: generation != 0,
+            },
+        );
+    }
+
+    fn source(&self, path: Path) -> Source {
+        self.dispatched
+            .get(&path)
+            .map(|d| d.source)
+            .unwrap_or_default()
+    }
+
+    fn set_source_generation(&mut self, path: Path, generation: u64) -> bool {
+        if generation <= self.source(path).generation {
+            return false;
+        }
+        self.restart(
+            path,
+            Source {
+                generation,
+                expired: false,
+            },
+        );
+        true
     }
 
     fn report_loss(
@@ -364,39 +389,45 @@ impl Feedback {
         now: Instant,
     ) -> Result<bool, DatagramLossSourceExpired> {
         let generation = sample.source_generation;
-        let source = self.dispatched.get(&path).and_then(|d| d.loss.as_ref());
-        if matches!(source, Some(LossSource::Expired(old)) if *old == generation) {
+        let source = self.source(path);
+        if source.expired && generation == source.generation {
             return Err(DatagramLossSourceExpired {
                 source_generation: generation,
             });
         }
-        if generation == 0 || sample.lost > sample.finalized || !fresh(sample.observed_at, now) {
+        if generation == 0
+            || generation < source.generation
+            || sample.lost > sample.finalized
+            || !fresh(sample.observed_at, now)
+        {
             return Ok(false);
         }
-        if let Some(source) = source {
-            let previous = source.generation();
-            if generation < previous
-                || (generation == previous
-                    && source
-                        .current()
-                        .is_some_and(|loss| sample.observed_at <= loss.sample.observed_at))
-            {
-                return Ok(false);
+        if generation > source.generation {
+            // Announcing the first source keeps the evidence gathered without one.
+            if source.generation == 0 && sample.finalized == 0 {
+                self.dispatched.entry(path).or_default().source.generation = generation;
+            } else {
+                self.set_source_generation(path, generation);
             }
-            if generation > previous {
-                self.reset_outbound(path);
+            if sample.finalized == 0 {
+                return Ok(true);
             }
         }
         let dispatches = self.dispatched.entry(path).or_default();
-        let prior = dispatches.loss.as_ref().and_then(LossSource::current);
+        let prior = dispatches.loss.as_ref();
         let at = sample.observed_at;
-        dispatches.loss = Some(LossSource::Current(Loss {
-            sample,
+        if prior.is_some_and(|loss| at <= loss.observed_at) {
+            return Ok(false);
+        }
+        dispatches.loss = Some(Loss {
+            observed_at: at,
+            finalized: sample.finalized,
+            lost: sample.lost,
             since: prior.and_then(|p| p.evidence(at)).map_or(at, |p| p.since),
             alternative_since: prior
                 .filter(|p| p.qualifies_as_alternative(at))
                 .map_or(at, |p| p.alternative_since),
-        }));
+        });
         Ok(true)
     }
 
@@ -435,10 +466,7 @@ impl Feedback {
             .get(&primary)
             .filter(|(path, _)| *path == alternate)
             .map(|(_, impairments)| impairments);
-        let loss = match (
-            a.loss.as_ref().and_then(LossSource::current),
-            b.loss.as_ref().and_then(LossSource::current),
-        ) {
+        let loss = match (a.loss.as_ref(), b.loss.as_ref()) {
             (Some(a), Some(b)) if a.evidence(now).is_some() && b.qualifies_as_alternative(now) => {
                 latch(
                     prior.and_then(|p| p.loss),
@@ -707,18 +735,70 @@ impl SessionCore {
         now: Instant,
     ) -> Result<bool, DatagramLossSourceExpired> {
         self.tick(now);
-        if !self.is_established()
-            || !self.features.same_family
-            || !self
-                .out_ref(pipe.0)
-                .is_some_and(super::pipes::OutPipe::is_live)
-            || (channel == DatagramChannelKind::Native && self.channel_for(pipe.0).is_none())
-        {
+        if self.datagram_evidence_path(pipe, channel).is_err() {
             return Ok(false);
         }
         let now = self.now;
         self.datagram_feedback_mut()
             .report_loss((pipe.0, channel), sample, now)
+    }
+
+    /// Replaces the provider source of the outgoing evidence on this pipe and
+    /// carrier mode: the same generation that
+    /// [`DatagramLossSample::source_generation`] carries. The path's loss and
+    /// timing evidence and the Adaptive pairings that depend on it are
+    /// cleared, including when the first source (generation 1 or more) is
+    /// installed; the next sample of the new generation starts a new sequence
+    /// whatever the time of the earlier ones. To declare the first source and
+    /// keep the evidence, report a sample with zero finalized attempts.
+    ///
+    /// # Errors
+    /// [`PipeError::NotEstablished`] before the session is established,
+    /// [`PipeError::UnknownPipe`] for a pipe without a live sending direction,
+    /// and [`PipeError::InvalidArgument`] when the path keeps no datagram
+    /// evidence (no same-family peer, or no native channel for
+    /// [`DatagramChannelKind::Native`]) or `generation` is not strictly higher
+    /// than the current one.
+    pub fn set_datagram_source_generation(
+        &mut self,
+        pipe: PipeId,
+        channel: DatagramChannelKind,
+        generation: u64,
+        now: Instant,
+    ) -> Result<(), PipeError> {
+        self.tick(now);
+        self.datagram_evidence_path(pipe, channel)?;
+        if self
+            .datagram_feedback_mut()
+            .set_source_generation((pipe.0, channel), generation)
+        {
+            Ok(())
+        } else {
+            Err(PipeError::InvalidArgument)
+        }
+    }
+
+    /// Whether the outgoing path keeps datagram evidence from a provider.
+    fn datagram_evidence_path(
+        &self,
+        pipe: PipeId,
+        channel: DatagramChannelKind,
+    ) -> Result<(), PipeError> {
+        if !self.is_established() {
+            return Err(PipeError::NotEstablished);
+        }
+        if !self
+            .out_ref(pipe.0)
+            .is_some_and(super::pipes::OutPipe::is_live)
+        {
+            return Err(PipeError::UnknownPipe);
+        }
+        if !self.features.same_family
+            || (channel == DatagramChannelKind::Native && self.channel_for(pipe.0).is_none())
+        {
+            return Err(PipeError::InvalidArgument);
+        }
+        Ok(())
     }
 
     pub(super) fn datagram_impairment(&mut self, primary: Path, alternate: Path) -> bool {
@@ -971,6 +1051,17 @@ fn encode_ranges(mut descending: impl Iterator<Item = u64>, out: &mut [u8]) -> (
     (first_range, written)
 }
 
+/// Feeds a peer `DATAGRAM_ACK` to the timing owner, as a received frame does.
+#[cfg(all(
+    feature = "test-hooks",
+    any(feature = "tokio", feature = "blocking"),
+    not(loom)
+))]
+pub(crate) fn deliver_datagram_ack(core: &mut SessionCore, ack: DatagramAck<'_>, now: Instant) {
+    core.tick(now);
+    core.on_datagram_ack(ack);
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1118,6 +1209,46 @@ mod tests {
             feedback.report_loss(native, sample(1, next), next),
             Ok(false)
         );
+    }
+
+    #[test]
+    fn explicit_source_generation_restarts_the_evidence() {
+        let origin = Instant::now();
+        let now = origin + Duration::from_millis(1);
+        let mut feedback = Feedback::default();
+        for seq in 0..3 {
+            ack(feedback.dispatched.entry(A).or_default(), seq, now, 200);
+            ack(feedback.dispatched.entry(B).or_default(), seq + 3, now, 50);
+        }
+        assert!(evaluate(&mut feedback, now));
+        // Installing the first source clears the evidence gathered without one.
+        assert!(!feedback.set_source_generation(B, 0));
+        assert!(feedback.set_source_generation(B, 1));
+        assert!(feedback.dispatched[&B].timing.is_none());
+        assert!(!evaluate(&mut feedback, now));
+        assert!(!feedback.set_source_generation(B, 1));
+        let sample = |source_generation, observed_at| DatagramLossSample {
+            observed_at,
+            source_generation,
+            finalized: 100,
+            lost: 0,
+        };
+        assert_eq!(feedback.report_loss(B, sample(1, now), now), Ok(true));
+        assert!(feedback.set_source_generation(B, 2));
+        assert!(feedback.dispatched[&B].loss.is_none());
+        // The new sequence ignores the times of the replaced generation.
+        assert_eq!(feedback.report_loss(B, sample(2, origin), now), Ok(true));
+        assert_eq!(feedback.report_loss(B, sample(1, now), now), Ok(false));
+        // An engine replacement expires the generation the setter installed.
+        feedback.reset_outbound(B);
+        assert_eq!(
+            feedback.report_loss(B, sample(2, now), now),
+            Err(DatagramLossSourceExpired {
+                source_generation: 2
+            })
+        );
+        assert!(feedback.set_source_generation(B, 3));
+        assert_eq!(feedback.report_loss(B, sample(3, now), now), Ok(true));
     }
 
     fn ack(dispatches: &mut Dispatches, sequence: u64, now: Instant, sample: u64) {

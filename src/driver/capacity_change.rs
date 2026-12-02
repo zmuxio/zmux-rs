@@ -5,19 +5,22 @@ use std::fmt;
 use std::future::Future;
 use std::io;
 use std::pin::Pin;
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock};
 use std::time::{Duration, Instant};
 
 use tokio::sync::watch;
 
-use super::attachment::CarrierReservation;
-use super::handle::{Driver, State, WeakSession, session_ended_wait};
-use super::handle::{Pipe, Session};
+use super::attachment::{CarrierReservation, PipeOutcome};
+use super::handle::{Driver, Session, Shared, State, WeakSession, session_ended_wait};
 use crate::proto::session::JoinDeadline;
 use crate::{
     AccountingTicket, CandidateId, Directions, MemberId, PipeDirection, PipeError, PipeFailure,
     PipeId, PipeOptions, SessionError,
 };
+
+#[cfg(all(test, zmux_dev_checkout, feature = "test-hooks", feature = "tokio"))]
+#[rustfmt::skip]
+mod reservation_vectors;
 
 /// A locally suppressed attempt for a candidate key.
 #[derive(Clone, Copy, Debug, Eq, PartialEq, PartialOrd, Ord)]
@@ -37,6 +40,8 @@ pub enum RetryAdmission {
     Coverage,
     /// Authorization or topology excludes this candidate.
     Unauthorized,
+    /// The active replacement intent avoids this candidate.
+    CandidateAvoided,
     /// Opener or Join capacity is exhausted.
     Capacity,
     /// The operation deadline has elapsed.
@@ -55,6 +60,7 @@ impl fmt::Display for RetryAdmission {
             Self::DialAfter => "the host requires a later start",
             Self::Coverage => "the candidate no longer supplies needed coverage",
             Self::Unauthorized => "the candidate is excluded by authorization or topology",
+            Self::CandidateAvoided => "the replacement intent avoids the candidate",
             Self::Capacity => "opener or Join capacity is exhausted",
             Self::Deadline => "the operation deadline elapsed",
             Self::Stale => "the attempt reservation is no longer current",
@@ -172,8 +178,10 @@ pub enum AttemptCause {
     Manual,
     /// Cover a missing direction.
     Recovery,
-    /// Satisfy or replace a target quota.
+    /// Satisfy a target quota.
     Target,
+    /// Replace a member the target drains.
+    Replace,
 }
 
 /// Handshake to perform on the resources handed over by the opener.
@@ -276,7 +284,8 @@ impl<C: Send + 'static> CarrierOpenerFor<C> {
     }
 
     pub(super) async fn open(&self, request: OpenRequest) -> OpenedCarriersFor<C> {
-        (self.0)(request).await
+        let Self(open) = self;
+        open(request).await
     }
 }
 
@@ -371,10 +380,8 @@ impl AttemptResult {
             ) && matches!(
                 error,
                 Some(
-                    crate::PipeError::Io(_)
-                        | crate::PipeError::Failed(
-                            crate::PipeFailure::Carrier(_) | crate::PipeFailure::Stalled
-                        )
+                    PipeError::Io(_)
+                        | PipeError::Failed(PipeFailure::Carrier(_) | PipeFailure::Stalled)
                 )
             )
     }
@@ -428,6 +435,20 @@ impl fmt::Debug for Attempt {
 }
 
 impl Attempt {
+    fn new<D: Driver>(
+        session: &Session<D>,
+        submission: Submission,
+        progress: watch::Receiver<AttemptSnapshot>,
+    ) -> Self {
+        let owner = session.downgrade();
+        let cancel = Arc::new(move || {
+            if let Some(shared) = owner.shared() {
+                shared.command(|state| submission.cancel(state));
+            }
+        });
+        Self { cancel, progress }
+    }
+
     pub(super) fn member(&self) -> MemberId {
         self.progress.borrow().member
     }
@@ -718,11 +739,15 @@ struct Batch {
     revision: Option<(u64, u64)>,
     deadline: watch::Sender<Instant>,
     recovery: bool,
+    // A recovery batch whose attempt was confirmed and kept, so a later end
+    // with no work left finishes it instead of rolling it back.
+    recovered: bool,
     next_slot: usize,
     // Ordinary slots each name a reserved member. Recovery slots are attempts
     // within the one logical member transaction, sharing the batch's lifetime.
     work: BTreeMap<usize, AttemptWork>,
     finished: watch::Sender<bool>,
+    lost: Arc<OnceLock<MemberId>>,
 }
 
 impl Batch {
@@ -732,6 +757,31 @@ impl Batch {
 
     fn check<D: Driver>(&self, state: &State<D>, at: Instant) -> Result<(), ChangeError> {
         check_request(state, &self.request, self.revision, self.deadline(), at)
+    }
+
+    fn lost_member<D: Driver>(&self, state: &State<D>, pipe: Option<PipeId>) -> Option<MemberId> {
+        if self.recovery {
+            return None;
+        }
+        self.work
+            .values()
+            .filter(|work| work.confirmed)
+            .find_map(|work| {
+                work.pipes
+                    .iter()
+                    .copied()
+                    .filter(|id| pipe.is_none_or(|pipe| *id == pipe))
+                    .any(|pipe| {
+                        state.core.pipe_health(pipe).is_none_or(|health| {
+                            use crate::PipeHealthState::Ended;
+                            health.failure.is_some()
+                                || health.send.state == Ended
+                                || health.receive.state == Ended
+                        })
+                    })
+                    .then_some(work.id)
+                    .flatten()
+            })
     }
 }
 
@@ -904,7 +954,7 @@ impl Submission {
         }
         if state.now() >= request.deadline {
             if let Some(permit) = admission {
-                permit.suppress(crate::RetryAdmission::Deadline);
+                permit.suppress(RetryAdmission::Deadline);
             }
             return Err(AttemptReason::Deadline);
         }
@@ -918,8 +968,8 @@ impl Submission {
                     })
                 });
                 let blocked = match reason {
-                    AttemptReason::NoLongerNeeded if stale_binding => crate::RetryAdmission::Stale,
-                    AttemptReason::Deadline => crate::RetryAdmission::Deadline,
+                    AttemptReason::NoLongerNeeded if stale_binding => RetryAdmission::Stale,
+                    AttemptReason::Deadline => RetryAdmission::Deadline,
                     AttemptReason::NoLongerNeeded
                         if request.cause == AttemptCause::Recovery && {
                             let capacity = state.capacity();
@@ -927,10 +977,10 @@ impl Submission {
                             request.need.difference(missing) == request.need
                         } =>
                     {
-                        crate::RetryAdmission::Coverage
+                        RetryAdmission::Coverage
                     }
-                    AttemptReason::NoLongerNeeded => crate::RetryAdmission::Unauthorized,
-                    _ => crate::RetryAdmission::Stale,
+                    AttemptReason::NoLongerNeeded => RetryAdmission::Unauthorized,
+                    _ => RetryAdmission::Stale,
                 };
                 permit.suppress(blocked);
             }
@@ -942,7 +992,7 @@ impl Submission {
                 .peer_retry_at
                 .is_some_and(|retry| at < retry)
         {
-            permit.suppress(crate::RetryAdmission::RetryAfter);
+            permit.suppress(RetryAdmission::RetryAfter);
             return Err(AttemptReason::NoLongerNeeded);
         }
         let changes = &mut state.control.as_mut().expect("admitted attempt").changes;
@@ -952,7 +1002,7 @@ impl Submission {
             .ok_or(AttemptReason::HookFailed)?;
         if let Some(permit) = admission {
             permit.start().map_err(|reason| match reason {
-                crate::RetryAdmission::DialAfter => AttemptReason::DialAfter,
+                RetryAdmission::DialAfter => AttemptReason::DialAfter,
                 _ => AttemptReason::NoLongerNeeded,
             })?;
         }
@@ -1178,11 +1228,27 @@ pub struct ChangeResult {
     pub capacity: crate::CapacitySnapshot,
 }
 
+/// Finds an installed attempt by its host-visible identity.
+#[cfg(all(feature = "test-hooks", feature = "tokio"))]
+#[must_use]
+pub fn controller_attempt(session: &crate::Session, id: AttemptId) -> Option<Attempt> {
+    let state = session.shared().lock();
+    let changes = &state.control.as_ref()?.changes;
+    changes.batches.iter().find_map(|(&batch, work)| {
+        work.work.iter().find_map(|(&index, member)| {
+            let progress = &member.attempt.as_ref()?.progress;
+            (progress.borrow().id == id)
+                .then(|| Attempt::new(session, Submission { batch, index }, progress.subscribe()))
+        })
+    })
+}
+
 /// A pending capacity reservation. Dropping it cancels uncommitted work.
 #[derive(Debug)]
 pub struct CapacityChangeFor<D: Driver> {
     session: WeakSession<D>,
     id: u64,
+    lost: Arc<OnceLock<MemberId>>,
 }
 
 #[derive(Clone, Copy)]
@@ -1495,14 +1561,17 @@ impl<D: Driver> Session<D> {
                     .collect();
                 let (deadline, expires) = watch::channel(cutoff);
                 let (finished, ended) = watch::channel(false);
+                let lost = Arc::new(OnceLock::new());
                 let batch = Batch {
                     request,
                     revision,
                     deadline,
                     recovery: matches!(recovery, RecoveryAdmission::Begin),
+                    recovered: false,
                     next_slot: work.len(),
                     work,
                     finished,
+                    lost: lost.clone(),
                 };
                 changes.batches.insert(id, batch);
                 if let Some((generation, revision)) = revision {
@@ -1512,12 +1581,12 @@ impl<D: Driver> Session<D> {
                         batch: id,
                     });
                 }
-                (Some((id, expires, ended)), 0)
+                (Some((id, expires, ended, lost)), 0)
             };
             state.notify_capacity_change();
             Ok(reserved)
         })?;
-        let Some((id, expires, mut ended)) = new_batch else {
+        let Some((id, expires, mut ended, lost)) = new_batch else {
             return Ok((None, slot));
         };
         let session = self.downgrade();
@@ -1533,7 +1602,7 @@ impl<D: Driver> Session<D> {
                 }
             }
         });
-        Ok((Some(CapacityChangeFor { session, id }), 0))
+        Ok((Some(CapacityChangeFor { session, id, lost }), 0))
     }
 }
 
@@ -1604,7 +1673,7 @@ impl<D: Driver> ChangeAdmissionFor<D> {
         let mut released = shared.lock().observe_carrier_release();
         drop(session);
         loop {
-            let observed = shared.lock().capacity().observed;
+            let observed = shared.lock().capacity_observed();
             match self.try_admit() {
                 Err(ChangeError::Capacity | ChangeError::Busy(_)) => {}
                 result => return result,
@@ -1757,16 +1826,7 @@ impl<D: Driver> CapacityChangeFor<D> {
                 progress,
             ),
         );
-        let owner = session.downgrade();
-        let cancel = Arc::new(move || {
-            if let Some(shared) = owner.shared() {
-                shared.command(|state| submission.cancel(state));
-            }
-        });
-        Ok(Attempt {
-            cancel,
-            progress: observe,
-        })
+        Ok(Attempt::new(&session, submission, observe))
     }
 
     /// Commits a complete batch, rechecking epoch, stability and coverage together.
@@ -1786,20 +1846,22 @@ impl<D: Driver> CapacityChangeFor<D> {
         &self,
         validate: impl FnOnce(&State<D>, &[MemberId]) -> Result<(), ChangeError>,
         reserve: impl FnOnce(&[PipeId]) -> Result<(), ChangeError>,
-    ) -> Result<Vec<Arc<super::attachment::PipeOutcome>>, ChangeError> {
+    ) -> Result<(ChangeResult, Vec<Arc<PipeOutcome>>), ChangeError> {
         self.commit_inner(validate, Some(reserve))
-            .map(|(_, outcomes)| outcomes)
     }
 
     fn commit_inner(
         &self,
         validate: impl FnOnce(&State<D>, &[MemberId]) -> Result<(), ChangeError>,
         reserve: Option<impl FnOnce(&[PipeId]) -> Result<(), ChangeError>>,
-    ) -> Result<(ChangeResult, Vec<Arc<super::attachment::PipeOutcome>>), ChangeError> {
+    ) -> Result<(ChangeResult, Vec<Arc<PipeOutcome>>), ChangeError> {
         let session = self.session.upgrade().ok_or(ChangeError::Cancelled)?;
         session.command(|state| {
             let now = state.now();
             state.core.tick(now);
+            if let Some(member) = self.lost_member() {
+                return Err(ChangeError::UnknownMember(member));
+            }
             let changes = &state
                 .control
                 .as_ref()
@@ -1809,13 +1871,26 @@ impl<D: Driver> CapacityChangeFor<D> {
                 .batches
                 .get(&self.id)
                 .ok_or(ChangeError::Cancelled)?;
-            batch.check(state, now)?;
-            if !batch.request.drain.is_empty() {
-                validate(state, &batch.request.drain)?;
+            if let Some(id) = batch.lost_member(state, None) {
+                let _ = self.lost.set(id);
+                rollback_batch(state, self.id, AttemptReason::NoLongerNeeded, now);
+                return Err(ChangeError::UnknownMember(id));
             }
+            batch.check(state, now)?;
             let members = state.core.members();
             if batch.recovery {
                 return Err(ChangeError::Invalid);
+            }
+            let mut pipes = Vec::new();
+            for &id in &batch.request.drain {
+                let member = members
+                    .iter()
+                    .find(|m| m.id == id)
+                    .ok_or(ChangeError::UnknownMember(id))?;
+                pipes.extend_from_slice(&member.pipes);
+            }
+            if !batch.request.drain.is_empty() {
+                validate(state, &batch.request.drain)?;
             }
             for work in batch.work.values() {
                 let member = members.iter().find(|m| Some(m.id) == work.id);
@@ -1827,14 +1902,6 @@ impl<D: Driver> CapacityChangeFor<D> {
                 {
                     return Err(ChangeError::Unstable);
                 }
-            }
-            let mut pipes = Vec::new();
-            for &id in &batch.request.drain {
-                let member = members
-                    .iter()
-                    .find(|m| m.id == id)
-                    .ok_or(ChangeError::UnknownMember(id))?;
-                pipes.extend_from_slice(&member.pipes);
             }
             let mut retiring = Vec::new();
             if !pipes.is_empty() {
@@ -1870,6 +1937,10 @@ impl<D: Driver> CapacityChangeFor<D> {
                 outcomes,
             ))
         })
+    }
+
+    pub(super) fn lost_member(&self) -> Option<MemberId> {
+        self.lost.get().copied()
     }
 
     pub(super) fn continue_recovery(&self) -> RecoveryAdmission {
@@ -1947,13 +2018,9 @@ impl<D: Driver> CapacityChangeFor<D> {
                 );
             }
             let changes = &mut state.control.as_mut().expect("checked control").changes;
-            let work = changes
-                .batches
-                .get_mut(&self.id)
-                .expect("checked batch")
-                .work
-                .remove(&slot)
-                .expect("checked work");
+            let batch = changes.batches.get_mut(&self.id).expect("checked batch");
+            batch.recovered |= covered != Directions::NONE;
+            let work = batch.work.remove(&slot).expect("checked work");
             changes.reserved -= work.remaining;
             if covered == Directions::NONE {
                 work.stop.send_replace(true);
@@ -2094,11 +2161,15 @@ fn rollback_batch<D: Driver>(state: &mut State<D>, id: u64, reason: AttemptReaso
         return;
     };
     let slots: Vec<_> = batch.work.keys().copied().collect();
+    // A started recovery that fails here has no later turn to draw its
+    // sample in: it takes the full nominal wait, as with a failed sampler,
+    // so that its result is committed before the batch goes.
     for index in slots {
-        Submission { batch: id, index }.settle(state, reason, None, None, None, at);
+        Submission { batch: id, index }.settle(state, reason, None, None, Some(1.0), at);
     }
     if let Some(batch) = state.control.as_mut().and_then(|p| p.changes.remove(id)) {
         let deadline = batch.deadline();
+        let finished = batch.recovered && batch.work.is_empty();
         let pipes: Vec<_> = batch.work.into_values().flat_map(|m| m.pipes).collect();
         if at >= deadline && reason != AttemptReason::Cancelled {
             for &pipe in &pipes {
@@ -2106,13 +2177,33 @@ fn rollback_batch<D: Driver>(state: &mut State<D>, id: u64, reason: AttemptReaso
             }
         }
         discard_additions(state, &pipes, at);
-        if let Some((generation, _)) = batch.revision {
+        if let Some((generation, _)) = batch.revision.filter(|_| !finished) {
             state.app_event(crate::SessionEvent::BatchRolledBack {
                 generation,
                 batch: id,
             });
         }
         state.notify_capacity_change();
+    }
+}
+
+/// A confirmed addition lost an attachment while the other additions or
+/// the stability hold were pending. End the batch under the same owner.
+pub(super) fn addition_ended<D: Driver>(state: &mut State<D>, pipe: PipeId) {
+    let Some(pool) = &state.control else { return };
+    let lost: Vec<_> = pool
+        .changes
+        .batches
+        .iter()
+        .filter_map(|(&id, batch)| {
+            let member = batch.lost_member(state, Some(pipe))?;
+            let _ = batch.lost.set(member);
+            Some(id)
+        })
+        .collect();
+    let at = state.now();
+    for id in lost {
+        rollback_batch(state, id, AttemptReason::NoLongerNeeded, at);
     }
 }
 
@@ -2184,6 +2275,13 @@ async fn run_attempt<D: Driver>(
         let (handoff, host) = tokio::sync::oneshot::channel();
         D::spawn_join(&shared, async move {
             let run = async move {
+                #[cfg(all(test, zmux_dev_checkout, feature = "test-hooks", feature = "tokio"))]
+                {
+                    let hold = reservation_vectors::take_hold(owner.lock().session_id());
+                    if let Some(hold) = hold {
+                        let _ = hold.await;
+                    }
+                }
                 let admission = admission
                     .as_ref()
                     .map(|start| start as &dyn OpenerAdmission);
@@ -2268,42 +2366,21 @@ async fn run_attempt<D: Driver>(
                 }
             }
         }
-        loop {
-            let observed = shared.lock().capacity().observed;
-            let (replied, confirmed, failed) = Pipe::attempt_progress(&shared, &pipes);
-            progress.send_if_modified(|snapshot| {
-                let mut changed = false;
-                for (seen, fresh) in [
-                    (&mut snapshot.replied, replied),
-                    (&mut snapshot.confirmed, confirmed),
-                ] {
-                    for pipe in fresh {
-                        if !seen.contains(&pipe) {
-                            seen.push(pipe);
-                            changed = true;
-                        }
-                    }
-                }
-                changed
-            });
-            if *cancelled.borrow() {
-                break 'attempt AttemptReason::Cancelled;
-            }
-            if let Some(failure) = failed {
+        match wait_for_attachments(
+            &shared,
+            &pipes,
+            &progress,
+            expires.as_mut(),
+            &mut cancelled,
+            &mut batch_finished,
+        )
+        .await
+        {
+            Ok(reason) => reason,
+            Err(failure) => {
                 let reason = join_failure(&failure);
                 error = Some(failure);
-                break 'attempt reason;
-            }
-            if progress.borrow().confirmed.len() == pipes.len() {
-                break 'attempt AttemptReason::Confirmed;
-            }
-            tokio::select! {
-                biased;
-                () = expires.as_mut() => break 'attempt AttemptReason::Deadline,
-                _ = super::handle::capacity_changed(&shared, observed) => {}
-                () = session_ended_wait(&shared) => break 'attempt AttemptReason::SessionClosed,
-                Ok(_) = cancelled.wait_for(|&stop| stop) => break 'attempt AttemptReason::Cancelled,
-                _ = batch_finished.wait_for(|&stop| stop) => break 'attempt AttemptReason::NoLongerNeeded,
+                reason
             }
         }
     };
@@ -2321,8 +2398,19 @@ async fn run_attempt<D: Driver>(
         let sample = tokio::select! {
             biased;
             () = wait_for_deadline::<D>(&clock, deadline_at) => {
+                // No time is left for the draw: the failure takes the full
+                // nominal wait, as with a failed sampler. Without a sample
+                // the commit would wait for one again, and the attempt
+                // would never reach its result.
                 shared.command(|state| {
-                    submission.settle(state, AttemptReason::Deadline, None, None, None, state.now());
+                    submission.settle(
+                        state,
+                        AttemptReason::Deadline,
+                        None,
+                        None,
+                        Some(1.0),
+                        state.now(),
+                    );
                 });
                 return;
             }
@@ -2346,6 +2434,54 @@ async fn run_attempt<D: Driver>(
             let sample = sample.or(Some(1.0));
             submission.settle(state, reason, error, open_error, sample, state.now());
         });
+    }
+}
+
+async fn wait_for_attachments<D: Driver>(
+    shared: &Shared<D>,
+    pipes: &[(PipeId, Arc<PipeOutcome>)],
+    progress: &watch::Sender<AttemptSnapshot>,
+    mut expires: Pin<&mut (impl Future<Output = ()> + Send)>,
+    cancelled: &mut watch::Receiver<bool>,
+    batch_finished: &mut watch::Receiver<bool>,
+) -> Result<AttemptReason, PipeError> {
+    loop {
+        let (observed, (replied, confirmed, failed)) = {
+            let state = shared.lock();
+            (state.capacity_observed(), state.attempt_progress(pipes))
+        };
+        progress.send_if_modified(|snapshot| {
+            let mut changed = false;
+            for (seen, fresh) in [
+                (&mut snapshot.replied, replied),
+                (&mut snapshot.confirmed, confirmed),
+            ] {
+                for pipe in fresh {
+                    if !seen.contains(&pipe) {
+                        seen.push(pipe);
+                        changed = true;
+                    }
+                }
+            }
+            changed
+        });
+        if *cancelled.borrow() {
+            return Ok(AttemptReason::Cancelled);
+        }
+        if let Some(failure) = failed {
+            return Err(failure);
+        }
+        if progress.borrow().confirmed.len() == pipes.len() {
+            return Ok(AttemptReason::Confirmed);
+        }
+        tokio::select! {
+            biased;
+            () = expires.as_mut() => return Ok(AttemptReason::Deadline),
+            _ = super::handle::capacity_changed(shared, observed) => {}
+            () = session_ended_wait(shared) => return Ok(AttemptReason::SessionClosed),
+            Ok(_) = cancelled.wait_for(|&stop| stop) => return Ok(AttemptReason::Cancelled),
+            _ = batch_finished.wait_for(|&stop| stop) => return Ok(AttemptReason::NoLongerNeeded),
+        }
     }
 }
 

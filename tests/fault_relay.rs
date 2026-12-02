@@ -179,8 +179,10 @@ impl Relay {
                 SessionTarget {
                     revision: 1,
                     groups: vec![GroupTarget {
+                        max_replace_batch: None,
                         id: "relay".into(),
                         quotas: vec![MemberQuota {
+                            affinity: None,
                             id: "one".into(),
                             count: 1,
                             directions: Directions::BOTH,
@@ -284,15 +286,16 @@ async fn probes_keep_an_idle_relay_open() {
         );
         let (client, _server) = direct(&listener, config(quiet)).await;
         let control = relay.manage(&client, probe_options(Duration::from_secs(5)));
-        joined_pipe(&client, None).await;
+        let pipe = joined_pipe(&client, None).await;
         let link = relay.first_connection();
         let mut forwarded = link.forwarded.subscribe();
-        for _ in 0..3 {
-            let previous = *forwarded.borrow_and_update();
+        let pings = || client.pipe(pipe).unwrap().stats().unwrap().pings_sent;
+        let initial = pings();
+        while pings() < initial + 3 {
             tokio::select! {
                 biased;
                 () = link.idle_event.notified() => panic!("relay closed without another probe"),
-                changed = forwarded.wait_for(|&count| count > previous) => { changed.unwrap(); }
+                changed = forwarded.changed() => { changed.unwrap(); }
             }
         }
         assert_eq!(relay.dial_count(), 1);
@@ -310,9 +313,11 @@ async fn probes_keep_an_idle_relay_open() {
         let control = relay.manage(&client, probe_options(Duration::from_secs(12)));
         let first = joined_pipe(&client, None).await;
         relay.first_connection().idle_event.notified().await;
-        lost(&client, first).await;
-        joined_pipe(&client, Some(first)).await;
-        assert_eq!(relay.dial_count(), 2);
+        // Replacement can begin as soon as the first pipe stops serving one
+        // direction. Observe it before waiting for the failed pipe to retire.
+        // Join confirmation alone does not guarantee the controller can
+        // commit a replacement, so the number of attempts is not fixed.
+        tokio::join!(joined_pipe(&client, Some(first)), lost(&client, first));
         control.release().unwrap();
         control.done().await;
         client.close().await;
@@ -392,8 +397,10 @@ async fn a_confirmed_recovery_releases_the_alternates_protocol_reservation() {
         .unwrap();
         let target = SessionTarget {
             groups: vec![GroupTarget {
+                max_replace_batch: None,
                 id: "recovery".into(),
                 quotas: vec![MemberQuota {
+                    affinity: None,
                     id: "coverage".into(),
                     count: 1,
                     directions: Directions::BOTH,
@@ -491,10 +498,19 @@ async fn directional_recovery_alternatives_share_the_batch_deadline() {
 
         release_duplex.notify_one();
         let mut view = control.subscribe();
+        // The same reconciliation can confirm the duplex member and then
+        // retire the send-only attempt, replacing the last-attempt result.
         view.wait_for(|state| {
-            state.last_attempt.as_ref().is_some_and(|result| {
-                result.id == duplex.attempt && result.reason == zmux::AttemptReason::Confirmed
-            })
+            state.attempts.is_empty()
+                && state.capacity.reserved_attachments == 0
+                && state.members.iter().any(|member| {
+                    member.complete
+                        && member.covered == Directions::BOTH
+                        && member
+                            .candidate
+                            .as_ref()
+                            .is_some_and(|id| &*id.0 == "duplex")
+                })
         })
         .await
         .unwrap();
@@ -653,8 +669,10 @@ async fn queued_sessions_rotate_before_the_next_ready_pool() {
         busy_started.notified().await;
 
         let group = |id: &str, count| GroupTarget {
+            max_replace_batch: None,
             id: id.into(),
             quotas: vec![MemberQuota {
+                affinity: None,
                 id: "coverage".into(),
                 count,
                 directions: Directions::BOTH,
@@ -754,45 +772,64 @@ async fn a_single_recovery_candidate_retries_at_the_sampled_cadence() {
     .unwrap();
 }
 
+/// The deadline the first recovery opener of a suspended session gets, and
+/// when the session was suspended.
+async fn suspended_recovery_deadline(
+    domain: &str,
+    grace: Duration,
+    attempt_timeout: Duration,
+) -> (Instant, std::time::Instant) {
+    let config = config(|config| config.resume_timeout = Some(grace));
+    let listener = Listener::new(config.clone(), ListenerConfig::default()).unwrap();
+    let (session, _peer) = direct(&listener, config).await;
+    let (starts, mut started) = tokio::sync::mpsc::unbounded_channel();
+    let opener = CarrierOpener::new(move |request| {
+        starts.send(request).unwrap();
+        std::future::pending::<zmux::OpenedCarriers>()
+    });
+    let candidate = Candidate::new(CarrierKind::Streaming, || async { unreachable!() })
+        .with_identity("recovery", "recovery")
+        .join_only()
+        .with_join_opener(
+            vec![AttachmentSpec::new(
+                Directions::BOTH,
+                PipeOptions::default(),
+            )],
+            opener,
+        );
+    let mut options = ControllerOptions::new(domain, vec![candidate]);
+    options.limits.attempt_timeout = attempt_timeout;
+    let controller = SessionController::new(options).unwrap();
+    let control = controller
+        .manage(&session, SessionTarget::default())
+        .unwrap();
+    let suspended = Instant::now();
+    session.pipe(zmux::PipeId::new(0)).unwrap().abort().unwrap();
+
+    let request = started.recv().await.unwrap();
+    assert_ne!(request.attempt.0, 0);
+    control.release().unwrap();
+    control.done().await;
+    (suspended, request.deadline)
+}
+
+/// A recovery opener's deadline is the earlier of the attempt timeout and
+/// one clock tick before the resume grace expires. (A Rust attempt has no
+/// caller context deadline: the controller owns it.)
 #[tokio::test(start_paused = true)]
 async fn a_suspended_recovery_deadline_is_strictly_inside_grace() {
     tokio::time::timeout(Duration::from_secs(4), async {
         let grace = Duration::from_secs(2);
-        let config = config(|config| config.resume_timeout = Some(grace));
-        let listener = Listener::new(config.clone(), ListenerConfig::default()).unwrap();
-        let (session, _peer) = direct(&listener, config).await;
-        let (starts, mut started) = tokio::sync::mpsc::unbounded_channel();
-        let opener = CarrierOpener::new(move |request| {
-            starts.send(request).unwrap();
-            std::future::pending::<zmux::OpenedCarriers>()
-        });
-        let candidate = Candidate::new(CarrierKind::Streaming, || async { unreachable!() })
-            .with_identity("recovery", "recovery")
-            .join_only()
-            .with_join_opener(
-                vec![AttachmentSpec::new(
-                    Directions::BOTH,
-                    PipeOptions::default(),
-                )],
-                opener,
-            );
-        let controller =
-            SessionController::new(ControllerOptions::new("bounded-recovery", vec![candidate]))
-                .unwrap();
-        let control = controller
-            .manage(&session, SessionTarget::default())
-            .unwrap();
-        let suspended = Instant::now();
-        session.pipe(zmux::PipeId::new(0)).unwrap().abort().unwrap();
-
-        let request = started.recv().await.unwrap();
+        let (suspended, deadline) =
+            suspended_recovery_deadline("grace-bound", grace, Duration::from_secs(10)).await;
         assert_eq!(
-            request.deadline,
+            deadline,
             (suspended + grace - Duration::from_nanos(1)).into_std()
         );
-        assert_ne!(request.attempt.0, 0);
-        control.release().unwrap();
-        control.done().await;
+        let timeout = Duration::from_secs(2);
+        let (suspended, deadline) =
+            suspended_recovery_deadline("timeout-bound", Duration::from_secs(10), timeout).await;
+        assert_eq!(deadline, (suspended + timeout).into_std());
     })
     .await
     .unwrap();
@@ -857,8 +894,10 @@ async fn a_managed_ack_stall_preserves_coverage_and_waits_for_actual_opener_fail
                 &session,
                 SessionTarget {
                     groups: vec![GroupTarget {
+                        max_replace_batch: None,
                         id: "coverage".into(),
                         quotas: vec![MemberQuota {
+                            affinity: None,
                             id: "one".into(),
                             count: 1,
                             directions: Directions::BOTH,
@@ -928,8 +967,10 @@ async fn controller_empty_target_keeps_redundant_coverage() {
                 SessionTarget {
                     revision: 1,
                     groups: vec![GroupTarget {
+                        max_replace_batch: None,
                         id: "pool".into(),
                         quotas: vec![MemberQuota {
+                            affinity: None,
                             id: "duplex".into(),
                             count: 1,
                             directions: Directions::BOTH,

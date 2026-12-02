@@ -25,12 +25,16 @@ pub fn gates_of(entry: &Value) -> Gates {
             "reset_stream_at" => g.reset_stream_at = true,
             "max_datagram_frame_size" => g.max_datagram_frame_size = u64::MAX,
             "zmux_datagram_family" => same_family = true,
-            // The channel codec handles these independently of record gates.
-            "zmux_carrier_datagrams" | "zmux_carrier_datagram_padding" => (),
+            // The channel codec handles the first two independently of
+            // record gates; `Frame::check_hold` checks the third per frame
+            // ([`hold_of`]).
+            "zmux_carrier_datagrams" | "zmux_carrier_datagram_padding" | "zmux_pipe_hold" => (),
             "zmux_goaway" => g.goaway = true,
             "zmux_priority" => g.priority = true,
             "zmux_multipath" => g.multipath = true,
             "zmux_pipe_ack" => g.pipe_ack = true,
+            "zmux_ack_time" => g.ack_time = true,
+            "zmux_peer_quality" => g.peer_quality = true,
             "zmux_max_lanes" => g.lanes = true,
             other => panic!("unknown gate {other}"),
         }
@@ -44,6 +48,15 @@ pub fn gates_of(entry: &Value) -> Gates {
     }
     g.datagram_ack = same_family && g.max_datagram_frame_size > 0;
     g
+}
+
+/// Whether an entry's gates negotiate held attachments.
+pub fn hold_of(entry: &Value) -> bool {
+    entry["gates"]
+        .as_array()
+        .expect("gates")
+        .iter()
+        .any(|g| g == "zmux_pipe_hold")
 }
 
 fn max_record_size(entry: &Value) -> u64 {
@@ -164,9 +177,21 @@ fn decode_channel<'a>(
     Ok((datagram, padding_bytes, decoded))
 }
 
+fn corpus(path: &str) -> Vec<Value> {
+    let prefix = std::env::var("ZMUX_WIRE_PREFIX").ok();
+    read_ndjson(path)
+        .into_iter()
+        .filter(|entry| {
+            prefix
+                .as_deref()
+                .is_none_or(|prefix| entry["id"].as_str().unwrap().starts_with(prefix))
+        })
+        .collect()
+}
+
 #[test]
 fn valid_cases_round_trip() {
-    let entries = read_ndjson("wire/valid.ndjson");
+    let entries = corpus("wire/valid.ndjson");
     let mut counts = [0usize; 4];
     for e in &entries {
         let id = e["id"].as_str().unwrap();
@@ -175,6 +200,9 @@ fn valid_cases_round_trip() {
             "frame" => {
                 let bytes = hex(e["hex"].as_str().unwrap());
                 let (frame, n) = Frame::decode(&bytes, &gates)
+                    .unwrap_or_else(|err| panic!("{id}: rejected: {err}"));
+                frame
+                    .check_hold(hold_of(e))
                     .unwrap_or_else(|err| panic!("{id}: rejected: {err}"));
                 assert_eq!(n, bytes.len(), "{id}: trailing bytes");
                 json_subset(&e["frame"], &wire::frame_json(&frame), id).unwrap();
@@ -289,7 +317,7 @@ fn valid_cases_round_trip() {
 
 #[test]
 fn invalid_cases_fail_with_their_error() {
-    let entries = read_ndjson("wire/invalid.ndjson");
+    let entries = corpus("wire/invalid.ndjson");
     for e in &entries {
         let id = e["id"].as_str().unwrap();
         let gates = gates_of(e);
@@ -297,7 +325,9 @@ fn invalid_cases_fail_with_their_error() {
         let errors: Vec<Error> = match e["kind"].as_str().unwrap() {
             "frame" => {
                 let bytes = hex(e["hex"].as_str().unwrap());
-                vec![Frame::decode(&bytes, &gates).expect_err(id)]
+                let r = Frame::decode(&bytes, &gates)
+                    .and_then(|(f, _)| f.check_hold(hold_of(e)).map(|()| f.frame_type()));
+                vec![r.expect_err(id)]
             }
             "record" => {
                 let bytes = hex(e["hex"].as_str().unwrap());

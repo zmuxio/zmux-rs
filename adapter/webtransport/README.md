@@ -36,6 +36,16 @@ carrier modes.
 For an established QUIC connection or WebTransport session, pass the host
 transport's configured receive window with `LaneWindows::with_established_receive_window`.
 
+An HTTP/3 host can also pass a single dispatched CONNECT to
+`Request::from_host`. The host exchanges SETTINGS, validates the request,
+and routes this session's streams and datagrams into `SessionIncoming`
+after removing their association prefixes. Pass the request and its listener
+entry to `admit`, or call `Request::ok` to accept the session directly.
+`ResponseCommit` writes the response head and reports when the full flush
+has completed. The session starts after that flush. If the flush fails, the
+adapter resets CONNECT and releases its listener entry. Connection
+lifetime, control streams, and routing for other requests stay with the host.
+
 The carrier wires:
 
 - the TLS 1.3 exporter of the QUIC connection under the session, for
@@ -51,7 +61,7 @@ The carrier wires:
   stopped) with `ZMUX_CARRIER_FAILED`, and a session that ends under a pipe
   is a failure of the pipe.
 
-Each QUIC connection carries one WebTransport session. The adapter sends the
+The standalone adapter carries one WebTransport session per QUIC connection. It sends the
 [draft-16](https://www.ietf.org/archive/id/draft-ietf-webtrans-http3-16.html)
 `webtransport-h3` token and `SETTINGS_WT_ENABLED`, with HTTP/3 DATAGRAM and
 the server's Extended CONNECT setting. Both roles also advertise and recognize

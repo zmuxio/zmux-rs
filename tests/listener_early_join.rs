@@ -1,6 +1,7 @@
 //! A join that arrives as carrier early data is offered only once the
-//! carrier's handshake completed; one whose handshake does not complete in
-//! time is a setup failure and counted nowhere else in the statistics.
+//! carrier's handshake completed; one whose handshake does not complete
+//! within the listener's handshake timeout is a setup failure and counted
+//! nowhere else in the statistics.
 
 #[path = "common/clock.rs"]
 mod clock;
@@ -32,8 +33,10 @@ async fn an_early_join_whose_handshake_never_completes_is_a_setup_failure() {
         let (clock, domain) = ManualClock::domain(Duration::from_secs(120));
         let mut accepting = config();
         accepting.clock_domain = domain.clone();
-        accepting.join_timeout = wait;
-        let listener = Listener::new(accepting, ListenerConfig::default()).unwrap();
+        accepting.join_timeout = Duration::from_secs(60);
+        let mut listener_config = ListenerConfig::default();
+        listener_config.handshake_timeout = wait;
+        let listener = Listener::new(accepting, listener_config).unwrap();
         let (c0, s0) = tokio::io::duplex(1 << 16);
         let l = listener.clone();
         tokio::spawn(async move { l.handle_pipe(PipeIo::new(s0), PipeHint::default()).await });
@@ -84,13 +87,13 @@ async fn an_early_join_goes_on_once_the_handshake_completed() {
             .test_begin_join(PipeIo::new(c1), zmux::PipeOptions::new())
             .unwrap();
         let started = Arc::new(Notify::new());
-        let complete = Arc::new(Notify::new());
-        let (entered, finish) = (started.clone(), complete.clone());
+        let (complete, finish) = tokio::sync::watch::channel(false);
+        let entered = started.clone();
         let io = PipeIo::new(s1).with_early_data_in(move || {
-            let (entered, finish) = (entered.clone(), finish.clone());
+            let (entered, mut finish) = (entered.clone(), finish.clone());
             async move {
                 entered.notify_one();
-                finish.notified().await;
+                let _ = finish.wait_for(|done| *done).await;
             }
         });
         let accepting = listener.clone();
@@ -98,7 +101,7 @@ async fn an_early_join_goes_on_once_the_handshake_completed() {
             tokio::spawn(async move { accepting.handle_pipe(io, PipeHint::default()).await });
         started.notified().await;
         assert_eq!(listener.stats().joins, 0);
-        complete.notify_one();
+        complete.send_replace(true);
         pipe.joined().await.unwrap();
         handling.await.unwrap().unwrap();
         assert_eq!(listener.stats().joins, 1);

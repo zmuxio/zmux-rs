@@ -60,8 +60,12 @@ fn gates_from(bits: u8) -> Gates {
         priority: bits & 4 != 0,
         multipath: bits & 8 != 0,
         pipe_ack: bits & 16 != 0,
+        peer_quality: bits & 4 != 0,
+        // ACK Time goes with either acknowledgement feature.
+        ack_time: bits & 0x18 != 0 && bits & 2 != 0,
         // Lanes go with either acknowledgement feature.
         lanes: bits & 0x18 != 0 && bits & 1 != 0,
+        misplaced_quality: false,
     }
 }
 
@@ -350,7 +354,10 @@ proptest! {
                 Ok(tp) => {
                     let mut buf = vec![0u8; tp.encoded_len(None)];
                     tp.encode(None, &mut buf).unwrap();
-                    prop_assert_eq!(TransportParameters::decode(&buf).unwrap(), tp);
+                    // `legacy_datagrams` is decoding only: the re-encoded
+                    // block carries the family parameter instead.
+                    let sent = TransportParameters { legacy_datagrams: false, ..tp };
+                    prop_assert_eq!(TransportParameters::decode(&buf).unwrap(), sent);
                 }
                 Err(e) => {
                     prop_assert_eq!(e.code(), TransportErrorCode::TRANSPORT_PARAMETER_ERROR);

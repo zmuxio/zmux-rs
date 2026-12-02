@@ -483,7 +483,7 @@
         "zmux_multipath",
         "zmux_pipe_ack"
       ],
-      "spec": "MULTIPATH.md#6",
+      "spec": "MULTIPATH.md#6.2",
       "ack_eliciting": false,
       "retransmit": "never",
       "first": {
@@ -493,6 +493,26 @@
       "last": {
         "value": 187383531,
         "hex": "0x0b2b3eeb"
+      }
+    },
+    {
+      "name": "PIPE_QUALITY",
+      "kind": "zmux",
+      "gate": "zmux_peer_quality",
+      "gate_requires_any": [
+        "zmux_multipath",
+        "zmux_pipe_ack"
+      ],
+      "spec": "MULTIPATH.md#6.7",
+      "ack_eliciting": false,
+      "retransmit": "never",
+      "first": {
+        "value": 226926296,
+        "hex": "0x0d869ed8"
+      },
+      "last": {
+        "value": 226926296,
+        "hex": "0x0d869ed8"
       }
     },
     {
@@ -910,6 +930,42 @@
       "id": {
         "value": 884241953,
         "hex": "0x34b47621"
+      }
+    },
+    {
+      "name": "zmux_ack_time",
+      "scope": "zmux",
+      "format": "empty",
+      "absent_default": "not supported",
+      "zmux_sends": "with zmux_pipe_ack or zmux_multipath",
+      "spec": "MULTIPATH.md#6.2",
+      "id": {
+        "value": 927383072,
+        "hex": "0x3746be20"
+      }
+    },
+    {
+      "name": "zmux_peer_quality",
+      "scope": "zmux",
+      "format": "empty",
+      "absent_default": "not supported",
+      "zmux_sends": "when peer-reported receive quality is enabled",
+      "spec": "MULTIPATH.md#6.7",
+      "id": {
+        "value": 235374176,
+        "hex": "0x0e078660"
+      }
+    },
+    {
+      "name": "zmux_pipe_hold",
+      "scope": "zmux",
+      "format": "empty",
+      "absent_default": "not supported",
+      "zmux_sends": "with zmux_multipath",
+      "spec": "MULTIPATH.md#9.1",
+      "id": {
+        "value": 37710781,
+        "hex": "0x023f6bbd"
       }
     },
     {
@@ -1331,7 +1387,8 @@
     },
     "pipe_status": {
       "0": "available",
-      "1": "standby"
+      "1": "standby",
+      "2": "held"
     },
     "pipe_priority": {
       "min": 0,
@@ -1434,12 +1491,15 @@
   "limits": {
     "join_first_batch_default_bytes": 8192,
     "max_locator_bytes": 255,
+    "max_locator_instance_prefix_bytes": 8,
+    "min_locator_random_tail_bytes": 8,
     "lane_key_bytes": 16,
     "default_max_record_size": 16382,
     "zmux_max_record_size": 65535,
     "max_padded_channel_datagram_size": 65535,
     "max_preamble_tp_overhead": 32,
     "pairing_token_bytes": 16,
+    "max_pairing_token_instance_prefix_bytes": 8,
     "max_unpaired_carriers": 64,
     "budget_capacity": 4096,
     "budget_refill_per_second": 32,

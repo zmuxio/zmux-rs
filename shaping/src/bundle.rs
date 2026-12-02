@@ -5,15 +5,14 @@ use std::collections::BTreeMap;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
-use zmux::CarrierKind;
-use zmux::shaping::{
-    Factory, HandshakeShaper, ProfileLimits, ShapedPipe, Shaper, ShapingBudget, UnitPlan,
-};
+use zmux::proto::params::MAX_PREAMBLE_FIELD;
+use zmux::shaping::{Factory, HandshakeShaper, ShapedPipe, Shaper, ShapingBudget, UnitPlan};
+use zmux::{CarrierKind, Role};
 
 use crate::error::{Error, err};
-use crate::json::{Json, parse};
-use crate::limits::{parse_budget, switch};
-use crate::machine::{GateBounds, MachineFactory, Options, compile, parse_machines};
+use crate::json::{Json, known, parse};
+use crate::limits::{direction_budget, switch};
+use crate::machine::{MachineFactory, Options, compile, parse_machines};
 use crate::pool::PoolSpec;
 use crate::value::{FREE_SCOPES, Family, Reader, Sampler, Value, parse_value, to_usize};
 
@@ -106,8 +105,6 @@ pub struct Compiled {
     plans: Plans,
     source: Mutex<Sampler>,
     factory: Option<MachineFactory>,
-    budget: Option<ShapingBudget>,
-    profile: ProfileLimits,
     #[cfg(feature = "tokio")]
     pool: Option<PoolSpec>,
     shared: Vec<u64>,
@@ -123,20 +120,17 @@ impl std::fmt::Debug for Compiled {
 
 impl Compiled {
     fn new(c: &Json, tables: Option<&Json>, options: &Options) -> Result<Self, Error> {
-        let allowed = [
-            "requires",
-            "handshakes",
-            "machines",
-            "budget",
-            "pool",
-            "include_control",
-        ];
-        let Json::Obj(m) = c else {
-            return Err(err("type", "candidate"));
-        };
-        if let Some((k, _)) = m.iter().find(|(k, _)| !allowed.contains(&k.as_str())) {
-            return Err(err("unknown_member", format!("candidate.{k}")));
-        }
+        known(
+            c,
+            &[
+                "requires",
+                "handshakes",
+                "machines",
+                "pool",
+                "include_control",
+            ],
+            "candidate",
+        )?;
         let tables = Reader::new(tables, options.limits);
         let mut plans = c
             .get("handshakes")
@@ -146,10 +140,6 @@ impl Compiled {
         let machines = c
             .get("machines")
             .map(|x| parse_machines(x, &tables))
-            .transpose()?;
-        let budget = c
-            .get("budget")
-            .map(|b| parse_budget(b, &tables))
             .transpose()?;
         let mut pool = c
             .get("pool")
@@ -164,23 +154,15 @@ impl Compiled {
             }
         }
         let include_control = switch(c, "include_control")?;
-        let profile = budget
-            .as_ref()
-            .and_then(|b| b.profile)
-            .unwrap_or(ProfileLimits::LIGHTWEIGHT);
-        let factory = machines
-            .map(|machines| {
-                let gate_bounds = GateBounds::check(&machines, profile)?;
-                Ok::<_, Error>(MachineFactory(Arc::new(compile(
-                    machines,
-                    include_control,
-                    &mut s,
-                    &mut shared,
-                    options.clone(),
-                    gate_bounds,
-                ))))
-            })
-            .transpose()?;
+        let factory = machines.map(|machines| {
+            MachineFactory(Arc::new(compile(
+                machines,
+                include_control,
+                &mut s,
+                &mut shared,
+                options.clone(),
+            )))
+        });
         if let Some(p) = &mut pool {
             p.settle(&mut s, &mut shared);
         }
@@ -188,8 +170,6 @@ impl Compiled {
             plans,
             source: Mutex::new(s),
             factory,
-            profile,
-            budget: budget.map(|b| b.source(options.sampler())),
             #[cfg(feature = "tokio")]
             pool,
             shared,
@@ -212,7 +192,7 @@ impl Compiled {
         let pad_to = to_usize(draw(&e.pad_to));
         let pad_multiple = to_usize(draw(&e.pad_multiple));
         let pad = to_usize(draw(&e.pad));
-        let delay = Duration::from_micros(draw(&e.delay)).min(self.profile.max_added_delay);
+        let delay = Duration::from_micros(draw(&e.delay));
         Some(UnitPlan::new(pad_to, pad_multiple, pad).with_delay(delay))
     }
 
@@ -220,13 +200,6 @@ impl Compiled {
     #[must_use]
     pub fn factory(&self) -> Option<&MachineFactory> {
         self.factory.as_ref()
-    }
-
-    /// The source of the candidate's budget for `zmux::Config::shaping_budget`, which draws
-    /// its values of scope `session` at each call; `None` without a budget.
-    #[must_use]
-    pub fn budget(&self) -> Option<ShapingBudget> {
-        self.budget.clone()
     }
 
     /// Resolves the session portion of the pool profile into a controller target.
@@ -242,6 +215,7 @@ impl Compiled {
             return pool.session_group(id, candidates, &self.options);
         }
         zmux::GroupTarget {
+            max_replace_batch: None,
             id,
             quotas: Vec::new(),
             rotation: zmux::RotationPolicy::default(),
@@ -260,6 +234,8 @@ impl Compiled {
 #[derive(Debug)]
 pub struct Bundle {
     kinds: BTreeMap<&'static str, (usize, Compiled)>,
+    up: Option<ShapingBudget>,
+    down: Option<ShapingBudget>,
     unshaped: Vec<&'static str>,
 }
 
@@ -274,13 +250,17 @@ impl Bundle {
     pub fn from_json(b: &[u8], options: &Options) -> Result<Self, Error> {
         options.limits.input(b.len())?;
         let doc = parse(b)?;
-        let Json::Obj(top) = &doc else {
-            return Err(err("type", "bundle"));
-        };
-        let allowed = ["generated_at", "next_change", "tables", "kinds"];
-        if let Some((k, _)) = top.iter().find(|(k, _)| !allowed.contains(&k.as_str())) {
-            return Err(err("unknown_member", format!("bundle.{k}")));
-        }
+        known(
+            &doc,
+            &[
+                "generated_at",
+                "next_change",
+                "tables",
+                "session_budget",
+                "kinds",
+            ],
+            "bundle",
+        )?;
         for k in ["generated_at", "next_change"] {
             if doc.get(k).is_some_and(|v| !matches!(v, Json::Str(_))) {
                 return Err(err("type", k));
@@ -297,8 +277,12 @@ impl Bundle {
         if kinds.get("default").is_none() {
             return Err(err("no_default", "kinds.default"));
         }
-        let mut out = BTreeMap::new();
-        let mut unshaped = Vec::new();
+        let mut bundle = Self {
+            kinds: BTreeMap::new(),
+            unshaped: Vec::new(),
+            up: None,
+            down: None,
+        };
         for &kind in KINDS {
             let Some(list) = kinds.get(kind) else {
                 continue;
@@ -331,16 +315,42 @@ impl Bundle {
             }
             match chosen {
                 Some(c) => {
-                    out.insert(kind, c);
+                    bundle.kinds.insert(kind, c);
                 }
-                None if options.allow_unshaped => unshaped.push(kind),
+                None if options.allow_unshaped => bundle.unshaped.push(kind),
                 None => return Err(err("no_candidate", kind)),
             }
         }
-        Ok(Self {
-            kinds: out,
-            unshaped,
-        })
+        let budgets = doc.get("session_budget");
+        if let Some(budgets) = budgets {
+            known(budgets, &["up", "down"], "session_budget")?;
+        }
+        let required = bundle.required_gate_wait(MAX_PREAMBLE_FIELD);
+        let reader = Reader::new(tables, options.limits);
+        let budget = |dir| {
+            direction_budget(
+                budgets.and_then(|b| b.get(dir)),
+                dir,
+                &reader,
+                options,
+                required,
+            )
+        };
+        bundle.up = budget("up")?;
+        bundle.down = budget("down")?;
+        Ok(bundle)
+    }
+
+    /// The sending budget for a resolved session role (client sends up, server sends down).
+    /// Each call to the returned source samples the session-scoped wire values.
+    /// An unresolved role or a direction with neither settings nor a rate gate returns `None`.
+    #[must_use]
+    pub fn direction_budget(&self, role: Role) -> Option<ShapingBudget> {
+        match role {
+            Role::Client => self.up.clone(),
+            Role::Server => self.down.clone(),
+            Role::Auto => None,
+        }
     }
 
     /// The index of the candidate chosen for `kind`.
@@ -384,6 +394,11 @@ impl Bundle {
 
 /// Runs the machines of the pipe's kind.
 impl Factory for Bundle {
+    fn shaper(&self, pipe: &ShapedPipe) -> Option<Box<dyn Shaper>> {
+        let f = self.of(pipe.carrier)?.factory()?;
+        Some(Box::new(f.shaper()))
+    }
+
     fn required_gate_wait(&self, preamble: u64) -> Duration {
         self.kinds
             .values()
@@ -393,8 +408,7 @@ impl Factory for Bundle {
             .unwrap_or_default()
     }
 
-    fn shaper(&self, pipe: &ShapedPipe) -> Option<Box<dyn Shaper>> {
-        let f = self.of(pipe.carrier)?.factory()?;
-        Some(Box::new(f.shaper()))
+    fn direction_budget(&self, role: Role) -> Option<ShapingBudget> {
+        Self::direction_budget(self, role)
     }
 }

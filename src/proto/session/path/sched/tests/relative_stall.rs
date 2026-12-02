@@ -61,6 +61,10 @@ impl Replay {
         let mut peer = SessionCore::new(cfg, Role::Server, None, start).unwrap();
         let mut listener = ListenerCore::new(ListenerConfig::default());
         core.attach_pipe(PipeId(0), BS, start);
+        // Replay writers are immediately writable even with bytes ahead of
+        // the batch. They report that queue without the core-side backlog
+        // gate used by carriers that have no low-water signal.
+        core.set_pipe_low_water(PipeId(0), true);
         peer.attach_pipe(PipeId(0), BS, start);
         pump(&mut core, &mut peer, &[0], start);
         let mut ids = BTreeMap::from([("p".into(), PipeId(0))]);
@@ -75,6 +79,7 @@ impl Replay {
                     start,
                 )
                 .unwrap();
+            core.set_pipe_low_water(id, true);
             join(&mut core, &mut peer, &mut listener, id, start);
             ids.insert(pipe["id"].as_str().unwrap().into(), id);
         }
@@ -140,8 +145,8 @@ impl Replay {
         est.rttvar = jitter;
         let deviation = args
             .get("deviation_us")
-            .map_or_else(|| est.replay.map_or(jitter, |prior| prior.deviation), us);
-        est.replay = Some(ReplayEstimates {
+            .map_or_else(|| est.replay().map_or(jitter, |prior| prior.deviation), us);
+        est.fixture.get_or_insert_with(Box::default).replay = Some(ReplayEstimates {
             srtt,
             rttvar: jitter,
             eta,
@@ -264,7 +269,7 @@ impl Replay {
         }
         self.core.rx = id.get();
         self.core
-            .process_ack(id.get(), 0, pos, Duration::ZERO, self.now);
+            .process_ack(id.get(), 0, pos, Duration::ZERO, None, self.now);
     }
 
     fn input(&mut self, step: &Value) {
@@ -505,7 +510,11 @@ fn relative_stall_prefix_waits_for_copy_budget_and_keeps_its_cap() {
     assert_eq!(replay.core.opp_deadline(), Some(replay.start + MS * 120));
     replay.advance(replay.start + MS * 120);
     replay.quiesce();
-    assert_eq!(replay.events, [] as [Value; 0]);
+    assert!(
+        replay.events.is_empty(),
+        "unexpected events: {:?}",
+        replay.events
+    );
     assert_eq!(replay.core.opp_deadline(), None);
     replay.advance(replay.start + MS * 150);
     replay
@@ -535,7 +544,11 @@ fn relative_stall_scheduling_penalty_preserves_health_and_stable_coverage() {
     assert!(!after.eligible_for_new_data);
     assert_eq!(replay.core.coverage_except(&[]), covered);
     replay.collect_health();
-    assert_eq!(replay.events, [] as [Value; 0]);
+    assert!(
+        replay.events.is_empty(),
+        "unexpected events: {:?}",
+        replay.events
+    );
     assert!(replay.member_faults.is_empty());
 }
 

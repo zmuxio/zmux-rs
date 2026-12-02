@@ -267,6 +267,11 @@ impl Engine {
         self.next_message
     }
 
+    /// The handshake hash `h` now.
+    pub(crate) fn h(&self) -> &[u8] {
+        &self.sym.h
+    }
+
     /// `h_p` of the message being written or last read.
     pub(crate) fn h_p(&self) -> &[u8] {
         &self.h_p

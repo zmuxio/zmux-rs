@@ -13,7 +13,8 @@
 //!   std driver).
 
 #[cfg_attr(any(not(feature = "tokio"), loom), allow(dead_code))]
-pub(crate) mod capsule;
+#[cfg(all(feature = "tokio", not(loom)))]
+pub(crate) use crate::proto::capsule;
 pub(crate) mod duplicate;
 
 /// Packet streams live in the driver: they read and write with its
@@ -32,8 +33,9 @@ pub use crate::driver::splice::{
     SpliceDrops, SpliceEditor, SpliceEnd, SpliceError, SpliceEvent, SpliceEventSink, SpliceHook,
     SpliceHooks, SpliceInjection, SpliceInjectionStatus, SpliceKind, SpliceLimits, SpliceMeta,
     SpliceMirror, SpliceMirrorMode, SpliceMirrorReceiver, SpliceOptions, SplicePause,
-    SplicePayloads, SpliceReceipt, SpliceResult, SpliceRoute, SpliceSample, SpliceSignal,
-    SpliceUnit, SpliceWait, controlled_splice, controlled_splice_packets, splice, splice_packets,
+    SplicePayloads, SpliceProgress, SpliceProgressSink, SpliceReceipt, SpliceResult, SpliceRoute,
+    SpliceSample, SpliceSignal, SpliceUnit, SpliceWait, controlled_splice,
+    controlled_splice_packets, splice, splice_packets,
 };
 pub(crate) use duplicate::duplicate_api;
 pub use duplicate::{DuplicateError, DuplicateRule};

@@ -8,7 +8,7 @@ use std::collections::VecDeque;
 use std::time::{Duration, Instant};
 
 use super::super::stream::{RecvState, StreamKey};
-use super::super::tuner::Tuner;
+use super::super::tuner::LazyTuner;
 use super::Streams;
 
 /// The regular update floor.
@@ -175,7 +175,7 @@ impl RemoteDir {
             && !self.update_pending
             && self.goaway_sent.is_none()
             && self.initial < self.target
-            && self.limit_sent < super::super::config::MAX_STREAM_CREDIT
+            && self.limit_sent < super::config::MAX_STREAM_CREDIT
             && (self.activating()
                 || self.limit_sent.saturating_sub(self.opened) <= self.initial / 2)
     }
@@ -238,7 +238,7 @@ pub(in super::super) struct RecvFlow {
     /// The buffer cap was reached; window growth stops until the buffered
     /// bytes fall below half of it.
     pub(in super::super) at_cap: bool,
-    pub(in super::super) tuner: Tuner,
+    pub(in super::super) tuner: LazyTuner,
     pub(in super::super) update_pending: bool,
     /// Largest `DATA_BLOCKED` limit reported (NE-4).
     pub(in super::super) blocked_seen: Option<u64>,
@@ -262,7 +262,7 @@ impl RecvFlow {
             released: 0,
             held: 0,
             at_cap: false,
-            tuner: Tuner::default(),
+            tuner: LazyTuner::default(),
             update_pending: false,
             blocked_seen: None,
             buffered: 0,
@@ -787,7 +787,15 @@ impl Streams {
 
     /// Writes `data` to a stream's sending part, copied into its buffer.
     #[inline]
-    pub(in super::super) fn write_slice(&mut self, key: StreamKey, data: &[u8]) -> Option<usize> {
+    pub(in super::super) fn write_slice(
+        &mut self,
+        key: StreamKey,
+        data: &[u8],
+        send_buffer: u64,
+    ) -> Option<usize> {
+        // Multipath may grow its effective send buffer above the configured
+        // starting value. Retain anchors up to the same current bound.
+        self.chunks.set_limit(send_buffer);
         let send = self.slab.get_mut(key)?.send.as_mut()?;
         let n = send.buf.push_slice(data, &mut self.chunks);
         send.written += n as u64;

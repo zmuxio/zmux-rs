@@ -53,21 +53,42 @@ mod loans {
     #[derive(Debug)]
     pub(in crate::proto::session) struct ReadLoans {
         state: Mutex<LoanState>,
+        bytes: usize,
         slots: usize,
     }
 
     impl Default for ReadLoans {
         fn default() -> Self {
-            Self::with_slots(LOAN_SLOTS)
+            Self::with_limits(LOAN_BYTES, LOAN_SLOTS)
         }
     }
 
     impl ReadLoans {
+        #[cfg(any(test, all(feature = "test-hooks", feature = "tokio")))]
         pub(crate) fn with_slots(slots: usize) -> Self {
+            Self::with_limits(LOAN_BYTES, slots)
+        }
+
+        /// At most `bytes` of loaned root capacity and `slots` live leases.
+        pub(crate) fn with_limits(bytes: usize, slots: usize) -> Self {
             Self {
                 state: Mutex::default(),
+                bytes,
                 slots,
             }
+        }
+
+        /// The root bytes and lease slots these loans may hold.
+        #[cfg(feature = "test-hooks")]
+        pub(crate) fn limits(&self) -> (usize, usize) {
+            (self.bytes, self.slots)
+        }
+
+        /// The root bytes and lease slots held now.
+        #[cfg(feature = "test-hooks")]
+        pub(crate) fn held(&self) -> (usize, usize) {
+            let state = self.state.lock().unwrap_or_else(PoisonError::into_inner);
+            (state.bytes, state.slots)
         }
 
         pub(in crate::proto::session) fn lend(
@@ -91,7 +112,7 @@ mod loans {
                 *count += 1;
             } else {
                 let charged = state.bytes.checked_add(backing.size)?;
-                if charged > LOAN_BYTES {
+                if charged > self.bytes {
                     return None;
                 }
                 state.roots.insert(backing.id, 1);

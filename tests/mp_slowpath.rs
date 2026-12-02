@@ -104,7 +104,7 @@ fn config() -> Config {
     c.session_policy.limits.steady_attachments = 4;
     // Within the 6 s measurement the joined pipe must finish probation and
     // prove current delivery, even while it has no application data to send.
-    c.stability.hold_for = Duration::ZERO;
+    c.session_policy.stability.hold_for = Duration::ZERO;
     c.liveness.probe_interval = Some(Duration::from_secs(1));
     c.liveness.probe_jitter = 0.0;
     c.pipe_auth = PipeAuth::psk(*b"slow-path-test-psk-0123456789abc").with_end_to_end();
@@ -137,7 +137,7 @@ async fn echoed_with(
     let (near, far) = carrier(joined);
     serve(far);
     client
-        .test_join(near, PipeOptions::default())
+        .add_pipe(near, PipeOptions::default())
         .await
         .expect("the fast pipe joins");
     let echo = tokio::spawn(async move {

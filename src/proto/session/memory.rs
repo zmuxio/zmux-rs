@@ -175,9 +175,13 @@ impl ReceiveCredit {
             .checked_mul(ReceiveStore::DIRECTION_COST)
             .ok_or(ConnectError::MemoryBudget)?;
         let fixed = bootstrap_fixed(total, transport).ok_or(ConnectError::MemoryBudget)?;
-        let (mut grant, window) = ledger
+        let (mut grant, mut window) = ledger
             .reserve_receive(fixed, RECEIVE_POSITION, minimum, wanted)
             .ok_or(ConnectError::MemoryBudget)?;
+        // Window growth is optional; opening a bidirectional stream is not.
+        // Growth leaves one local direction funded, and a released one
+        // returns to that reserve.
+        window.keep_free(ReceiveStore::DIRECTION_COST);
         #[cfg(all(feature = "tokio", not(loom)))]
         let transport = (transport != 0).then(|| grant.split_off(transport));
         #[cfg(not(all(feature = "tokio", not(loom))))]
@@ -268,16 +272,19 @@ impl SessionCore {
     }
 
     #[inline]
-    pub(crate) fn wake_memory_writers(&mut self) -> bool {
-        self.write_blocked_at.is_some() && self.resume_memory_writers()
+    pub(crate) fn wake_memory_waiters(&mut self) -> bool {
+        self.memory_blocked_at.is_some() && self.resume_memory_waiters()
     }
 
     #[cold]
-    fn resume_memory_writers(&mut self) -> bool {
-        if self.write_blocked_at == self.current_budget_epoch() {
+    fn resume_memory_waiters(&mut self) -> bool {
+        if self.memory_blocked_at == self.current_budget_epoch() {
             return false;
         }
-        self.write_blocked_at = None;
+        self.memory_blocked_at = None;
+        if std::mem::take(&mut self.memory_opener) {
+            self.push_event(super::CoreEvent::StreamsAvailable(super::Dir::Bidi));
+        }
         let mut writers = std::mem::take(&mut self.memory_writers);
         for key in writers.drain(..) {
             self.notify_writable(key);
@@ -436,22 +443,22 @@ impl SessionCore {
     ) -> bool {
         if self.state < super::State::Closing
             && let Some(credit) = &self.receive_credit
-            && let Some(epoch) = (self
+            && let Some(epoch) = self
                 .streams
                 .recv_flow()
                 .update_pending
                 .then_some(credit.blocked_at)
-                .flatten())
-            .into_iter()
-            .chain(self.write_blocked_at)
-            .chain((0..2).filter_map(|d| {
-                let remote = self.streams.remote_dir(d);
-                if !remote.needs_batch() {
-                    return None;
-                }
-                credit.stream_release_epoch(d, remote.limit_sent)
-            }))
-            .min()
+                .flatten()
+                .into_iter()
+                .chain(self.memory_blocked_at)
+                .chain((0..2).filter_map(|d| {
+                    let remote = self.streams.remote_dir(d);
+                    if !remote.needs_batch() {
+                        return None;
+                    }
+                    credit.stream_release_epoch(d, remote.limit_sent)
+                }))
+                .min()
         {
             return credit.grant.watch(epoch, slot, waker);
         }
@@ -587,6 +594,40 @@ mod tests {
                 .any(|event| { matches!(event, CoreEvent::StreamWritable(k) if k == waiting) })
         );
         assert_ne!(second.write_chunk(waiting, next).unwrap(), 0);
+    }
+
+    #[test]
+    fn a_bidirectional_opener_retries_after_the_budget_releases() {
+        use crate::proto::session::{Config, CoreEvent, Dir, OpenError, Role, UniCredit};
+
+        let config = Config {
+            initial_connection_receive_window: MIN_INITIAL,
+            max_incoming_streams: 0,
+            max_incoming_uni_streams: UniCredit::Limit(0),
+            ..Config::default()
+        };
+        let entry = bootstrap_fixed(0, 0).unwrap() + MIN_INITIAL * RECEIVE_POSITION;
+        let ledger = Ledger::new(Some(entry + 1024 * 1024), None);
+        let mut core = SessionCore::new_in(
+            config.into(),
+            Role::Client,
+            None,
+            std::time::Instant::now(),
+            Some(ledger.clone()),
+            0,
+        )
+        .unwrap();
+        let available = |core: &mut SessionCore| {
+            std::iter::from_fn(|| core.poll_event())
+                .any(|e| matches!(e, CoreEvent::StreamsAvailable(Dir::Bidi)))
+        };
+        let room = ledger.snapshot().available().unwrap();
+        let other = ledger.reserve(room).unwrap();
+        assert!(matches!(core.open(Dir::Bidi), Err(OpenError::MemoryBudget)));
+        assert!(!available(&mut core));
+        drop(other);
+        assert!(available(&mut core), "the opener was not woken");
+        core.open(Dir::Bidi).unwrap();
     }
 
     #[test]
@@ -863,6 +904,26 @@ mod tests {
         assert_eq!(credit.reserve(advertised + 1), advertised);
         assert!(ledger.reserve(1).is_none());
         drop((carrier, credit));
+        assert_eq!(ledger.snapshot().used, 0);
+    }
+
+    #[test]
+    fn window_growth_leaves_the_next_local_stream_funded() {
+        let ledger = Ledger::new(Some(64 << 20), None);
+        let (mut credit, advertised) = ReceiveCredit::admit(&ledger, 1 << 20, 0, [4; 2]).unwrap();
+        // Auto-tuning asks for more than the budget can back.
+        let granted = credit.reserve(u64::MAX >> 8);
+        assert!(granted > advertised);
+        assert_eq!(credit.possible(), credit.positions());
+        assert!(
+            credit.open_direction(),
+            "the window took the stream's funding"
+        );
+        // A released direction stays out of the window's reach.
+        credit.directions.release(LOCAL, 0);
+        assert_eq!(credit.reserve(u64::MAX >> 8), granted);
+        assert!(credit.open_direction());
+        drop(credit);
         assert_eq!(ledger.snapshot().used, 0);
     }
 }

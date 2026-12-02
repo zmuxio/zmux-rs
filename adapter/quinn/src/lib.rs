@@ -306,7 +306,7 @@ pub struct ParameterMemory {
 #[derive(Debug, Default)]
 struct Memory {
     /// The parameters by name, with the sequence number of their setting.
-    by_name: std::collections::HashMap<String, (u64, zmux::proto::params::TransportParameters)>,
+    by_name: HashMap<String, (u64, zmux::proto::params::TransportParameters)>,
     next: u64,
     /// The most names kept (`None`: no bound).
     capacity: Option<usize>,
@@ -739,8 +739,12 @@ pub async fn connect_with_report(
                     let ok = accepted.await;
                     // After a rejection the pipe goes on on a 1-RTT stream,
                     // from the session's first record written again.
-                    let streams = if ok { None } else { conn.open_bi().await.ok() };
-                    decided.decide(ok, streams);
+                    // Publish the rejection before opening a stream that can reuse
+                    // the old ID. The old sender must never finish that stream.
+                    decided.decide(ok, None);
+                    if !ok && let Ok(streams) = conn.open_bi().await {
+                        decided.decide(false, Some(streams));
+                    }
                     ok
                 };
                 let pipe = carrier
@@ -888,11 +892,14 @@ pub async fn serve(listener: Listener, endpoint: Endpoint, options: Options) {
                     return match connecting.into_0rtt() {
                         Ok((conn, done)) => {
                             let (tx, rx) = tokio::sync::watch::channel(false);
+                            let watched = conn.clone();
                             tokio::spawn(async move {
-                                // Resolves false when the handshake failed:
-                                // the streams opened in 0-RTT stay replayable
-                                // and the connection is closing.
-                                if done.await {
+                                // On a server it resolves with whether 0-RTT
+                                // was accepted, and false when the handshake
+                                // failed, the connection closing then: only
+                                // the close tells the two apart. A failed
+                                // handshake leaves the value false.
+                                if done.await || watched.close_reason().is_none() {
                                     let _ = tx.send(true);
                                 }
                             });
@@ -909,7 +916,8 @@ pub async fn serve(listener: Listener, endpoint: Endpoint, options: Options) {
         move |listener, (conn, handshake, entry, charge): (Connection, _, Entry, _)| {
             let options = options.clone();
             async move {
-                let mut service = start_service(conn, handshake, entry, listener, &options, charge);
+                let mut service =
+                    start_service(conn, handshake, entry, listener, &options, charge, true);
                 let _ = service.wait().await;
             }
         },
@@ -924,7 +932,8 @@ pub async fn serve(listener: Listener, endpoint: Endpoint, options: Options) {
 /// start sessions and join them. It never holds the caller beyond the
 /// connection: it resolves when the connection closes (spawn it), and
 /// dropping the future stops handing streams to the listener, with the
-/// connection and its sessions going on.
+/// connection and its sessions going on. The connection is the host's:
+/// zmux does not close it when its last pipe ends.
 ///
 /// A connection the listener refuses at a limit (its source has no slot
 /// left, or every slot is taken) is closed and counted
@@ -950,6 +959,11 @@ pub async fn serve_connection(
 /// Starts serving a host's established QUIC connection. The returned control
 /// owns new pipe admission; attached pipes own the lifetime of their lanes.
 ///
+/// The connection stays the host's: zmux does not close it when its last
+/// pipe ends, the host closes it (a connection the listener refuses at a
+/// limit is closed here, as the refusal). A connection zmux accepts itself
+/// ([`serve`]) is closed once its last pipe is gone.
+///
 /// Returns `Ok(None)` if the listener refused the connection at its limit.
 ///
 /// # Errors
@@ -963,7 +977,8 @@ pub fn adopt_connection(
     options: &Options,
 ) -> io::Result<Option<ConnService>> {
     let window = options.windows.established_receive_window()?;
-    if let Err(error) = Handshake::of(&conn).require_ticket_provenance(listener) {
+    let handshake = Handshake::of(&conn);
+    if let Err(error) = handshake.require_ticket_provenance(listener) {
         conn.close(VarInt::from_u32(0), b"");
         return Err(error);
     }
@@ -987,11 +1002,15 @@ pub fn adopt_connection(
         listener.clone(),
         options,
         charge,
+        false,
     )))
 }
 
 pub use parts::ConnectionService as ConnService;
 
+/// Serves `conn` for `listener`. `owned` is whether zmux accepted or dialed
+/// the connection itself and so closes it once its last pipe is gone; a
+/// connection a host handed over stays the host's to close.
 fn start_service(
     conn: Connection,
     handshake: Option<tokio::sync::watch::Receiver<bool>>,
@@ -999,6 +1018,7 @@ fn start_service(
     listener: Listener,
     options: &Options,
     charge: MemoryCharge,
+    owned: bool,
 ) -> ConnService {
     let options = options.clone();
     ConnService::start(move |delivery| async move {
@@ -1030,13 +1050,24 @@ fn start_service(
                                 handshake,
                                 None,
                             );
+                            if !owned {
+                                carrier.inner.close.leave_to_host();
+                            }
                             (QuinnStreams(carrier_conn), carrier.inner)
                         })
                         .with_connection(Arc::new(conn))
-                        .with_on_return(move || returned.close(VarInt::from_u32(0), b""));
+                        .with_on_return(move || {
+                            if owned {
+                                returned.close(VarInt::from_u32(0), b"");
+                            }
+                        });
                     Ok((info, io))
                 },
-                move || closing.close(VarInt::from_u32(0), b""),
+                move || {
+                    if owned {
+                        closing.close(VarInt::from_u32(0), b"");
+                    }
+                },
             )
             .await;
     })
@@ -1139,6 +1170,8 @@ struct Inner {
     own_charge: u64,
     /// The connection's ALPN identifier, where the crypto layer reports it.
     alpn: Option<String>,
+    /// The server name the client sent, where the crypto layer reports it.
+    server_name: Option<String>,
     /// Streams of pipes the peer opened, without a listener (made pipes
     /// when taken, so that the queue holds no reference to this state).
     accepted: parts::AcceptQueue<(Send, Recv)>,
@@ -1343,6 +1376,7 @@ impl Carrier {
             id: OnceLock::new(),
             own_charge,
             alpn: alpn(conn),
+            server_name: Handshake::of(conn).server_name,
             accepted,
             _charge: charge,
             handshake,
@@ -1434,10 +1468,15 @@ impl Inner {
         // and gives the connection's close the session's code.
         let closer = self.clone();
         let opener = self.clone();
-        // Does not keep the connection: gives no value once it is gone.
+        // Does not keep the connection: gives no value once it is gone, nor
+        // before a 0-RTT handshake completed (none once it failed).
         let exporter = Arc::downgrade(self);
         // The handshake notification task can lag a stream accepted in 1-RTT.
         let early_stream = recv.get_ref().stream.is_0rtt();
+        let completed = self
+            .handshake
+            .clone()
+            .filter(|h| early_stream && !*h.borrow());
         let io = with_packet_counters(parts::pipe(send, recv, self.clone()), self, |inner| {
             &inner.conn
         })
@@ -1447,14 +1486,14 @@ impl Inner {
         .with_close_code(move |code| {
             closer.close.set_code(code.into_inner());
         });
-        let done = self.handshake.clone();
-        let state = zmux::TlsState::new(self.alpn.clone().map(String::into_bytes), None);
-        let io = io.with_terminated_tls(move || {
-            // Early data: the handshake is not complete yet.
-            done.as_ref()
-                .is_none_or(|h| *h.borrow())
-                .then(|| state.clone())
-        });
+        let state = zmux::TlsState::new(
+            self.alpn.clone().map(String::into_bytes),
+            self.server_name.clone(),
+        );
+        // Known from the ClientHello on, before a 0-RTT handshake completes:
+        // a session configuration selects by them (SPEC.md Section 6.1,
+        // carrier handshake completion, rule 4).
+        let io = io.with_terminated_tls(move || Some(state.clone()));
         let io = match &self.alpn {
             Some(a) => io.with_protocol(a.clone()),
             None => io,
@@ -1482,12 +1521,13 @@ impl Inner {
         })
         .with_carrier_secure()
         .with_exporter(move |label, context, out| {
-            exporter.upgrade().is_some_and(|inner| {
-                inner
-                    .conn
-                    .export_keying_material(out, label.as_bytes(), context)
-                    .is_ok()
-            })
+            completed.as_ref().is_none_or(|h| *h.borrow())
+                && exporter.upgrade().is_some_and(|inner| {
+                    inner
+                        .conn
+                        .export_keying_material(out, label.as_bytes(), context)
+                        .is_ok()
+                })
         })
     }
 }
@@ -1674,8 +1714,7 @@ pub fn with_packet_counters<T: std::marker::Send + Sync + 'static>(
 
 /// The QUIC datagrams of a connection as the datagram channels of its
 /// stream pipes ([`parts::Datagrams`]): each starts with the pipe's QUIC
-/// stream ID, or the Quarter Stream ID of an HTTP/3 request, which makes it
-/// an HTTP Datagram.
+/// stream ID.
 pub type ConnectionDatagrams = parts::Datagrams<QuinnDatagrams>;
 
 /// The datagram channel of one pipe of a QUIC connection
@@ -1796,16 +1835,6 @@ impl QuinnSend {
             self.retry = None;
         }
     }
-
-    /// Whether the stream is a 0-RTT one the server rejected, not yet
-    /// replaced: quinn gives a rejected stream's ID to the next stream
-    /// opened, and its `finish` is not refused like its writes, so it would
-    /// end the 1-RTT stream that replaces it.
-    fn rejected(&self) -> bool {
-        self.retry
-            .as_ref()
-            .is_some_and(|r| r.lock().accepted == Some(false))
-    }
 }
 
 impl parts::SendPart for QuinnSend {
@@ -1851,11 +1880,14 @@ impl parts::SendPart for QuinnSend {
     }
 
     fn poll_finish(&mut self, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
-        self.follow();
-        if self.rejected() {
-            // Nothing written on it reached the server, and the session has
-            // not started again on the 1-RTT stream: there is nothing to end.
-            return Poll::Ready(Ok(()));
+        if let Some(retry) = &self.retry {
+            // Quinn checks the verdict inside write/reset, but finish does
+            // not. Wait for the handoff decision and re-read the current half.
+            let accepted = std::task::ready!(retry.poll_accepted(cx));
+            self.follow();
+            if !accepted && self.retry.is_some() {
+                return Poll::Ready(Ok(()));
+            }
         }
         AsyncWrite::poll_shutdown(Pin::new(&mut self.stream), cx)
     }
@@ -1959,6 +1991,14 @@ struct RetryState {
     wakers: Vec<std::task::Waker>,
 }
 
+impl RetryState {
+    fn watch(&mut self, cx: &Context<'_>) {
+        if !self.wakers.iter().any(|w| w.will_wake(cx.waker())) {
+            self.wakers.push(cx.waker().clone());
+        }
+    }
+}
+
 impl Retry {
     fn lock(&self) -> std::sync::MutexGuard<'_, RetryState> {
         self.st.lock().unwrap_or_else(PoisonError::into_inner)
@@ -2051,6 +2091,16 @@ impl Retry {
         if st.switched { f(&mut st) } else { None }
     }
 
+    fn poll_accepted(&self, cx: &Context<'_>) -> Poll<bool> {
+        let mut state = self.lock();
+        if let Some(accepted) = state.accepted {
+            Poll::Ready(accepted)
+        } else {
+            state.watch(cx);
+            Poll::Pending
+        }
+    }
+
     /// After an error on the 0-RTT stream (`write`: of a write): what
     /// follows. `Again` once the pipe switched, `Swallow` for a write after
     /// a rejection and before the switch (what the session wrote then is
@@ -2068,9 +2118,7 @@ impl Retry {
             (Some(false), false) if write => Poll::Ready(After::Swallow),
             _ => {
                 // Polled again before the outcome: one waker per task.
-                if !st.wakers.iter().any(|w| w.will_wake(cx.waker())) {
-                    st.wakers.push(cx.waker().clone());
-                }
+                st.watch(cx);
                 Poll::Pending
             }
         }

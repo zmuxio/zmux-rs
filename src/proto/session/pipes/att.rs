@@ -59,6 +59,8 @@ struct AttMp {
     fate_group: u64,
     replica_domain: Option<std::num::NonZeroU64>,
     physical_connection: Option<Box<super::super::CarrierConnId>>,
+    #[cfg(all(any(feature = "tokio", feature = "blocking"), not(loom)))]
+    loss_cache: Option<std::sync::Weak<crate::driver::carrier_stats::Cache>>,
     /// A peer ID used without attachment state (refused join, or abandoned
     /// before it was seen): only its `PIPE_ABANDON` is kept, while the ID is
     /// in the replay window.
@@ -121,6 +123,8 @@ impl AttMp {
             fate_group,
             replica_domain: None,
             physical_connection: None,
+            #[cfg(all(any(feature = "tokio", feature = "blocking"), not(loom)))]
+            loss_cache: None,
             unattached: false,
             joined: false,
             peer: PeerAttachment::Attached,
@@ -390,6 +394,11 @@ impl Attachment {
         self.mp().fate_group
     }
 
+    #[cfg(all(feature = "tokio", not(loom)))]
+    pub(crate) fn set_fate_group(&mut self, group: u64) {
+        self.mp_mut().fate_group = group;
+    }
+
     /// The key of its fate group's probation history: the joiner and the
     /// group.
     #[inline]
@@ -409,6 +418,31 @@ impl Attachment {
         } else {
             *physical = Some(Box::new(connection));
         }
+    }
+
+    #[cfg(all(any(feature = "tokio", feature = "blocking"), not(loom)))]
+    pub(crate) fn set_loss_cache(
+        &mut self,
+        cache: std::sync::Weak<crate::driver::carrier_stats::Cache>,
+    ) {
+        self.mp_mut().loss_cache = Some(cache);
+    }
+
+    #[cfg(all(any(feature = "tokio", feature = "blocking"), not(loom)))]
+    pub(in crate::proto::session) fn compatible_loss(
+        &self,
+        delivery: super::super::AckDelivery,
+    ) -> Option<(super::super::CarrierConnId, super::super::CarrierLoss)> {
+        let binding = self
+            .physical_connection()
+            .filter(|connection| connection.is_verified())?;
+        let cache = self.mp().loss_cache.as_ref()?.upgrade()?;
+        let loss = cache.loss(delivery.end)?;
+        (loss.since == delivery.start
+            && loss.at == delivery.end
+            && loss.lost <= loss.sent
+            && loss.sent <= crate::proto::varint::MAX)
+            .then_some((binding.clone(), loss))
     }
 
     pub(crate) fn replica_domain(&self) -> Option<std::num::NonZeroU64> {
@@ -529,6 +563,10 @@ impl Attachment {
 
     pub(crate) fn set_carrier(&mut self, kind: Option<crate::proto::session::CarrierKind>) {
         self.carrier = kind;
+    }
+
+    pub(crate) fn write_overhead(&self) -> u16 {
+        self.write_overhead
     }
 
     /// Sets the carrier's write overhead.
@@ -786,6 +824,26 @@ impl Attachment {
     #[inline]
     pub(crate) fn standby(&self) -> bool {
         self.mp().tier.standby().0
+    }
+
+    /// Whether the attachment is held (MULTIPATH Section 9.1): either end
+    /// holds it, and both directions carry only keep-alive frames.
+    #[inline]
+    pub(crate) fn held(&self) -> bool {
+        self.mp().tier.held()
+    }
+
+    /// Whether the outbound pipe is live and serves the session: live and
+    /// not held (MULTIPATH Section 8.5).
+    #[inline]
+    pub(crate) fn out_serving(&self) -> bool {
+        self.out_live() && !self.held()
+    }
+
+    /// Whether the inbound pipe is live and serves the session.
+    #[inline]
+    pub(crate) fn in_serving(&self) -> bool {
+        self.in_live() && !self.held()
     }
 
     /// The effective priority of the outbound direction: the local

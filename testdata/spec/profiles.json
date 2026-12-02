@@ -14,6 +14,7 @@
       "zmux_preamble": 4096,
       "zmux_priority": null,
       "zmux_pipe_ack": null,
+      "zmux_ack_time": null,
       "zmux_max_lanes": {
         "max_lanes": 258,
         "lane_key": "7a6d75782d6c616e652d6b65792d4c4c"
@@ -55,6 +56,7 @@
       "zmux_priority": null,
       "max_record_size": 65535,
       "zmux_pipe_ack": null,
+      "zmux_ack_time": null,
       "zmux_max_lanes": {
         "max_lanes": 4,
         "lane_key": "7a6d75782d6c616e652d6b65792d4c4c"
@@ -95,6 +97,7 @@
       "zmux_priority": null,
       "max_record_size": 65535,
       "zmux_pipe_ack": null,
+      "zmux_ack_time": null,
       "zmux_max_lanes": {
         "max_lanes": 4,
         "lane_key": "7a6d75782d6c616e652d6b65792d4c4c"
@@ -137,6 +140,7 @@
       "zmux_priority": null,
       "max_record_size": 65535,
       "zmux_pipe_ack": null,
+      "zmux_ack_time": null,
       "zmux_max_lanes": {
         "max_lanes": 4,
         "lane_key": "7a6d75782d6c616e652d6b65792d4c4c"
@@ -183,6 +187,7 @@
       "zmux_priority": null,
       "max_record_size": 65535,
       "zmux_pipe_ack": null,
+      "zmux_ack_time": null,
       "zmux_max_lanes": {
         "max_lanes": 4,
         "lane_key": "7a6d75782d6c616e652d6b65792d4c4c"
@@ -253,6 +258,7 @@
       "zmux_priority": null,
       "max_record_size": 65535,
       "zmux_pipe_ack": null,
+      "zmux_ack_time": null,
       "zmux_max_lanes": {
         "max_lanes": 4,
         "lane_key": "7a6d75782d6c616e652d6b65792d4c4c"

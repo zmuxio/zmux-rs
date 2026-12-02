@@ -211,8 +211,10 @@ impl PoolSpec {
             }
         }
         GroupTarget {
+            max_replace_batch: None,
             id,
             quotas: vec![MemberQuota {
+                affinity: None,
                 id: "members".into(),
                 count: crate::value::to_usize(count),
                 directions: Directions::BOTH,

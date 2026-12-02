@@ -54,6 +54,11 @@ unsafe impl GlobalAlloc for Counting {
         unsafe { System.alloc(layout) }
     }
 
+    unsafe fn dealloc(&self, ptr: *mut u8, layout: Layout) {
+        // SAFETY: forwarded unchanged.
+        unsafe { System.dealloc(ptr, layout) }
+    }
+
     unsafe fn alloc_zeroed(&self, layout: Layout) -> *mut u8 {
         count(layout.size());
         // SAFETY: forwarded unchanged.
@@ -64,11 +69,6 @@ unsafe impl GlobalAlloc for Counting {
         count(size);
         // SAFETY: forwarded unchanged.
         unsafe { System.realloc(ptr, layout, size) }
-    }
-
-    unsafe fn dealloc(&self, ptr: *mut u8, layout: Layout) {
-        // SAFETY: forwarded unchanged.
-        unsafe { System.dealloc(ptr, layout) }
     }
 }
 
@@ -213,12 +213,12 @@ async fn run() -> io::Result<()> {
         Session::connect(a, config.clone()),
         Session::accept(b, config)
     );
-    let client = client.unwrap();
-    let server = server.unwrap();
-    let mut send = client.open_uni().await.unwrap();
+    let client = client?;
+    let server = server?;
+    let mut send = client.open_uni().await?;
     let payload = Chunk::from(vec![0x35; LENGTH]);
-    send.write_chunk(payload.clone()).await.unwrap();
-    let mut recv = server.accept_uni().await.unwrap();
+    send.write_chunk(payload.clone()).await?;
+    let mut recv = server.accept_uni().await?;
     read_payload(&mut recv, &payload).await;
     assert!(!client.pipe_ack_in_use());
     transfer(&mut send, &mut recv, &payload, WARMUP).await;

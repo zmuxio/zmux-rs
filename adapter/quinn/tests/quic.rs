@@ -27,7 +27,7 @@ impl Quic {
     /// With the server's transport configuration `transport`.
     fn with_transport(transport: quinn::TransportConfig) -> Self {
         let (server, client) = common::endpoints(
-            vec![b"zmux".to_vec()],
+            zmux::next_protos(b""),
             transport,
             Options::default().transport_config(),
         );
@@ -331,7 +331,7 @@ async fn graceful_ends_finish_their_streams() {
     .unwrap();
     let server = listener.accept().await.unwrap();
     let pipe = client
-        .test_join(carrier.open_pipe().await.unwrap(), PipeOptions::default())
+        .add_pipe(carrier.open_pipe().await.unwrap(), PipeOptions::default())
         .await
         .unwrap();
     for session in [&client, &server] {

@@ -19,6 +19,48 @@ fn narrow(v: u64) -> u32 {
     u32::try_from(v).unwrap_or(u32::MAX)
 }
 
+impl TransportParameters {
+    fn stream_windows(&self) -> [u64; 3] {
+        [
+            self.initial_max_stream_data_bidi_local.unwrap_or(0),
+            self.initial_max_stream_data_bidi_remote.unwrap_or(0),
+            self.initial_max_stream_data_uni.unwrap_or(0),
+        ]
+    }
+
+    fn receive_frame_limits(&self) -> (bool, u32) {
+        (
+            self.reset_stream_at,
+            narrow(self.max_datagram_frame_size.unwrap_or(0)),
+        )
+    }
+}
+
+impl Config {
+    pub(super) fn local_stream_windows(&self) -> [u64; 3] {
+        self.hooks.transport_parameters.as_ref().map_or(
+            [self.initial_stream_receive_window; 3],
+            TransportParameters::stream_windows,
+        )
+    }
+
+    pub(super) fn local_frame_limits(&self) -> (bool, u32) {
+        self.hooks.transport_parameters.as_ref().map_or_else(
+            || {
+                (
+                    true,
+                    if self.enable_datagrams {
+                        narrow(ZMUX_MAX_RECORD_SIZE)
+                    } else {
+                        0
+                    },
+                )
+            },
+            TransportParameters::receive_frame_limits,
+        )
+    }
+}
+
 /// What a session reads of a `zmux_multipath` value; the Locator stays in the
 /// parameters, so that reading these allocates nothing.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -75,10 +117,12 @@ pub(super) struct TpValues {
 
 impl TpValues {
     pub(super) fn of(tp: &TransportParameters) -> Self {
+        let [window_bidi_local, window_bidi_remote, window_uni] = tp.stream_windows();
+        let (reset_stream_at, max_datagram_frame_size) = tp.receive_frame_limits();
         Self {
-            window_bidi_local: tp.initial_max_stream_data_bidi_local.unwrap_or(0),
-            window_bidi_remote: tp.initial_max_stream_data_bidi_remote.unwrap_or(0),
-            window_uni: tp.initial_max_stream_data_uni.unwrap_or(0),
+            window_bidi_local,
+            window_bidi_remote,
+            window_uni,
             streams_bidi: tp.initial_max_streams_bidi.unwrap_or(0),
             max_idle_timeout: tp
                 .max_idle_timeout
@@ -91,12 +135,12 @@ impl TpValues {
             multipath: tp.zmux_multipath.as_ref().map(MultipathValues::of),
             lane_key: tp.zmux_max_lanes.map(|l| l.lane_key),
             max_record_size: narrow(tp.max_record_size_or_default()),
-            max_datagram_frame_size: narrow(tp.max_datagram_frame_size.unwrap_or(0)),
+            max_datagram_frame_size,
             preamble: narrow(tp.zmux_preamble.unwrap_or(0)),
             ack_threshold: narrow(tp.ack_threshold_or_default()),
             max_lanes: narrow(tp.max_lanes_or_default()),
             max_ack_delay: u16::try_from(tp.max_ack_delay_or_default()).unwrap_or(u16::MAX),
-            reset_stream_at: tp.reset_stream_at,
+            reset_stream_at,
             pipe_ack: tp.zmux_pipe_ack,
             plain_qmux: tp.is_plain_qmux(),
         }
@@ -111,6 +155,7 @@ impl TpValues {
             values.streams_bidi = own.receive_streams[super::BIDI];
             return values;
         }
+        let (reset_stream_at, max_datagram_frame_size) = config.local_frame_limits();
         let window = config.initial_stream_receive_window;
         Self {
             window_bidi_local: window,
@@ -122,16 +167,12 @@ impl TpValues {
             multipath: own.multipath.as_ref().map(MultipathValues::of),
             lane_key: Some(own.lane_key),
             max_record_size: narrow(ZMUX_MAX_RECORD_SIZE),
-            max_datagram_frame_size: if config.enable_datagrams {
-                narrow(ZMUX_MAX_RECORD_SIZE)
-            } else {
-                0
-            },
+            max_datagram_frame_size,
             preamble: narrow(config.preamble_limit()),
             ack_threshold: narrow(DEFAULT_ACK_THRESHOLD),
             max_lanes: narrow(config.max_lanes.get()),
             max_ack_delay: u16::try_from(DEFAULT_MAX_ACK_DELAY_MS).unwrap_or(u16::MAX),
-            reset_stream_at: true,
+            reset_stream_at,
             pipe_ack: true,
             plain_qmux: false,
         }

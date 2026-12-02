@@ -25,7 +25,7 @@ pub(crate) use lanes::{LaneState, OutLane, OutLanes};
 pub(crate) use out::{BatchStart, Channel, Detection, OutPipe, QueuedCopy, splitmix};
 pub(crate) use probation::History;
 pub(crate) use rate::{RateLimiter, TokenBucket};
-pub(crate) use tier_state::{TierSettings, TierState};
+pub(crate) use tier_state::{RequestStatus, TierSettings, TierState};
 
 /// One direction of an attachment, seen from the local endpoint.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -351,6 +351,17 @@ impl Attachments {
     /// Whether an attachment has a live outbound pipe.
     pub(crate) fn any_out_live(&self) -> bool {
         self.list.iter().any(Attachment::out_live)
+    }
+
+    /// Whether an attachment has a serving inbound pipe: live and not
+    /// held (MULTIPATH Section 8.5).
+    pub(crate) fn any_in_serving(&self) -> bool {
+        self.list.iter().any(Attachment::in_serving)
+    }
+
+    /// Whether an attachment has a serving outbound pipe.
+    pub(crate) fn any_out_serving(&self) -> bool {
+        self.list.iter().any(Attachment::out_serving)
     }
 
     /// Heap bytes held by the list and the attachments.

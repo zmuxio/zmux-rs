@@ -138,6 +138,23 @@ impl SessionCore {
         true
     }
 
+    /// Carrier early data without remembered parameters: what the session
+    /// writes on the bootstrap pipe before the carrier's verdict, its
+    /// parameters (stream data waits for the peer's), goes as the carrier's
+    /// own early data. Call it before anything is written on that pipe, and
+    /// tell the verdict with [`SessionCore::carrier_early_data_settled`]:
+    /// after a rejection the parameters count as unsent and are written
+    /// again, first (SPEC.md Section 6.1.2). Returns whether the session
+    /// treats its first bytes so; [`SessionCore::assume_remembered`] does
+    /// this too.
+    pub fn carrier_early_parameters(&mut self) -> bool {
+        if self.state != State::Establishing || self.stats.bytes_sent > 0 || self.early_retains() {
+            return false;
+        }
+        self.early_state().carrier = CarrierEarly::Pending;
+        true
+    }
+
     /// The peer's parameters that a later carrier's early data may assume:
     /// the ones stored for 0-RTT, kept when carrier early data is on.
     pub fn parameters_to_remember(&self) -> Option<TransportParameters> {

@@ -593,7 +593,7 @@ async fn more_reads_on_through_tls() {
     use tokio::io::AsyncWriteExt;
     use zmux::{Admission, AdmissionVerdict};
     let (client_tls, server_tls) = configs(&[b"x"]);
-    let more = std::sync::Arc::new(tokio::sync::Notify::new());
+    let more = Arc::new(tokio::sync::Notify::new());
     let observed = more.clone();
     let admission = Admission::new(2, move |info, p| {
         assert_eq!(info.alpn.as_deref(), Some(&b"x"[..]));

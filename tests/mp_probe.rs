@@ -377,9 +377,14 @@ impl Shaper for Delay {
         Caps::PLAN
     }
 
-    fn plan(&mut self, _: &RecordView, plan: &mut RecordPlan) {
-        self.plans.fetch_add(1, Ordering::Relaxed);
+    fn sample_record(&mut self, _: &RecordView) -> RecordPlan {
+        let mut plan = RecordPlan::default();
+
         plan.delay = self.by;
+        plan
+    }
+    fn finish_records(&mut self, accepted: usize) {
+        self.plans.fetch_add(accepted as u64, Ordering::Relaxed);
     }
 
     fn on_event(&mut self, _: &Event, _: &mut Effects) {}

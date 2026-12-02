@@ -68,7 +68,7 @@ impl DatagramDrops {
         carrier_cancelled: 0,
     };
 
-    pub(super) fn count(&mut self, reason: DatagramDrop, count: u64) {
+    pub(in crate::proto::session) fn count(&mut self, reason: DatagramDrop, count: u64) {
         let counter = match reason {
             DatagramDrop::NoNativePath => &mut self.no_native_path,
             DatagramDrop::QueueOverflow => &mut self.queue_overflow,
@@ -236,8 +236,16 @@ pub struct DatagramStats {
     pub duplicates_dropped: u64,
     /// Inbound datagrams older than the sequence window.
     pub stale_dropped: u64,
-    /// Outgoing original drops.
+    /// Outgoing original drops in datagram form. Capsule drops count in
+    /// `capsules_dropped_send` only.
     pub drops: DatagramDrops,
+    /// Packet-stream capsules committed to their stream's send buffer.
+    pub capsules_sent: u64,
+    /// Payload bytes of `capsules_sent`, without capsule headers.
+    pub capsule_bytes_sent: u64,
+    /// Packet-stream capsules dropped before their commit, by reason
+    /// (`queue_overflow`, `deadline`, `closed_flow`).
+    pub capsules_dropped_send: DatagramDrops,
     /// Outgoing replicas abandoned, with the original accounted separately.
     pub replica_degradation: DatagramReplicaDegradation,
     /// Outgoing record dispatches.
@@ -251,6 +259,9 @@ impl DatagramStats {
         duplicates_dropped: 0,
         stale_dropped: 0,
         drops: DatagramDrops::EMPTY,
+        capsules_sent: 0,
+        capsule_bytes_sent: 0,
+        capsules_dropped_send: DatagramDrops::EMPTY,
         replica_degradation: DatagramReplicaDegradation::EMPTY,
         record: DatagramDispatchStats::EMPTY,
         native: DatagramDispatchStats::EMPTY,

@@ -59,13 +59,18 @@ pub struct SpliceEventSink(Arc<dyn Fn(SpliceRoute, SpliceEvent) + Send + Sync>);
 
 impl SpliceEventSink {
     /// Register a short synchronous observer. It runs outside session locks
-    /// and must return promptly without waiting on the splice.
+    /// and must return promptly without waiting on the splice. A panic
+    /// detaches it from that direction: no later event of the direction
+    /// reaches it.
     pub fn new(observe: impl Fn(SpliceRoute, SpliceEvent) + Send + Sync + 'static) -> Self {
         Self(Arc::new(observe))
     }
 
-    pub(super) fn emit(&self, route: SpliceRoute, event: SpliceEvent) {
-        let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| (self.0)(route, event)));
+    /// Calls the observer; `false` when it panicked, and the caller then
+    /// detaches it from the direction.
+    pub(super) fn emit(&self, route: SpliceRoute, event: SpliceEvent) -> bool {
+        let Self(observe) = self;
+        std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| observe(route, event))).is_ok()
     }
 }
 
@@ -80,7 +85,6 @@ impl fmt::Debug for SpliceEventSink {
 pub struct SpliceControl {
     tx: mpsc::Sender<Command>,
     bytes: Arc<Semaphore>,
-    limits: ResolvedLimits,
     bounds: UnitBounds,
     packets: bool,
     end: watch::Receiver<Option<SpliceEnd>>,
@@ -352,7 +356,6 @@ impl SpliceControl {
             Self {
                 tx,
                 bytes: Arc::new(Semaphore::new(limits.queue_bytes)),
-                limits,
                 bounds,
                 packets,
                 end,
@@ -441,7 +444,7 @@ impl SpliceControl {
     ///
     /// The configuration is invalid, the queue is full or the direction is closed.
     pub async fn replace_hooks(&self, hooks: SpliceHooks) -> Result<u64, SpliceCommandError> {
-        if !hooks.valid(self.packets, self.limits) {
+        if !hooks.valid(self.packets) {
             return Err(SpliceCommandError::InvalidParameter);
         }
         self.command(|reply| Command::Replace(hooks.into(), reply))

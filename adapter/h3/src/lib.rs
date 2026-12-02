@@ -27,16 +27,10 @@
 //!
 //! What the carriers have:
 //!
-//! - HTTP Datagrams (RFC 9297) of their request streams, as the datagram
-//!   channel of the pipe: a session with
-//!   datagrams enabled sends each datagram that fits one there rather than
-//!   in a record when the peer negotiated it. Both ends enable HTTP
-//!   Datagrams (`SETTINGS_H3_DATAGRAM`), and a pipe's channel is usable
-//!   once the peer's SETTINGS enabled them too; each HTTP Datagram, a QUIC
-//!   datagram that starts with the request stream's Quarter Stream ID,
-//!   carries the DATAGRAM frame alone. One receive loop per connection
-//!   routes them to its pipes ([`ConnectionDatagrams`]), so
-//!   the HTTP Datagrams of a connection that carries pipes belong to zmux;
+//! - no datagram channel: a session's datagrams ride zmux `DATAGRAM`
+//!   records on the pipe's bodies. An ordinary POST request has no HTTP
+//!   Datagram semantics, which the connection's SETTINGS
+//!   (`SETTINGS_H3_DATAGRAM`) alone do not give it (RFC 9297 Section 2);
 //! - the TLS 1.3 exporter of the QUIC connection (RFC 9001 Section 4), for
 //!   [`zmux::PipeAuth::exporter`] and Bound joins (the carriers declare the
 //!   secure carrier's Bound contract; the Binding names the connection, not
@@ -109,7 +103,6 @@ use zmux::adapter::{CarrierConnId, ChunkBuf, ChunkWrite, MemoryCharge};
 use zmux::proto::ApplicationErrorCode;
 use zmux::{CarrierCredential, ConnectError, Listener, PipeHint, PipeIo, Session};
 pub use zmux_quinn::LaneWindows;
-use zmux_quinn::{ConnectionDatagrams, QuicChannel};
 
 mod bounded;
 pub use bounded::RecvStream;
@@ -280,17 +273,6 @@ pub fn server_config(
     Ok(c)
 }
 
-/// The HTTP Datagrams of the request stream `stream_id` as its pipe's
-/// datagram channel: QUIC datagrams of the connection that start with the
-/// Quarter Stream ID, usable while `peer_enabled` (the peer's SETTINGS).
-fn h3_channel(
-    datagrams: &Arc<ConnectionDatagrams>,
-    stream_id: u64,
-    peer_enabled: Box<dyn Fn() -> bool + Send + Sync>,
-) -> Arc<QuicChannel> {
-    datagrams.http_datagram_channel(stream_id / 4, peer_enabled)
-}
-
 /// `ZMUX_CARRIER_FAILED` as an HTTP/3 stream error code.
 fn carrier_failed() -> h3::error::Code {
     h3::error::Code::from(ApplicationErrorCode::ZMUX_CARRIER_FAILED.0)
@@ -354,15 +336,44 @@ struct ClientRequest {
 
 static CLIENTS: LazyLock<Mutex<HashMap<usize, Weak<ClientInner>>>> = LazyLock::new(Mutex::default);
 
+#[derive(PartialEq, Eq)]
+struct HttpsOrigin {
+    host: String,
+    port: u16,
+}
+
+impl HttpsOrigin {
+    fn from_uri(uri: &http::Uri) -> Option<Self> {
+        let authority = uri.authority().filter(|a| !a.as_str().contains('@'))?;
+        let host = authority.host();
+        if uri.scheme_str() != Some("https") || host.is_empty() || host == "[]" {
+            return None;
+        }
+        let suffix = &authority.as_str()[host.len()..];
+        let port = if suffix.is_empty() {
+            443
+        } else {
+            let digits = suffix.strip_prefix(':')?;
+            if !digits.bytes().all(|digit| digit.is_ascii_digit()) {
+                return None;
+            }
+            digits.parse().ok()?
+        };
+        (port != 0).then(|| Self {
+            host: host.to_ascii_lowercase(),
+            port,
+        })
+    }
+}
+
 struct ClientInner {
     conn: Connection,
-    authority: http::Uri,
+    origin: HttpsOrigin,
     handshake: zmux_quinn::Handshake,
     window: u64,
     id: OnceLock<CarrierConnId>,
     ready: tokio::sync::watch::Receiver<()>,
     driver: OnceLock<Result<ClientDriver, Arc<io::Error>>>,
-    datagrams: Arc<ConnectionDatagrams>,
 }
 
 struct ClientDriver {
@@ -391,8 +402,8 @@ impl Drop for ClientInner {
 
 impl Carrier {
     /// Binds a request URI to an established, host-owned QUIC connection.
-    /// All live bindings of this connection share one HTTP/3 driver and
-    /// one HTTP Datagram receiver. Keep a binding while opening requests.
+    /// All live bindings of this connection share one HTTP/3 driver.
+    /// Keep a binding while opening requests.
     /// The application authorizes the initial authority and owns QUIC close.
     ///
     /// # Errors
@@ -412,27 +423,13 @@ impl Carrier {
         window: u64,
         owns_close: bool,
     ) -> io::Result<Self> {
-        if uri.scheme_str() != Some("https")
-            || uri.host().is_none()
-            || uri.port_u16() == Some(0)
-            || uri
-                .authority()
-                .is_some_and(|authority| authority.as_str().contains('@'))
-        {
-            return Err(io::Error::new(
+        let origin = HttpsOrigin::from_uri(&uri).ok_or_else(|| {
+            io::Error::new(
                 io::ErrorKind::InvalidInput,
                 "HTTP/3 requires an HTTPS authority",
-            ));
-        }
-        let inner = ClientInner::bind(conn, &uri, options.timeout, window, owns_close);
-        if !zmux::adapter::redirect::same_origin(&inner.authority.to_string(), &uri.to_string())
-            || inner.window != window
-        {
-            return Err(io::Error::new(
-                io::ErrorKind::InvalidInput,
-                "HTTP/3 connection binding differs",
-            ));
-        }
+            )
+        })?;
+        let inner = ClientInner::bind(conn, origin, options.timeout, window, owns_close)?;
         let mut ready = inner.ready.clone();
         zmux::adapter::within(options.timeout, async {
             let _ = ready.changed().await;
@@ -454,16 +451,9 @@ impl Carrier {
         &self.inner.conn
     }
 
-    /// The connection's HTTP Datagrams as the datagram channels of its
-    /// pipes: [`ConnectionDatagrams::dropped`] counts those that named no
-    /// pipe.
-    #[must_use]
-    pub fn datagrams(&self) -> &Arc<ConnectionDatagrams> {
-        &self.inner.datagrams
-    }
-
     /// Whether the peer's HTTP/3 SETTINGS and QUIC transport both allow
-    /// sending HTTP Datagrams.
+    /// sending HTTP Datagrams. The pipes do not use them: their datagrams
+    /// ride records.
     #[must_use]
     pub fn http_datagrams(&self) -> bool {
         self.inner
@@ -484,12 +474,6 @@ impl Carrier {
     pub async fn open_pipe(&self) -> io::Result<PipeIo> {
         let inner = &self.inner;
         let (send, recv) = self.request().await?;
-        let settings = inner.driver()?.send.clone();
-        let channel = h3_channel(
-            &inner.datagrams,
-            recv.id().into_inner(),
-            Box::new(move || settings.settings().enable_datagram()),
-        );
         let opener = self.clone();
         let (left, response) = tokio::sync::oneshot::channel();
         let mut reader = BodyReader::client(recv, inner.clone(), self.request.timeout);
@@ -501,7 +485,6 @@ impl Carrier {
         let io = PipeIo::from_chunk_halves(r, w)
             .with_drain(drain(response, inner.clone()), zmux::adapter::DRAIN_LIMIT)
             .with_connection_memory(inner.window)
-            .with_datagram_channel(channel)
             .with_lane_opener(move || {
                 let carrier = opener.clone();
                 async move {
@@ -521,28 +504,33 @@ impl Carrier {
 impl ClientInner {
     fn bind(
         conn: Connection,
-        uri: &http::Uri,
+        origin: HttpsOrigin,
         timeout: std::time::Duration,
         window: u64,
         owns_close: bool,
-    ) -> Arc<Self> {
+    ) -> io::Result<Arc<Self>> {
         let key = conn.stable_id();
         let mut clients = CLIENTS.lock().unwrap_or_else(PoisonError::into_inner);
         if let Some(inner) = clients.get(&key).and_then(Weak::upgrade) {
-            return inner;
+            drop(clients);
+            if inner.origin != origin || inner.window != window {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidInput,
+                    "HTTP/3 connection binding differs",
+                ));
+            }
+            return Ok(inner);
         }
         let handshake = zmux_quinn::Handshake::of(&conn);
         let (ready, wait) = tokio::sync::watch::channel(());
-        let datagrams = ConnectionDatagrams::new(conn.clone());
         let inner = Arc::new(Self {
             conn,
-            authority: uri.clone(),
+            origin,
             handshake,
             window,
             id: OnceLock::new(),
             ready: wait,
             driver: OnceLock::new(),
-            datagrams,
         });
         let _ = inner.id.set(CarrierConnId::new(&inner));
         clients.insert(key, Arc::downgrade(&inner));
@@ -559,7 +547,7 @@ impl ClientInner {
             let _ = starting.driver.set(driver);
             drop(ready);
         });
-        inner
+        Ok(inner)
     }
 
     async fn start_driver(
@@ -567,17 +555,6 @@ impl ClientInner {
         timeout: std::time::Duration,
         owns_close: bool,
     ) -> io::Result<ClientDriver> {
-        if self
-            .handshake
-            .alpn
-            .as_deref()
-            .is_some_and(|alpn| alpn != ALPN)
-        {
-            return Err(io::Error::new(
-                io::ErrorKind::InvalidInput,
-                "connection did not negotiate HTTP/3",
-            ));
-        }
         let (mut driver, send) = zmux::adapter::within(timeout, async {
             h3::client::builder()
                 .enable_datagram(true)
@@ -806,7 +783,6 @@ async fn serve_reserved(
         return Err(error);
     }
     let shared = Arc::new(Served {
-        datagrams: ConnectionDatagrams::new(conn.clone()),
         listener: listener.clone(),
         id: OnceLock::new(),
         handshake,
@@ -930,8 +906,6 @@ struct Served {
     fallback: Option<Fallback>,
     #[cfg(feature = "test-hooks")]
     pipe_tap: Option<PipeTap>,
-    /// The connection's HTTP Datagrams, the channels of its pipes.
-    datagrams: Arc<ConnectionDatagrams>,
     /// The connection's receive window in the listener's budget, until the
     /// last of its requests ends (not only its accept loop).
     _charge: MemoryCharge,
@@ -942,18 +916,6 @@ struct Served {
 impl Served {
     fn id(&self) -> CarrierConnId {
         self.id.get().expect("set at creation").clone()
-    }
-
-    /// The datagram channel of the pipe on request `send`: usable when the
-    /// client's SETTINGS, which precede its requests, enabled HTTP
-    /// Datagrams.
-    fn channel(&self, send: &ServerSend) -> Arc<QuicChannel> {
-        let enabled = send.settings().enable_datagram();
-        h3_channel(
-            &self.datagrams,
-            send.send_id().into_inner(),
-            Box::new(move || enabled),
-        )
     }
 
     /// The source of a request with `headers`: the client a trusted
@@ -1062,15 +1024,12 @@ impl Served {
         }
         match admit {
             Admit::Accept(rest) => {
-                let channel = self.channel(&send);
                 let (r, w) = paired(
                     reader,
                     BodyWriter::new(SendHalf::Server(send), Some(self.clone())),
                 );
                 self.handle(
-                    PipeIo::from_chunk_halves(r, w)
-                        .with_prefix(rest)
-                        .with_datagram_channel(channel),
+                    PipeIo::from_chunk_halves(r, w).with_prefix(rest),
                     entry,
                     stopped,
                 )
@@ -1081,7 +1040,6 @@ impl Served {
                 // fallback: answered as an accepted one. Its halves keep
                 // the connection's state: a detached carrier outlives this
                 // request's task.
-                let channel = self.channel(&send);
                 let (r, w) = paired(
                     reader,
                     BodyWriter::new(SendHalf::Server(send), Some(self.clone())),
@@ -1091,7 +1049,7 @@ impl Served {
                 // response not ended is reset, the request body stopped.
                 let (r, w, cut) = (Cut::new(r), Cut::new(w), Cutter::default());
                 let cut = cut.with(&r).with(&w);
-                let io = PipeIo::from_chunk_halves(r, w).with_datagram_channel(channel);
+                let io = PipeIo::from_chunk_halves(r, w);
                 let io = with_connection(io, self.id(), self, |s| &s.conn);
                 let io = zmux::adapter::AdmitIo::pipe(io).with_on_return(move || cut.run());
                 entry.take_over(io, prefix).await;
@@ -1135,7 +1093,6 @@ impl Served {
         let _ = entry
             .decide_request(zmux::CarrierInfo::new(), None::<&mut tokio::io::Empty>)
             .await;
-        let channel = self.channel(&send);
         let answer = Arc::new(Answer::new(send));
         let mut reader = BodyReader::server(recv, Some(self.clone()));
         reader.answer = Some(answer.clone());
@@ -1143,9 +1100,7 @@ impl Served {
         let mut writer = BodyWriter::unanswered(answer.clone(), Some(self.clone()));
         writer.answer_owner = Some(gone);
         let (r, w) = paired(reader, writer);
-        let io = answer
-            .on_taken(PipeIo::from_chunk_halves(r, w), released)
-            .with_datagram_channel(channel);
+        let io = answer.on_taken(PipeIo::from_chunk_halves(r, w), released);
         if !self.handle(io, entry, stopped).await {
             return;
         }
@@ -1856,6 +1811,27 @@ mod tests {
     use super::*;
     use std::time::Duration;
     use tokio::io::AsyncReadExt;
+
+    #[test]
+    fn bindings_require_a_valid_https_origin() {
+        let origin = |uri: &str| uri.parse().ok().as_ref().and_then(HttpsOrigin::from_uri);
+        for uri in [
+            "http://host/",
+            "/relative",
+            "https://:443/",
+            "https://host:0/",
+            "https://host:65536/",
+            "https://host:port/",
+            "https://host:+443/",
+            "https://host:/",
+            "https://user@host/",
+        ] {
+            assert!(origin(uri).is_none(), "{uri}");
+        }
+        let v6 = origin("https://[::1]/");
+        assert!(v6.is_some() && v6 == origin("https://[::1]:443/"));
+        assert!(origin("https://host/") != origin("https://other/"));
+    }
 
     fn adopted_options() -> Options {
         let windows = LaneWindows::default();

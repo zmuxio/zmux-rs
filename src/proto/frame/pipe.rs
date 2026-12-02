@@ -149,17 +149,37 @@ impl PipeLane {
 /// `PIPE_ACK` (0x0b2b3eeb): a snapshot of the sender's receive positions.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct PipeAck<'a> {
+    ack_time: Option<u64>,
     entries: Entries<'a>,
 }
 
 impl<'a> PipeAck<'a> {
-    /// A `PIPE_ACK` listing `entries`, which must be non-empty and in strictly
-    /// increasing (Pipe ID, Lane) order.
+    /// A `PIPE_ACK` listing `entries`, which must be non-empty and in
+    /// strictly increasing (Pipe ID, Lane) order, without ACK Time
+    /// (`zmux_ack_time` not in use).
     #[must_use]
     pub const fn new(entries: &'a [PipeAckEntry]) -> Self {
         Self {
+            ack_time: None,
             entries: Entries::List(entries),
         }
+    }
+
+    /// The frame with ACK Time `ack_time`: the sender's clock when it wrote
+    /// the snapshot, in microseconds of any per-session epoch
+    /// (`zmux_ack_time` in use).
+    #[must_use]
+    pub const fn with_ack_time(self, ack_time: u64) -> Self {
+        Self {
+            ack_time: Some(ack_time),
+            entries: self.entries,
+        }
+    }
+
+    /// ACK Time, when the frame carries it.
+    #[must_use]
+    pub const fn ack_time(&self) -> Option<u64> {
+        self.ack_time
     }
 
     /// Number of entries.
@@ -182,15 +202,18 @@ impl<'a> PipeAck<'a> {
     /// Length of the encoding.
     #[must_use]
     pub fn encoded_len(&self) -> usize {
-        vlen(FrameType::PIPE_ACK.0) + self.entries.encoded_len()
+        vlen(FrameType::PIPE_ACK.0) + self.ack_time.map_or(0, vlen) + self.entries.encoded_len()
     }
 
-    pub(super) fn read(c: &mut Cursor<'a>, ty: u64) -> Result<Self, Fail> {
+    /// Reads the frame body; ACK Time comes first when `ack_time`.
+    pub(super) fn read(c: &mut Cursor<'a>, ty: u64, ack_time: bool) -> Result<Self, Fail> {
+        let ack_time = if ack_time { Some(c.varint()?) } else { None };
         let mut probe = *c;
         if probe.varint()? == 0 {
             return Err(Error::frame_encoding(ty, "PIPE_ACK without entries").into());
         }
         Ok(Self {
+            ack_time,
             entries: Entries::read(
                 c,
                 ty,
@@ -204,6 +227,9 @@ impl<'a> PipeAck<'a> {
             return Err(EncodeError::ValueOutOfRange);
         }
         w.varint(FrameType::PIPE_ACK.0)?;
+        if let Some(t) = self.ack_time {
+            w.varint(t)?;
+        }
         self.entries.write(w)
     }
 }
@@ -274,21 +300,31 @@ impl PipeStatus {
             + vlen(self.priority)
     }
 
-    pub(super) fn read(c: &mut Cursor<'_>, ty: u64) -> Result<Self, Fail> {
+    /// A `PIPE_STATUS` with Status 0 or 1 is [`Frame::PipeStatus`]; Status 2
+    /// (held) is [`Frame::PipeHold`].
+    pub(super) fn read<'a>(c: &mut Cursor<'_>, ty: u64) -> Result<super::Frame<'a>, Fail> {
         let pipe_id = c.varint()?;
         let sequence = c.varint()?;
         let status = match c.varint()? {
             0 => PipeStatusValue::Available,
             1 => PipeStatusValue::Standby,
+            2 => {
+                let priority = c.varint()?;
+                return Ok(super::Frame::PipeHold(PipeHold {
+                    pipe_id,
+                    sequence,
+                    priority,
+                }));
+            }
             _ => return Err(Error::frame_encoding(ty, "PIPE_STATUS invalid status").into()),
         };
         let priority = c.varint()?;
-        Ok(Self {
+        Ok(super::Frame::PipeStatus(Self {
             pipe_id,
             sequence,
             status,
             priority,
-        })
+        }))
     }
 
     pub(crate) fn write(&self, w: &mut Writer<'_>) -> Result<(), EncodeError> {
@@ -299,6 +335,52 @@ impl PipeStatus {
             PipeStatusValue::Available => 0,
             PipeStatusValue::Standby => 1,
         })?;
+        w.varint(self.priority)
+    }
+}
+
+/// `PIPE_STATUS` (0x227b2811) with Status 2, held (MULTIPATH Section 9.1):
+/// the sender holds the attachment, and both directions carry only
+/// keep-alive frames until it releases it with a later Status 0 or 1. Valid
+/// only when `zmux_pipe_hold` is negotiated ([`super::Frame::check_hold`]);
+/// Priority is ignored.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[non_exhaustive]
+pub struct PipeHold {
+    /// The pipe inbound to the frame's sender.
+    pub pipe_id: u64,
+    /// Sequence Number, per pipe and sender, as for `PIPE_STATUS`.
+    pub sequence: u64,
+    /// Priority: any valid varint, ignored by the receiver.
+    pub priority: u64,
+}
+
+impl PipeHold {
+    /// A hold of pipe `pipe_id` with sequence number `sequence`.
+    #[must_use]
+    pub const fn new(pipe_id: u64, sequence: u64, priority: u64) -> Self {
+        Self {
+            pipe_id,
+            sequence,
+            priority,
+        }
+    }
+
+    /// Length of the encoding.
+    #[must_use]
+    pub const fn encoded_len(&self) -> usize {
+        vlen(FrameType::PIPE_STATUS.0)
+            + vlen(self.pipe_id)
+            + vlen(self.sequence)
+            + 1
+            + vlen(self.priority)
+    }
+
+    pub(crate) fn write(&self, w: &mut Writer<'_>) -> Result<(), EncodeError> {
+        w.varint(FrameType::PIPE_STATUS.0)?;
+        w.varint(self.pipe_id)?;
+        w.varint(self.sequence)?;
+        w.varint(2)?;
         w.varint(self.priority)
     }
 }
@@ -321,7 +403,8 @@ impl EpochPhase {
 }
 
 /// `SESSION_EPOCH` (0x024e93eb): one step of an epoch exchange.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+/// Equality compares the decoded fields. The original body is retained for key derivation.
+#[derive(Debug, Clone, Copy)]
 pub struct SessionEpoch<'a> {
     /// Phase.
     pub phase: EpochPhase,
@@ -335,6 +418,17 @@ pub struct SessionEpoch<'a> {
     /// locally.
     pub raw: &'a [u8],
 }
+
+impl PartialEq for SessionEpoch<'_> {
+    fn eq(&self, other: &Self) -> bool {
+        self.phase == other.phase
+            && self.epoch == other.epoch
+            && self.share == other.share
+            && self.locator == other.locator
+    }
+}
+
+impl Eq for SessionEpoch<'_> {}
 
 impl<'a> SessionEpoch<'a> {
     /// Length of the encoding.

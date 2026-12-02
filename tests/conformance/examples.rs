@@ -21,6 +21,12 @@ use crate::model::FrameSpec;
 use crate::support::{hex, read, to_hex};
 use crate::wire::{self, json_subset, no_placeholders, normalise};
 
+/// The examples' frames: every gate, `PIPE_ACK` without ACK Time.
+const EXAMPLE_GATES: Gates = Gates {
+    ack_time: false,
+    ..Gates::ALL
+};
+
 struct Example {
     id: String,
     record: Value,
@@ -76,7 +82,7 @@ fn examples_round_trip() {
         assert_eq!(to_hex(&built), to_hex(&ex.bytes), "{id}: JSON encoding");
         let expected = normalise(ex.record.as_array().unwrap());
         for chunk in [ex.bytes.len(), 1, 5] {
-            let (records, positions) = read_records(&ex.bytes, 65_535, Gates::ALL, chunk)
+            let (records, positions) = read_records(&ex.bytes, 65_535, EXAMPLE_GATES, chunk)
                 .unwrap_or_else(|e| panic!("{id}: {e}"));
             assert_eq!(records.len(), 1, "{id}: one record");
             assert_eq!(positions, [ex.bytes.len() as u64], "{id}: position");
@@ -110,7 +116,7 @@ fn body(bytes: &[u8]) -> &[u8] {
 fn examples_semantics() {
     // 1.1: the default parameters with GREASE 31 * 3 + 27 encode canonically.
     let tp_bytes = example("tp-zmux-default");
-    let Frame::TransportParameters(f) = Frame::decode(body(&tp_bytes), &Gates::ALL).unwrap().0
+    let Frame::TransportParameters(f) = Frame::decode(body(&tp_bytes), &EXAMPLE_GATES).unwrap().0
     else {
         panic!("tp-zmux-default: not QX_TRANSPORT_PARAMETERS");
     };
@@ -126,14 +132,15 @@ fn examples_semantics() {
 
     // 1.2: a plain QMux peer.
     let plain = example("tp-qmux-plain");
-    let Frame::TransportParameters(f) = Frame::decode(body(&plain), &Gates::ALL).unwrap().0 else {
+    let Frame::TransportParameters(f) = Frame::decode(body(&plain), &EXAMPLE_GATES).unwrap().0
+    else {
         panic!("tp-qmux-plain");
     };
     assert!(f.parameters().unwrap().is_plain_qmux());
 
     // 2.1: the preamble of a new stream.
     let open = example("stream-open-preamble");
-    let Frame::Stream(s) = Frame::decode(body(&open), &Gates::ALL).unwrap().0 else {
+    let Frame::Stream(s) = Frame::decode(body(&open), &EXAMPLE_GATES).unwrap().0 else {
         panic!("stream-open-preamble");
     };
     let (preamble, size) = WirePreamble::parse(s.data, 4096).unwrap();
@@ -155,7 +162,7 @@ fn examples_semantics() {
         ("datagram-session", Flow::Session, &b"ping\0"[..], 2),
     ] {
         let bytes = example(id);
-        let mut frames = zmux::proto::Frames::new(body(&bytes), Gates::ALL);
+        let mut frames = zmux::proto::Frames::new(body(&bytes), EXAMPLE_GATES);
         if padding != 0 {
             assert!(matches!(frames.next(), Some(Ok(Frame::Padding(p))) if p.len == padding));
         }

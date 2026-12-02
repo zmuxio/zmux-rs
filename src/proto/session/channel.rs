@@ -59,6 +59,7 @@ pub struct NativeDatagramOutcome {
     wire_len: usize,
     pad: usize,
     dispatch: super::shape_ledger::Dispatch,
+    observation: Option<super::shape::ObservationDispatch>,
     replica: bool,
     generation: Option<u64>,
     pub expiry: Option<Instant>,
@@ -72,14 +73,14 @@ pub(super) enum NativeUnit {
     Replica(u64),
 }
 
-#[derive(Clone, Copy, Debug)]
+#[derive(Debug)]
 pub(super) struct NativePlan {
     pipe: u64,
     key: NativeUnit,
     unit: UnitPlan,
     ready: Instant,
     generation: u64,
-    reserved: u64,
+    reserved: super::shape_ledger::Reservation,
 }
 
 #[derive(Debug, Default)]
@@ -152,6 +153,7 @@ impl NativeDatagram {
                 wire_len: size - route_prefix.outer_bytes(),
                 pad,
                 dispatch,
+                observation: None,
                 replica,
                 generation,
                 expiry,
@@ -262,6 +264,7 @@ impl SessionCore {
         now: Instant,
     ) -> bool {
         self.tick(now);
+        self.shape_owner_turn();
         if !self.channel_live(pipe) {
             self.clear_native_plan(pipe.0);
             return false;
@@ -281,11 +284,11 @@ impl SessionCore {
         }
         self.constrain_native_flow(pipe.0);
         loop {
-            let pending = self.native_plan(pipe.0);
-            if pending.is_some_and(|plan| self.now < plan.ready) {
+            let pending = self.native_plan(pipe.0).map(|p| (p.key, p.ready));
+            if pending.is_some_and(|(_, ready)| self.now < ready) {
                 return true;
             }
-            let found = match pending.map(|p| p.key) {
+            let found = match pending.map(|(key, _)| key) {
                 Some(NativeUnit::Original(tag)) => self.reserved_native_original(pipe.0, tag),
                 Some(NativeUnit::Replica(_)) => None,
                 None => self.next_datagram_flow(route).map(|(i, _)| i),
@@ -301,7 +304,7 @@ impl SessionCore {
                 }
                 continue;
             }
-            let required = match pending.map(|p| p.key) {
+            let required = match pending.map(|(key, _)| key) {
                 Some(NativeUnit::Replica(sequence)) => Some(sequence),
                 Some(NativeUnit::Original(_)) => {
                     self.clear_native_plan(pipe.0);
@@ -344,8 +347,8 @@ impl SessionCore {
         self.dgram_mut().send.begin_native(stream, len);
         let packet = self.take_send_datagram(i).expect("selected flow head");
         let generation = self.shape_instance(pipe.0);
-        let dispatch = self.commit_shape_bytes(pad as u64);
-        let datagram = NativeDatagram::new(
+        let dispatch = self.commit_shape_bytes(pipe.0, pad as u64);
+        let mut datagram = NativeDatagram::new(
             ch.prefix,
             prefix,
             &packet.data,
@@ -354,6 +357,8 @@ impl SessionCore {
             expiry,
             false,
         );
+        datagram.outcome.observation =
+            self.observe_dispatch(pipe.0, datagram.outcome.wire_len as u64);
         #[cfg(all(feature = "tokio", not(loom)))]
         let datagram = datagram.with_splice_handoff(packet.handoff.clone());
         out.push(datagram);
@@ -381,8 +386,8 @@ impl SessionCore {
         let base = channel::datagram_len(ch.prefix.id(), prefix.encoded_len() + data.len());
         let key = NativeUnit::Replica(sequence);
         if let Some(pad) = self.native_padding(pipe, ch, key, base, expiry, prior) {
-            let dispatch = self.commit_shape_bytes(pad as u64);
-            let datagram = NativeDatagram::new(
+            let dispatch = self.commit_shape_bytes(pipe.0, pad as u64);
+            let mut datagram = NativeDatagram::new(
                 ch.prefix,
                 prefix,
                 &data,
@@ -391,6 +396,8 @@ impl SessionCore {
                 expiry,
                 true,
             );
+            datagram.outcome.observation =
+                self.observe_dispatch(pipe.0, datagram.outcome.wire_len as u64);
             #[cfg(all(feature = "tokio", not(loom)))]
             let datagram = datagram.with_splice_handoff(handoff);
             out.push(datagram);
@@ -429,8 +436,9 @@ impl SessionCore {
             if now < p.ready {
                 return None;
             }
+            let unit = p.unit;
             self.clear_native_plan(pipe.0);
-            p.unit
+            unit
         } else {
             let mut view = DatagramView::new(pipe, 0, base, ch.capacity - outer, ch.room - outer);
             view.padding = padding && room > 0 && !self.shaping_limits_in_force().no_padding;
@@ -444,7 +452,7 @@ impl SessionCore {
                 let ready = super::shape::later(now, delay);
                 let want = unit.pad_for(base).saturating_sub(base);
                 let reserved = (want.min(room) as u64).min(self.shape_overhead_room());
-                self.shape_ledger.reserve(reserved);
+                let reserved = self.hold_shape_bytes(pipe.0, reserved);
                 self.dgram_mut()
                     .native_plans
                     .get_or_insert_default()
@@ -493,14 +501,13 @@ impl SessionCore {
             .map(|p| p.pipe)
     }
 
-    fn native_plan(&self, pipe: u64) -> Option<NativePlan> {
+    fn native_plan(&self, pipe: u64) -> Option<&NativePlan> {
         self.dgram()
             .native_plans
             .as_ref()?
             .entries
             .iter()
             .find(|p| p.pipe == pipe)
-            .copied()
     }
 
     pub(super) fn native_shape_deadline(&self) -> Option<Instant> {
@@ -605,7 +612,7 @@ impl SessionCore {
             .and_then(|d| d.native_plans.as_mut())
             .and_then(|plans| plans.remove(pipe))
         {
-            self.shape_ledger.release(plan.reserved);
+            self.release_shape_bytes(plan.reserved);
             self.channel_kick();
         }
     }
@@ -656,6 +663,8 @@ impl SessionCore {
         }
         self.channel_kick();
         let accepted = result == NativeDatagramResult::Accepted;
+        let wire = if accepted { outcome.wire_len as u64 } else { 0 };
+        self.observe_progress(pipe.0, outcome.observation, wire, true);
         #[cfg(all(feature = "tokio", not(loom)))]
         if accepted && let Some(handoff) = &outcome.handoff {
             handoff.handed_off(super::splice_handoff::Medium::Native);

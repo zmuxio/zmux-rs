@@ -11,6 +11,7 @@
 
 pub(super) mod ack;
 pub(super) mod epoch;
+pub(super) mod hold;
 pub(super) mod join;
 pub(super) mod ledger;
 pub(super) mod mpath;
@@ -297,17 +298,28 @@ impl SessionCore {
     /// carrier's minimum RTT, else the credit-loop minimum (300 s, `QX_PING`
     /// samples included); in a multipath session the largest `pipe_min_rtt`
     /// of the pipes the scope's data arrived on in the last 4 intervals.
+    /// Either is raised to the scope's recent blocked credit-loop round
+    /// trip: a minimum older than a path change (the path grew longer)
+    /// would otherwise hold the window below the path's BDP, and the
+    /// window-limited arrival rate would never raise it.
     pub(super) fn autotune_rtt(&self, key: Option<StreamKey>) -> Option<Duration> {
         if let Some(r) = self.config.hooks.rtt {
             return Some(r);
         }
-        if self.mp.is_some() {
-            return match key {
-                Some(k) => self.streams.recv(k).and_then(|r| r.tuner.rtt_seen()),
-                None => self.streams.recv_flow().tuner.rtt_seen(),
-            };
-        }
-        self.session_rtt_min()
+        let (seen, looped) = if let Some(k) = key {
+            self.streams
+                .recv(k)
+                .map_or((None, None), |r| (r.tuner.rtt_seen(), r.tuner.loop_rtt()))
+        } else {
+            let t = &self.streams.recv_flow().tuner;
+            (t.rtt_seen(), t.loop_rtt())
+        };
+        let base = if self.mp.is_some() {
+            seen
+        } else {
+            self.session_rtt_min()
+        };
+        base.max(looped)
     }
 }
 
@@ -328,8 +340,13 @@ impl SessionCore {
     /// it can.
     pub fn wants_write(&self, at: impl Into<LaneId>) -> bool {
         let at = at.into();
-        if self.holds_first_flight(at.pipe.0) {
+        if self.holds_first_flight(at.pipe.0) || self.holds_active(at.pipe.0) {
             return false;
+        }
+        if self.shape.is_some()
+            && let Some(ready) = self.held_records_ready(at)
+        {
+            return ready;
         }
         if at.lane.0 != 0 {
             return self.lane_wants_write(at.pipe.0, at.lane.0);
@@ -393,6 +410,9 @@ impl SessionCore {
             return false;
         }
         let now = self.now;
+        if a.held() {
+            return self.held_wants_write(a, o, now);
+        }
         if a.abandon_owed(true)
             || self.wants_pipe_ack(id, now)
             || self.ping_due(id, now)
@@ -471,7 +491,7 @@ impl SessionCore {
             .and_then(|_| {
                 let a = self.att(id)?;
                 let o = a.out()?;
-                Some(super::estimator::Confirmation {
+                Some(estimator::Confirmation {
                     eta: self.eta_inputs(a, o),
                     return_flight: o.est().confirmation_return(peer_mad),
                 })
@@ -546,7 +566,7 @@ impl SessionCore {
     }
 
     fn datagram_record_due(&self, pipe: u64) -> bool {
-        let route = super::datagram::DatagramRoute::Record(pipe);
+        let route = datagram::DatagramRoute::Record(pipe);
         (!self.shape_held(pipe) || self.record_flow_budget(pipe).is_zero())
             && (self.next_datagram_flow(route).is_some() || self.datagram_replica_due(route))
     }
@@ -558,12 +578,12 @@ impl SessionCore {
         pipe: u64,
         w: &mut Records<'_>,
         max_frame: usize,
-        datagram: super::datagram::ReadyDatagram,
+        datagram: datagram::ReadyDatagram,
     ) -> bool {
         if let Some(shape) = &mut w.shape {
             shape.datagram_delay_left = self.record_flow_budget(pipe);
         }
-        let route = super::datagram::DatagramRoute::Record(pipe);
+        let route = datagram::DatagramRoute::Record(pipe);
         let i = datagram.index;
         if datagram.replica {
             if !self.record_replica_has_budget(i) {
@@ -582,8 +602,7 @@ impl SessionCore {
             let (prefix, data) = (copy.prefix, copy.data.clone());
             #[cfg(all(feature = "tokio", not(loom)))]
             if let Some(handoff) = copy.handoff.clone() {
-                w.out
-                    .track_handoff(handoff, super::splice_handoff::Medium::Record);
+                w.out.track_handoff(handoff, splice_handoff::Medium::Record);
             }
             self.dispatch_datagram_replica(route, i);
             self.emit_datagram_record(w, last, prefix, &data, false);
@@ -604,8 +623,7 @@ impl SessionCore {
             let len = packet.data.len() as u64;
             #[cfg(all(feature = "tokio", not(loom)))]
             if let Some(handoff) = packet.handoff.clone() {
-                w.out
-                    .track_handoff(handoff, super::splice_handoff::Medium::Record);
+                w.out.track_handoff(handoff, splice_handoff::Medium::Record);
             }
             self.datagram_dispatched(route, &packet);
             Self::spend_data_room(&mut self.pace_left, w, len);
@@ -654,6 +672,7 @@ impl SessionCore {
         n += prefix
             .encode(&mut header[n..])
             .expect("sized datagram prefix");
+        w.record_cover_candidate = true;
         if original {
             w.note_own(data.len(), true, false);
         }
@@ -806,7 +825,7 @@ impl SessionCore {
         if let Some(id) = s.id
             && (self.shape.is_some() || self.shape_pending.is_some())
         {
-            self.shape_stream(shaping::EventKind::StreamEnd, id);
+            self.shape_stream(shaping::EventKind::StreamEnd, id, true);
         }
         if let Some(mp) = self.mp.as_deref_mut() {
             mp.picks_mut().forget(key);
@@ -854,11 +873,28 @@ impl SessionCore {
 impl SessionCore {
     /// A snapshot of the statistics.
     pub fn stats(&self) -> SessionStats {
+        let cover = self.injection_counts();
+        let (record_splits, record_split_rejected_overhead_limit) = self.record_split_counts(None);
         let mut s = SessionStats {
+            grants: self.shape_grant_stats(None),
+            record_splits,
+            record_split_rejected_overhead_limit,
+            injection_accepted_requests: cover.accepted,
+            injection_rejected_requests: cover.rejected(),
+            injection_target_met_requests: cover.target_met,
+            injection_rejected_disabled: cover.disabled,
+            injection_rejected_rate_limit: cover.rate_limit,
+            injection_rejected_clipped_room: cover.clipped_room,
+            injection_rejected_insufficient_cover_credit: cover.insufficient_cover_credit,
+            injection_rejected_overhead_limit: cover.overhead_limit,
             bytes_sent: self.stats.bytes_sent,
             bytes_received: self.stats.bytes_received,
             records_sent: self.stats.records_sent,
             records_received: self.stats.records_received,
+            peer_quality: self
+                .peer_quality
+                .as_deref()
+                .map_or_else(PeerQualityStats::default, |quality| quality.stats),
             streams_opened_local: self.stats.streams_opened_local,
             streams_opened_remote: self.stats.streams_opened_remote,
             datagrams_sent: self.dgram().counters.sent,
@@ -896,6 +932,7 @@ impl SessionCore {
             s.join_replays = mp.counters.join_replays;
             s.join_refusals = mp.counters.join_refusals;
             s.suspensions = mp.counters.suspensions;
+            s.held_arrivals = mp.counters.held_arrivals;
             s.suspended_time = mp.counters.suspended_time;
             let (fallbacks, applied) = mp.picks().counts();
             s.scheduler_fallbacks = fallbacks;
@@ -968,7 +1005,8 @@ impl SessionCore {
             (size_of::<Config>() + 2 * size_of::<usize>()) / Arc::strong_count(&self.config);
         let mut n =
             size_of::<Self>() + config + self.streams.heap_bytes() + self.received_data_memory();
-        n += self.recv_refs.heap_bytes();
+        n += self.window_increase.as_deref().map_or(0, size_of_val);
+        n += self.recv_refs.heap_bytes() + self.loop_min.heap_bytes();
         n += self
             .write_domain()
             .map_or(0, |ledger| ledger.state_heap_bytes());
@@ -993,6 +1031,10 @@ impl SessionCore {
             .quality
             .as_deref()
             .map_or(0, quality::Quality::heap_bytes);
+        n += self
+            .peer_quality
+            .as_deref()
+            .map_or(0, peer_quality::PeerQuality::heap_bytes);
         n
     }
 
@@ -1005,6 +1047,12 @@ impl SessionCore {
                 self.closed_now();
             }
             return;
+        }
+        if self.mp.is_none() {
+            self.push_event(CoreEvent::PipeSendEnded {
+                pipe: PipeId(pipe),
+                failure: Some(cause),
+            });
         }
         self.set_pacing_deadline(pipe, None);
         self.cancel_pipe_lane_open(pipe);
@@ -1173,7 +1221,7 @@ impl SessionCore {
         }
         if self.mp.is_some() {
             #[cfg(all(any(feature = "tokio", feature = "blocking"), not(loom)))]
-            self.member_bytes(super::PipeId(id), false, len);
+            self.member_bytes(PipeId(id), false, len);
             self.mp_record_end(len, now);
         } else {
             let mut activity = false;
@@ -1227,8 +1275,8 @@ impl SessionCore {
     }
 
     /// The end of a write opportunity of a multipath pipe: application
-    /// limited when it stays writable with nothing for it, else the pipe
-    /// is the bottleneck.
+    /// limited when it stays writable with nothing for it, else (data waits
+    /// for it, the limiter holding it or not) the pipe is the bottleneck.
     pub(super) fn opportunity_ended(&mut self, id: u64) {
         if self.mp.is_some()
             && self

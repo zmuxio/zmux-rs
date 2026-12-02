@@ -48,6 +48,16 @@ pub(crate) struct PipeAckState {
 }
 
 impl SessionCore {
+    #[cfg(all(any(feature = "tokio", feature = "blocking"), not(loom)))]
+    pub(crate) fn pipe_ack_unavailable(&self) -> bool {
+        if self.peer_tp.is_some() {
+            !self.features.pipe_ack && !self.features.multipath
+        } else {
+            let local = self.local_tp();
+            !local.pipe_ack && local.multipath.is_none()
+        }
+    }
+
     /// Starts pipe acknowledgement once the parameters put it in use;
     /// otherwise drops the sample state of what was sent before them.
     pub(super) fn pipe_ack_setup(&mut self) {
@@ -161,19 +171,17 @@ impl SessionCore {
         let Some(p) = self.atts.first().and_then(Attachment::inp) else {
             return;
         };
-        if p.unacked() == 0 {
-            return;
-        }
-        if !self.single_pipe_ack_due(now) && !self.credit_update_pending() {
+        if p.unacked() == 0 || !self.single_pipe_ack_due(now) && !self.credit_update_pending() {
             return;
         }
         if p.lane_count() > 1 {
             // Every lane in an entry of its own; unchanged ones may be
-            // omitted, with a complete snapshot at least once per second.
+            // omitted, except from the first snapshot and from one due more
+            // than a second after the last complete one.
             let mut entries = Vec::new();
             let complete =
                 super::ack::snapshot_of(&self.atts, &mut entries, p.complete_due(now), now);
-            if !Self::write_snapshot(&entries, w, true) {
+            if !Self::write_snapshot(&entries, self.ack_time(now), w, true) {
                 return;
             }
             if let Some(p) = self.atts.first_mut().and_then(Attachment::inp_mut) {
@@ -188,7 +196,9 @@ impl SessionCore {
             return;
         }
         let entry = p.ack_entry(PIPE, now);
-        if !w.try_frame(&Frame::PipeAck(PipeAck::new(std::slice::from_ref(&entry)))) {
+        let f = PipeAck::new(std::slice::from_ref(&entry));
+        let f = self.ack_time(now).map_or(f, |t| f.with_ack_time(t));
+        if !w.try_frame(&Frame::PipeAck(f)) {
             return;
         }
         if let Some(p) = self.atts.first_mut().and_then(Attachment::inp_mut) {
@@ -240,8 +250,9 @@ impl SessionCore {
             let (moved, cum) = o.ack_lane(e.lane, e.position, now);
             if let Some(cum) = cum {
                 let delay = Duration::from_micros(e.ack_delay.min(u64::MAX >> 2));
-                let sample =
+                let mut sample =
                     o.sample_ack(cum, delay, peer_mad, true, false, |_| true, |_| true, now);
+                self.forward_sample(&mut sample, f.ack_time(), delay);
                 self.single_pipe_acked(sample, now);
                 self.activity_acked(cum, now);
             }
@@ -255,18 +266,11 @@ impl SessionCore {
         Ok(())
     }
 
-    /// The response to a `QX_PING` request came back after `rtt`: on the
-    /// single pipe with pipe acknowledgement whose carrier the limiter
-    /// paces, the pipe's first RTT sample, for its estimators and the
-    /// limiter's base, while no `PIPE_ACK` gave one. That is the request of
-    /// the first record, which waited behind nothing and was answered at
-    /// once (the scheduler takes a new pipe's first sample from
-    /// its first record), whereas the first `PIPE_ACK` may come a whole
-    /// `zmux_max_ack_delay` late with nothing to subtract it from, a delay
-    /// that would stay in `min_rtt` and the base. Later responses feed
-    /// neither: the limiter's inputs come from `PIPE_ACK`.
+    /// Allows the bootstrap round trip to seed the queue limiter before its
+    /// first ACK sample. The pipe's protocol RTT estimator only takes ACK samples.
     pub(super) fn single_ping_sample(&mut self, rtt: Duration, now: Instant) {
         if self.pipe_ack.is_none()
+            || self.ping.latest.is_some()
             || !self
                 .out_ref(PIPE)
                 .is_some_and(|o| !o.est().sampled && self.paced(o))
@@ -275,7 +279,6 @@ impl SessionCore {
         }
         let p = self.pacing_params();
         if let Some(o) = self.out_mut(PIPE) {
-            o.ping_rtt_sample(rtt, now);
             o.set_paced(true, now);
             let in_flight = o.limiter_in_flight(now);
             let deadline = o.limiter_parts().and_then(|(limiter, est)| {
@@ -333,8 +336,8 @@ impl SessionCore {
     pub(super) fn single_pipe_bubble(&mut self) {
         let waiting = self.data_waiting();
         if let Some(o) = self.out_mut(PIPE).filter(|o| o.writable()) {
-            // The carrier queue limiter ending the opportunity while data
-            // waits makes the pipe the bottleneck.
+            // Ending the opportunity while data waits (the limiter holding
+            // the pipe, the batch full) makes the pipe the bottleneck.
             o.opportunity_ended(waiting);
         }
     }

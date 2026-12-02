@@ -244,7 +244,7 @@ async fn an_aborted_carrier_drops_its_drain_unrun() {
         .unwrap();
     let server = listener.accept().await.unwrap();
     client
-        .test_join(carrier(None), PipeOptions::default())
+        .add_pipe(carrier(None), PipeOptions::default())
         .await
         .unwrap();
     client.pipe(PipeId::new(0)).unwrap().abort().unwrap();
@@ -286,7 +286,7 @@ async fn a_joined_carriers_unused_half_arms_its_drain() {
     let mut only_in = PipeOptions::default();
     only_in.direction = PipeDirection::In;
     client
-        .test_join(
+        .add_pipe(
             carrier().with_drain(endless(&held), Duration::from_millis(200)),
             only_in,
         )

@@ -29,7 +29,7 @@ use streams::transfer;
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn connect_and_serve() {
     let opts = common::adopted_options(Options::default());
-    let mut wt = Wt::new(&opts);
+    let mut wt = Wt::with_alpn(&opts, vec![b"host-webtransport".to_vec()]);
     let listener = Listener::new(Config::default(), ListenerConfig::default())
         .expect("valid listener configuration");
     let serving = tokio::spawn(zmux_webtransport::serve(
@@ -742,7 +742,7 @@ async fn an_upgraded_fallback_without_a_target_stalls_the_session() {
     )
     .await;
     assert!(
-        std::future::Future::poll(
+        Future::poll(
             std::pin::pin!(recv.read_to_end(1)),
             &mut std::task::Context::from_waker(std::task::Waker::noop()),
         )

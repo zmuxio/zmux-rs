@@ -999,6 +999,46 @@ fn a_datagram_with_later_admission_overtakes_an_earlier_delayed_group() {
 }
 
 #[test]
+fn a_long_hook_chain_can_produce_a_large_output_group() {
+    use zmux::helpers::{SpliceDecision, SpliceHook, SpliceWait};
+
+    common::paused(async {
+        let hop = Hop::default().await;
+        let mut opts = ControlledSpliceOptions::default();
+        let passes = Arc::new(AtomicU64::new(0));
+        let pass: SpliceHook = Arc::new({
+            let passes = passes.clone();
+            move |_| {
+                passes.fetch_add(1, Ordering::Relaxed);
+                Ok(SpliceDecision::default())
+            }
+        });
+        opts.a_to_b_hooks.capsule = vec![pass; 19];
+        opts.a_to_b_hooks.capsule.push(Arc::new(|unit| {
+            for byte in 0..20 {
+                unit.write(1, |out| out[0] = byte)?;
+            }
+            Ok(SpliceDecision::Replace(SpliceWait::default()))
+        }));
+        let (_control, relay, (mut a, _reverse), (mut b, mut read)) =
+            controlled_hop(&hop, opts, true).await;
+        a.write_all(&[5, 1, b'a']).await.unwrap();
+        a.finish().unwrap();
+        b.finish().unwrap();
+        let got = watchdog(60, "transformed capsule group", read_all(&mut read, 60))
+            .await
+            .unwrap();
+        assert_eq!(
+            got,
+            (0..20).flat_map(|byte| [5, 1, byte]).collect::<Vec<_>>()
+        );
+        let result = watchdog(60, "controlled splice", relay).await.unwrap();
+        assert_eq!(result.a_to_b.enqueued_items, 20);
+        assert_eq!(passes.load(Ordering::Relaxed), 19);
+    });
+}
+
+#[test]
 fn capsule_hook_collects_a_bounded_unit_across_fragments() {
     use zmux::helpers::{SpliceDecision, SpliceKind, SpliceWait};
 
@@ -1183,8 +1223,11 @@ fn a_waiting_datagram_and_an_injected_stream_share_the_queue_limit() {
     });
 }
 
-// Loaded with include! so rustfmt does not require the development-only file.
-#[cfg(zmux_dev_contracts)]
-mod contracts {
-    include!("splice_contract/vectors.rs");
-}
+// Rustfmt also runs in checkouts that omit the fixture module.
+#[cfg(zmux_dev_checkout)]
+#[rustfmt::skip]
+#[macro_use]
+#[path = "host_contract/fixture.rs"]
+mod fixture;
+#[path = "splice/regressions.rs"]
+mod contracts;

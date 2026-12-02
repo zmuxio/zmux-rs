@@ -56,8 +56,8 @@ impl Endpoint {
     ///
     /// # Errors
     ///
-    /// `InvalidInput` when a ticket-protected endpoint serves unauthenticated
-    /// exchange or its ticket and pairing fields conflict.
+    /// `InvalidInput` when a ticket-protected endpoint's ticket and pairing
+    /// fields conflict.
     pub fn new(listener: Listener, options: Options) -> io::Result<Self> {
         options.validate_server(&listener)?;
         Ok(Self {

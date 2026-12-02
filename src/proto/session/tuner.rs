@@ -2,6 +2,7 @@
 //! credit-loop samples.
 
 use std::collections::VecDeque;
+use std::num::NonZeroU32;
 use std::time::{Duration, Instant};
 
 use super::filter::IntervalRate;
@@ -34,16 +35,22 @@ pub(super) struct Tuner {
     /// Multipath: per interval, the largest `pipe_min_rtt` (us) of the pipes
     /// the scope's data arrived on.
     seen: [u32; 4],
+    /// Per interval, the smallest blocked credit-loop sample in rounded-up
+    /// microseconds, biased by one so an observed zero fits in the slot.
+    loops: [Option<NonZeroU32>; 4],
     /// Updates whose credit-loop sample is pending.
     pending: VecDeque<Loop>,
 }
 
-/// A stream's auto-tuning: none until data arrives or the window is
-/// raised, so that idle streams pay a pointer for it.
+/// Auto-tuning state allocated on the first data or credit update.
 #[derive(Debug, Clone, Default)]
-pub(super) struct StreamTuner(Option<Box<Tuner>>);
+pub(super) struct LazyTuner(Option<Box<Tuner>>);
 
-impl StreamTuner {
+impl LazyTuner {
+    pub(super) fn rate(&self) -> Option<u64> {
+        self.0.as_ref()?.rate()
+    }
+
     /// Whether the stream has none yet.
     pub(super) fn is_empty(&self) -> bool {
         self.0.is_none()
@@ -59,12 +66,17 @@ impl StreamTuner {
         let mut t = self.0.take()?;
         t.rate = IntervalRate::default();
         t.seen = [0; 4];
+        t.loops = [None; 4];
         t.pending.clear();
         Some(t)
     }
 
     pub(super) fn rtt_seen(&self) -> Option<Duration> {
         self.0.as_ref()?.rtt_seen()
+    }
+
+    pub(super) fn loop_rtt(&self) -> Option<Duration> {
+        self.0.as_ref()?.loop_rtt()
     }
 
     pub(super) fn on_data(
@@ -117,6 +129,13 @@ impl Tuner {
         (us > 0).then(|| Duration::from_micros(u64::from(us)))
     }
 
+    /// The smallest blocked credit-loop sample of the current and the last
+    /// 3 intervals; `None` without one.
+    pub(super) fn loop_rtt(&self) -> Option<Duration> {
+        let sample = self.loops.iter().flatten().min()?;
+        Some(Duration::from_micros(u64::from(sample.get() - 1)))
+    }
+
     /// New data up to offset `off` arrived at `now` (on a pipe whose
     /// `pipe_min_rtt` is `pipe_rtt`, multipath). `interval_rtt` is the RTT of
     /// the scope, which sets the rate interval. Returns a credit-loop
@@ -145,14 +164,22 @@ impl Tuner {
                 break;
             }
             if p.blocked {
-                let s = now.saturating_duration_since(p.sent_at);
-                sample = Some(sample.map_or(s, |x: Duration| x.min(s)));
+                let Some(elapsed) = now.checked_duration_since(p.sent_at) else {
+                    self.pending.pop_front();
+                    continue;
+                };
+                sample = Some(sample.map_or(elapsed, |old: Duration| old.min(elapsed)));
+                let us = u32::try_from(elapsed.as_nanos().div_ceil(1000)).unwrap_or(u32::MAX);
+                let observed = NonZeroU32::MIN.saturating_add(us);
+                let slot = &mut self.loops[self.rate.slot()];
+                *slot = Some(slot.map_or(observed, |old| old.min(observed)));
             }
             self.pending.pop_front();
         }
         if self.rate.update(now, off, interval_rtt) {
             // The oldest slot is reused.
             self.seen[self.rate.slot()] = 0;
+            self.loops[self.rate.slot()] = None;
         }
         sample
     }
@@ -221,6 +248,36 @@ mod tests {
         assert_eq!(t.rate(), Some(100_000_000));
     }
 
+    /// A window whose base RTT is a minimum from before the path grew
+    /// longer (0.6 ms; the path now takes 400 ms at 25 MB/s): blocked at
+    /// each limit, the sender delivers one window per round trip, and the
+    /// blocked credit-loop samples raise the RTT the window targets, so it
+    /// reaches the path's BDP instead of holding the rate at one window per
+    /// round trip.
+    #[test]
+    fn stale_minimum_rtt_gives_way_to_the_blocked_loop() {
+        let rtt = Duration::from_millis(400);
+        let stale = Duration::from_micros(600);
+        let bdp: u64 = 10_000_000; // 25 MB/s x 400 ms
+        let mut t = Tuner::default();
+        let mut now = Instant::now();
+        let mut window: u64 = 1 << 20;
+        let mut off = 0;
+        for _ in 0..20 {
+            let scope_rtt = Some(stale).max(t.loop_rtt());
+            // The receiver raises the limit to off + window; the peer is
+            // blocked at off when the window is at most the path's BDP.
+            t.sent(off, if window <= bdp { off } else { 0 }, now);
+            t.on_data(off, now, scope_rtt, None);
+            now += rtt;
+            off += window.min(bdp);
+            t.on_data(off, now, scope_rtt, None);
+            let scope_rtt = Some(stale).max(t.loop_rtt());
+            window = window.max(t.target(scope_rtt, B).unwrap_or(0));
+        }
+        assert!(window >= bdp, "window {window} below the path BDP {bdp}");
+    }
+
     #[test]
     fn credit_loop_sample_only_after_a_block() {
         let t0 = Instant::now();
@@ -238,6 +295,87 @@ mod tests {
         t.sent(3000, 2100, t0 + ms(40));
         t.on_blocked(3000);
         assert_eq!(t.on_data(3001, t0 + ms(52), None, None), Some(ms(12)));
+    }
+
+    #[test]
+    fn same_tick_credit_loop_is_observed_until_its_rate_slot_expires() {
+        let t0 = Instant::now();
+        let ms = Duration::from_millis;
+        let mut t = Tuner::default();
+        let base = Some(Duration::from_micros(50));
+        assert_eq!(t.loop_rtt(), None);
+        t.sent(10, 10, t0);
+        assert_eq!(t.on_data(11, t0, None, None), Some(Duration::ZERO));
+        assert_eq!(t.loop_rtt(), Some(Duration::ZERO));
+        t.sent(20, 20, t0);
+        assert_eq!(t.on_data(21, t0 + ms(2), None, None), Some(ms(2)));
+        assert_eq!(t.loop_rtt(), Some(Duration::ZERO));
+        assert_eq!(base.max(t.loop_rtt()), base);
+        for i in 3..5 {
+            t.on_data(20 + i, t0 + ms(i), None, None);
+            assert_eq!(t.loop_rtt(), Some(Duration::ZERO));
+        }
+        t.on_data(25, t0 + ms(5), None, None);
+        assert_eq!(t.loop_rtt(), None);
+        t.sent(30, 30, t0 + ms(5));
+        assert_eq!(t.on_data(31, t0 + ms(7), None, None), Some(ms(2)));
+        assert_eq!(base.max(t.loop_rtt()), Some(ms(2)));
+
+        t.sent(40, 40, t0 + ms(7));
+        assert_eq!(t.on_data(41, t0 + ms(7), None, None), Some(Duration::ZERO));
+        assert_eq!(t.loop_rtt(), Some(Duration::ZERO));
+    }
+
+    #[test]
+    fn sub_microsecond_credit_loop_remains_positive() {
+        let t0 = Instant::now();
+        let sample = Duration::from_nanos(500);
+        let mut t = Tuner::default();
+        t.sent(10, 10, t0);
+        assert_eq!(t.on_data(11, t0 + sample, None, None), Some(sample));
+        assert_eq!(t.loop_rtt(), Some(Duration::from_micros(1)));
+    }
+
+    #[test]
+    fn autotune_distinguishes_same_tick_credit_from_an_unknown_rtt() {
+        use super::super::{Config, Dir, Role, SessionCore};
+
+        let t0 = Instant::now();
+        let mut core = SessionCore::new(Config::default(), Role::Client, None, t0).unwrap();
+        let key = core.open(Dir::Bidi).unwrap();
+        assert_eq!(core.autotune_rtt(Some(key)), None);
+        let tuner = &mut core.streams.recv_mut(key).unwrap().tuner;
+        tuner.sent(10, 10, t0);
+        tuner.on_data(11, t0, None, None);
+        assert_eq!(core.autotune_rtt(Some(key)), Some(Duration::ZERO));
+    }
+
+    #[test]
+    fn backwards_credit_loop_does_not_pollute_the_single_pipe_minimum() {
+        use super::super::{Config, Dir, Role, SessionCore};
+
+        let t0 = Instant::now();
+        let ms = Duration::from_millis;
+        let mut core = SessionCore::new(Config::default(), Role::Client, None, t0).unwrap();
+        let key = core.open(Dir::Bidi).unwrap();
+        let tuner = &mut core.streams.recv_mut(key).unwrap().tuner;
+        tuner.sent(10, 10, t0 + ms(1));
+        core.autotune_data(key, 10, t0);
+        core.autotune_data(key, 11, t0);
+        core.autotune_data(key, 12, t0 + ms(2));
+        assert_eq!(core.session_rtt_min(), None);
+
+        let tuner = &mut core.streams.recv_mut(key).unwrap().tuner;
+        tuner.sent(20, 20, t0 + ms(2));
+        core.autotune_data(key, 20, t0 + ms(1));
+        assert_eq!(core.session_rtt_min(), None);
+        core.autotune_data(key, 21, t0 + ms(4));
+        assert_eq!(core.session_rtt_min(), Some(ms(2)));
+        let tuner = &mut core.streams.recv_mut(key).unwrap().tuner;
+        tuner.sent(30, 30, t0 + ms(6));
+        core.autotune_data(key, 31, t0 + ms(5));
+        assert_eq!(core.session_rtt_min(), Some(ms(2)));
+        assert_eq!(core.autotune_rtt(Some(key)), Some(ms(2)));
     }
 
     #[test]

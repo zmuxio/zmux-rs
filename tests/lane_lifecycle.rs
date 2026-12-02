@@ -428,3 +428,75 @@ fn a_lane_openers_unsent_count_is_read() {
         drop(writer);
     });
 }
+
+#[tokio::test(start_paused = true)]
+async fn accept_releases_the_bootstrap_pending_slot_before_opening_a_lane() {
+    use std::future::Future;
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::task::{Context, Wake, Waker};
+
+    struct AcceptWake {
+        listener: zmux::Listener,
+        released: AtomicBool,
+    }
+
+    impl Wake for AcceptWake {
+        fn wake(self: Arc<Self>) {
+            // The wake is delivered synchronously from the publication, before
+            // the setup future can return and release any remaining reservation.
+            let peer = "127.0.0.1:10000".parse().unwrap();
+            self.released.store(
+                self.listener.adapter().enter(peer, None).is_some(),
+                Ordering::Release,
+            );
+        }
+    }
+
+    let mut server_config = config(Some([0x6b; 16]));
+    server_config.max_lanes = 8u64.try_into().unwrap();
+    let mut limits = zmux::ListenerConfig::default();
+    limits.limits.max_pending = Some(1);
+    let listener = zmux::Listener::new(server_config, limits).unwrap();
+    let mut accepted = std::pin::pin!(listener.accept());
+    let observe = Arc::new(AcceptWake {
+        listener: listener.clone(),
+        released: AtomicBool::new(false),
+    });
+    let waker = Waker::from(observe.clone());
+    assert!(
+        accepted
+            .as_mut()
+            .poll(&mut Context::from_waker(&waker))
+            .is_pending()
+    );
+
+    let (client, server) = tokio::io::duplex(8192);
+    let connection = Arc::new(());
+    let conn = CarrierConnId::new(&connection);
+    let (client, handled) = tokio::join!(
+        Session::connect(
+            PipeIo::new(client).with_lane_opener(std::future::pending),
+            config(None),
+        ),
+        listener.handle_pipe(
+            PipeIo::new(server)
+                .with_carrier_conn(conn.clone())
+                .with_lane_opener(std::future::pending),
+            zmux::PipeHint::default(),
+        ),
+    );
+    let _client = client.unwrap();
+    handled.unwrap();
+    let _server = accepted.await.unwrap();
+    assert!(observe.released.load(Ordering::Acquire));
+
+    let (_writer, reader) = tokio::io::duplex(4096);
+    let lane = PipeIo::reader(reader)
+        .with_carrier_conn(conn)
+        .with_prefix(pipe_lane_record(&[0x6b; 16]));
+    listener
+        .handle_pipe(lane, zmux::PipeHint::default())
+        .await
+        .unwrap();
+    assert_eq!(listener.stats().joins, 1);
+}

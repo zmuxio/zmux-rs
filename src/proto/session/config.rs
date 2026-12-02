@@ -618,7 +618,7 @@ pub const MAX_STREAM_CREDIT: u64 = crate::proto::frame::MAX_COUNT;
 
 /// The default payload bytes of a stream's received datagram queue
 /// ([`super::DatagramConfig::stream_receive_bytes`]): 512 KiB.
-pub(crate) const DEFAULT_DATAGRAM_STREAM_BYTES: usize = 512 * 1024;
+pub const DEFAULT_DATAGRAM_STREAM_BYTES: usize = 512 * 1024;
 
 /// The default handshake timeout ([`Config::handshake_timeout`]).
 pub const DEFAULT_HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(10);
@@ -802,6 +802,16 @@ pub struct Config {
     /// (default [`Liveness::default`]): keep-alive, the suspicion floor, the
     /// dead timeout and the probes.
     pub liveness: Liveness,
+    /// Lifetime of current protocol RTT evidence, defaulting to 30 seconds.
+    pub rtt_evidence_validity: Option<Duration>,
+    /// Advertise support for peer-reported receive quality.
+    pub peer_quality: bool,
+    /// Sliding receive queue-delay window. Zero selects the 30-second default.
+    pub queue_delay_window: Duration,
+    /// Maximum age of peer-reported delivery evidence, defaulting to 60 seconds.
+    pub peer_quality_max_age: Option<Duration>,
+    /// Lifetime of minimum protocol RTT evidence, defaulting to 300 seconds.
+    pub min_rtt_evidence_validity: Option<Duration>,
     /// Initial stream receive window (default 256 KiB).
     pub initial_stream_receive_window: u64,
     /// Cap of auto-tuned stream windows (default [`Cap::Auto`]: at least
@@ -959,7 +969,9 @@ pub struct Config {
     /// Local caps on the direction's shaping policy.
     pub shaping_limits: Option<Box<super::shaping::Limits>>,
     /// Gives the shaping configuration's budget, called once when the session is created
-    /// (default: none). It cannot widen `shaping_limits`.
+    /// (default: none: the `shaper`'s budget for the direction the session's role
+    /// sends, a client up and a server down, if it has one). It cannot widen
+    /// `shaping_limits`.
     pub shaping_budget: Option<super::shaping::ShapingBudget>,
     /// The shaper factory installed when the session is created (default:
     /// none), as if by `set_shaper`: every pipe of the session, the
@@ -974,8 +986,6 @@ pub struct Config {
     /// s, 4 x smoothed RTT) otherwise; `None` turns probation off; a fixed
     /// base is above zero).
     pub probation: Option<Cap<Duration>>,
-    /// Continuous health required before a pipe can replace existing service.
-    pub stability: super::StabilityPolicy,
     /// Opt-in attribution of protocol records.
     pub accounting: super::AccountingPolicy,
     #[cfg(all(any(feature = "tokio", feature = "blocking"), not(loom)))]
@@ -1021,6 +1031,26 @@ pub struct Config {
     /// `early_data` (default off): stream data before the peer's
     /// parameters arrive; see [`EarlyData`].
     pub early_data: EarlyData,
+    /// `before_active` (default none): the host's activation hook, called
+    /// once per accepted pipe (Join acceptor, bootstrap responder) after
+    /// attachment and before the first active record, while the engine does
+    /// no I/O on that carrier. Unset: no hold and unchanged output. The std
+    /// driver offers it to Join acceptors only: its reader threads block in
+    /// the carrier and cannot stop at the bootstrap activation point.
+    #[cfg(all(any(feature = "tokio", feature = "blocking"), not(loom)))]
+    pub before_active: Option<crate::BeforeActive>,
+    /// `before_active_timeout` (default
+    /// [`DEFAULT_BEFORE_ACTIVE_TIMEOUT`](crate::DEFAULT_BEFORE_ACTIVE_TIMEOUT), 10 s;
+    /// `None` is unbounded): after it the hook's
+    /// [`ActiveCancel`](crate::ActiveCancel) fires; the engine still waits
+    /// for its return. It applies only while the hook runs.
+    #[cfg(all(any(feature = "tokio", feature = "blocking"), not(loom)))]
+    pub before_active_timeout: Option<Duration>,
+    /// `inbound_join` (default none): one report per inbound Join that
+    /// passed host authorization, success after the release, or why it
+    /// ended.
+    #[cfg(all(any(feature = "tokio", feature = "blocking"), not(loom)))]
+    pub inbound_join: Option<crate::InboundJoinHook>,
     /// The Session Locator this endpoint announces: set by a listener that
     /// routes joins to the session (and, for the sans-IO core's tests, by
     /// `TestHooks::locator`); empty accepts no joins.
@@ -1232,6 +1262,31 @@ impl fmt::Debug for Redial {
     }
 }
 
+#[cfg(all(any(feature = "tokio", feature = "blocking"), not(loom)))]
+impl Config {
+    /// With the activation hook ([`Self::before_active`]).
+    #[must_use]
+    pub fn with_before_active(mut self, hook: crate::BeforeActive) -> Self {
+        self.before_active = Some(hook);
+        self
+    }
+
+    /// With the bound of the activation hook ([`Self::before_active_timeout`]);
+    /// `None` is unbounded.
+    #[must_use]
+    pub const fn with_before_active_timeout(mut self, timeout: Option<Duration>) -> Self {
+        self.before_active_timeout = timeout;
+        self
+    }
+
+    /// With the inbound Join report ([`Self::inbound_join`]).
+    #[must_use]
+    pub fn with_inbound_join(mut self, hook: crate::InboundJoinHook) -> Self {
+        self.inbound_join = Some(hook);
+        self
+    }
+}
+
 impl Default for Config {
     fn default() -> Self {
         Self {
@@ -1239,6 +1294,11 @@ impl Default for Config {
             join_timeout: DEFAULT_JOIN_TIMEOUT,
             max_idle_timeout: Some(DEFAULT_MAX_IDLE_TIMEOUT),
             liveness: Liveness::default(),
+            rtt_evidence_validity: None,
+            peer_quality: false,
+            queue_delay_window: Duration::ZERO,
+            peer_quality_max_age: None,
+            min_rtt_evidence_validity: None,
             initial_stream_receive_window: DEFAULT_INITIAL_STREAM_RECEIVE_WINDOW,
             max_stream_receive_window: Cap::Auto,
             latency_budget: DEFAULT_LATENCY_BUDGET,
@@ -1278,7 +1338,6 @@ impl Default for Config {
             shaper: None,
             spread_chunk: 16 * 1024,
             probation: Some(Cap::Auto),
-            stability: super::StabilityPolicy::default(),
             accounting: super::AccountingPolicy::default(),
             #[cfg(all(any(feature = "tokio", feature = "blocking"), not(loom)))]
             accounting_tickets: None,
@@ -1291,6 +1350,12 @@ impl Default for Config {
             tracer: None,
             subscriptions: Vec::new(),
             early_data: EarlyData::default(),
+            #[cfg(all(any(feature = "tokio", feature = "blocking"), not(loom)))]
+            before_active: None,
+            #[cfg(all(any(feature = "tokio", feature = "blocking"), not(loom)))]
+            before_active_timeout: Some(crate::DEFAULT_BEFORE_ACTIVE_TIMEOUT),
+            #[cfg(all(any(feature = "tokio", feature = "blocking"), not(loom)))]
+            inbound_join: None,
             locator: Vec::new(),
             hooks: TestHooks::default(),
         }
@@ -1466,6 +1531,13 @@ impl Config {
             .unwrap_or(self.session_policy.limits)
     }
 
+    /// The initial transport parameters a session of this configuration
+    /// sends, nonces and keys aside (zero).
+    #[must_use]
+    pub fn initial_parameters(&self) -> TransportParameters {
+        self.transport_parameters(None, [0; 16], [0; 16])
+    }
+
     /// The transport parameters this endpoint sends,
     /// with `zmux_role` auto when `role_nonce` is given.
     pub(crate) fn transport_parameters(
@@ -1507,6 +1579,8 @@ impl Config {
             zmux_preamble: Some(self.preamble_limit()),
             zmux_priority: true,
             zmux_pipe_ack: true,
+            zmux_peer_quality: self.peer_quality,
+            zmux_ack_time: true,
             zmux_max_lanes: Some(LanesParameter {
                 max_lanes: self.max_lanes,
                 lane_key,
@@ -1547,21 +1621,35 @@ impl Config {
     /// The local limits or sampled policy are invalid, or the budget source panicked.
     pub fn prepare_establish_shaping(
         &mut self,
+        role: crate::Role,
     ) -> Result<super::shaping::Limits, crate::InvalidConfig> {
         let limits = self.shaping_limits.as_deref().copied().unwrap_or_default();
         limits.validate()?;
         if self.shaper.is_none() {
             return Ok(limits);
         }
-        let budget = self
-            .shaping_budget
-            .as_ref()
-            .map(super::shaping::ShapingBudget::ask)
-            .transpose()?
-            .unwrap_or_default();
-        budget.validate()?;
+        let budget = self.ask_shaping_budget(role)?;
+        budget.validate_under(&limits)?;
         self.shaping_budget = Some(super::shaping::ShapingBudget::new(move || budget));
         Ok(limits.under(&budget))
+    }
+
+    /// One session's budget for an end of `role`: [`Config::shaping_budget`]
+    /// when set, else the shaper's budget for the direction `role` sends.
+    pub(crate) fn ask_shaping_budget(
+        &self,
+        role: crate::Role,
+    ) -> Result<super::shaping::Budget, crate::InvalidConfig> {
+        if let Some(budget) = &self.shaping_budget {
+            return budget.ask();
+        }
+        Ok(self
+            .shaper
+            .as_ref()
+            .and_then(|f| f.direction_budget(role))
+            .map(|b| b.ask())
+            .transpose()?
+            .unwrap_or_default())
     }
 
     /// The join deadline ([`Config::join_timeout`]).
@@ -1632,7 +1720,7 @@ impl Config {
     pub fn validate(&self) -> Result<(), crate::InvalidConfig> {
         crate::util::checked_clock_deadline(
             self.clock_domain.now(),
-            self.stability.hold_for,
+            self.session_policy.stability.hold_for,
             "stability.hold_for",
         )?;
         if let Some(lifetime) = self.datagram_config().receive_lifetime {
@@ -1732,10 +1820,6 @@ impl Config {
             (
                 "datagram_send_flow_queue",
                 self.datagram_config().send_flow_queue == 0,
-            ),
-            (
-                "datagram_send_flow_bytes",
-                self.datagram_config().send_flow_bytes == 0,
             ),
             ("datagram_receive_queue", self.datagram_receive_queue == 0),
             ("datagram_stream_queue", self.datagram_stream_queue == 0),
@@ -1844,19 +1928,11 @@ impl Config {
     }
 
     /// The secret source check, made once the first pipe is known: with
-    /// multipath or resume, a `pipe_auth` with a source, or a first pipe on
-    /// the secure carrier; on a secure first pipe, no other source.
-    /// `EndToEnd` is no source.
+    /// multipath or resume requires a source in `pipe_auth` or a first pipe
+    /// on the secure carrier. An Establish supplies its own exporter.
     #[cfg(all(not(loom), any(feature = "tokio", feature = "blocking")))]
     pub(crate) fn check_source(&self, secure_first_pipe: bool) -> Result<(), crate::InvalidConfig> {
-        if secure_first_pipe {
-            if self.pipe_auth.has_source() {
-                return Err(crate::InvalidConfig::new(
-                    "pipe_auth",
-                    "a PSK or the exporter on a secure first pipe: the secure carrier is the source, leave pipe_auth unset",
-                ));
-            }
-        } else if self.offers_multipath() && !self.pipe_auth.has_source() {
+        if !secure_first_pipe && self.offers_multipath() && !self.pipe_auth.has_source() {
             return Err(crate::InvalidConfig::new(
                 "pipe_auth",
                 "multipath needs a secret source: a PSK, a deferred PSK, the exporter, or a secure first pipe",

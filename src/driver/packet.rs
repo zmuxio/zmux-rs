@@ -10,9 +10,9 @@ use std::task::{Context, Poll};
 
 use bytes::Bytes;
 
-use crate::helpers::capsule::{self, Decoded, Decoder, MAX_HEADER};
+use crate::helpers::capsule::{Decoded, Decoder};
 pub use crate::proto::session::SendPolicy;
-use crate::proto::session::{PacketAdmission, Preamble};
+use crate::proto::session::{CapsuleOutcome, PacketSendError, PacketSent, Preamble};
 use crate::proto::{ApplicationErrorCode, VarInt, varint};
 use crate::{DatagramError, OpenError, RecvStream, SendStream, Session, StreamError};
 
@@ -69,8 +69,13 @@ pub struct Packet {
 pub enum Sent {
     /// As a datagram associated with the stream.
     Datagram,
-    /// As a DATAGRAM capsule in the stream's bytes.
+    /// As a DATAGRAM capsule committed whole to the stream's send buffer.
     Capsule,
+    /// As a DATAGRAM capsule in the stream's capsule queue
+    /// ([`PacketSender::try_send`]). It may still be dropped, oldest first
+    /// to make room, at its deadline or when the stream's sending ends;
+    /// such a drop is counted ([`PacketStats`]) and not reported.
+    CapsuleQueued,
 }
 
 /// Why a packet operation failed.
@@ -138,19 +143,38 @@ impl From<PacketError> for std::io::Error {
     }
 }
 
-/// The counters of a packet stream or of one of its halves.
+/// The counters of a packet stream or of one of its halves. The sending
+/// counters are the session's, per stream; the receiving ones the
+/// receiving half's.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 #[non_exhaustive]
 pub struct PacketStats {
-    /// Packets sent as datagrams.
+    /// Packets admitted as datagrams.
     pub sent_datagrams: u64,
-    /// Packets sent as capsules.
+    /// Packets committed as capsules to the stream's send buffer, counted
+    /// once, when committed.
     pub sent_capsules: u64,
-    /// Packets not sent because they were too large for a datagram
-    /// ([`SendPolicy::DatagramOnly`]).
+    /// Packets not sent because they were too large, under any policy:
+    /// above the largest datagram for [`SendPolicy::DatagramOnly`], or for
+    /// [`SendPolicy::PreferDatagram`] within the negotiated structural
+    /// limit but above the current path or record limit (a TLS record).
     pub dropped_too_large: u64,
     /// Packets not sent because a datagram limiter refused them.
     pub dropped_limited: u64,
+    /// Packets that [`PacketSender::try_send`] queued as capsules
+    /// ([`Sent::CapsuleQueued`]).
+    pub queued_capsules: u64,
+    /// Queued packets of either form evicted, oldest first, to fit the
+    /// stream's budget (`DatagramConfig::stream_receive_bytes`). An evicted
+    /// datagram also counts in the session's `queue_overflow` drops.
+    pub dropped_overflow: u64,
+    /// Queued capsules dropped at their deadline.
+    pub dropped_deadline: u64,
+    /// Queued capsules dropped because the stream's sending ended.
+    pub dropped_closed: u64,
+    /// Gauge: payload bytes of queued capsules and of committed capsules
+    /// not yet sent.
+    pub pending_capsule_bytes: u64,
     /// Packets received as datagrams.
     pub received_datagrams: u64,
     /// Packets received as capsules.
@@ -166,6 +190,11 @@ impl PacketStats {
             sent_capsules: self.sent_capsules + o.sent_capsules,
             dropped_too_large: self.dropped_too_large + o.dropped_too_large,
             dropped_limited: self.dropped_limited + o.dropped_limited,
+            queued_capsules: self.queued_capsules + o.queued_capsules,
+            dropped_overflow: self.dropped_overflow + o.dropped_overflow,
+            dropped_deadline: self.dropped_deadline + o.dropped_deadline,
+            dropped_closed: self.dropped_closed + o.dropped_closed,
+            pending_capsule_bytes: self.pending_capsule_bytes + o.pending_capsule_bytes,
             received_datagrams: self.received_datagrams + o.received_datagrams,
             received_capsules: self.received_capsules + o.received_capsules,
             skipped_capsules: self.skipped_capsules + o.skipped_capsules,
@@ -223,9 +252,6 @@ impl PacketStream {
                 send,
                 policy: opts.policy,
                 max: opts.max_packet,
-                pending: [None, None],
-                started: false,
-                stats: PacketStats::default(),
             },
             rx: PacketReceiver {
                 recv,
@@ -293,9 +319,42 @@ impl PacketStream {
         self.tx.close().await
     }
 
+    /// Sends a packet with Context ID `context` without waiting. See
+    /// [`PacketSender::try_send`].
+    ///
+    /// # Errors
+    ///
+    /// As [`PacketSender::try_send`].
+    pub fn try_send(&mut self, context: u64, payload: Bytes) -> Result<Sent, PacketError> {
+        self.tx.try_send(context, payload)
+    }
+
+    /// [`PacketSender::try_send_with`].
+    ///
+    /// # Errors
+    ///
+    /// As [`PacketSender::try_send`].
+    pub fn try_send_with(
+        &mut self,
+        context: u64,
+        payload: Bytes,
+        options: crate::DatagramSendOptions,
+    ) -> Result<Sent, PacketError> {
+        self.tx.try_send_with(context, payload, options)
+    }
+
+    /// Resets the sending direction. See [`PacketSender::reset`].
+    ///
+    /// # Errors
+    ///
+    /// As [`PacketSender::reset`].
+    pub fn reset(&mut self, code: VarInt) -> Result<(), PacketError> {
+        self.tx.reset(code)
+    }
+
     /// Both directions' counters.
     pub fn stats(&self) -> PacketStats {
-        self.tx.stats.merge(self.rx.stats)
+        self.tx.stats().merge(self.rx.stats)
     }
 
     /// The sending and the receiving half.
@@ -305,19 +364,41 @@ impl PacketStream {
 }
 
 /// The sending half of a [`PacketStream`].
+///
+/// Capsules go through the stream's capsule queue in the session, in
+/// order, whole: a blocking [`send`](Self::send) and a
+/// [`try_send`](Self::try_send) share it, and with the stream's queued
+/// datagrams its budget (`DatagramConfig::stream_receive_bytes`, per
+/// stream and direction). A capsule enters the stream's send buffer when
+/// the buffer holds nothing of the stream unsent, or when what is unsent
+/// and the capsule together fit one largest capsule; the rest waits in the
+/// queue, where try entries are evicted oldest first.
 #[derive(Debug)]
 pub struct PacketSender {
     send: SendStream,
     policy: SendPolicy,
     max: usize,
-    /// What remains of a capsule whose write was cancelled: its header and
-    /// payload, written before anything else.
-    pending: [Option<crate::Chunk>; 2],
-    /// Some bytes of the pending capsule were written: it must be
-    /// completed to keep the stream's bytes whole capsules. Otherwise a
-    /// cancelled capsule is dropped, never sent.
-    started: bool,
-    stats: PacketStats,
+}
+
+/// Withdraws a blocking write's queued capsule when its call is cancelled.
+struct Withdraw<'a> {
+    send: &'a SendStream,
+    id: Option<u64>,
+}
+
+impl Drop for Withdraw<'_> {
+    fn drop(&mut self) {
+        if let Some(id) = self.id {
+            self.send.withdraw_capsule(id, false);
+        }
+    }
+}
+
+fn packet_error_of(e: PacketSendError) -> PacketError {
+    match e {
+        PacketSendError::Datagram(e) => PacketError::Datagram(e),
+        PacketSendError::Stream(e) => PacketError::Stream(e),
+    }
 }
 
 impl PacketSender {
@@ -331,20 +412,20 @@ impl PacketSender {
     }
 
     /// Sends a packet with Context ID `context`, as the policy says. A
-    /// datagram never waits; a capsule waits for the stream's buffer.
-    /// Cancel-safe: a cancelled send was not sent unless part of it was
-    /// already written, in which case it is completed by the next send or
-    /// [`close`](Self::close) (and then counted in `sent_capsules`), so
-    /// the stream's bytes stay whole capsules. A caller retrying after a
-    /// cancellation may therefore send a packet twice only if its first
-    /// write had begun.
+    /// datagram never waits; a capsule waits in the stream's capsule queue
+    /// until it is committed whole to the stream's send buffer, ahead of
+    /// try writes queued after it. Cancel-safe: a send cancelled before
+    /// its commit is withdrawn and never sent, and the stream is not reset.
     ///
     /// # Errors
     ///
     /// [`PacketError::TooLarge`] above the packet bound (or, for
-    /// [`SendPolicy::DatagramOnly`], above the largest datagram);
+    /// [`SendPolicy::DatagramOnly`], above the largest datagram; for
+    /// [`SendPolicy::PreferDatagram`], above the current path or record
+    /// limit while within the negotiated structural limit);
     /// [`PacketError::InvalidContext`]; [`PacketError::NotNegotiated`];
-    /// the stream's or the datagram's error.
+    /// the stream's or the datagram's error, including the deadline's drop
+    /// of a capsule not committed by then.
     pub async fn send_with_context(
         &mut self,
         context: u64,
@@ -364,118 +445,157 @@ impl PacketSender {
         payload: Bytes,
         options: crate::DatagramSendOptions,
     ) -> Result<Sent, PacketError> {
+        let (id, deadline) = match self.admit(context, payload, options, true)? {
+            PacketSent::Waiting { id, deadline } => (id, deadline),
+            sent => return Ok(form(sent)),
+        };
+        let send = &self.send;
+        let mut guard = Withdraw { send, id: Some(id) };
+        let clock = deadline.map(|_| send.packet_clock());
+        let mut expiry = pin!(async {
+            if let Some(clock) = &clock {
+                clock.sleep_until(deadline).await;
+            }
+        });
+        let mut wait = send.wait_slot();
+        let outcome = poll_fn(|cx: &mut Context<'_>| {
+            if let Poll::Ready(outcome) = send.poll_capsule(cx.waker(), &mut wait.ticket, id) {
+                return Poll::Ready(outcome);
+            }
+            if clock.is_some() && expiry.as_mut().poll(cx).is_ready() {
+                if send.withdraw_capsule(id, true) {
+                    return Poll::Ready(CapsuleOutcome::Removed(PacketSendError::Datagram(
+                        DatagramError::Dropped(crate::DatagramDrop::Deadline),
+                    )));
+                }
+                // It left the queue meanwhile: its outcome is there.
+                return send.poll_capsule(cx.waker(), &mut wait.ticket, id);
+            }
+            Poll::Pending
+        })
+        .await;
+        guard.id = None;
+        match outcome {
+            CapsuleOutcome::Committed => Ok(Sent::Capsule),
+            CapsuleOutcome::Removed(e) => Err(packet_error_of(e)),
+        }
+    }
+
+    /// Sends a packet with Context ID `context` as the policy says, without
+    /// waiting: as a datagram, as a capsule committed to the stream's send
+    /// buffer, or as a capsule queued behind earlier ones
+    /// ([`Sent::CapsuleQueued`]). The oldest queued packets of the stream
+    /// make room for it; one larger than the whole budget is taken alone.
+    ///
+    /// # Errors
+    ///
+    /// As [`send_with_context`](Self::send_with_context), at once: a later
+    /// drop of a queued capsule is counted, not reported.
+    pub fn try_send(&mut self, context: u64, payload: Bytes) -> Result<Sent, PacketError> {
+        self.try_send_with(context, payload, crate::DatagramSendOptions::default())
+    }
+
+    /// [`try_send`](Self::try_send) with the same local options as a stream
+    /// datagram.
+    ///
+    /// # Errors
+    ///
+    /// As [`try_send`](Self::try_send).
+    pub fn try_send_with(
+        &mut self,
+        context: u64,
+        payload: Bytes,
+        options: crate::DatagramSendOptions,
+    ) -> Result<Sent, PacketError> {
+        self.admit(context, payload, options, false).map(form)
+    }
+
+    fn admit(
+        &self,
+        context: u64,
+        payload: Bytes,
+        options: crate::DatagramSendOptions,
+        blocking: bool,
+    ) -> Result<PacketSent, PacketError> {
         if context > varint::MAX {
             return Err(PacketError::InvalidContext);
         }
         if payload.len() > self.max {
             return Err(PacketError::TooLarge { max: self.max });
         }
-        let (payload, deadline) =
-            match self
-                .send
-                .admit_packet(context, payload, options, self.policy)
-            {
-                Ok(PacketAdmission::Datagram) => {
-                    self.stats.sent_datagrams += 1;
-                    return Ok(Sent::Datagram);
-                }
-                Ok(PacketAdmission::Capsule { data, deadline }) => (data, deadline),
-                Err(DatagramError::TooLarge { max }) => {
-                    self.stats.dropped_too_large += 1;
-                    return Err(PacketError::TooLarge { max });
-                }
-                Err(DatagramError::NotNegotiated) => return Err(PacketError::NotNegotiated),
-                Err(error) => {
-                    if matches!(error, DatagramError::Dropped(crate::DatagramDrop::Limiter)) {
-                        self.stats.dropped_limited += 1;
-                    }
-                    return Err(PacketError::Datagram(error));
-                }
-            };
-        self.finish_pending().await?;
-        let mut h = [0; MAX_HEADER];
-        let n = capsule::datagram_header(context, payload.len(), &mut h);
-        self.pending = [
-            Some(crate::Chunk::copy_from_slice(&h[..n])),
-            (!payload.is_empty()).then(|| crate::Chunk::copy_from_slice(&payload)),
-        ];
-        self.started = false;
-        self.flush(deadline).await?;
-        self.stats.sent_capsules += 1;
-        Ok(Sent::Capsule)
-    }
-
-    /// Completes a capsule whose write was cancelled after it began, or
-    /// drops one cancelled before any byte of it was written.
-    async fn finish_pending(&mut self) -> Result<(), PacketError> {
-        if self.pending[0].is_none() && self.pending[1].is_none() {
-            return Ok(());
+        match self
+            .send
+            .send_packet(context, payload, options, self.policy, (self.max, blocking))
+        {
+            Ok(sent) => Ok(sent),
+            Err(DatagramError::TooLarge { max }) => Err(PacketError::TooLarge { max }),
+            Err(DatagramError::NotNegotiated) => Err(PacketError::NotNegotiated),
+            Err(error) => Err(PacketError::Datagram(error)),
         }
-        if !self.started {
-            self.pending = [None, None];
-            return Ok(());
-        }
-        self.flush(None).await?;
-        self.stats.sent_capsules += 1;
-        Ok(())
     }
 
-    /// Writes what remains of a capsule.
-    async fn flush(&mut self, deadline: Option<std::time::Instant>) -> Result<(), PacketError> {
-        let (send, pending, started) = (&self.send, &mut self.pending, &mut self.started);
-        let clock = deadline.map(|_| send.packet_clock());
-        let expiry = pin!(async {
-            if let Some(clock) = &clock {
-                clock.sleep_until(deadline).await;
-            }
-        });
-        let mut expiry = expiry;
-        let mut wait = send.wait_slot();
-        poll_fn(|cx: &mut Context<'_>| {
-            if let (Some(at), Some(clock)) = (deadline, &clock)
-                && !*started
-                && (clock.now() >= at || expiry.as_mut().poll(cx).is_ready())
-            {
-                *pending = [None, None];
-                return Poll::Ready(Err(PacketError::Datagram(send.expire_packet())));
-            }
-            for slot in pending.iter_mut() {
-                while let Some(part) = slot {
-                    match send.poll_write_part(cx.waker(), &mut wait.ticket, part) {
-                        Poll::Ready(Ok(n)) => {
-                            *started |= n > 0;
-                            if part.is_empty() {
-                                *slot = None;
-                            }
-                        }
-                        Poll::Ready(Err(e)) => return Poll::Ready(Err(e.into())),
-                        Poll::Pending => return Poll::Pending,
-                    }
-                }
-            }
-            Poll::Ready(Ok(()))
-        })
-        .await
-    }
-
-    /// Ends the sending direction cleanly once a capsule in progress was
-    /// written: the peer's [`PacketReceiver::recv`] then returns `None`.
+    /// Ends the sending direction cleanly: the peer's
+    /// [`PacketReceiver::recv`] then returns `None` after the capsules
+    /// already committed. Capsules still queued are dropped and counted in
+    /// `dropped_closed`.
     ///
     /// # Errors
     ///
-    /// The stream's error, while completing a pending capsule or finishing
-    /// (a stream already finished or reset locally is not an error).
+    /// The stream's error while finishing (a stream already finished or
+    /// reset locally is not an error).
+    #[allow(
+        clippy::unused_async,
+        clippy::unused_async_trait_impl,
+        reason = "the closing call keeps its awaitable signature"
+    )]
     pub async fn close(&mut self) -> Result<(), PacketError> {
-        self.finish_pending().await?;
+        self.send.close_capsules();
         match self.send.finish() {
             Ok(()) | Err(StreamError::ClosedLocally) => Ok(()),
             Err(e) => Err(e.into()),
         }
     }
 
-    /// The counters of the sending direction.
+    /// Resets the sending direction with `code`, discarding what is
+    /// buffered; queued capsules are dropped and counted in
+    /// `dropped_closed`.
+    ///
+    /// # Errors
+    ///
+    /// The stream's error (a stream already reset is not an error).
+    pub fn reset(&mut self, code: VarInt) -> Result<(), PacketError> {
+        match self.send.reset(code) {
+            Ok(()) | Err(StreamError::ClosedLocally) => {}
+            Err(e) => return Err(e.into()),
+        }
+        self.send.close_capsules();
+        Ok(())
+    }
+
+    /// The counters of the sending direction, kept by the session.
+    #[must_use]
     pub fn stats(&self) -> PacketStats {
-        self.stats
+        let c = self.send.packet_send_counts();
+        PacketStats {
+            sent_datagrams: c.sent_datagrams,
+            sent_capsules: c.sent_capsules,
+            dropped_too_large: c.dropped_too_large,
+            dropped_limited: c.dropped_limited,
+            queued_capsules: c.queued_capsules,
+            dropped_overflow: c.dropped_overflow,
+            dropped_deadline: c.dropped_deadline,
+            dropped_closed: c.dropped_closed,
+            pending_capsule_bytes: c.pending_capsule_bytes,
+            ..PacketStats::default()
+        }
+    }
+}
+
+fn form(sent: PacketSent) -> Sent {
+    match sent {
+        PacketSent::Datagram => Sent::Datagram,
+        PacketSent::Capsule => Sent::Capsule,
+        PacketSent::CapsuleQueued | PacketSent::Waiting { .. } => Sent::CapsuleQueued,
     }
 }
 

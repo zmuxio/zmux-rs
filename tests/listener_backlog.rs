@@ -14,35 +14,85 @@ fn limits(max: usize) -> ListenerConfig {
     l
 }
 
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[test]
+fn default_accept_backlog_is_1024() {
+    assert_eq!(ListenerConfig::default().max_unaccepted, Some(1024));
+}
+
+#[tokio::test(start_paused = true)]
 async fn tokio_refuses_sessions_beyond_the_backlog() {
     tokio::time::timeout(Duration::from_secs(20), async {
-        let listener = zmux::Listener::new(Config::default(), limits(1)).unwrap();
-        let tcp = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let addr = tcp.local_addr().unwrap();
-        tokio::spawn(listener.clone().serve(tcp));
-        let dial = || async move {
-            let tcp = tokio::net::TcpStream::connect(addr).await.unwrap();
-            zmux::Session::connect(zmux::PipeIo::from_tcp(tcp), Config::default()).await
-        };
-        let first = dial().await.unwrap();
-        // Queued, not accepted: the second session is refused.
-        let second = dial().await;
-        if let Ok(s) = &second {
-            let e = s.closing().await;
-            assert!(
-                matches!(e, zmux::SessionError::TransportClosed { remote: true, .. }),
-                "{e:?}"
+        use std::future::Future;
+        use std::pin::Pin;
+        use std::task::{Context, Poll, ready};
+        use tokio::io::{AsyncRead, ReadBuf};
+        use tokio::sync::oneshot;
+        use zmux::proto::TransportErrorCode;
+        use zmux::{HandleError, Listener, PipeHint, PipeIo, Session, SessionError};
+
+        struct HeldRead<R> {
+            reader: R,
+            release: Option<oneshot::Receiver<()>>,
+        }
+
+        impl<R: AsyncRead + Unpin> AsyncRead for HeldRead<R> {
+            fn poll_read(
+                mut self: Pin<&mut Self>,
+                cx: &mut Context<'_>,
+                buf: &mut ReadBuf<'_>,
+            ) -> Poll<std::io::Result<()>> {
+                if let Some(release) = self.release.as_mut() {
+                    let _ = ready!(Pin::new(release).poll(cx));
+                    self.release = None;
+                }
+                Pin::new(&mut self.reader).poll_read(cx, buf)
+            }
+        }
+
+        async fn publish(listener: &Listener) -> Session {
+            let (client, server) = tokio::io::duplex(65536);
+            let (client, setup) = tokio::join!(
+                Session::connect(PipeIo::new(client), Config::default()),
+                listener.handle_pipe(PipeIo::new(server), PipeHint::default()),
             );
+            setup.unwrap();
+            client.unwrap()
         }
-        while listener.stats().refused == 0 {
-            tokio::task::yield_now().await;
-        }
+
+        let listener = Listener::new(Config::default(), limits(1)).unwrap();
+        let (client, server) = tokio::io::duplex(65536);
+        let (reader, writer) = tokio::io::split(server);
+        let (release, gate) = oneshot::channel();
+        let held = HeldRead {
+            reader,
+            release: Some(gate),
+        };
+        let first_setup =
+            listener.handle_pipe(PipeIo::from_halves(held, writer), PipeHint::default());
+        tokio::pin!(first_setup);
+        // Presented parameters establish the client before the listener classifies it.
+        let first = tokio::select! {
+            result = Session::connect(PipeIo::new(client), Config::default()) => result.unwrap(),
+            result = &mut first_setup => panic!("setup finished before classification: {result:?}"),
+        };
+        assert_eq!(listener.stats().sessions, 0);
+
+        // This connection publishes first and takes the one backlog place.
+        let second = publish(&listener).await;
+        release.send(()).unwrap();
+        assert_eq!(first_setup.await, Err(HandleError::Refused));
+        let error = first.closing().await;
+        assert!(
+            matches!(error, SessionError::TransportClosed { code, remote: true, .. }
+                if code == TransportErrorCode::CONNECTION_REFUSED),
+            "{error:?}"
+        );
+        assert_eq!(listener.stats().refused, 1);
         // Accepting frees the place.
         let _a = listener.accept().await.unwrap();
-        let third = dial().await.unwrap();
+        let third = publish(&listener).await;
         let _b = listener.accept().await.unwrap();
-        drop((first, third));
+        drop((second, third));
     })
     .await
     .unwrap();
@@ -145,4 +195,52 @@ mod blocking {
             .expect("shutdown did not finish");
         shutdown.join().unwrap();
     }
+}
+
+#[tokio::test(start_paused = true)]
+async fn full_queue_sends_parameters_before_connection_refused() {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    use zmux::proto::frame::{Frame, FrameType};
+    use zmux::proto::record::{Event, RecordReader};
+    use zmux::proto::{Gates, TransportErrorCode, varint};
+    use zmux::{Listener, PipeHint, PipeIo, TransportParameters};
+
+    let listener = Listener::new(Config::default(), limits(0)).unwrap();
+    let (mut peer, accepted) = tokio::io::duplex(8192);
+    let params = TransportParameters::default();
+    let body = params.frame_len(None);
+    let size = varint::len(body as u64);
+    let mut record = vec![0; size + body];
+    varint::encode(body as u64, &mut record).unwrap();
+    params.encode_frame(None, &mut record[size..]).unwrap();
+
+    let exchange = async {
+        peer.write_all(&record).await.unwrap();
+        let mut reader = RecordReader::new(65_535);
+        let mut first = true;
+        loop {
+            let mut buf = [0; 1024];
+            let len = peer.read(&mut buf).await.unwrap();
+            assert!(len > 0, "the listener must send a refusal");
+            let mut bytes = &buf[..len];
+            while let Some(event) = reader.read(&mut bytes, &Gates::NONE).unwrap() {
+                if let Event::Frame(frame) = event {
+                    if first {
+                        assert_eq!(frame.frame_type(), FrameType::QX_TRANSPORT_PARAMETERS);
+                        first = false;
+                    }
+                    if let Frame::ConnectionClose(close) = frame {
+                        assert_eq!(close.error_code, TransportErrorCode::CONNECTION_REFUSED.0);
+                        return;
+                    }
+                }
+            }
+        }
+    };
+    let ((), status) = tokio::join!(
+        exchange,
+        listener.handle_pipe(PipeIo::new(accepted), PipeHint::default())
+    );
+    assert_eq!(status, Err(zmux::HandleError::Refused));
+    assert_eq!(listener.stats().sessions, 0);
 }

@@ -49,8 +49,10 @@ fn native_controller_opens_transfers_and_releases() {
     let target = SessionTarget {
         revision: 1,
         groups: vec![GroupTarget {
+            max_replace_batch: None,
             id: "active".into(),
             quotas: vec![MemberQuota {
+                affinity: None,
                 id: "both".into(),
                 count: 1,
                 directions: Directions::BOTH,

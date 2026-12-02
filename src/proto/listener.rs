@@ -170,11 +170,10 @@ pub struct ListenerConfig {
     pub max_record_size: u64,
     /// Whether carriers may start new sessions.
     pub accept_sessions: bool,
-    /// New sessions the application has not accepted yet, those still
-    /// being established included (default [`DEFAULT_MAX_UNACCEPTED`];
-    /// `None` is unlimited). A new session beyond it is refused after its
-    /// transport parameters (`CONNECTION_REFUSED`), so that an application
-    /// that does not keep up with `accept` holds a bounded backlog.
+    /// Established sessions queued for `accept` (default
+    /// [`DEFAULT_MAX_UNACCEPTED`]; `None` is unlimited). A full queue
+    /// refuses a new session after its transport parameters with
+    /// `CONNECTION_REFUSED`. Concurrent bootstraps can publish in any order.
     pub max_unaccepted: Option<usize>,
     /// Called when memory pressure starts and ends (unset by default).
     pub on_memory_pressure: Option<OnMemoryPressure>,
@@ -220,6 +219,9 @@ pub struct ListenerConfig {
     /// authentication is stalled, a Join closed. No verdict sends anything.
     /// Use the same action for every refusal cause at a given entry and stage.
     pub on_reject: Option<OnReject>,
+    /// Called after installation of each admitted bootstrap pipe or Join.
+    #[cfg(all(feature = "tokio", not(loom)))]
+    pub on_pipe_attached: Option<OnPipeAttached>,
     /// Chooses the [`Config`](crate::Config) of each new session (not of a
     /// join); unset, the listener's.
     pub session_config: Option<SessionConfigFn>,
@@ -479,6 +481,10 @@ pub struct SessionCarrier {
     pub tls: Option<crate::proto::exporter::TlsState>,
     /// The value of the admission that accepted the carrier.
     pub admitted: Option<crate::proto::admission::AdmittedValue>,
+    /// The PSK identity (the Handle) of the secure-carrier Establish the
+    /// carrier ran, in Profiles 1 and 3: known once its message 1
+    /// authenticated, before the server's parameters are written.
+    pub psk_identity: Option<Vec<u8>>,
 }
 
 /// The function of [`ListenerConfig::session_config`].
@@ -557,6 +563,31 @@ impl std::fmt::Debug for SessionConfigFn {
     }
 }
 
+/// Listener callback after a bootstrap or Join attachment is installed.
+#[derive(Clone)]
+#[cfg(all(feature = "tokio", not(loom)))]
+pub struct OnPipeAttached(std::sync::Arc<dyn Fn(crate::Session, crate::Pipe) + Send + Sync>);
+
+#[cfg(all(feature = "tokio", not(loom)))]
+impl OnPipeAttached {
+    /// Runs the callback outside listener and session synchronization.
+    pub fn new(callback: impl Fn(crate::Session, crate::Pipe) + Send + Sync + 'static) -> Self {
+        Self(std::sync::Arc::new(callback))
+    }
+
+    pub(crate) fn call(&self, session: crate::Session, pipe: crate::Pipe) {
+        let Self(notify) = self;
+        notify(session, pipe);
+    }
+}
+
+#[cfg(all(feature = "tokio", not(loom)))]
+impl std::fmt::Debug for OnPipeAttached {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("OnPipeAttached(..)")
+    }
+}
+
 /// The longest Hello a listener holds on a byte stream: its limit, independent of
 /// `max_record_size`.
 pub const MAX_HELLO: usize = 2 + 8 + 1 + 1 + 255 + 64 + 2 + 65_535;
@@ -590,6 +621,8 @@ impl Default for ListenerConfig {
             #[cfg(all(feature = "tokio", not(loom)))]
             inbound_transform: None,
             on_reject: None,
+            #[cfg(all(feature = "tokio", not(loom)))]
+            on_pipe_attached: None,
             session_config: None,
             logger: None,
         }
@@ -756,8 +789,7 @@ pub struct ListenerCore {
     stall_seq: u64,
     /// The next slot.
     next_slot: u64,
-    /// New sessions not accepted yet ([`ListenerCore::reserve_unaccepted`]).
-    unaccepted: usize,
+    /// Whether new bootstrap carriers are being accepted.
     bootstrap: BootstrapGate,
 }
 
@@ -873,7 +905,6 @@ impl ListenerCore {
             stalls: BTreeMap::new(),
             stall_seq: 0,
             next_slot: 1,
-            unaccepted: 0,
             bootstrap: BootstrapGate::Open,
         }
     }
@@ -914,29 +945,21 @@ impl ListenerCore {
         }
     }
 
-    /// Whether a new session established on a carrier is queued for the
-    /// application, in the one order both listeners apply: refused while the
-    /// listener closes or drains (`"draining"`), over its memory budget
-    /// (`pressure`, `"memory budget"`) or with its accept queue full
-    /// (`"accept queue full"`); otherwise its place is taken
-    /// ([`ListenerCore::reserve_unaccepted`]). The reason goes to the peer
-    /// in the session's refusal.
-    pub fn admit_session(&mut self, closing: bool, pressure: bool) -> Result<(), &'static str> {
+    /// Checks the pre-establishment limits.
+    pub fn admit_session(&self, closing: bool, pressure: bool) -> Result<(), &'static str> {
         if closing {
             Err("draining")
         } else if pressure {
             Err("memory budget")
-        } else if self.reserve_unaccepted() {
-            Ok(())
         } else {
-            Err("accept queue full")
+            Ok(())
         }
     }
 
-    /// Decide this bootstrap once, before any locator or join becomes visible.
+    /// Decides whether the bootstrap can start, before its locator is visible.
     #[cfg(any(feature = "blocking", feature = "tokio"))]
     pub(crate) fn bootstrap_admission(
-        &mut self,
+        &self,
         closing: bool,
         pressure: bool,
     ) -> Result<(), BootstrapRefusal> {
@@ -947,35 +970,17 @@ impl ListenerCore {
             .map_err(BootstrapRefusal::Capacity)
     }
 
+    /// Whether another established session fits in the listener's Accept queue.
+    #[cfg(any(feature = "blocking", feature = "tokio"))]
+    pub(crate) fn accept_queue_full(&self, queued: usize) -> bool {
+        self.config
+            .max_unaccepted
+            .is_some_and(|limit| queued >= limit)
+    }
+
     /// Whether the reservation is still held, including after a capacity eviction.
     pub fn holds_slot(&self, slot: Slot) -> bool {
         self.slots.contains_key(&slot)
-    }
-
-    /// Takes a place for a new session until the application accepts it or
-    /// it ends unaccepted ([`ListenerCore::release_unaccepted`]); `false`
-    /// when [`ListenerConfig::max_unaccepted`] places are taken.
-    pub fn reserve_unaccepted(&mut self) -> bool {
-        if self
-            .config
-            .max_unaccepted
-            .is_some_and(|m| self.unaccepted >= m)
-        {
-            return false;
-        }
-        self.unaccepted += 1;
-        true
-    }
-
-    /// A new session was accepted, or ended unaccepted: its place is free.
-    pub fn release_unaccepted(&mut self) {
-        self.unaccepted = self.unaccepted.saturating_sub(1);
-    }
-
-    /// New sessions holding a place.
-    #[must_use]
-    pub fn unaccepted(&self) -> usize {
-        self.unaccepted
     }
 
     /// The limits.

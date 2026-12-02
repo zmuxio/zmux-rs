@@ -82,7 +82,7 @@ pub(crate) struct Shape {
 
 use Token::{E, E1, Ee, Ekem1, Es, Psk, S, Se};
 
-const KNOWN_PSK: &[&[u64]] = &[&[2], &[1, 2, 3, 8], &[1, 2, 3, 8]];
+const KNOWN_PSK: &[&[u64]] = &[&[2, 4], &[1, 2, 3, 8], &[1, 2, 3, 8]];
 // The msg2 of XXhfs does not authenticate the client, so it takes no first bytes
 // of a carrier.
 const KNOWN_NO_PSK: &[&[u64]] = &[&[], &[1, 2, 8], &[1, 2, 3, 8]];

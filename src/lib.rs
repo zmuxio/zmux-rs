@@ -183,6 +183,10 @@
 #![cfg_attr(loom, allow(dead_code, unused_imports))]
 #![warn(missing_debug_implementations)]
 mod backoff;
+pub mod carrier;
+#[cfg(all(test, zmux_dev_checkout))]
+#[rustfmt::skip]
+mod contract_selection;
 mod driver;
 #[cfg(all(any(feature = "tokio", feature = "blocking"), not(loom)))]
 pub use driver::handle::JoinError;
@@ -213,8 +217,10 @@ pub use proto::error::{ApplicationErrorCode, TransportErrorCode};
 pub use proto::exporter::{CarrierExporter, ExportError, ExportFuture, ExportRequest, TlsState};
 pub use proto::frame::{DatagramChannelKind, Dir, Priority};
 pub use proto::host_events::{HostEvent, HostEvents};
-pub use proto::ident::{alpn_protocols, default_alpn};
+pub use proto::ident::{alpn_protocols, default_alpn, next_protos};
 pub use proto::limit::{DatagramLimiter, LimitError, Limiter, Permit};
+#[cfg(all(feature = "tokio", not(loom)))]
+pub use proto::listener::OnPipeAttached;
 pub use proto::listener::{
     DEFAULT_FIRST_RECORD_TIMEOUT, HandleError, ListenerConfig, ListenerLimits, MAX_INSTANCE_ID_LEN,
     MemoryPressure, OnMemoryPressure, OnReject, RejectAction, RejectError, RejectInfo,
@@ -237,23 +243,24 @@ pub use proto::session::{
     AccountingPolicy, AckDelivery, CandidateOutcome, CandidateResult, Cap, CapacityFloor,
     CarrierConnId, CarrierCounts, CarrierFailureEvent, CarrierFailureReport, CarrierHalfSource,
     CarrierHalfSources, CarrierKind, CarrierLoss, CarrierLossUnit, CarrierSample, CarrierSource,
-    Change, Config, DEFAULT_HANDSHAKE_TIMEOUT, DEFAULT_JOIN_TIMEOUT, DEFAULT_KEEP_ALIVE_PERIOD,
-    DEFAULT_LATENCY_BUDGET, DEFAULT_MAX_BACKOFF, DEFAULT_MAX_IDLE_TIMEOUT, DEFAULT_MEMORY_BUDGET,
-    DEFAULT_MIN_BACKOFF, DEFAULT_OVERFLOW_DELAY, DEFAULT_PROBE_INTERVAL, DEFAULT_PROBE_JITTER,
-    DEFAULT_STANDBY_PROBE, DEFAULT_SUSPECT_FLOOR, DatagramArrivals, DatagramCarrier,
-    DatagramConfig, DatagramCopyPolicy, DatagramDeadline, DatagramDispatchStats, DatagramDrop,
-    DatagramDrops, DatagramError, DatagramEvidenceSource, DatagramFeedback, DatagramLossSample,
-    DatagramLossSourceExpired, DatagramPath, DatagramReplicaDegradation, DatagramSendOptions,
-    DatagramStats, DeadTimeout, DeliveryLoad, DirectionEvidence, DirectionExclusion,
-    DirectionHealth, DirectionState, EarlyData, EarlyDataState, EpochPolicy, GoAway, HalfTotals,
-    InboundState, Inherit, JoinMissing, LaneStats, Liveness, LogLevel, Logger, MAX_STREAM_CREDIT,
-    Multipath, OpenError, OutboundState, PipeAccounting, PipeAuth, PipeError, PipeFailure,
-    PipeHalf, PipeHealth, PipeHealthChange, PipeHealthReason, PipeHealthState, PipeId,
-    PipeLiveness, PipeOptions, PipeProofKind, PipeStats, PipeUpdate, Preamble, PrioritySource,
-    QualityBand, Redial, RedialAttempt, RedialCause, RedialOutcome, RedialResult, Redundancy,
-    RttSource, STREAM_WINDOW_FLOOR, SessionError, SessionEvent, SessionId, SessionStats,
-    StabilityPolicy, State as SessionState, StreamError, StreamStats, Support, TraceRecord, Tracer,
-    UniCredit, WindowIncrease,
+    Change, Config, DEFAULT_DATAGRAM_STREAM_BYTES, DEFAULT_HANDSHAKE_TIMEOUT, DEFAULT_JOIN_TIMEOUT,
+    DEFAULT_KEEP_ALIVE_PERIOD, DEFAULT_LATENCY_BUDGET, DEFAULT_MAX_BACKOFF,
+    DEFAULT_MAX_IDLE_TIMEOUT, DEFAULT_MEMORY_BUDGET, DEFAULT_MIN_BACKOFF, DEFAULT_OVERFLOW_DELAY,
+    DEFAULT_PROBE_INTERVAL, DEFAULT_PROBE_JITTER, DEFAULT_STANDBY_PROBE, DEFAULT_SUSPECT_FLOOR,
+    DatagramArrivals, DatagramCarrier, DatagramConfig, DatagramCopyPolicy, DatagramDeadline,
+    DatagramDispatchStats, DatagramDrop, DatagramDrops, DatagramError, DatagramEvidenceSource,
+    DatagramFeedback, DatagramLossSample, DatagramLossSourceExpired, DatagramPath,
+    DatagramReplicaDegradation, DatagramSendOptions, DatagramStats, DeadTimeout, DeliveryLoad,
+    DirectionEvidence, DirectionExclusion, DirectionHealth, DirectionState, EarlyData,
+    EarlyDataState, EpochPolicy, GoAway, HalfTotals, HoldSource, InboundState, Inherit,
+    JoinMissing, LaneStats, Liveness, LogLevel, Logger, MAX_STREAM_CREDIT, Multipath, OpenError,
+    OutboundState, PipeAccounting, PipeAuth, PipeError, PipeFailure, PipeHalf, PipeHealth,
+    PipeHealthChange, PipeHealthReason, PipeHealthState, PipeId, PipeLiveness, PipeOptions,
+    PipeProofKind, PipeStats, PipeUpdate, Preamble, PrioritySource, QualityBand, Redial,
+    RedialAttempt, RedialCause, RedialOutcome, RedialResult, Redundancy, RttSource,
+    STREAM_WINDOW_FLOOR, SessionError, SessionEvent, SessionId, SessionStats, StabilityPolicy,
+    State as SessionState, StreamError, StreamStats, Support, TraceRecord, Tracer, UniCredit,
+    WindowIncrease,
 };
 pub use proto::session::{
     AllowRecordMode, AuthorizeJoin, CandidateId, CapacityLimits, CapacitySnapshot, ClockDomain,
@@ -262,6 +269,10 @@ pub use proto::session::{
 };
 pub use proto::session::{Chunk, ChunkBuffer};
 pub use proto::session::{InvalidConfig, check_max_record};
+pub use proto::session::{
+    PeerDelivery, PeerPhysicalLoss, PeerQualityStats, QualityObservation, QualitySource,
+    ReceiveQuality, ReceiveQueueDelay,
+};
 pub use proto::{Decision, LaterFuture};
 
 /// The QMux version this crate speaks, the only one: what
@@ -279,6 +290,11 @@ pub use proto::{DetailKey, VarInt};
 // synchronization units only (src/driver/loom.rs).
 #[cfg(all(any(feature = "tokio", feature = "blocking"), not(loom)))]
 pub use driver::accounting::{AccountingTicket, AccountingTickets};
+#[cfg(all(any(feature = "tokio", feature = "blocking"), not(loom)))]
+pub use driver::activation::{
+    ActivationError, ActiveCancel, ActivePoint, BeforeActive, DEFAULT_BEFORE_ACTIVE_TIMEOUT,
+    InboundJoin, InboundJoinHook,
+};
 #[cfg(all(feature = "tokio", not(loom)))]
 pub use driver::admission::{
     Fallback, MessageReader, MessageWriter, Messages, Prefixed, Takeover, TakeoverReturned,
@@ -287,8 +303,10 @@ pub use driver::admission::{
 #[cfg(all(any(feature = "tokio", feature = "blocking"), not(loom)))]
 pub use driver::cache::{
     CacheOutcome, CarrierCache, CarrierCacheConfig, CarrierCacheError, CarrierCacheKey,
-    CarrierMeasurement, CarrierMeasurementSource, CarrierObservation, CarrierReportSource,
-    CarrierRetryAfter, CarrierScore, Cooldown, CooldownEvent, RetryMetrics,
+    CarrierCacheStats, CarrierMeasurement, CarrierMeasurementSource, CarrierObservation,
+    CarrierReportSource, CarrierRetryAfter, CarrierScore, Cooldown, CooldownEvent,
+    DEFAULT_CARRIER_CACHE_ENTRIES, DEFAULT_CARRIER_CACHE_IMPORT_BYTES,
+    DEFAULT_CARRIER_CACHE_IMPORT_ENTRIES, RetryMetrics,
 };
 #[cfg(all(any(feature = "tokio", feature = "blocking"), not(loom)))]
 pub use driver::capacity_change::{
@@ -314,16 +332,17 @@ pub type Candidate = driver::choice::Candidate<driver::tokio::Tokio>;
 pub use driver::choice::{BootstrapError, HttpTarget};
 #[cfg(all(any(feature = "tokio", feature = "blocking"), not(loom)))]
 pub use driver::controller::{
-    ChoicePolicy, ControllerBlock, ControllerError, ControllerLimits, ControllerSnapshot,
-    GroupTarget, MemberQuota, QualityInput, QualityMeasurement, QuotaDeficit, ReplaceIntent,
-    RotationPolicy, SessionTarget, TargetCandidate,
+    AffinityBlocker, AffinityCause, AffinitySwitches, CandidateAvoidance, ChoicePolicy,
+    ControllerBlock, ControllerError, ControllerLimits, ControllerSnapshot, GroupTarget,
+    MemberQuota, QualityMeasurement, QualityReference, QuotaAffinity, QuotaAffinityView,
+    QuotaDeficit, ReplaceIntent, ReplacementOutcome, ReplacementReason, ReplacementState,
+    ReturnHold, RotationPolicy, SessionTarget, TargetCandidate,
 };
 #[cfg(all(any(feature = "tokio", feature = "blocking"), not(loom)))]
 pub use driver::handle::{PreparedRead, StreamDatagram, Written};
 #[cfg(all(feature = "tokio", not(loom)))]
 pub use driver::listen::{
-    AdmissionStats, AdmissionVariants, Listener, ListenerStats, MAX_ADMISSION_VARIANTS, PipeHint,
-    VariantStats,
+    AdmissionStats, AdmissionVariants, Listener, ListenerStats, PipeHint, VariantStats,
 };
 #[cfg(all(any(feature = "tokio", feature = "blocking"), not(loom)))]
 pub use driver::retry::CooldownReason;
@@ -367,7 +386,7 @@ pub mod adapter {
     #[doc(hidden)]
     pub use crate::driver::lanes::{CarrierConnId, Lane, handle_lane};
     pub use crate::driver::listen::{
-        Admit, Admitted, Entry, JoinPrefix, ListenerAdapter, MemoryCharge, ResponseHead,
+        Admit, Admitted, Entry, JoinPrefix, ListenerAdapter, MemoryCharge, Presenter, ResponseHead,
         SetupCancellation, SetupGuard,
     };
     #[doc(hidden)]
@@ -423,6 +442,96 @@ pub mod adapter {
 pub mod test_hooks {
     pub use crate::driver::resources::{Resources, Tables, resources, take_write_call_bytes};
 
+    #[cfg(feature = "tokio")]
+    pub use crate::driver::controller::{DomainView as ControllerDomainView, PermitProbe};
+
+    #[cfg(feature = "tokio")]
+    pub use crate::driver::events::HealthObserver;
+
+    #[cfg(feature = "tokio")]
+    pub use crate::driver::tokio::{
+        driver_work, hold_join_feedback, hold_member_rtt, inbound_silence_deadline,
+        peer_join_claimed, prove_replacement_stability, publish_session_baseline_rtt,
+        stale_session_wake, transport_failure, update_session_rtt,
+    };
+
+    #[cfg(feature = "tokio")]
+    pub use crate::driver::capacity_change::controller_attempt;
+    #[cfg(feature = "tokio")]
+    pub use crate::driver::tokio::JoinFeedbackHold;
+
+    /// Seeds a pending recovery cadence for the scripted candidate.
+    #[cfg(feature = "tokio")]
+    pub fn advance_recovery(cache: &crate::CarrierCache, key: &str, kind: crate::CarrierKind) {
+        cache.fixture_advance_recovery(key, kind);
+    }
+
+    /// Candidate order used for opening a connection.
+    #[cfg(feature = "tokio")]
+    #[must_use]
+    pub fn controller_ranking(controller: &crate::SessionController) -> Vec<crate::CandidateId> {
+        controller.fixture_ranking()
+    }
+    #[cfg(feature = "tokio")]
+    pub use crate::proto::session::DriverWork;
+
+    /// The stagger between starts within a controller's directional race.
+    #[cfg(feature = "tokio")]
+    pub const CONTROLLER_RACE_STAGGER: std::time::Duration =
+        crate::driver::controller::CONTROLLER_STAGGER;
+
+    /// A new owner entry in the controller's domain queue that takes
+    /// permits like the controller's own work.
+    #[cfg(feature = "tokio")]
+    #[must_use]
+    pub fn controller_permits(controller: &crate::SessionController) -> PermitProbe {
+        controller.fixture_permits()
+    }
+
+    /// The controller domain's resolved limits, queue length and charged permits.
+    #[cfg(feature = "tokio")]
+    #[must_use]
+    pub fn controller_domain(controller: &crate::SessionController) -> ControllerDomainView {
+        controller.fixture_domain()
+    }
+
+    #[cfg(feature = "tokio")]
+    pub use crate::driver::controller::FixtureHold;
+
+    /// Holds the controller's next takeover after its provisional domain
+    /// admission and before its commit; the call blocks its thread there
+    /// until the returned hold is released.
+    #[cfg(feature = "tokio")]
+    #[must_use]
+    pub fn hold_takeover(controller: &crate::SessionController) -> std::sync::Arc<FixtureHold> {
+        controller.fixture_hold_takeover()
+    }
+
+    /// Holds (`true`) or releases every grant of the controller's domain.
+    #[cfg(feature = "tokio")]
+    pub fn hold_controller_grants(controller: &crate::SessionController, held: bool) {
+        controller.fixture_hold_grants(held);
+    }
+
+    /// The session owner's current controller binding: generation and target revision.
+    #[cfg(feature = "tokio")]
+    #[must_use]
+    pub fn controller_binding(session: &crate::Session) -> Option<(u64, u64)> {
+        session.fixture_controller_binding()
+    }
+
+    /// Recovery demands pinning one cache key.
+    #[cfg(feature = "tokio")]
+    #[must_use]
+    pub fn recovery_demands(
+        cache: &crate::CarrierCache,
+        key: &str,
+        kind: crate::CarrierKind,
+        variant: &str,
+    ) -> usize {
+        cache.fixture_recovery_demands(key, kind, variant)
+    }
+
     /// Subscribes to completed session owner turns, including dropped datagrams.
     #[cfg(feature = "tokio")]
     #[must_use]
@@ -477,6 +586,24 @@ pub mod test_hooks {
         crate::proto::session::datagram_replica_credit(core, bytes);
     }
 
+    /// Reads the copy budget's admission window at the core's current time:
+    /// the original and charged extra payload bytes that count, and the room
+    /// for the next extra.
+    #[must_use]
+    pub fn datagram_replica_balance(core: &crate::proto::session::SessionCore) -> (u64, u64, u64) {
+        core.replica_balance()
+    }
+
+    /// Feeds a peer `DATAGRAM_ACK` to the core's datagram timing owner at
+    /// `now`, as its receipt in a record does.
+    pub fn deliver_datagram_ack(
+        core: &mut crate::proto::session::SessionCore,
+        ack: crate::proto::frame::DatagramAck<'_>,
+        now: std::time::Instant,
+    ) {
+        crate::proto::session::deliver_datagram_ack(core, ack, now);
+    }
+
     /// Injects accepted path samples into the production estimators.
     pub fn sample_scheduler_path(
         core: &mut crate::proto::session::SessionCore,
@@ -494,6 +621,88 @@ pub mod test_hooks {
         key: crate::proto::session::StreamKey,
     ) -> Vec<(crate::PipeId, f64)> {
         core.fixture_rate_weights(key)
+    }
+
+    /// Outbound-stall replay probes on a detached core: the scripted path
+    /// estimates, probe requests, ACK positions and the readings a replay
+    /// asserts, each applied through the owner that handles the real input.
+    pub mod replay {
+        use std::time::{Duration, Instant};
+
+        use crate::PipeId;
+        use crate::proto::session::{SessionCore, StreamKey};
+
+        /// Pins the pipe's SRTT and RTTVAR, its ETA and the deviation of its
+        /// confirmation allowance (`None` keeps the previous one, else RTTVAR).
+        pub fn set_estimates(
+            core: &mut SessionCore,
+            pipe: PipeId,
+            (srtt, rttvar, eta): (Duration, Duration, Duration),
+            deviation: Option<Duration>,
+        ) {
+            core.fixture_replay_estimates(pipe, srtt, rttvar, eta, deviation);
+        }
+
+        /// Owes a `PIPE_PING` on the pipe from `now`.
+        pub fn want_ping(core: &mut SessionCore, pipe: PipeId, now: Instant) {
+            core.fixture_want_ping(pipe, now);
+        }
+
+        /// Withdraws an owed probation probe; one that suspicion asked
+        /// for stays (the replay suppresses periodic probes).
+        pub fn drop_probation_ping(core: &mut SessionCore, pipe: PipeId) {
+            core.fixture_drop_probation_ping(pipe);
+        }
+
+        /// Runs `hand_off` outside the `PIPE_PING` limits: a scripted
+        /// control record neither waits for nor spends the probe slots.
+        pub fn outside_ping_limits<T>(
+            core: &mut SessionCore,
+            hand_off: impl FnOnce(&mut SessionCore) -> T,
+        ) -> T {
+            core.fixture_outside_ping_limits(hand_off)
+        }
+
+        /// The outbound position handed to the carrier.
+        #[must_use]
+        pub fn sent(core: &SessionCore, pipe: PipeId) -> Option<u64> {
+            core.fixture_sent(pipe)
+        }
+
+        /// Applies a lane-0 `PIPE_ACK` of `pos` that arrived on `pipe`.
+        pub fn ack(core: &mut SessionCore, pipe: PipeId, pos: u64, now: Instant) {
+            core.fixture_ack(pipe, pos, now);
+        }
+
+        /// The latest copy of a stream's data: its pipe, the stream range and
+        /// the pipe position at its end.
+        #[must_use]
+        pub fn last_copy(core: &SessionCore, key: StreamKey) -> Option<(PipeId, u64, u64, u64)> {
+            core.fixture_last_copy(key)
+        }
+
+        /// Whether the pipe holds current delivery evidence at `now`.
+        #[must_use]
+        pub fn delivery_fresh(core: &SessionCore, pipe: PipeId, now: Instant) -> bool {
+            core.fixture_delivery_fresh(pipe, now)
+        }
+
+        /// The peer's maximum ACK delay as the stall detector applies it.
+        #[must_use]
+        pub fn peer_max_ack_delay(core: &SessionCore) -> Duration {
+            core.fixture_peer_max_ack_delay()
+        }
+
+        /// The encoded preamble ahead of a stream's application bytes.
+        #[must_use]
+        pub fn preamble_len(core: &SessionCore, key: StreamKey) -> usize {
+            core.fixture_preamble_len(key)
+        }
+
+        /// Moves the session clock to `now` without running its deadlines.
+        pub fn tick(core: &mut SessionCore, now: Instant) {
+            core.fixture_tick(now);
+        }
     }
 
     /// Uses the supplied sample for a synchronous retry observation.
@@ -524,6 +733,9 @@ pub mod test_hooks {
     #[cfg(feature = "tokio")]
     pub use crate::driver::accounting::probe::AccountingProbe;
 
+    #[cfg(feature = "tokio")]
+    pub use crate::driver::carrier_stats::probe::CarrierSampleProbe;
+
     /// Reads the same reliable setup cut from a directly driven core.
     #[must_use]
     pub fn core_reliable_setup_end(
@@ -552,7 +764,8 @@ pub mod test_hooks {
 
     /// The packet stream's capsule decoder run over a byte string, for the fuzz
     /// targets.
-    pub use crate::helpers::capsule::{CapsuleRun, decode_run as decode_capsules};
+    #[cfg(feature = "tokio")]
+    pub use crate::proto::capsule::{CapsuleRun, decode_run as decode_capsules};
 
     /// Incremental live heap of an idle attachment, worker registration and split adoption.
     #[cfg(feature = "tokio")]
@@ -562,8 +775,9 @@ pub mod test_hooks {
 
     #[cfg(feature = "tokio")]
     pub use crate::driver::tokio::{
-        expire_blocked_datagram, fire_session_timers, inject_stall_evidence, measure_session_polls,
-        reliable_setup_end, seed_datagram_sequence, tap_datagram_channel,
+        expire_blocked_datagram, fire_session_timers, fixture_pipe_writability,
+        inject_stall_evidence, measure_session_polls, record_ack_delivery, reliable_setup_end,
+        seed_datagram_sequence, tap_datagram_channel,
     };
 
     /// Pipe observations without triggering a carrier refresh.
@@ -577,6 +791,35 @@ pub mod test_hooks {
     #[must_use]
     pub fn read_pool_idle_bytes() -> usize {
         crate::proto::receive::idle_bytes()
+    }
+
+    /// The process-wide receive allocator: the idle backing it retains at
+    /// most, the read block of an idle byte-stream reader, and its size
+    /// classes in ascending order.
+    #[must_use]
+    pub fn receive_allocator() -> (usize, usize, Vec<usize>) {
+        let (idle_limit, classes) = crate::proto::receive::allocator();
+        (idle_limit, crate::driver::IDLE_READ, classes)
+    }
+
+    /// Sets a fixture core's read-lease budget (loaned root bytes and live
+    /// lease slots) before its first lease.
+    #[must_use]
+    pub fn limit_core_read_leases(
+        core: &crate::proto::session::SessionCore,
+        bytes: usize,
+        slots: usize,
+    ) -> bool {
+        core.test_read_loan_limits(bytes, slots)
+    }
+
+    /// A core's read-lease limits and what its live leases hold: (root
+    /// bytes, slots) each.
+    #[must_use]
+    pub fn core_read_leases(
+        core: &crate::proto::session::SessionCore,
+    ) -> ((usize, usize), (usize, usize)) {
+        core.read_loan_state()
     }
 
     /// How often an outbound pipe of `session` became suspect, a DRAINING
@@ -666,7 +909,7 @@ pub mod blocking {
         HandshakeWait, OpenedCarriers, Pipe, PipeIo, RecvStream, SendStream, Session,
         SessionControl, SessionController, WaitError, Watchdog,
     };
-    pub use crate::driver::blocking_listen::{InboundTransform, Listener, PipeHint};
+    pub use crate::driver::blocking_listen::{InboundTransform, Listener, PipeHint, Presenter};
     pub use crate::proto::listener::{HandleError, ListenerStats};
 
     /// What only the authors of their own accept loops and carriers use,

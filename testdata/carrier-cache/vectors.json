@@ -1,5 +1,5 @@
 {
-  "schema": "carrier-cache-v2",
+  "schema": "carrier-cache",
   "tolerance": {"relative": 0, "absolute": 1e-10},
   "clock_start": "2027-01-15T08:00:00Z",
   "default_key": ["key", "streaming", "variant"],
@@ -32,18 +32,26 @@
       "steps": [
         {"op": "report", "outcome": "usable"},
         {"op": "save", "as": "before"},
-        {"op": "import", "json": "{\"version\":1}", "error": "unsupported-version"},
+        {"op": "import", "json": "{", "error": "malformed-snapshot"},
         {"op": "assert-export", "same_as": "before"},
-        {"op": "import", "json": "{\"version\":2", "error": "malformed-snapshot"},
-        {"op": "assert-export", "same_as": "before"},
-        {"op": "import", "json": "{\"version\":2}", "error": "invalid-value"},
+        {"op": "import", "json": "{\"exported_at\":\"2027-01-15T08:00:00Z\",\"entries\":{}}", "error": "malformed-snapshot"},
         {"op": "assert-export", "same_as": "before"},
         {
           "op": "import",
-          "json": "{\"version\":2,\"exported_at\":\"2027-01-15T09:00:00Z\",\"entries\":[{\"key\":\"z\",\"kind\":\"streaming\",\"variant\":\"\",\"history\":{\"at\":\"2027-01-15T08:59:00Z\",\"age_ns\":60000000000,\"attempts\":1,\"success\":1}},{\"key\":\"key\",\"kind\":\"streaming\",\"cooling\":{\"remaining_ms\":-1}}]}",
+          "json": "{\"exported_at\":\"2027-01-15T09:00:00Z\",\"entries\":[{\"key\":\"z\",\"kind\":\"streaming\",\"variant\":\"\",\"history\":{\"at\":\"2027-01-15T08:59:00Z\",\"age_ns\":60000000000,\"attempts\":1,\"success\":1}},{\"key\":\"key\",\"kind\":\"streaming\",\"cooling\":{\"remaining_ms\":-1}}]}",
           "error": "invalid-value"
         },
         {"op": "assert-export", "same_as": "before"}
+      ]
+    },
+    {
+      "name": "snapshot-import-ignores-extra-field",
+      "steps": [
+        {
+          "op": "import",
+          "json": "{\"version\":2,\"exported_at\":\"2027-01-15T08:00:00Z\",\"entries\":[{\"key\":\"key\",\"kind\":\"streaming\",\"variant\":\"variant\",\"history\":{\"at\":\"2027-01-15T08:00:00Z\",\"age_ns\":0,\"attempts\":1,\"success\":1}}]}"
+        },
+        {"op": "score", "expect": {"score": 0.16666666666666666, "attempts": 1, "weight": 1.0}}
       ]
     },
     {
@@ -62,6 +70,26 @@
         {"op": "score", "expect": {"attempts": 1, "cooling": true, "remaining_ms": 28000}},
         {"op": "advance", "ns": 28000000000},
         {"op": "score", "expect": {"cooling": false, "remaining_ms": 0}}
+      ]
+    },
+    {
+      "name": "cooldown-level-survives-restart",
+      "backoff": {"min_ms": 1000, "max_ms": 2000, "jitter_down": 0.0, "jitter_up": 0.0},
+      "steps": [
+        {"op": "report", "outcome": "failed"},
+        {"op": "advance", "ns": 1000000000},
+        {"op": "report", "outcome": "failed"},
+        {"op": "advance", "ns": 2000000000},
+        {"op": "report", "outcome": "failed"},
+        {"op": "advance", "ns": 2000000000},
+        {"op": "save", "as": "expired"},
+        {"op": "restart"},
+        {"op": "import", "from": "expired"},
+        {"op": "score", "expect": {"cooldown_level": 3, "remaining_ms": 0}},
+        {"op": "report", "outcome": "usable"},
+        {"op": "report", "outcome": "failed"},
+        {"op": "import", "from": "expired"},
+        {"op": "score", "expect": {"cooldown_level": 4, "remaining_ms": 2000}}
       ]
     },
     {
@@ -93,13 +121,13 @@
       "steps": [
         {
           "op": "import",
-          "json": "{\"version\":2,\"exported_at\":\"2027-01-15T08:00:00Z\",\"entries\":[{\"key\":\"key\",\"kind\":\"streaming\",\"variant\":\"variant\",\"cooling\":{\"at\":\"2027-01-15T08:00:00Z\",\"age_ns\":0,\"nominal_ms\":1800000,\"remaining_ms\":2160000}}]}"
+          "json": "{\"exported_at\":\"2027-01-15T08:00:00Z\",\"entries\":[{\"key\":\"key\",\"kind\":\"streaming\",\"variant\":\"variant\",\"cooling\":{\"at\":\"2027-01-15T08:00:00Z\",\"age_ns\":0,\"nominal_ms\":1800000,\"remaining_ms\":2160000}}]}"
         },
         {"op": "score", "expect": {"cooling": true, "remaining_ms": 2160000}},
         {"op": "save", "as": "bound"},
         {
           "op": "import",
-          "json": "{\"version\":2,\"exported_at\":\"2027-01-15T08:00:00Z\",\"entries\":[{\"key\":\"key\",\"kind\":\"streaming\",\"variant\":\"variant\",\"cooling\":{\"at\":\"2027-01-15T08:00:00Z\",\"age_ns\":0,\"nominal_ms\":1800000,\"remaining_ms\":2160001}}]}",
+          "json": "{\"exported_at\":\"2027-01-15T08:00:00Z\",\"entries\":[{\"key\":\"key\",\"kind\":\"streaming\",\"variant\":\"variant\",\"cooling\":{\"at\":\"2027-01-15T08:00:00Z\",\"age_ns\":0,\"nominal_ms\":1800000,\"remaining_ms\":2160001}}]}",
           "error": "invalid-value"
         },
         {"op": "assert-export", "same_as": "bound"}

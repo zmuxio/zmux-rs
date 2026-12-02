@@ -79,11 +79,13 @@ impl SessionCore {
         if self.state != State::Suspended {
             return;
         }
-        let active_out = self
-            .atts
-            .outs()
-            .any(|o| o.state() == crate::proto::session::OutState::Active && !o.out_closed());
-        let open_in = self.atts.iter().any(|a| {
+        // A held pipe serves neither direction (MULTIPATH Section 8.5).
+        let active_out = self.atts.iter().filter(|a| !a.held()).any(|a| {
+            a.out().is_some_and(|o| {
+                o.state() == crate::proto::session::OutState::Active && !o.out_closed()
+            })
+        });
+        let open_in = self.atts.iter().filter(|a| !a.held()).any(|a| {
             a.inp()
                 .is_some_and(|p| p.state() == crate::proto::session::InState::Open)
         });

@@ -33,11 +33,17 @@ pub trait Shaper: Send {
         Duration::ZERO
     }
 
-    /// Called before each outgoing record of the pipe ([`Caps::PLAN`]);
-    /// `plan` starts at its default.
-    fn plan(&mut self, view: &RecordView, plan: &mut RecordPlan) {
-        let _ = (view, plan);
+    /// Opens a private record cursor at this pipe's published state and RNG.
+    fn begin_records(&mut self) {}
+
+    /// Advances the open cursor. External callbacks belong in `finish_records`.
+    fn sample_record(&mut self, _view: &RecordView) -> RecordPlan {
+        RecordPlan::default()
     }
+
+    /// Publishes the accepted prefix (zero samples, the first, or all).
+    /// Discard the remaining private draws, counters and notifications.
+    fn finish_records(&mut self, _accepted: usize) {}
 
     /// Plans the selected native datagram ([`Caps::DATAGRAM_PLAN`]).
     fn plan_datagram(&mut self, view: &DatagramView, plan: &mut DatagramPlan) {
@@ -63,7 +69,7 @@ pub struct ShapedPipe {
     pub carrier: Option<CarrierKind>,
     /// The fixed number of bytes the layers below zmux add to each write
     /// call on the pipe's carrier (`PipeIo::with_write_overhead`; 0:
-    /// none), passed through unchanged. zmux itself does not use it.
+    /// none), included in layout conversion at a write start.
     pub write_overhead: u16,
     /// The host's label of the transform the carrier runs
     /// (`PipeIo::with_variant`), so that a factory can choose by it.
@@ -110,6 +116,14 @@ pub trait Factory: Send + Sync {
         let _ = preamble;
         Duration::ZERO
     }
+
+    /// The budget of the direction an end of `role` sends, for a session
+    /// whose [`crate::Config::shaping_budget`] is unset; `None` (the
+    /// default) keeps the Lightweight budget without a cover account.
+    fn direction_budget(&self, role: crate::Role) -> Option<ShapingBudget> {
+        let _ = role;
+        None
+    }
 }
 
 impl<F> Factory for F
@@ -128,7 +142,7 @@ pub struct Caps(u32);
 impl Caps {
     /// None.
     pub const NONE: Self = Self(0);
-    /// [`Shaper::plan`] is called.
+    /// [`Shaper::sample_record`] is called.
     pub const PLAN: Self = Self(1);
     /// [`EventKind::Outbound`] is delivered for new application data.
     pub const OUTBOUND: Self = Self(2);
@@ -157,7 +171,7 @@ impl BitOr for Caps {
 }
 
 /// The next outgoing record.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 #[non_exhaustive]
 pub struct RecordView {
     /// The pipe.
@@ -195,7 +209,7 @@ impl RecordView {
 
     /// With [`RecordView::meters`].
     #[must_use]
-    pub const fn with_meters(mut self, meters: Meters) -> Self {
+    pub fn with_meters(mut self, meters: Meters) -> Self {
         self.meters = meters;
         self
     }
@@ -606,7 +620,7 @@ pub const fn reply_room(received: usize, base: usize, want: usize) -> (usize, us
 }
 
 /// The native datagram selected by this pipe's writer.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 #[non_exhaustive]
 pub struct DatagramView {
     /// The pipe.
@@ -645,7 +659,7 @@ impl DatagramView {
 }
 
 /// A native datagram's optional changes.
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
 #[non_exhaustive]
 pub struct DatagramPlan {
     /// Padding and delay for this datagram.
@@ -707,6 +721,23 @@ pub enum EventKind {
     StreamEnd,
 }
 
+impl EventKind {
+    /// Whether this entry can change the pending cover intent.
+    #[must_use]
+    pub const fn may_inject(self) -> bool {
+        matches!(
+            self,
+            Self::Start
+                | Self::Outbound
+                | Self::Timer
+                | Self::StreamOpen
+                | Self::StreamEnd
+                | Self::InjectionAccepted
+                | Self::InjectionRejected
+        )
+    }
+}
+
 /// The representation of an outbound unit.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 #[non_exhaustive]
@@ -746,15 +777,17 @@ pub enum RuntimeReason {
     CarrierRejected,
     /// The carrier accepted only a prefix.
     PartialProgress,
+    /// The bound observation window already reached the requested volume.
+    TargetMet,
 }
 
 impl RuntimeReason {
     /// Number of defined reasons in the meters.
-    pub const COUNT: usize = Self::PartialProgress as usize + 1;
+    pub const COUNT: usize = Self::TargetMet as usize + 1;
 }
 
 /// A notification.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 #[non_exhaustive]
 pub struct Event {
     /// What happened.
@@ -775,12 +808,16 @@ pub struct Event {
     pub control: bool,
     /// The cover request identifier, for injection results.
     pub request_id: u64,
+    /// Owner of the adjudicated request.
+    pub request_owner: Option<u32>,
     /// Wire overhead charged to the cover request when accepted.
     pub wire_cost: usize,
     /// Reason for a refusal or incomplete write.
     pub reason: Option<RuntimeReason>,
     /// The stream ID ([`EventKind::StreamOpen`], [`EventKind::StreamEnd`]).
-    pub stream: u64,
+    pub stream: Option<u64>,
+    /// A peer-initiated unidirectional stream has no local first frame.
+    pub peer_uni: bool,
     /// The session's readings ([`Caps::BUDGET`]).
     pub meters: Meters,
 }
@@ -799,16 +836,18 @@ impl Event {
             data: false,
             control: false,
             request_id: 0,
+            request_owner: None,
             wire_cost: 0,
             reason: None,
-            stream: 0,
+            stream: None,
+            peer_uni: false,
             meters: Meters::new(0, 0, 0, 0),
         }
     }
 
     /// With [`Event::meters`].
     #[must_use]
-    pub const fn with_meters(mut self, meters: Meters) -> Self {
+    pub fn with_meters(mut self, meters: Meters) -> Self {
         self.meters = meters;
         self
     }
@@ -830,18 +869,22 @@ impl Event {
     /// With stream ID `stream`.
     #[must_use]
     pub const fn with_stream(mut self, stream: u64) -> Self {
-        self.stream = stream;
+        self.stream = Some(stream);
         self
     }
 }
 
 /// Changes to the pipe's bounded policy slots. A field of `None` keeps its
 /// previous value. The core consumes a cover request or wake once.
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
 #[non_exhaustive]
 pub struct Effects {
+    /// Requests to transfer bytes from the grant account to ongoing allowance, in action order.
+    pub grants: Vec<u64>,
     /// The pending injection, or none.
     pub inject: Option<Option<Injection>>,
+    /// Observation windows advanced during this entry, in owner order.
+    pub reset: Vec<ObservationWindow>,
     /// When to send [`EventKind::Timer`], or never.
     pub wake: Option<Option<u64>>,
     /// The gate.
@@ -856,6 +899,8 @@ pub struct Effects {
 impl Effects {
     pub(crate) fn is_empty(&self) -> bool {
         self.inject.is_none()
+            && self.grants.is_empty()
+            && self.reset.is_empty()
             && self.wake.is_none()
             && self.gate.is_none()
             && self.weight.is_none()
@@ -863,25 +908,85 @@ impl Effects {
     }
 }
 
-/// A record of PADDING only on lane 0 of the pipe. When a record with other
-/// frames is being built as it falls due, its bytes are added to that record as
-/// PADDING instead.
+/// Where to place active cover on confirmed reliable lane 0.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub enum Placement {
+    /// Use an open ordinary record when possible, otherwise send a padding record.
+    #[default]
+    MergeOpportunistic,
+    /// Send a padding-only record.
+    Standalone,
+    /// Attempt once on the next eligible ordinary record.
+    MergeNext,
+    /// Attempt once on the local first original STREAM frame of the opening stream.
+    MergeStreamFirstFrame,
+}
+
+impl std::str::FromStr for Placement {
+    type Err = ();
+
+    fn from_str(value: &str) -> Result<Self, Self::Err> {
+        match value {
+            "merge_opportunistic" => Ok(Self::MergeOpportunistic),
+            "standalone" => Ok(Self::Standalone),
+            "merge_next" => Ok(Self::MergeNext),
+            "merge_stream_first_frame" => Ok(Self::MergeStreamFirstFrame),
+            _ => Err(()),
+        }
+    }
+}
+
+/// Identity of one machine's observation window.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct ObservationWindow {
+    /// Machine that owns the window.
+    pub owner: u32,
+    /// Machine-local window sequence, initially zero.
+    pub id: u64,
+}
+
+/// What the intent asks the owner to add or achieve.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum InjectionAmount {
+    /// Requested number of PADDING bytes.
+    Len(usize),
+    /// Target total wire bytes within this observation window.
+    To {
+        bytes: u64,
+        window: ObservationWindow,
+    },
+}
+
+/// A request to lay out active cover.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 #[non_exhaustive]
 pub struct Injection {
     /// Identifies this request in acceptance and completion events.
     pub id: u64,
-    /// When, on the session clock.
-    pub at: u64,
-    /// Requested PADDING bytes.
-    pub pad_bytes: usize,
+    /// Machine that owns the request.
+    pub owner: u32,
+    /// Earliest placement time on the session clock, in microseconds.
+    pub not_before: u64,
+    /// How the owner may place the cover.
+    pub place: Placement,
+    /// Padding length or observation-window volume target.
+    pub amount: InjectionAmount,
+    /// Stream context carried by a first-frame request.
+    pub stream_id: Option<u64>,
 }
 
 impl Injection {
-    /// Requests `pad_bytes` at `at` with the supplied nonzero identifier.
+    /// Creates a cover intent with the supplied nonzero identifier.
     #[must_use]
-    pub const fn new(id: u64, at: u64, pad_bytes: usize) -> Self {
-        Self { id, at, pad_bytes }
+    pub const fn new(id: u64, not_before: u64, amount: InjectionAmount, place: Placement) -> Self {
+        Self {
+            id,
+            owner: 0,
+            not_before,
+            place,
+            amount,
+            stream_id: None,
+        }
     }
 }
 
@@ -1034,6 +1139,8 @@ impl ProfileLimits {
 pub struct Limits {
     /// A cap on a policy's cover grant.
     pub wire: Option<Account>,
+    /// The effective policy grant account, exposed only on `Budget`.
+    pub(super) grant: Option<Account>,
     /// A local profile cap, or the policy profile on effective limits.
     pub profile: Option<ProfileLimits>,
     pub(super) local_profile: Option<ProfileLimits>,
@@ -1079,6 +1186,7 @@ impl Limits {
         self.wire = budget
             .wire
             .map(|grant| self.wire.map_or(grant, |cap| grant.under(cap)));
+        self.grant = budget.grant;
         self.local_profile = self.profile;
         self.profile = Some(budget.profile.unwrap_or(ProfileLimits::LIGHTWEIGHT));
         self.no_injection |= budget.no_injection;
@@ -1090,8 +1198,12 @@ impl Limits {
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 #[non_exhaustive]
 pub struct Budget {
+    /// Longest rate-gate recovery certified for this sending direction.
+    pub required_gate_wait: Duration,
     /// Cover grant, if configured.
     pub wire: Option<Account>,
+    /// An account for event-driven overhead grants.
+    pub grant: Option<Account>,
     /// Hard deployment limits. Absent selects Lightweight.
     pub profile: Option<ProfileLimits>,
     /// Disable cover injection.
@@ -1107,7 +1219,9 @@ impl Budget {
         no_injection: bool,
     ) -> Self {
         Self {
+            required_gate_wait: Duration::ZERO,
             wire,
+            grant: None,
             profile,
             no_injection,
         }
@@ -1115,11 +1229,28 @@ impl Budget {
 
     /// Checks all configured bounds before they take effect.
     pub fn validate(&self) -> Result<(), crate::InvalidConfig> {
-        if let Some(account) = self.wire {
+        self.validate_under(&Limits::default())
+    }
+
+    pub(super) fn validate_under(&self, local: &Limits) -> Result<(), crate::InvalidConfig> {
+        for account in [self.wire, self.grant].into_iter().flatten() {
             account.validate()?;
         }
         if let Some(profile) = self.profile {
             profile.validate()?;
+        }
+        let mut limit = self
+            .profile
+            .unwrap_or(ProfileLimits::LIGHTWEIGHT)
+            .max_added_delay;
+        if let Some(profile) = local.profile {
+            limit = limit.min(profile.max_added_delay);
+        }
+        if self.required_gate_wait > limit {
+            return Err(crate::InvalidConfig::new(
+                "shaping profile",
+                "conflict: certified gate wait exceeds max_added_delay",
+            ));
         }
         Ok(())
     }
@@ -1155,6 +1286,9 @@ pub struct JoinUnit {
 #[derive(Debug)]
 pub(super) struct JoinDispatch {
     pub(super) at: u64,
+    pub(super) pipe: u64,
+    pub(super) overhead: usize,
+    pub(super) observation: Option<super::shape::ObservationDispatch>,
     pub(super) extra_at: usize,
     pub(super) extra: usize,
 }
@@ -1253,7 +1387,7 @@ impl fmt::Debug for ShapingBudget {
 }
 
 /// A session's readings.
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
 #[non_exhaustive]
 pub struct Meters {
     /// What the account allows injections now.
@@ -1266,6 +1400,11 @@ pub struct Meters {
     pub stall_spent: u64,
     /// The bytes this endpoint sent of its own: no padding, injections or copies.
     pub earned_bytes: u64,
+    /// Proved outbound wire bytes on this pipe in the current observation lifetime.
+    pub wire_out: u64,
+    /// Proved bytes in the first machine's current observation window.
+    pub window_out: u64,
+    windows: Option<Arc<[(ObservationWindow, u64)]>>,
 }
 
 impl Meters {
@@ -1278,6 +1417,38 @@ impl Meters {
             wire_spent,
             stall_spent: 0,
             earned_bytes,
+            wire_out: 0,
+            window_out: 0,
+            windows: None,
+        }
+    }
+
+    /// With the current machine windows that have moved from their initial origin.
+    #[must_use]
+    pub fn with_windows(mut self, windows: impl Into<Arc<[(ObservationWindow, u64)]>>) -> Self {
+        self.windows = Some(windows.into());
+        self
+    }
+
+    /// Proved volume within the indicated observation window.
+    #[must_use]
+    pub fn window(&self, window: ObservationWindow) -> u64 {
+        if let Some((key, bytes)) = self
+            .windows
+            .as_deref()
+            .unwrap_or_default()
+            .iter()
+            .find(|(key, _)| key.owner == window.owner)
+        {
+            if *key == window { *bytes } else { 0 }
+        } else if window.id == 0 {
+            if self.windows.is_some() {
+                self.wire_out
+            } else {
+                self.window_out
+            }
+        } else {
+            0
         }
     }
 }
@@ -1327,6 +1498,20 @@ pub const fn burst_floor(burst: u64, record_max: u64) -> (u64, bool) {
     (if burst > 1 << 53 { 1 << 53 } else { burst }, false)
 }
 
+/// Cumulative accounting for event-driven overhead and window-funded increments.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+#[non_exhaustive]
+pub struct GrantStats {
+    /// Bytes transferred from the grant account.
+    pub granted_bytes: u64,
+    /// Proved overhead funded by grants.
+    pub granted_used_bytes: u64,
+    /// Unused bytes that expired.
+    pub granted_expired_bytes: u64,
+    /// Proved overhead funded by the rolling window.
+    pub ongoing_used_bytes: u64,
+}
+
 /// Counters over a session.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 #[non_exhaustive]
@@ -1347,14 +1532,30 @@ pub struct Stats {
     pub injection_sent_bytes: u64,
     /// Cover requests committed.
     pub injection_accepted_requests: u64,
-    /// Cover requests rejected before commit.
-    pub injection_rejected: u64,
-    /// Causes of cover rejection.
-    pub injection_rejected_by_reason: [u64; RuntimeReason::COUNT],
+    /// Optional record boundaries admitted by shaping.
+    pub record_splits: u64,
+    /// Optional boundaries refused by the ongoing overhead allowance.
+    pub record_split_rejected_overhead_limit: u64,
+    /// Cover requests refused for one of the five counted reasons.
+    pub injection_rejected_requests: u64,
+    /// Volume targets met by proved output without a cover submission.
+    pub injection_target_met_requests: u64,
+    /// Cover requests refused because cover was disabled.
+    pub injection_rejected_disabled: u64,
+    /// Cover requests refused because of the rate limit.
+    pub injection_rejected_rate_limit: u64,
+    /// Cover requests refused because the available room was insufficient.
+    pub injection_rejected_clipped_room: u64,
+    /// Cover requests refused because cover credit was insufficient.
+    pub injection_rejected_insufficient_cover_credit: u64,
+    /// Cover requests refused because of the overhead limit.
+    pub injection_rejected_overhead_limit: u64,
     /// Observed clipping and failure reasons.
     pub runtime_reasons: [u64; RuntimeReason::COUNT],
     /// The direction's ongoing overhead.
     pub ledger: LedgerStats,
+    /// How ongoing overhead was funded.
+    pub grants: GrantStats,
     /// Structural handshake padding proved accepted.
     pub handshake_measured_bytes: u64,
     /// Structural handshake padding awaiting a terminal result.

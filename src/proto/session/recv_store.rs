@@ -348,53 +348,30 @@ impl ReceiveStore {
         });
     }
 
-    /// Packs sparse ranges into exact-capacity blocks. Each selected node
-    /// stays in its own queue position, even when many streams share a block.
+    /// Copies the ranges of the selected roots into the pooled copy blocks
+    /// of small pieces, so a root given up in the steady state costs no
+    /// allocation. Each selected node stays in its own queue position, even
+    /// when many streams share a block.
     pub(super) fn compact(&mut self, selected: &[(u64, usize, usize)]) {
-        use crate::proto::receive::MAX_CLASS;
-
-        let mut begin = 0;
-        while begin < self.arenas().nodes.rows.len() {
-            let mut size = 0;
-            let mut end = begin;
-            while end < self.arenas().nodes.rows.len() {
-                if let Some(node) = self.selected_node(end, selected) {
-                    let len = node.range.len as usize;
-                    if size != 0 && size + len > MAX_CLASS {
-                        break;
-                    }
-                    size += len;
-                }
-                end += 1;
-            }
-            if size == 0 {
-                break;
-            }
-            let mut block = Vec::with_capacity(size);
-            for index in begin..end {
-                if let Some(node) = self.selected_node(index, selected) {
-                    block.extend_from_slice(self.slice(node));
-                }
-            }
-            let span = self.open_span(Segment {
-                backing: Backing::new(block.capacity()),
-                bytes: Bytes::from(block),
+        for index in 0..self.arenas().nodes.rows.len() {
+            let Some(node) = self.selected_node(index, selected) else {
+                continue;
+            };
+            let arenas = self.arenas.as_deref().expect("live receive ranges");
+            let data = &arenas.spans.get(node.range.span).segment.bytes[node.range.slice()];
+            let (segment, retired) = self.copies.get_or_insert_with(Box::default).pack(data);
+            self.copied += retired;
+            let span = self.insert_span(Span {
+                segment,
+                users: 1,
+                copied_input: true,
             });
-            let mut start = 0;
-            for index in begin..end {
-                if let Some(node) = self.selected_node(index, selected) {
-                    self.arenas_mut().spans.get_mut(span).users += 1;
-                    self.arenas_mut().nodes.get_mut(Key::new(index)).range = Range {
-                        span,
-                        start,
-                        len: node.range.len,
-                    };
-                    start += node.range.len;
-                    self.close_span(node.range.span);
-                }
-            }
-            self.close_span(span);
-            begin = end;
+            self.arenas_mut().nodes.get_mut(Key::new(index)).range = Range {
+                span,
+                start: 0,
+                len: node.range.len,
+            };
+            self.close_span(node.range.span);
         }
     }
 
@@ -631,7 +608,7 @@ impl<'a> InputSpan<'a> {
     fn range(&self, store: &mut ReceiveStore, offset: u64, data: &[u8]) -> Key {
         let root = self.bytes.as_ptr_range();
         let part = data.as_ptr_range();
-        if self.backing.size <= crate::proto::receive::MAX_CLASS
+        if self.backing.size <= receive::MAX_CLASS
             && root.start <= part.start
             && part.end <= root.end
         {
@@ -1414,7 +1391,8 @@ mod tests {
         queue.insert(&mut store, size as u64, size as u64, &[5], None);
         assert_eq!(store.copies.as_ref().unwrap().retired.len(), 1);
         store.compact(&[(old.id, old.size, size)]);
-        assert!(store.copies.as_ref().unwrap().retired.is_empty());
+        let copies = store.copies.as_ref().unwrap();
+        assert!(copies.retired.iter().all(|block| block.root.id != old.id));
         let mut got = Vec::new();
         queue.consume(&mut store, size + 1, |_, bytes| {
             got.extend_from_slice(bytes);
@@ -1502,7 +1480,7 @@ mod tests {
         store.compact(&selected);
         store.tally(&mut selected);
         assert_eq!(selected.len(), 1);
-        assert_eq!(selected[0].1, 16);
+        assert_eq!(selected[0].1, receive::MIN_CLASS);
         assert_eq!(selected[0].2, 16);
         for queue in [&mut left, &mut right] {
             queue.consume(&mut store, 8, |offset, bytes| {

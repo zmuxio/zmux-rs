@@ -156,6 +156,10 @@ impl State {
 }
 
 impl HandoffSpan {
+    pub(super) fn len(&self) -> usize {
+        self.0.range.len()
+    }
+
     pub(super) fn slice(&self, offset: usize, count: usize) -> Self {
         let source = &self.0;
         if offset == 0 && count == source.range.len() {

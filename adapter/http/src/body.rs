@@ -853,7 +853,7 @@ pub(crate) async fn read_to<B>(
     body: &mut B,
     read: &mut Gathered,
     len: usize,
-    deadline: impl std::future::Future<Output = ()>,
+    deadline: impl Future<Output = ()>,
 ) -> bool
 where
     B: Body + Unpin,

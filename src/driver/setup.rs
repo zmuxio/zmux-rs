@@ -180,28 +180,6 @@ impl<T: SlotTable> Drop for Reservation<T> {
     }
 }
 
-/// Reservation for one bootstrap eligible for publication. Its place passes to
-/// the accept queue on publication, or returns on any setup exit.
-pub(super) struct QueuePlace<F: Fn()>(Option<F>);
-
-impl<F: Fn()> QueuePlace<F> {
-    pub(super) fn new(release: F, admitted: bool) -> Self {
-        Self(admitted.then_some(release))
-    }
-
-    pub(super) fn queued(&mut self) {
-        self.0.take();
-    }
-}
-
-impl<F: Fn()> Drop for QueuePlace<F> {
-    fn drop(&mut self) {
-        if let Some(release) = self.0.take() {
-            release();
-        }
-    }
-}
-
 /// The terminal disposition specifies who owns the admission's resources.
 #[derive(Clone, Copy)]
 enum Fate {
@@ -348,6 +326,17 @@ impl<T: SlotTable> Authority<T> {
             )
         } else {
             willing().then_some(()).ok_or(CommitError::Withdrawn)
+        }
+    }
+
+    /// Releases a bootstrap's pending reservation under the publication lock.
+    pub(super) fn release_published_slot(&mut self, release: impl FnOnce(Slot)) {
+        let Phase::Publishing { slot, .. } = &mut self.state else {
+            unreachable!("bootstrap publication");
+        };
+        if let Some(mut reservation) = slot.take() {
+            reservation.listener = Weak::new();
+            release(reservation.id);
         }
     }
 
@@ -628,6 +617,7 @@ impl<O: Owner, C> Setup<O, C> {
     /// Synchronous publication cannot be cancelled partway. The driver's closure
     /// validates the listener/session state and moves the payload under its lock.
     /// Release the reservation after leaving that critical section.
+    #[cfg(feature = "tokio")]
     pub(super) fn publish(
         self,
         publish: impl FnOnce(C) -> Result<(), crate::HandleError>,
@@ -653,8 +643,15 @@ impl<O: Owner, C> Publication<O, C> {
         self,
         publish: impl FnOnce(C) -> Result<(), crate::HandleError>,
     ) -> Result<(), crate::HandleError> {
+        self.finish_with_authority(|carrier, _| publish(carrier))
+    }
+
+    pub(super) fn finish_with_authority(
+        self,
+        publish: impl FnOnce(C, &mut Authority<O::Table>) -> Result<(), crate::HandleError>,
+    ) -> Result<(), crate::HandleError> {
         let Setup { mut owner, carrier } = self.0;
-        let outcome = publish(carrier);
+        let outcome = publish(carrier, owner.authority());
         owner.authority().transition(if outcome.is_ok() {
             Fate::Session
         } else {
@@ -704,14 +701,22 @@ impl Interrupt {
 
     pub(super) fn closer(self: &Arc<Self>) -> Arc<super::blocking::Closer> {
         let owner = self.clone();
-        Arc::new(Box::new(move |_| {
-            let current = owner
-                .0
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner)
-                .take();
+        Arc::new(Box::new(move |how| {
+            // A full shutdown is the last; a half one (a read ended while a
+            // write runs on) keeps the target for it.
+            let current = {
+                let mut slot = owner
+                    .0
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner);
+                if how == std::net::Shutdown::Both {
+                    slot.take()
+                } else {
+                    slot.clone()
+                }
+            };
             if let Some(close) = current {
-                close(std::net::Shutdown::Both);
+                close(how);
             }
         }))
     }

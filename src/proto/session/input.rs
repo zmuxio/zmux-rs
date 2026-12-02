@@ -127,7 +127,9 @@ impl SessionCore {
 
     /// The bound on the read buffers that received data keeps alive, checked
     /// whenever a lane's reads move
-    /// on to a new buffer or a lane ends: the retired buffers that received
+    /// on to a new buffer or a lane ends, and enforced only while the
+    /// receive memory is at its budget (memory pressure, or the roots held
+    /// reach the session receive window): the retired buffers that received
     /// data keeps alive stay within twice the bytes it references in all
     /// buffers (those the driver still reads into are alive anyway, and
     /// their referenced bytes count). Beyond that, the pieces of the least
@@ -144,9 +146,25 @@ impl SessionCore {
                 .is_some_and(|p| p.state() != InState::Ended && p.lane_reads(lane.lane.0))
         });
         let refs = &mut self.recv_refs;
+        // Far below the budget no root is walked: what the roots hold is at
+        // most what retired and what the lanes read into.
+        if !self.streams.memory_pressure() {
+            let held_at_most = refs.retired_at_most.saturating_add(
+                refs.current
+                    .iter()
+                    .map(|(_, backing)| backing.size)
+                    .chain(self.receive.copying_backing().map(|backing| backing.size))
+                    .fold(0, usize::saturating_add),
+            );
+            if u64::try_from(held_at_most).is_ok_and(|held| held < self.streams.recv_flow().window)
+            {
+                return;
+            }
+        }
         let tally = refs.tally.get_mut();
         self.receive.tally(tally);
         let referenced: usize = tally.iter().map(|&(_, _, n)| n).sum();
+        let held_roots: usize = tally.iter().map(|&(_, size, _)| size).sum();
         let current = &refs.current;
         let packing = self.receive.copying_backing();
         tally.retain(|&(id, _, _)| {
@@ -154,9 +172,16 @@ impl SessionCore {
                 && !current.iter().any(|&(_, c)| c.id == id)
         });
         let mut retired: usize = tally.iter().map(|&(_, size, _)| size).sum();
-        if retired > 2 * referenced {
-            // Pack the sparsest retired roots first, preserving every node's
-            // offset and queue links. A compacted range retains its exact size.
+        // Sparse retired roots are compacted only when the receive memory
+        // is at its budget: under memory pressure, or once the roots held
+        // reach the session's receive window. Otherwise their data stays
+        // where it arrived, without a copy.
+        let at_budget = self.streams.memory_pressure()
+            || u64::try_from(held_roots).is_ok_and(|held| held >= self.streams.recv_flow().window);
+        if at_budget && retired > 2 * referenced {
+            // Copy out the sparsest retired roots first, preserving every
+            // node's offset and queue links. The copies go to the pooled
+            // copy blocks; a block they fill retires and is counted below.
             let used = |&(_, size, held): &(u64, usize, usize)| (held as u128, size as u128);
             tally.sort_unstable_by(|a, b| {
                 let ((ha, sa), (hb, sb)) = (used(a), used(b));
@@ -175,6 +200,7 @@ impl SessionCore {
             tally.truncate(selected);
             tally.sort_unstable_by_key(|&(id, _, _)| id);
             self.receive.compact(tally);
+            retired += self.receive.take_copied_capacity();
         }
         refs.retired_at_most = retired;
         refs.referenced_at_least = referenced;
@@ -210,7 +236,27 @@ impl SessionCore {
         message: crate::proto::ReceivedRecord,
         now: Instant,
     ) {
-        let at = at.into();
+        self.receive_record(at.into(), message, now, true);
+    }
+
+    /// The Sealed reader already charged the encoded record to the ledger.
+    #[cfg(all(any(feature = "tokio", feature = "blocking"), not(loom)))]
+    pub(crate) fn receive_sealed_message(
+        &mut self,
+        at: impl Into<LaneId>,
+        message: crate::proto::ReceivedRecord,
+        now: Instant,
+    ) {
+        self.receive_record(at.into(), message, now, false);
+    }
+
+    fn receive_record(
+        &mut self,
+        at: LaneId,
+        message: crate::proto::ReceivedRecord,
+        now: Instant,
+        account: bool,
+    ) {
         let len = message.as_ref().len();
         let pipe = at.pipe.0;
         self.tick(now);
@@ -249,7 +295,7 @@ impl SessionCore {
         let message = message.into_bytes();
         let mut input = message.as_ref();
         let source = InputSpan::new(&message, backing);
-        self.drain_reader(&mut reader, &mut input, now, false, Some(&source));
+        self.drain_reader(&mut reader, &mut input, now, false, Some(&source), account);
         source.finish(&mut self.receive);
         if let Some(p) = self.inp_mut(pipe) {
             p.return_reader(li, reader);
@@ -310,7 +356,7 @@ impl SessionCore {
         self.rx = pipe;
         self.rx_lane = li;
         let mut input = data;
-        self.drain_reader(&mut reader, &mut input, now, retain, source);
+        self.drain_reader(&mut reader, &mut input, now, retain, source, true);
         let ended = self
             .inp_mut(pipe)
             .is_none_or(|p| p.return_reader(li, reader));
@@ -342,8 +388,9 @@ impl SessionCore {
         now: Instant,
         retain: bool,
         source: Source<'_>,
+        account: bool,
     ) {
-        let account = if self.config.accounting.enabled {
+        let account = if account && self.config.accounting.enabled {
             self.att(self.rx).and_then(|attachment| {
                 let ledger = attachment.accounting()?.clone();
                 let lane = attachment.inp()?.lane_number(self.rx_lane);
@@ -382,9 +429,19 @@ impl SessionCore {
         self.budget.refill(now);
         let (pipe, lane) = (self.rx, self.rx_lane);
         let framing = reader.framing();
+        let mut quality = reader
+            .quality
+            .take()
+            .map(|quality| *quality)
+            .unwrap_or_default();
         // A frame other than PADDING in the record being read (shaping).
         loop {
-            let gates = self.receive_gates();
+            let mut gates = self.receive_gates();
+            let misplaced_quality = self.carrier_early_in()
+                || self.inp_mut(pipe).is_some_and(|p| p.in_first_record(lane));
+            // Decode even without negotiation here, so a misplaced report
+            // can be discarded without affecting the other frames.
+            gates.misplaced_quality = misplaced_quality;
             let event = if retain {
                 reader.read_complete(input, &gates)
             } else {
@@ -421,14 +478,33 @@ impl SessionCore {
                 continue;
             }
             let result = match event {
-                Ok(Some(RecordEvent::Frame(f))) => self.on_frame(f, now, source),
+                Ok(Some(RecordEvent::Frame(f))) => {
+                    if matches!(f, Frame::PipeQuality(_))
+                        && (misplaced_quality || quality.has_report())
+                    {
+                        self.discard_misplaced_peer_quality();
+                        continue;
+                    }
+                    if gates.peer_quality || (self.config.peer_quality && gates.ack_time) {
+                        quality.note(&f);
+                    }
+                    self.on_frame(f, now, source)
+                }
                 Ok(Some(RecordEvent::RecordEnd { len })) => {
                     if let Some((ledger, lane)) = account {
                         ledger.receive_complete(*lane, len, framing);
                     }
-                    self.on_record_end(len, now)
+                    let result = self.on_record_end(len, now);
+                    let record_quality = std::mem::take(&mut quality);
+                    if !record_quality.is_empty() {
+                        self.finish_peer_quality(record_quality, now);
+                    }
+                    result
                 }
-                Ok(None) => return,
+                Ok(None) => {
+                    reader.quality = (!quality.is_empty()).then(|| Box::new(quality));
+                    return;
+                }
                 Err(e) => Err(e),
             };
             if let Err(e) = result {
@@ -463,17 +539,16 @@ impl SessionCore {
 
     /// The frames the local endpoint accepts now.
     pub(super) fn receive_gates(&self) -> Gates {
+        let (reset, datagram) = self.config.local_frame_limits();
+        let datagram = u64::from(datagram);
         if let Some(peer) = &self.peer_tp {
-            let mut gates = self.features.receive_gates(
-                self.local_tp().reset_stream_at,
-                self.local_tp().max_datagram_frame_size(),
-            );
+            let mut gates = self.features.receive_gates(reset, datagram);
             gates.datagram_ack = self.features.same_family && peer.max_datagram_frame_size() != 0;
             gates
         } else {
             Gates {
-                reset_stream_at: self.local_tp().reset_stream_at,
-                max_datagram_frame_size: self.local_tp().max_datagram_frame_size(),
+                reset_stream_at: reset,
+                max_datagram_frame_size: datagram,
                 ..Gates::NONE
             }
         }
@@ -515,6 +590,7 @@ impl SessionCore {
             frame,
             Frame::Padding(_)
                 | Frame::PipeAck(_)
+                | Frame::PipeQuality(_)
                 | Frame::DatagramAck(_)
                 | Frame::MaxData(_)
                 | Frame::MaxStreamData(_)
@@ -556,6 +632,9 @@ impl SessionCore {
             self.note_traffic(id, now);
         }
         let ty = frame.frame_type().0;
+        if self.mp.is_some() {
+            self.note_held_arrival(id, &frame);
+        }
         if first && !matches!(frame, Frame::TransportParameters(_)) {
             return Err(violation(
                 T::PROTOCOL_VIOLATION,
@@ -572,7 +651,7 @@ impl SessionCore {
                     | Frame::StopSending(_)
                     | Frame::Datagram(_)
             )
-            && (self.features.same_family || !matches!(frame, Frame::Stream(_)))
+            && (!self.is_plain_qmux_peer() || !matches!(frame, Frame::Stream(_)))
         {
             return Err(violation(
                 T::PROTOCOL_VIOLATION,
@@ -581,7 +660,7 @@ impl SessionCore {
             ));
         }
         match frame {
-            Frame::Padding(_) => Ok(()),
+            Frame::Padding(_) | Frame::PipeQuality(_) => Ok(()),
             Frame::TransportParameters(f) => {
                 if !first {
                     return Err(violation(
@@ -590,7 +669,8 @@ impl SessionCore {
                         "QX_TRANSPORT_PARAMETERS not first",
                     ));
                 }
-                self.on_peer_parameters(f.parameters()?.as_ref(), now)
+                let hold = crate::proto::params::pipe_hold_in(f.block)?;
+                self.on_peer_parameters(f.parameters()?.as_ref(), hold, now)
             }
             Frame::Stream(s) => self.on_stream(s, ty, now, source),
             Frame::ResetStream(f) => {
@@ -699,12 +779,18 @@ impl SessionCore {
             Frame::PipeAbandon(f) if self.is_multipath() => {
                 self.on_pipe_abandon(f.pipe_id, f.error_code, now)
             }
-            Frame::PipeStatus(f) if self.is_multipath() => self.on_pipe_status(
-                f.pipe_id,
-                f.sequence,
-                f.status == crate::proto::frame::PipeStatusValue::Standby,
-                f.priority,
-            ),
+            Frame::PipeStatus(f) if self.is_multipath() => {
+                self.on_pipe_status(f.pipe_id, f.sequence, f.status.into(), f.priority)
+            }
+            Frame::PipeHold(f) if self.is_multipath() => {
+                frame.check_hold(self.features.pipe_hold)?;
+                self.on_pipe_status(
+                    f.pipe_id,
+                    f.sequence,
+                    crate::proto::session::pipes::RequestStatus::Held,
+                    f.priority,
+                )
+            }
             Frame::SessionEpoch(f) if self.is_multipath() => self.on_session_epoch(f, now),
             _ => Err(violation(
                 T::FRAME_ENCODING_ERROR,
@@ -816,7 +902,7 @@ impl SessionCore {
         }
         self.stats.streams_opened_remote += 1;
         if self.shape.is_some() || self.shape_pending.is_some() {
-            self.shape_stream(super::shaping::EventKind::StreamOpen, id);
+            self.shape_stream(super::shaping::EventKind::StreamOpen, id, dir == Dir::Bidi);
         }
         let key = self.streams.insert_peer(id, di(dir), s);
         if let Some(goaway) = &mut self.goaway

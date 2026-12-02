@@ -1,0 +1,161 @@
+//! The cover account belongs to the session, not to a pipe: a join, losing
+//! a pipe, suspension and resumption, and re-installing the shaper with a
+//! larger initial grant never re-grant the budget, and two different
+//! shaping machines draw on one balance.
+
+use std::sync::Arc;
+use std::time::Duration;
+
+#[path = "common/mp_net.rs"]
+mod mp_net;
+
+use mp_net::{A, B, MpNet};
+use zmux::proto::session::{Config, PipeAuth, PipeOptions, State};
+use zmux::shaping::{
+    Account, Budget, Caps, Effects, Event, EventKind, Factory, Injection, InjectionAmount,
+    Placement, ProfileLimits, ShapedPipe, Shaper,
+};
+
+type Net = MpNet<(), ()>;
+
+const INITIAL: u64 = 100_000;
+const PER_SEC: u64 = 1_000;
+const SECOND_US: u64 = 1_000_000;
+
+/// Requests `pad` bytes of cover once a second.
+struct Cover {
+    pad: usize,
+    id: u64,
+}
+
+impl Shaper for Cover {
+    fn capabilities(&self) -> Caps {
+        Caps::NONE
+    }
+
+    fn on_event(&mut self, e: &Event, r: &mut Effects) {
+        match e.kind {
+            EventKind::Start | EventKind::InjectionAccepted | EventKind::InjectionRejected => {
+                r.wake = Some(Some(e.now + SECOND_US));
+            }
+            EventKind::Timer => {
+                self.id += 1;
+                r.inject = Some(Some(Injection::new(
+                    self.id,
+                    e.now,
+                    InjectionAmount::Len(self.pad),
+                    Placement::default(),
+                )));
+            }
+            _ => {}
+        }
+    }
+}
+
+/// The bootstrap pipe and every later one run different machines.
+fn factory() -> Arc<dyn Factory> {
+    Arc::new(|p: &ShapedPipe| {
+        let pad = if p.id.get() == 0 { 19 } else { 37 };
+        Some(Box::new(Cover { pad, id: 0 }) as Box<dyn Shaper>)
+    })
+}
+
+fn budget(initial: u64) -> Budget {
+    Budget::new(
+        Some(Account::new(1 << 40, initial, 0, PER_SEC)),
+        Some(ProfileLimits::new(
+            10,
+            50_000,
+            30_000,
+            Duration::from_micros(2000),
+        )),
+        false,
+    )
+}
+
+fn config() -> Config {
+    let mut c = Config::default();
+    c.session_policy.limits.steady_attachments = 4;
+    c.pipe_auth = PipeAuth::psk(*b"0123456789abcdef0123456789abcdef").with_end_to_end();
+    c.max_idle_timeout = None;
+    c.resume_timeout = Some(Duration::from_secs(60));
+    let mut limits = zmux::shaping::Limits::default();
+    limits.wire = Some(Account::new(1 << 40, 1 << 40, 0, 1 << 40));
+    c.shaping_limits = Some(Box::new(limits));
+    c
+}
+
+fn seconds(n: &mut Net, s: u64) {
+    for _ in 0..s * 100 {
+        n.advance(10);
+        n.step(usize::MAX);
+    }
+}
+
+#[test]
+fn the_cover_budget_is_continuous_across_the_pipe_lifecycle() {
+    let mut b = config();
+    b.test_hooks().locator = b"server".to_vec();
+    let mut n = Net::new(config(), b, ());
+    for _ in 0..10 {
+        n.step(usize::MAX);
+    }
+    assert!(n.ends[A].is_multipath() && n.ends[B].is_multipath());
+    let origin = n.now;
+    n.ends[A]
+        .set_shaper_budgeted(Some(factory()), budget(INITIAL))
+        .unwrap();
+    let mut spent = 0;
+    let mut check = |n: &Net, step: &str, spends: bool| {
+        let m = n.ends[A].shaping_meters();
+        let earned = n.now.duration_since(origin).as_secs() * PER_SEC;
+        assert_eq!(
+            m.wire_left + m.wire_spent,
+            INITIAL + earned,
+            "{step}: {m:?}"
+        );
+        assert!(
+            !spends || m.wire_spent > spent,
+            "{step}: nothing drawn, {m:?}"
+        );
+        spent = m.wire_spent;
+    };
+    check(&n, "installed", false);
+    seconds(&mut n, 3);
+    check(&n, "bootstrap cover", true);
+    let joined = n.add_pipe(&PipeOptions::default()).unwrap();
+    for _ in 0..10 {
+        n.step(usize::MAX);
+    }
+    assert!(n.links[&joined].attached());
+    check(&n, "join", false);
+    seconds(&mut n, 3);
+    check(&n, "cover over both machines", true);
+    n.fail(0);
+    check(&n, "bootstrap pipe closed", false);
+    seconds(&mut n, 3);
+    check(&n, "cover on the joined pipe", true);
+    n.fail(joined);
+    assert_eq!(n.ends[A].state(), State::Suspended);
+    seconds(&mut n, 3);
+    check(&n, "suspended", false);
+    let resumed = n.add_pipe(&PipeOptions::default()).unwrap();
+    for _ in 0..10 {
+        n.step(usize::MAX);
+    }
+    assert!(n.links[&resumed].attached());
+    assert!(n.ends[A].suspended_since().is_none(), "not resumed");
+    check(&n, "resumed", false);
+    seconds(&mut n, 3);
+    check(&n, "cover after resume", true);
+    let before = n.ends[A].shaping_meters().wire_left;
+    n.ends[A]
+        .set_shaper_budgeted(Some(factory()), budget(4 * INITIAL))
+        .unwrap();
+    let after = n.ends[A].shaping_meters().wire_left;
+    assert!(
+        after <= before,
+        "re-installing re-granted: {before} -> {after}"
+    );
+    check(&n, "shaper re-installed", false);
+}

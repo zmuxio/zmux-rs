@@ -253,6 +253,16 @@ pub(crate) fn idle_bytes() -> usize {
     })
 }
 
+/// The idle backing the pool retains at most and its size classes.
+#[cfg(all(
+    feature = "test-hooks",
+    any(feature = "tokio", feature = "blocking"),
+    not(loom)
+))]
+pub(crate) fn allocator() -> (usize, Vec<usize>) {
+    (MAX_IDLE, (0..CLASS_COUNT).map(class_size).collect())
+}
+
 /// Storage exclusively held by a carrier while it fills a record.
 #[derive(Default)]
 pub(crate) struct ReceiveBuffer {

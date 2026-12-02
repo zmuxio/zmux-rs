@@ -1,19 +1,22 @@
 //! The engine: state machines read from a definition, running on each pipe.
 
 use std::collections::VecDeque;
+
+mod structure;
 use std::fmt;
 use std::sync::Arc;
 use std::time::Duration;
 
 use zmux::shaping::{
-    Caps, DatagramPlan, DatagramView, Effects, Event, EventKind, Factory, Gate, Injection, Meters,
-    ProfileLimits, RecordPlan, RecordView, ShapedPipe, Shaper, UnitPlan, gate_wait, wire_ppm,
+    Caps, DatagramPlan, DatagramView, Effects, Event, EventKind, Factory, Gate, Injection,
+    InjectionAmount, Meters, ObservationWindow, Placement, ProfileLimits, RecordPlan, RecordView,
+    ShapedPipe, Shaper, UnitPlan, gate_wait, wire_ppm,
 };
 
 use crate::error::{Error, err};
 use crate::json::{Json, known, parse};
-use crate::limits::{parse_budget, switch};
-use crate::random::{OsSeeded, Source};
+use crate::limits::switch;
+use crate::random::Source;
 use crate::value::{
     ALL_SCOPES, Family, Reader, Sampler, Scope, Value, idx32, int, parse_value, to_u32, to_usize,
 };
@@ -127,11 +130,9 @@ impl Options {
     }
 
     pub(crate) fn sampler(&self) -> Sampler {
-        Sampler::new(
-            self.new_source
-                .as_ref()
-                .map_or_else(|| Box::new(OsSeeded::new()) as Box<dyn Source>, |f| f()),
-        )
+        self.new_source
+            .as_ref()
+            .map_or_else(Sampler::os, |f| Sampler::new(f()))
     }
 }
 
@@ -169,6 +170,8 @@ enum What {
     WireSpent,
     EarnedBytes,
     WirePpm,
+    WireOut,
+    WindowOut,
 }
 
 #[derive(Debug, Clone)]
@@ -188,16 +191,44 @@ struct Transition {
 
 #[derive(Debug, Clone)]
 enum Action {
-    Inject { after: Value, len: Value },
+    Grant(Value),
+    Inject {
+        after: Value,
+        amount: Value,
+        target: bool,
+        place: Placement,
+    },
     InjectCancel,
-    Pause { after: Value },
-    Rate { rate: Value, burst: Option<Value> },
-    Timer { slot: u32, after: Value },
-    TimerCancel { slot: u32 },
-    Set { slot: u32, value: Value },
-    Add { slot: u32, value: Value },
-    Sub { slot: u32, value: Value },
-    Weight { value: Value },
+    Reset,
+    Pause {
+        after: Value,
+    },
+    Rate {
+        rate: Value,
+        burst: Option<Value>,
+    },
+    Timer {
+        slot: u32,
+        after: Value,
+    },
+    TimerCancel {
+        slot: u32,
+    },
+    Set {
+        slot: u32,
+        value: Value,
+    },
+    Add {
+        slot: u32,
+        value: Value,
+    },
+    Sub {
+        slot: u32,
+        value: Value,
+    },
+    Weight {
+        value: Value,
+    },
     Stop,
     Restart,
 }
@@ -205,7 +236,7 @@ enum Action {
 impl Action {
     fn values_mut(&mut self) -> [Option<&mut Value>; 2] {
         match self {
-            Self::Inject { after, len } => [Some(after), Some(len)],
+            Self::Inject { after, amount, .. } => [Some(after), Some(amount)],
             Self::Pause { after } | Self::Timer { after, .. } => [Some(after), None],
             Self::Rate { rate, burst } => [Some(rate), burst.as_mut()],
             Self::Set { value, .. }
@@ -285,13 +316,30 @@ impl Ctx<'_, '_> {
         r.get(k).map(|x| self.value(x, fam, k)).transpose()
     }
 
+    fn plan(&self, r: &Json, name: &str, fields: &[&str]) -> Result<Record, Error> {
+        known(r, fields, name)?;
+        if r.get("target").is_some() && (r.get("max_len").is_some() || r.get("pad_to").is_some()) {
+            return Err(err("conflict", "target with max_len or pad_to"));
+        }
+        Ok(Record {
+            target: self.opt(r, "target", Family::Length)?,
+            max_len: self.opt(r, "max_len", Family::Length)?,
+            pad_to: self.opt(r, "pad_to", Family::Length)?,
+            pad_multiple: self.opt(r, "pad_multiple", Family::Length)?,
+            pad: self.opt(r, "pad", Family::Length)?,
+            delay: self.opt(r, "delay", Family::Time)?,
+            flush: switch(r, "flush")?,
+        })
+    }
+
     fn state(&self, x: &Json) -> Result<State, Error> {
         let limits = &self.reader.limits;
         known(x, &["record", "datagram", "enter", "next"], "state")?;
         let mut st = State::default();
         if let Some(r) = x.get("record") {
-            known(
+            st.record = Some(self.plan(
                 r,
+                "record",
                 &[
                     "target",
                     "max_len",
@@ -301,37 +349,14 @@ impl Ctx<'_, '_> {
                     "delay",
                     "flush",
                 ],
-                "record",
-            )?;
-            if r.get("target").is_some()
-                && (r.get("max_len").is_some() || r.get("pad_to").is_some())
-            {
-                return Err(err("conflict", "target with max_len or pad_to"));
-            }
-            let flush = match r.get("flush") {
-                None => false,
-                Some(Json::Bool(b)) => *b,
-                Some(_) => return Err(err("type", "flush")),
-            };
-            st.record = Some(Record {
-                target: self.opt(r, "target", Family::Length)?,
-                max_len: self.opt(r, "max_len", Family::Length)?,
-                pad_to: self.opt(r, "pad_to", Family::Length)?,
-                pad_multiple: self.opt(r, "pad_multiple", Family::Length)?,
-                pad: self.opt(r, "pad", Family::Length)?,
-                delay: self.opt(r, "delay", Family::Time)?,
-                flush,
-            });
+            )?);
         }
         if let Some(r) = x.get("datagram") {
-            known(r, &["pad_to", "pad_multiple", "pad", "delay"], "datagram")?;
-            st.datagram = Some(Record {
-                pad_to: self.opt(r, "pad_to", Family::Length)?,
-                pad_multiple: self.opt(r, "pad_multiple", Family::Length)?,
-                pad: self.opt(r, "pad", Family::Length)?,
-                delay: self.opt(r, "delay", Family::Time)?,
-                ..Record::default()
-            });
+            st.datagram = Some(self.plan(
+                r,
+                "datagram",
+                &["target", "pad_to", "pad_multiple", "pad", "delay"],
+            )?);
         }
         if let Some(e) = x.get("enter") {
             let Json::Arr(list) = e else {
@@ -373,19 +398,57 @@ impl Ctx<'_, '_> {
             _ => return Err(err("type", "op")),
         };
         Ok(match op {
+            "grant" => {
+                known(x, &["op", "len"], op)?;
+                Action::Grant(self.value(req(x, "len", op)?, Family::Length, "len")?)
+            }
             "inject" => {
-                known(x, &["op", "cancel", "after", "len"], op)?;
+                known(x, &["op", "cancel", "after", "len", "to", "place"], op)?;
                 if Self::cancel(x)? {
-                    if x.get("after").is_some() || x.get("len").is_some() {
+                    if ["after", "len", "to", "place"]
+                        .iter()
+                        .any(|key| x.get(key).is_some())
+                    {
                         return Err(err("unknown_member", "inject cancel"));
                     }
                     Action::InjectCancel
                 } else {
+                    let after = x.get("after").map_or_else(
+                        || Ok(Value::constant(0)),
+                        |after| self.value(after, Family::Time, "after"),
+                    )?;
+                    let (amount, target) = match (x.get("len"), x.get("to")) {
+                        (Some(len), None) => (len, false),
+                        (None, Some(to)) => (to, true),
+                        _ => {
+                            return Err(err(
+                                "conflict",
+                                "inject requires exactly one of len and to",
+                            ));
+                        }
+                    };
+                    let place = match x.get("place") {
+                        None => Placement::default(),
+                        Some(Json::Str(place)) => {
+                            place.parse().map_err(|()| err("type", "inject.place"))?
+                        }
+                        _ => return Err(err("type", "inject.place")),
+                    };
                     Action::Inject {
-                        after: self.value(req(x, "after", op)?, Family::Time, "after")?,
-                        len: self.value(req(x, "len", op)?, Family::Length, "len")?,
+                        after,
+                        amount: self.value(
+                            amount,
+                            Family::Length,
+                            if target { "to" } else { "len" },
+                        )?,
+                        target,
+                        place,
                     }
                 }
+            }
+            "reset" => {
+                known(x, &["op"], op)?;
+                Action::Reset
             }
             "pause" => {
                 known(x, &["op", "after"], op)?;
@@ -492,7 +555,7 @@ impl Ctx<'_, '_> {
         let what = match w.as_str() {
             "counter" => What::Counter(slot(c, self.counters, "if")?),
             "len" | "seq" | "wire_left" | "stall_left" | "wire_spent" | "earned_bytes"
-            | "wire_ppm" => {
+            | "wire_ppm" | "wire_out" | "window_out" => {
                 if c.get("slot").is_some() {
                     return Err(err("unknown_member", "if.slot"));
                 }
@@ -503,7 +566,9 @@ impl Ctx<'_, '_> {
                     "stall_left" => What::StallLeft,
                     "wire_spent" => What::WireSpent,
                     "earned_bytes" => What::EarnedBytes,
-                    _ => What::WirePpm,
+                    "wire_ppm" => What::WirePpm,
+                    "wire_out" => What::WireOut,
+                    _ => What::WindowOut,
                 }
             }
             _ => return Err(err("type", "if.what")),
@@ -529,6 +594,14 @@ impl Ctx<'_, '_> {
 }
 
 pub(crate) fn parse_machines(x: &Json, reader: &Reader<'_>) -> Result<Vec<Machine>, Error> {
+    parse_with_layout(x, reader, &[])
+}
+
+fn parse_with_layout(
+    x: &Json,
+    reader: &Reader<'_>,
+    layout: &[Trigger],
+) -> Result<Vec<Machine>, Error> {
     let Json::Arr(list) = x else {
         return Err(err("type", "machines"));
     };
@@ -536,7 +609,12 @@ pub(crate) fn parse_machines(x: &Json, reader: &Reader<'_>) -> Result<Vec<Machin
         return Err(err("type", "machines"));
     }
     over(list.len(), reader.limits.max_machines, "machines")?;
-    list.iter().map(|m| parse_machine(m, reader)).collect()
+    let machines = list
+        .iter()
+        .map(|m| parse_machine(m, reader))
+        .collect::<Result<Vec<_>, _>>()?;
+    structure::validate(&machines, layout)?;
+    Ok(machines)
 }
 
 fn parse_machine(x: &Json, reader: &Reader<'_>) -> Result<Machine, Error> {
@@ -566,85 +644,29 @@ fn parse_machine(x: &Json, reader: &Reader<'_>) -> Result<Machine, Error> {
         timers,
     };
     let states = list.iter().map(|s| cx.state(s)).collect::<Result<_, _>>()?;
-    let m = Machine {
+    Ok(Machine {
         start: to_u32(start),
         counters,
         timers,
         states,
-    };
-    m.check()?;
-    Ok(m)
+    })
 }
 
-impl Machine {
-    /// The edges out of state `i` on the triggers `on` accepts, with a restart's.
-    fn edges(&self, i: usize, on: impl Fn(Trigger) -> bool) -> Vec<usize> {
-        let st = &self.states[i];
-        let mut out: Vec<usize> = st
-            .next
-            .iter()
-            .filter(|t| on(t.on))
-            .map(|t| t.to as usize)
-            .collect();
-        if st.enter.iter().any(|a| matches!(a, Action::Restart)) {
-            out.push(self.start as usize);
-        }
-        out
-    }
-
-    fn on_cycle(&self, on: impl Fn(Trigger) -> bool + Copy) -> Vec<bool> {
-        let adj: Vec<Vec<usize>> = (0..self.states.len()).map(|i| self.edges(i, on)).collect();
-        on_cycle(&adj)
-    }
-
-    fn check(&self) -> Result<(), Error> {
-        let n = self.states.len();
-        let mut seen = vec![false; n];
-        let mut stack = vec![self.start as usize];
-        seen[self.start as usize] = true;
-        while let Some(s) = stack.pop() {
-            for o in self.edges(s, |_| true) {
-                if !seen[o] {
-                    seen[o] = true;
-                    stack.push(o);
-                }
-            }
-        }
-        if let Some(i) = seen.iter().position(|s| !s) {
-            return Err(err("unreachable", format!("state {i}")));
-        }
-        let fast = |t| matches!(t, Trigger::Enter | Trigger::Zero(_));
-        if self.on_cycle(fast).iter().any(|c| *c) {
-            return Err(err("cycle", "enter, zero or restart"));
-        }
-        let slow = |t| {
-            matches!(
-                t,
-                Trigger::Enter
-                    | Trigger::Zero(_)
-                    | Trigger::InjectionAccepted
-                    | Trigger::InjectionRejected
-                    | Trigger::Timer(_)
-            )
-        };
-        for (i, c) in self.on_cycle(slow).iter().enumerate() {
-            let zero = self.states[i].enter.iter().any(|a| match a {
-                Action::Inject { after, .. } | Action::Timer { after, .. } => after.lower() == 0,
-                _ => false,
-            });
-            if *c && zero {
-                return Err(err("zero_delay_cycle", format!("state {i}")));
-            }
-        }
-        Ok(())
-    }
-}
-
-/// Reports for each vertex whether it lies on a cycle: Tarjan's strongly connected
-/// components without recursion, in time linear in the graph.
+#[cfg(test)]
 fn on_cycle(adj: &[Vec<usize>]) -> Vec<bool> {
+    let mut result = vec![false; adj.len()];
+    for group in cycle_components(adj) {
+        for i in group {
+            result[i] = true;
+        }
+    }
+    result
+}
+
+/// Tarjan's strongly connected components without recursion. Retain cyclic components.
+fn cycle_components(adj: &[Vec<usize>]) -> Vec<Vec<usize>> {
     let n = adj.len();
-    let mut out = vec![false; n];
+    let mut out = Vec::new();
     let mut index = vec![0usize; n]; // 0: not visited
     let mut low = vec![0usize; n];
     let mut open = vec![false; n];
@@ -664,9 +686,7 @@ fn on_cycle(adj: &[Vec<usize>]) -> Vec<bool> {
         while let Some(&mut (v, ref mut next)) = calls.last_mut() {
             if let Some(&w) = adj[v].get(*next) {
                 *next += 1;
-                if w == v {
-                    out[v] = true;
-                } else if index[w] == 0 {
+                if index[w] == 0 {
                     clock += 1;
                     index[w] = clock;
                     low[w] = clock;
@@ -686,10 +706,11 @@ fn on_cycle(adj: &[Vec<usize>]) -> Vec<bool> {
                 continue;
             }
             let first = comp.iter().rposition(|&w| w == v).expect("on the stack");
-            let many = comp.len() - first > 1;
+            if comp.len() - first > 1 || adj[v].contains(&v) {
+                out.push(comp[first..].to_vec());
+            }
             for w in comp.drain(first..) {
                 open[w] = false;
-                out[w] |= many;
             }
         }
     }
@@ -698,7 +719,7 @@ fn on_cycle(adj: &[Vec<usize>]) -> Vec<bool> {
 
 /// Recovery requirements independent of the session's preamble policy.
 #[derive(Clone, Copy, Default)]
-pub(crate) struct GateBounds {
+struct GateBounds {
     wait: Duration,
     slowest: Option<u64>,
 }
@@ -735,18 +756,7 @@ impl GateBounds {
         bounds
     }
 
-    pub(crate) fn check(machines: &[Machine], profile: ProfileLimits) -> Result<Self, Error> {
-        let bounds = Self::collect(machines);
-        if bounds.wait > profile.max_added_delay {
-            return Err(err(
-                "conflict",
-                format!("rate and burst require {:?} of added delay", bounds.wait),
-            ));
-        }
-        Ok(bounds)
-    }
-
-    pub(crate) fn for_preamble(self, preamble: u64) -> Duration {
+    fn for_preamble(self, preamble: u64) -> Duration {
         self.wait.max(
             self.slowest
                 .map_or(Duration::ZERO, |rate| gate_wait(rate, 0, preamble)),
@@ -819,8 +829,8 @@ pub(crate) fn compile(
     s: &mut Sampler,
     shared: &mut Vec<u64>,
     options: Options,
-    gate_bounds: GateBounds,
 ) -> Program {
+    let gate_bounds = GateBounds::collect(&machines);
     let first = shared.len();
     let pipe_slots = settle(&mut machines, s, shared);
     let mut caps = Caps::PLAN;
@@ -834,6 +844,13 @@ pub(crate) fn compile(
         for st in &m.states {
             if st.datagram.is_some() {
                 caps = caps | Caps::DATAGRAM_PLAN;
+            }
+            if st
+                .enter
+                .iter()
+                .any(|a| matches!(a, Action::Reset | Action::Inject { target: true, .. }))
+            {
+                caps = caps | Caps::BUDGET;
             }
             for t in &st.next {
                 match t.on {
@@ -887,7 +904,7 @@ impl MachineFactory {
         let doc = parse(b)?;
         known(
             &doc,
-            &["machines", "tables", "include_control", "budget"],
+            &["machines", "tables", "include_control"],
             "definition",
         )?;
         let tables = doc.get("tables");
@@ -896,24 +913,25 @@ impl MachineFactory {
         }
         let reader = Reader::new(tables, options.limits);
         let machines = parse_machines(req(&doc, "machines", "definition")?, &reader)?;
-        let budget = doc
-            .get("budget")
-            .map(|budget| parse_budget(budget, &reader))
-            .transpose()?;
-        let profile = budget
-            .and_then(|b| b.profile)
-            .unwrap_or(ProfileLimits::LIGHTWEIGHT);
-        let gate_bounds = GateBounds::check(&machines, profile)?;
         let mut s = options.sampler();
         let mut shared = Vec::new();
-        Ok(Self(Arc::new(compile(
+        let program = compile(
             machines,
             switch(&doc, "include_control")?,
             &mut s,
             &mut shared,
             options,
-            gate_bounds,
-        ))))
+        );
+        if program.gate_bounds.wait > ProfileLimits::LIGHTWEIGHT.max_added_delay {
+            return Err(err(
+                "conflict",
+                format!(
+                    "rate and burst require {:?} of added delay",
+                    program.gate_bounds.wait
+                ),
+            ));
+        }
+        Ok(Self(Arc::new(program)))
     }
 
     /// A new instance.
@@ -936,12 +954,12 @@ impl MachineFactory {
 }
 
 impl Factory for MachineFactory {
-    fn required_gate_wait(&self, preamble: u64) -> Duration {
-        self.0.gate_bounds.for_preamble(preamble)
-    }
-
     fn shaper(&self, _: &ShapedPipe) -> Option<Box<dyn Shaper>> {
         Some(Box::new(MachineFactory::shaper(self)))
+    }
+
+    fn required_gate_wait(&self, preamble: u64) -> Duration {
+        self.0.gate_bounds.for_preamble(preamble)
     }
 }
 
@@ -956,8 +974,12 @@ struct Queued {
 pub struct MachineShaper {
     p: Arc<Program>,
     run: Run,
+    samples: usize,
+    preview: Option<Box<Run>>,
+    first: Option<Box<Run>>,
 }
 
+#[derive(Clone)]
 struct Run {
     src: Sampler,
     cur: Vec<u32>,
@@ -968,9 +990,11 @@ struct Run {
     ctr: Vec<u64>,
     tm: Vec<Option<u64>>,
     injection: Option<Injection>,
-    injection_owner: u32,
+    windows: Vec<u64>,
+    changed_windows: Vec<bool>,
+    stream: Option<u64>,
+    peer_uni: bool,
     request_seq: u64,
-    can_inject: bool,
     rate: Vec<(u64, u64)>,
     weight: Vec<u32>,
     kept: Vec<Option<u64>>,
@@ -983,6 +1007,7 @@ struct Run {
     now: u64,
     stop: bool,
     last_inject: Option<Injection>,
+    grants: Vec<u64>,
     last_wake: Option<u64>,
     last_gate: Gate,
     last_weight: u32,
@@ -1008,6 +1033,9 @@ impl MachineShaper {
             t += m.timers;
         }
         Self {
+            samples: 0,
+            preview: None,
+            first: None,
             run: Run {
                 src: p.options.sampler(),
                 cur: p.machines.iter().map(|m| m.start).collect(),
@@ -1017,9 +1045,11 @@ impl MachineShaper {
                 ctr: vec![0; p.counters],
                 tm: vec![None; p.timers],
                 injection: None,
-                injection_owner: 0,
+                windows: vec![0; n],
+                changed_windows: vec![false; n],
+                stream: None,
+                peer_uni: false,
                 request_seq: 0,
-                can_inject: false,
                 rate: vec![(0, 0); n],
                 weight: vec![0; n],
                 kept: vec![None; p.pipe_slots],
@@ -1032,6 +1062,7 @@ impl MachineShaper {
                 now: 0,
                 stop: false,
                 last_inject: None,
+                grants: Vec::new(),
                 last_wake: None,
                 last_gate: Gate::default(),
                 last_weight: 0,
@@ -1057,6 +1088,84 @@ impl MachineShaper {
 }
 
 impl Run {
+    fn snapshot<'a>(slot: &'a mut Option<Box<Self>>, current: &Self) -> &'a mut Self {
+        if let Some(run) = slot {
+            run.copy_state(current);
+            run
+        } else {
+            let mut run = current.clone();
+            // A committed snapshot becomes the live run, so keep the reserved
+            // capacity of the event queue and timer scratch buffer.
+            run.q.reserve_exact(current.q.capacity() - run.q.len());
+            run.due
+                .reserve_exact(current.due.capacity() - run.due.len());
+            slot.insert(Box::new(run))
+        }
+    }
+
+    fn copy_state(&mut self, current: &Self) {
+        self.src.clone_from(&current.src);
+        self.cur.clone_from(&current.cur);
+        self.gens.clone_from(&current.gens);
+        self.ctr_at.clone_from(&current.ctr_at);
+        self.tm_at.clone_from(&current.tm_at);
+        self.ctr.clone_from(&current.ctr);
+        self.tm.clone_from(&current.tm);
+        self.injection.clone_from(&current.injection);
+        self.windows.clone_from(&current.windows);
+        self.changed_windows.clone_from(&current.changed_windows);
+        self.stream.clone_from(&current.stream);
+        self.peer_uni.clone_from(&current.peer_uni);
+        self.request_seq.clone_from(&current.request_seq);
+        self.rate.clone_from(&current.rate);
+        self.weight.clone_from(&current.weight);
+        self.kept.clone_from(&current.kept);
+        self.q.clone_from(&current.q);
+        self.due.clone_from(&current.due);
+        self.pause_until.clone_from(&current.pause_until);
+        self.seq.clone_from(&current.seq);
+        self.len.clone_from(&current.len);
+        self.meters.clone_from(&current.meters);
+        self.now.clone_from(&current.now);
+        self.stop.clone_from(&current.stop);
+        self.last_inject.clone_from(&current.last_inject);
+        self.grants.clone_from(&current.grants);
+        self.last_wake.clone_from(&current.last_wake);
+        self.last_gate.clone_from(&current.last_gate);
+        self.last_weight.clone_from(&current.last_weight);
+    }
+
+    fn sample(&mut self, p: &Program, view: &RecordView) -> RecordPlan {
+        let run = self;
+        let mut plan = RecordPlan::default();
+        run.now = view.now;
+        if run.stop {
+            return plan;
+        }
+        run.stream = None;
+        run.peer_uni = false;
+        run.meters = view.meters.clone();
+        let mut unit = UnitPlan::default();
+        for (m, def) in p.machines.iter().enumerate() {
+            if let Some(r) = &def.states[run.cur[m] as usize].record {
+                let cut = run.draw_unit(r, &mut unit);
+                if cut != 0 && (plan.max_len == 0 || cut < plan.max_len) {
+                    plan.max_len = cut;
+                }
+                plan.flush |= r.flush;
+            }
+        }
+        plan.pad_to = unit.pad_to;
+        plan.pad_multiple = unit.pad_multiple;
+        plan.pad = unit.pad;
+        plan.delay = unit.delay;
+        run.fire(p, Trigger::RecordPlan, 0, None);
+        run.seq += 1;
+        plan.stop = run.stop;
+        run.effects(&mut plan.effects);
+        plan
+    }
+
     #[inline]
     fn val(&mut self, v: &Value) -> u64 {
         if v.scope == Scope::Pipe {
@@ -1131,6 +1240,8 @@ impl Run {
             What::StallLeft => self.meters.stall_left,
             What::WireSpent => self.meters.wire_spent,
             What::EarnedBytes => self.meters.earned_bytes,
+            What::WireOut => self.meters.wire_out,
+            What::WindowOut => self.meters.window(self.window(m)),
             What::WirePpm => wire_ppm(self.meters.wire_spent, self.meters.earned_bytes),
         };
         let y = self.val(&c.value);
@@ -1146,16 +1257,27 @@ impl Run {
 
     fn enter(&mut self, p: &Program, m: u32, to: u32) {
         let i = m as usize;
-        self.cur[i] = to;
-        self.gens[i] += 1;
-        for a in &p.machines[i].states[to as usize].enter {
-            if matches!(a, Action::Restart) {
-                self.enter(p, m, p.machines[i].start);
-                return;
+        let mut state = to;
+        'restart: loop {
+            self.cur[i] = state;
+            self.gens[i] += 1;
+            for a in &p.machines[i].states[state as usize].enter {
+                if matches!(a, Action::Restart) {
+                    state = p.machines[i].start;
+                    continue 'restart;
+                }
+                self.act(m, a);
             }
-            self.act(m, a);
+            self.push(m, Trigger::Enter);
+            break;
         }
-        self.push(m, Trigger::Enter);
+    }
+
+    fn window(&self, owner: u32) -> ObservationWindow {
+        ObservationWindow {
+            owner,
+            id: self.windows[owner as usize],
+        }
     }
 
     fn counter(&mut self, m: u32, s: u32, op: impl FnOnce(u64) -> u64, set: bool) {
@@ -1170,22 +1292,64 @@ impl Run {
     fn act(&mut self, m: u32, action: &Action) {
         let i = m as usize;
         match action {
-            Action::Inject { after, len } if self.can_inject => {
-                let after = self.val(after);
+            Action::Grant(len) => {
                 let len = self.val(len);
+                if len != 0 {
+                    self.grants.push(len);
+                }
+            }
+            Action::Inject {
+                after,
+                amount,
+                target,
+                place,
+            } => {
+                let after = self.val(after);
+                let amount = self.val(amount);
+                let first = *place == Placement::MergeStreamFirstFrame;
+                if first && self.peer_uni {
+                    return;
+                }
                 self.request_seq = self.request_seq.wrapping_add(1).max(1);
-                self.injection = Some(Injection::new(
+                let amount = if *target {
+                    InjectionAmount::To {
+                        bytes: amount,
+                        window: self.window(m),
+                    }
+                } else {
+                    InjectionAmount::Len(to_usize(amount))
+                };
+                let mut request = Injection::new(
                     self.request_seq,
                     self.now.saturating_add(after),
-                    to_usize(len),
-                ));
-                self.injection_owner = m;
+                    amount,
+                    *place,
+                );
+                request.owner = m;
+                request.stream_id = if first { self.stream } else { None };
+                self.injection = Some(request);
             }
-            Action::InjectCancel if self.injection_owner == m => self.injection = None,
-            Action::Inject { .. } | Action::InjectCancel | Action::Restart => {}
+            Action::InjectCancel => {
+                if self.injection.is_some_and(|r| r.owner == m) {
+                    self.injection = None;
+                }
+            }
+            Action::Reset => {
+                self.windows[i] = self.windows[i].wrapping_add(1);
+                self.changed_windows[i] = true;
+                if self
+                    .injection
+                    .is_some_and(|r| r.owner == m && matches!(r.amount, InjectionAmount::To { .. }))
+                {
+                    self.injection = None;
+                }
+            }
+            Action::Restart => {}
             Action::Pause { after } => {
                 let after = self.val(after);
-                self.pause_until = self.pause_until.max(self.now.saturating_add(after));
+                if after != 0 {
+                    self.pause_until = self.pause_until.max(self.now.saturating_add(after));
+                }
             }
             Action::Rate { rate, burst } => {
                 let r = self.val(rate);
@@ -1222,6 +1386,15 @@ impl Run {
 
     /// What changed since the last entrance.
     fn effects(&mut self, out: &mut Effects) {
+        out.grants.append(&mut self.grants);
+        for (owner, changed) in self.changed_windows.iter_mut().enumerate() {
+            if std::mem::take(changed) {
+                out.reset.push(ObservationWindow {
+                    owner: idx32(owner),
+                    id: self.windows[owner],
+                });
+            }
+        }
         if self.injection != self.last_inject {
             out.inject = Some(self.injection);
             self.last_inject = self.injection;
@@ -1283,42 +1456,49 @@ impl Run {
 }
 
 impl Shaper for MachineShaper {
-    fn required_gate_wait(&self, preamble: u64) -> Duration {
-        self.p.gate_bounds.for_preamble(preamble)
-    }
-
     fn capabilities(&self) -> Caps {
         self.p.caps
     }
 
-    fn plan(&mut self, view: &RecordView, plan: &mut RecordPlan) {
-        let Self { p, run } = self;
-        run.now = view.now;
-        run.meters = view.meters;
-        let mut unit = UnitPlan::default();
-        for (m, def) in p.machines.iter().enumerate() {
-            if let Some(r) = &def.states[run.cur[m] as usize].record {
-                let cut = run.draw_unit(r, &mut unit);
-                if cut != 0 && (plan.max_len == 0 || cut < plan.max_len) {
-                    plan.max_len = cut;
-                }
-                plan.flush |= r.flush;
-            }
+    fn required_gate_wait(&self, preamble: u64) -> Duration {
+        self.p.gate_bounds.for_preamble(preamble)
+    }
+
+    fn begin_records(&mut self) {
+        Run::snapshot(&mut self.preview, &self.run);
+        self.samples = 0;
+    }
+
+    fn sample_record(&mut self, view: &RecordView) -> RecordPlan {
+        let preview = self.preview.as_mut().expect("open record cursor");
+        if self.samples == 1 {
+            Run::snapshot(&mut self.first, preview);
         }
-        plan.pad_to = unit.pad_to;
-        plan.pad_multiple = unit.pad_multiple;
-        plan.pad = unit.pad;
-        plan.delay = unit.delay;
-        run.fire(p, Trigger::RecordPlan, 0, None);
-        run.seq += 1;
-        plan.stop = run.stop;
-        run.effects(&mut plan.effects);
+        self.samples += 1;
+        preview.sample(&self.p, view)
+    }
+
+    fn finish_records(&mut self, accepted: usize) {
+        let chosen = match accepted {
+            0 => return,
+            n if n == self.samples => self.preview.as_mut().expect("open cursor"),
+            1 => self.first.as_mut().expect("first sample"),
+            _ => panic!("invalid record selection"),
+        };
+        self.run.src.accept(&chosen.src);
+        std::mem::swap(&mut self.run.src, &mut chosen.src);
+        std::mem::swap(&mut self.run, chosen);
     }
 
     fn plan_datagram(&mut self, view: &DatagramView, plan: &mut DatagramPlan) {
-        let Self { p, run } = self;
+        let Self { p, run, .. } = self;
         run.now = view.now;
-        run.meters = view.meters;
+        if run.stop {
+            return;
+        }
+        run.stream = None;
+        run.peer_uni = false;
+        run.meters = view.meters.clone();
         for (m, def) in p.machines.iter().enumerate() {
             if let Some(r) = &def.states[run.cur[m] as usize].datagram {
                 run.draw_unit(r, &mut plan.unit);
@@ -1330,10 +1510,18 @@ impl Shaper for MachineShaper {
     }
 
     fn on_event(&mut self, e: &Event, r: &mut Effects) {
-        let Self { p, run } = self;
+        let Self { p, run, .. } = self;
+        if run.stop || !e.kind.may_inject() {
+            return;
+        }
         run.now = e.now;
-        run.meters = e.meters;
-        run.can_inject = matches!(e.kind, EventKind::Outbound | EventKind::Timer);
+        run.meters = e.meters.clone();
+        run.stream = if e.kind == EventKind::StreamOpen {
+            e.stream
+        } else {
+            None
+        };
+        run.peer_uni = e.kind == EventKind::StreamOpen && e.peer_uni;
         match e.kind {
             EventKind::Start => {
                 for (m, def) in p.machines.iter().enumerate() {
@@ -1343,13 +1531,25 @@ impl Shaper for MachineShaper {
             }
             EventKind::Outbound => run.fire(p, Trigger::Outbound, e.len as u64, None),
             EventKind::InjectionAccepted | EventKind::InjectionRejected => {
-                if run.injection.is_some_and(|req| req.id == e.request_id) {
-                    run.injection = None;
-                    if e.kind == EventKind::InjectionAccepted {
-                        run.fire(p, Trigger::InjectionAccepted, e.len as u64, None);
-                    } else {
-                        run.fire(p, Trigger::InjectionRejected, 0, Some(run.injection_owner));
+                if e.request_id == 0 {
+                    return;
+                }
+                let Some(owner) = e.request_owner else {
+                    return;
+                };
+                if owner as usize >= p.machines.len() {
+                    return;
+                }
+                if let Some(req) = run.injection.filter(|req| req.id == e.request_id) {
+                    if req.owner != owner {
+                        return;
                     }
+                    run.injection = None;
+                }
+                if e.kind == EventKind::InjectionAccepted {
+                    run.fire(p, Trigger::InjectionAccepted, e.len as u64, None);
+                } else {
+                    run.fire(p, Trigger::InjectionRejected, 0, Some(owner));
                 }
             }
             EventKind::Timer => {
@@ -1377,7 +1577,6 @@ impl Shaper for MachineShaper {
             EventKind::StreamEnd => run.fire(p, Trigger::StreamEnd, 0, None),
             _ => return,
         }
-        run.can_inject = false;
         run.effects(r);
         r.stop = run.stop;
     }
@@ -1476,6 +1675,30 @@ mod size_tests {
         l.max_bytes = Some(doc.len() - 1);
         let e = Bundle::from_json(doc.as_bytes(), &with(l)).unwrap_err();
         assert_eq!(e.class(), "limit");
+    }
+
+    #[test]
+    fn rejects_a_host_that_feeds_its_own_cover_back_into_planning() {
+        let definition = r#"{
+            "machines": [{
+                "start": 0, "counters": 0, "timers": 0,
+                "states": [
+                    {"enter": [], "next": [{"on": "TRIGGER", "to": 1}]},
+                    {"enter": [{"op": "inject", "after": 0, "place": "standalone", "len": 8}],
+                     "next": [{"on": "TRIGGER", "to": 1}]}
+                ]
+            }]
+        }"#;
+        for (name, trigger) in [
+            ("record_plan", Trigger::RecordPlan),
+            ("outbound", Trigger::Outbound),
+        ] {
+            let definition = definition.replace("TRIGGER", name);
+            let doc = parse(definition.as_bytes()).unwrap();
+            let reader = Reader::new(None, SizeLimits::default());
+            let result = parse_with_layout(doc.get("machines").unwrap(), &reader, &[trigger]);
+            assert_eq!(result.unwrap_err().class(), "zero_delay_cycle", "{name}");
+        }
     }
 
     #[test]

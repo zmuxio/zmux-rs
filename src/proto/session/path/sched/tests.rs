@@ -9,7 +9,7 @@ use crate::proto::listener::{Classified, ListenerConfig, ListenerCore};
 use crate::proto::record::Framing;
 use crate::proto::seal::RecordMode;
 use crate::proto::seal::join::JoinHello;
-use crate::proto::session::pipes::{Estimator, INITIAL_RTT};
+use crate::proto::session::pipes::{Estimator, INITIAL_RTT, OutPipe};
 use crate::proto::session::{
     ClaimedHello, Config, ConfirmedJoin, JoinStep, OpenedHello, PeerCarrier, PipeAuth, PipeId,
     PipeOptions, Role, Scheduler, SessionCore, StreamKey, TransmitBuf,
@@ -495,4 +495,87 @@ fn round_robin_keeps_the_current_value_of_a_pipe_that_is_not_writable() {
         (a.out_ref(0).unwrap().rr_current() - before).abs() < f64::EPSILON,
         "a held pipe keeps its value, neither reset nor increased"
     );
+}
+
+/// The scope of the carrier queue limiter: a pipe whose carrier has a
+/// low-water mark is never paced and never bound by the core, whether or
+/// not it also reports its unsent bytes, in a multipath session and on the
+/// single pipe with pipe acknowledgement.
+#[test]
+fn a_low_water_carrier_is_never_paced() {
+    for multipath in [true, false] {
+        for unsent in [None, Some(1000), Some(u64::MAX >> 4)] {
+            let (mut a, now) = if multipath {
+                let (a, _) = two_pipes(Scheduler::SpreadEta, Some(FAST), 0);
+                let now = a.now;
+                (a, now)
+            } else {
+                let now = Instant::now();
+                let mut a = SessionCore::new(Config::default(), Role::Client, None, now).unwrap();
+                let mut b = SessionCore::new(Config::default(), Role::Server, None, now).unwrap();
+                a.attach_pipe(PipeId(0), BS, now);
+                b.attach_pipe(PipeId(0), BS, now);
+                pump(&mut a, &mut b, &[0], now);
+                assert!(a.pipe_ack.is_some(), "pipe acknowledgement in use");
+                (a, now)
+            };
+            let at = format!("multipath {multipath}, unsent {unsent:?}");
+            assert!(a.acknowledged(), "{at}");
+            assert!(
+                a.out_ref(0).is_some_and(|o| a.paced(o)),
+                "{at}: starts paced"
+            );
+            a.set_pipe_low_water(PipeId(0), true);
+            if let Some(n) = unsent {
+                a.set_pipe_unsent(PipeId(0), n, now);
+            }
+            let o = a.out_ref(0).unwrap();
+            assert!(!a.paced(o), "{at}: paced");
+            assert!(!o.limiter_held(), "{at}: held");
+            assert_eq!(a.pacing_room(0, now), None, "{at}: pacing room");
+            assert_eq!(a.backlog_room(0, now), None, "{at}: backlog room");
+            let o = a.out_ref(0).unwrap();
+            assert!(o.limiter().is_none() && !o.limiter_held(), "{at}: limiter");
+        }
+    }
+}
+
+/// The carrier capability contract: a low-water mark lets the carrier bound
+/// its own unsent bytes; a carrier that only reports them is bounded by the
+/// core as the mark would bound it. Neither is paced by the limiter.
+#[test]
+fn backlog_bound_carriers_are_held_at_the_mark() {
+    let (mut a, _) = two_pipes(Scheduler::SpreadEta, Some(FAST), 0);
+    let now = a.now;
+    let paced = |a: &SessionCore, id: u64| a.out_ref(id).is_some_and(|o| a.paced(o));
+    let held = |a: &SessionCore, id: u64| a.out_ref(id).is_some_and(OutPipe::limiter_held);
+    assert!(
+        paced(&a, 0) && paced(&a, 2),
+        "acknowledged pipes start paced"
+    );
+    a.set_pipe_low_water(PipeId(0), true);
+    assert!(!paced(&a, 0), "a low-water mark left the pipe paced");
+    assert_eq!(
+        a.backlog_room(0, now),
+        None,
+        "a low-water carrier bounds itself"
+    );
+
+    a.set_pipe_unsent(PipeId(2), 1000, now);
+    assert!(!paced(&a, 2), "a backlog-bound carrier is paced");
+    let mark = a.notsent_lowat(PipeId(2));
+    let queued = a.out_ref(2).unwrap().queued();
+    assert_eq!(a.backlog_room(2, now), Some(mark - queued));
+    a.set_pipe_unsent(PipeId(2), mark + 1, now);
+    assert_eq!(a.backlog_room(2, now), Some(0));
+    assert!(held(&a, 2), "a full carrier is not held");
+    let at = a.pacing_deadline().expect("a re-check");
+    assert!(
+        at >= now + MS && at <= now + 20 * MS,
+        "re-check {:?} after",
+        at - now
+    );
+    // A lower count lifts the bound before the re-check.
+    a.set_pipe_unsent(PipeId(2), 0, now);
+    assert!(!held(&a, 2), "a drained carrier stays held");
 }

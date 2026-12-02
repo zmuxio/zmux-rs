@@ -14,6 +14,15 @@ use super::{LaneId, PipeFailure, PipeId, SessionError};
 #[derive(Debug, Clone, PartialEq, Eq)]
 #[non_exhaustive]
 pub enum CoreEvent {
+    /// The sending direction committed its first protocol RTT sample.
+    PipeFirstRtt(PipeId),
+    /// The sending direction ended permanently before any future RTT sample.
+    PipeSendEnded {
+        /// The ended attachment.
+        pipe: PipeId,
+        /// The pipe failure, if it ended abruptly.
+        failure: Option<PipeFailure>,
+    },
     /// The deferred pre-shared key derived the join keys: joins may go.
     JoinKeysReady,
     /// The Session Locators the session accepts changed with an epoch: a listener updates
@@ -136,6 +145,16 @@ pub enum CoreEvent {
         weight: u64,
         /// Where the priority comes from.
         source: PrioritySource,
+    },
+    /// The effective hold of an attachment or its source set changed
+    /// (MULTIPATH Section 9.1).
+    PipeHold {
+        /// The attachment.
+        pipe: PipeId,
+        /// Whether it is held.
+        held: bool,
+        /// Who holds it.
+        held_by: crate::proto::session::HoldSource,
     },
     /// A tier of the local outbound direction entered or left saturation; at
     /// most one event per tier per second,

@@ -70,7 +70,7 @@ fn report(s: &Session) {
         "STATS wire_spent={} injected={} dropped={} clamped={} faults={} extra_bytes={}",
         st.wire_spent,
         st.injection_accepted_requests,
-        st.injection_rejected,
+        st.injection_rejected_requests,
         st.clamped,
         st.faults,
         st.ledger.measured_bytes

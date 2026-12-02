@@ -698,7 +698,8 @@ impl Streams {
                 .iter()
                 .map(|d| d.accept.capacity())
                 .sum::<usize>();
-        self.slab.memory()
+        self.recv_flow.tuner.memory()
+            + self.slab.memory()
             + self.spare.heap_bytes()
             + self.chunks.memory()
             + self.ids.capacity() * (size_of::<(u64, StreamKey)>() + 1)

@@ -22,6 +22,10 @@ pub(crate) trait Carrier: Sized + Send {
     fn overhead(&self) -> u16;
     fn read(&mut self, into: &mut Vec<u8>) -> impl Future<Output = io::Result<usize>> + Send;
     fn write(&mut self, unit: &[u8]) -> impl Future<Output = io::Result<()>> + Send;
+    /// Ends the sending half after a final record.
+    fn shutdown_write(&mut self) -> impl Future<Output = ()> + Send {
+        std::future::ready(())
+    }
     /// The Binding: `None` without the Bound contract or an exporter on a half.
     fn binding(&self) -> Option<Vec<u8>>;
     fn early_data_possible(&self) -> bool;
@@ -54,6 +58,49 @@ pub(crate) trait Carrier: Sized + Send {
     fn with_establish_receipts(self, receipts: zmux::shaping::EstablishReceipts) -> Self;
     /// The carrier with what was read of it first.
     fn replay(self, read: Vec<u8>) -> Self;
+    /// The finished carrier with the peer's carrier first bytes in front of what it
+    /// delivers next.
+    fn first_bytes(self, first: Vec<u8>) -> Self {
+        if first.is_empty() {
+            self
+        } else {
+            self.replay(first)
+        }
+    }
+    /// The listener's presenter of the session a carrier would start, for the
+    /// carrier first bytes of message 2.
+    type Presenter: Send;
+    /// The presenter the listener gave the carrier itself (the std driver's), taken out.
+    #[cfg(any(feature = "blocking", test))]
+    fn take_presenter(&mut self) -> Option<Self::Presenter> {
+        None
+    }
+    /// The presenter with the PSK identity of the Establish's message 1.
+    fn identify(presenter: Self::Presenter, identity: Vec<u8>) -> Self::Presenter {
+        let _ = identity;
+        presenter
+    }
+    /// The first flight of the session the listener presents on this carrier, for the
+    /// carrier its Establish in `mode` gives: one unit per carrier write, empty when none is
+    /// presented.
+    fn first_flight<'a>(
+        &self,
+        presenter: &'a mut Self::Presenter,
+        mode: RecordMode,
+    ) -> impl Future<Output = Vec<Vec<u8>>> + Send + 'a {
+        let _ = (presenter, mode);
+        std::future::ready(Vec::new())
+    }
+    /// The finished carrier with the PSK identity of its Establish, if any.
+    fn psk_identity(self, identity: Option<Vec<u8>>) -> Self {
+        let _ = identity;
+        self
+    }
+    /// The finished carrier with the session presented on it, if any.
+    fn presented(self, presenter: Option<Self::Presenter>) -> Self {
+        let _ = presenter;
+        self
+    }
 }
 
 impl Carrier for zmux::PipeIo {
@@ -71,6 +118,9 @@ impl Carrier for zmux::PipeIo {
     }
     async fn write(&mut self, unit: &[u8]) -> io::Result<()> {
         self.write_handshake(unit).await
+    }
+    async fn shutdown_write(&mut self) {
+        let _ = zmux::PipeIo::shutdown_write(self).await;
     }
     fn binding(&self) -> Option<Vec<u8>> {
         self.bound_exporter()
@@ -104,6 +154,30 @@ impl Carrier for zmux::PipeIo {
     fn replay(self, read: Vec<u8>) -> Self {
         self.with_prefix(read)
     }
+    type Presenter = zmux::adapter::Presenter;
+    fn identify(presenter: Self::Presenter, identity: Vec<u8>) -> Self::Presenter {
+        presenter.with_psk_identity(identity)
+    }
+    fn first_flight<'a>(
+        &self,
+        presenter: &'a mut Self::Presenter,
+        mode: RecordMode,
+    ) -> impl Future<Output = Vec<Vec<u8>>> + Send + 'a {
+        let flight = presenter.established_first_flight(self, mode);
+        async move { flight.await.to_vec() }
+    }
+    fn psk_identity(self, identity: Option<Vec<u8>>) -> Self {
+        match identity {
+            Some(id) => self.with_psk_identity(id),
+            None => self,
+        }
+    }
+    fn presented(self, presenter: Option<Self::Presenter>) -> Self {
+        match presenter {
+            Some(p) => self.with_presenter(p),
+            None => self,
+        }
+    }
 }
 
 #[cfg(feature = "blocking")]
@@ -126,6 +200,9 @@ impl Carrier for zmux::blocking::PipeIo {
     }
     async fn write(&mut self, unit: &[u8]) -> io::Result<()> {
         self.write_handshake(unit)
+    }
+    async fn shutdown_write(&mut self) {
+        zmux::blocking::PipeIo::shutdown_write(self);
     }
     fn binding(&self) -> Option<Vec<u8>> {
         self.bound_exporter()
@@ -173,5 +250,31 @@ impl Carrier for zmux::blocking::PipeIo {
     }
     fn replay(self, read: Vec<u8>) -> Self {
         self.with_prefix(read)
+    }
+    type Presenter = zmux::blocking::Presenter;
+    fn take_presenter(&mut self) -> Option<Self::Presenter> {
+        zmux::blocking::PipeIo::take_presenter(self)
+    }
+    fn identify(presenter: Self::Presenter, identity: Vec<u8>) -> Self::Presenter {
+        presenter.with_psk_identity(identity)
+    }
+    fn first_flight<'a>(
+        &self,
+        presenter: &'a mut Self::Presenter,
+        mode: RecordMode,
+    ) -> impl Future<Output = Vec<Vec<u8>>> + Send + 'a {
+        std::future::ready(presenter.established_first_flight(self, mode).to_vec())
+    }
+    fn psk_identity(self, identity: Option<Vec<u8>>) -> Self {
+        match identity {
+            Some(id) => self.with_psk_identity(id),
+            None => self,
+        }
+    }
+    fn presented(self, presenter: Option<Self::Presenter>) -> Self {
+        match presenter {
+            Some(p) => self.with_presenter(p),
+            None => self,
+        }
     }
 }

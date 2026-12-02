@@ -6,7 +6,7 @@ use std::alloc::{GlobalAlloc, Layout, System};
 use std::sync::atomic::{AtomicU64, Ordering};
 
 use zmux::PipeId;
-use zmux::shaping::{Effects, Event, EventKind, RecordPlan, RecordView, Shaper};
+use zmux::shaping::{Effects, Event, EventKind, RecordView, Shaper};
 use zmux_shaping::{MachineFactory, Options};
 
 struct Counting;
@@ -44,11 +44,10 @@ fn plans_and_events_do_not_allocate() {
     let mut now = 0;
     let step = |m: &mut zmux_shaping::MachineShaper, now: &mut u64| {
         *now += 50;
-        let mut plan = RecordPlan::default();
-        m.plan(
-            &RecordView::new(PipeId::new(0), 0, 0, 16382, *now),
-            &mut plan,
-        );
+
+        m.begin_records();
+        let _ = m.sample_record(&RecordView::new(PipeId::new(0), 0, 0, 16382, *now));
+        m.finish_records(1);
         for kind in [
             EventKind::Timer,
             EventKind::InjectionAccepted,

@@ -39,7 +39,7 @@ pub struct Candidate<D: Driver> {
     pub(super) id: Option<crate::CandidateId>,
     pub(super) cache_key: Option<Arc<str>>,
     pub(super) can_start: bool,
-    pub(super) layout: Vec<crate::AttachmentSpec>,
+    pub(super) layout: Vec<AttachmentSpec>,
 }
 
 impl<D: Driver> Clone for Candidate<D> {
@@ -133,14 +133,14 @@ impl<D: Driver> Candidate<D> {
             id: None,
             cache_key: None,
             can_start: true,
-            layout: vec![crate::AttachmentSpec::new(
+            layout: vec![AttachmentSpec::new(
                 crate::Directions::BOTH,
                 PipeOptions::default(),
             )],
         }
     }
 
-    /// Registers this candidate with a host identity and a stable v2 cache key.
+    /// Registers this candidate with a host identity and a stable cache key.
     #[must_use]
     pub fn with_identity(
         mut self,
@@ -169,7 +169,7 @@ impl<D: Driver> Candidate<D> {
     #[must_use]
     pub fn with_join_opener(
         mut self,
-        layout: Vec<crate::AttachmentSpec>,
+        layout: Vec<AttachmentSpec>,
         opener: CarrierOpenerFor<D::Carrier>,
     ) -> Self {
         self.layout = layout;
@@ -676,6 +676,8 @@ struct MemberFaultState {
     service_since: Option<Instant>,
     exposure_since: Option<Instant>,
     sampled_rtt: Option<Instant>,
+    /// Pins the cache entry while the member serves in all its directions.
+    health: Option<super::cache::HealthPin>,
 }
 
 struct MemberDirection {
@@ -726,18 +728,25 @@ impl MemberFaults {
             }
         }
         let service_since = needed.iter().all(|part| part.recovered).then_some(joined);
+        let mut faults = MemberFaultState {
+            source: Some(source),
+            needed,
+            window_closed: false,
+            faulted: false,
+            service_since,
+            exposure_since: None,
+            sampled_rtt: None,
+            health: None,
+        };
+        faults.sync_health();
+        let window_end = faults
+            .source
+            .as_ref()
+            .and_then(|source| joined.checked_add(source.cache.drop_window()));
         Arc::new(Self {
             joined,
-            window_end: joined.checked_add(source.cache.drop_window()),
-            state: std::sync::Mutex::new(MemberFaultState {
-                source: Some(source),
-                needed,
-                window_closed: false,
-                faulted: false,
-                service_since,
-                exposure_since: None,
-                sampled_rtt: None,
-            }),
+            window_end,
+            state: std::sync::Mutex::new(faults),
         })
     }
 
@@ -757,6 +766,7 @@ impl MemberFaults {
             state.service_since = state.service_since.map(|_| at);
         }
         state.source = next;
+        state.sync_health();
     }
 
     pub(crate) fn observe(&self, change: &crate::PipeHealthChange) {
@@ -780,6 +790,7 @@ impl MemberFaults {
         } else {
             state.service_since = None;
         }
+        state.sync_health();
         let settled = recovered && state.needed.iter().all(|part| part.settled);
         // The member became stable in all its directions: a pipe gain, which
         // makes the earlier drops final or ends an outage.
@@ -826,28 +837,39 @@ impl MemberFaults {
     }
 
     pub(super) fn observe_performance(&self, pipes: &[&crate::PipeStats]) {
-        let mut state = self
-            .state
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
         let rtt = pipes
             .iter()
             .filter_map(|pipe| pipe.protocol_rtt)
             .max_by_key(|sample| sample.0);
-        if let Some((at, rtt, valid_for)) = rtt
-            && state.sampled_rtt.is_none_or(|old| at > old)
+        if let Some(rtt) = rtt
+            && let Some(mut observation) = self.capture_rtt(rtt)
         {
-            state.sampled_rtt = Some(at);
-            state.observation(
-                CacheOutcome::Performance,
-                CarrierObservation {
-                    at: Some(at),
-                    rtt,
-                    valid_for,
-                    ..CarrierObservation::default()
-                },
-            );
+            observation.deliver();
         }
+    }
+
+    pub(super) fn capture_rtt(
+        &self,
+        (at, rtt, valid_for): (Instant, Duration, Duration),
+    ) -> Option<MemberRttObservation> {
+        let mut state = self
+            .state
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if state.sampled_rtt.is_some_and(|old| at <= old) {
+            return None;
+        }
+        state.sampled_rtt = Some(at);
+        let source = state.source.clone()?;
+        Some(MemberRttObservation(Some((
+            source,
+            CarrierObservation {
+                at: Some(at),
+                rtt,
+                valid_for,
+                ..CarrierObservation::default()
+            },
+        ))))
     }
 
     fn advance(&self, state: &mut MemberFaultState, now: Instant) -> Option<Instant> {
@@ -896,7 +918,33 @@ impl MemberFaults {
     }
 }
 
+/// One member measurement, addressed to the cache bound at capture.
+pub(super) struct MemberRttObservation(Option<(FeedbackSource, CarrierObservation)>);
+
+impl MemberRttObservation {
+    pub(super) fn deliver(&mut self) {
+        if let Some((source, sample)) = self.0.take() {
+            source.observation(CacheOutcome::Performance, sample);
+        }
+    }
+}
+
 impl MemberFaultState {
+    /// The single writer of the member's health pin.
+    fn sync_health(&mut self) {
+        let wanted = self
+            .source
+            .as_ref()
+            .filter(|_| self.service_since.is_some());
+        match (wanted, &self.health) {
+            (Some(source), Some(pin)) if pin.holds(&source.cache, &source.key) => {}
+            (Some(source), _) => {
+                self.health = Some(super::cache::HealthPin::new(&source.cache, &source.key));
+            }
+            (None, _) => self.health = None,
+        }
+    }
+
     fn stable(&self) -> bool {
         !self.needed.is_empty()
             && self
@@ -969,6 +1017,20 @@ impl<D: Driver> ChoiceSource<D> {
             candidate.variant.as_deref().unwrap_or_default(),
             now,
         )
+    }
+
+    #[cfg(all(feature = "test-hooks", feature = "tokio"))]
+    pub(super) fn fixture_ranking(&self) -> Vec<crate::CandidateId> {
+        self.ranked()
+            .into_iter()
+            .map(|entry| {
+                self.candidates[entry.index]
+                    .id
+                    .as_ref()
+                    .expect("registered candidate")
+                    .clone()
+            })
+            .collect()
     }
 
     fn ranked(&self) -> Vec<Ranked> {
@@ -1386,7 +1448,7 @@ fn feedback_transfer_keeps_original_window_and_closes_exposure() {
     };
     let old = cache(10);
     let next = cache(1);
-    let key = ("route".into(), crate::CarrierKind::Streaming, String::new());
+    let key = ("route".into(), CarrierKind::Streaming, String::new());
     let joined = origin.checked_sub(Duration::from_secs(20)).unwrap();
     let observer = MemberFaults {
         joined,
@@ -1408,6 +1470,7 @@ fn feedback_transfer_keeps_original_window_and_closes_exposure() {
             service_since: Some(joined),
             exposure_since: None,
             sampled_rtt: None,
+            health: None,
         }),
     };
     let boundary = joined + Duration::from_secs(10);
@@ -1424,18 +1487,18 @@ fn feedback_transfer_keeps_original_window_and_closes_exposure() {
         Some(boundary)
     );
     assert_eq!(
-        next.score("route", crate::CarrierKind::Streaming, "")
+        next.score("route", CarrierKind::Streaming, "")
             .window_survived,
         0.0
     );
     observer.observe_time(boundary);
     observer.transfer(None, boundary + Duration::from_secs(3));
     assert_eq!(
-        old.score("route", crate::CarrierKind::Streaming, "")
+        old.score("route", CarrierKind::Streaming, "")
             .window_survived,
         0.0
     );
-    let score = next.score("route", crate::CarrierKind::Streaming, "");
+    let score = next.score("route", CarrierKind::Streaming, "");
     assert!(score.window_survived > 0.0);
     assert!(score.post_window_seconds > 2.9);
 }

@@ -1,6 +1,6 @@
 [package]
 name = "zmux-rustls"
-version = "1.4.0"
+version = "1.4.1"
 edition = "2024"
 rust-version = "1.95"
 license = "Apache-2.0"
@@ -13,19 +13,19 @@ categories = ["network-programming"]
 [dependencies]
 # No crypto provider is chosen here: the application's rustls configuration
 # brings its own.
-tokio-rustls = { version = "0.26", default-features = false }
-tokio = { version = "1.54", default-features = false, features = ["net"] }
-zmux = { version = "1.4.0", path = "../.." }
+tokio-rustls = { version = "0.26.6", default-features = false }
+tokio = { version = "1.54.1", default-features = false, features = ["net"] }
+zmux = { version = "1.4.1", path = "../.." }
 
 [target.'cfg(windows)'.dependencies]
-tokio = { version = "1.54", default-features = false, features = ["time"] }
+tokio = { version = "1.54.1", default-features = false, features = ["time"] }
 
 [dev-dependencies]
 zmux = { path = "../..", features = ["test-hooks"] }
 zmux-testcert = { path = "../../testcert" }
-rustls = { version = "0.23", default-features = false, features = ["ring", "std"] }
-tokio = { version = "1.54", features = ["full", "test-util"] }
-tokio-rustls = { version = "0.26", default-features = false, features = ["ring"] }
+rustls = { version = "0.23.47", default-features = false, features = ["ring", "std"] }
+tokio = { version = "1.54.1", features = ["full", "test-util"] }
+tokio-rustls = { version = "0.26.6", default-features = false, features = ["ring"] }
 
 [lints]
 workspace = true

@@ -187,7 +187,7 @@ async fn dropped_streams_are_released_after_pipe_0_went() {
     let client = Session::connect(carrier(), c).await.unwrap();
     let server = listener.accept().await.unwrap();
     client
-        .test_join(carrier(), PipeOptions::default())
+        .add_pipe(carrier(), PipeOptions::default())
         .await
         .unwrap();
     client.pipe(PipeId::new(0)).unwrap().abort().unwrap();

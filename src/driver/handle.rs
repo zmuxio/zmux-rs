@@ -19,6 +19,8 @@ use std::collections::VecDeque;
 use std::future::Future;
 use std::pin::Pin;
 use std::sync::{Arc, OnceLock, Weak};
+#[cfg(all(feature = "test-hooks", feature = "blocking"))]
+use std::sync::{Condvar, Mutex as StdMutex};
 use std::task::{Context, Poll, Waker};
 use std::time::{Duration, Instant};
 
@@ -223,7 +225,6 @@ mod sealed {
 
 /// What the core needs to know about a carrier.
 pub struct CarrierInfo {
-    pub(crate) connection_memory: u64,
     #[cfg(feature = "tokio")]
     pub(crate) writer_memory: u64,
     pub(crate) accounting_sources: crate::CarrierHalfSources,
@@ -240,8 +241,6 @@ pub struct CarrierInfo {
     pub(crate) write_overhead: u16,
     /// The largest record the carrier takes ([`crate::PipeIo::with_max_record`]).
     pub(crate) max_record: Option<usize>,
-    /// The padding of a handshake run on the carrier before the session.
-    pub(crate) establish_receipts: crate::shaping::EstablishReceipts,
     pub(crate) admitted: Option<crate::AdmittedValue>,
     pub(crate) bound_prefix: Option<[u8; 16]>,
     /// The carrier declares the Bound contract ([`crate::PipeIo::with_carrier_secure`]).
@@ -250,8 +249,20 @@ pub struct CarrierInfo {
     pub(crate) split: bool,
     /// The carrier reports its own failure ([`crate::PipeIo::with_reports_failure`]).
     pub(crate) reports_failure: bool,
-    /// The record mode of an Establish this carrier ran.
+}
+
+/// What of a bootstrap carrier its session's core takes at creation
+/// ([`State::bootstrap_core`]).
+#[derive(Clone, Copy)]
+pub(crate) struct BootstrapShape {
+    pub(crate) exporter: bool,
+    pub(crate) max_record: Option<usize>,
+    /// The carrier's memory for the session; `None` when it overflows.
+    pub(crate) memory: Option<u64>,
     pub(crate) first_mode: Option<crate::proto::seal::RecordMode>,
+    pub(crate) establish_receipts: crate::shaping::EstablishReceipts,
+    pub(crate) inbound: Option<Framing>,
+    pub(crate) outbound: Option<Framing>,
 }
 
 #[cfg(test)]
@@ -414,12 +425,150 @@ type LocatorMap<T> = (std::collections::HashMap<Vec<u8>, Weak<T>>, usize);
 
 pub(crate) struct LocatorTable<T> {
     map: Mutex<LocatorMap<T>>,
+    /// The Locators of presented sessions not registered yet.
+    pub(crate) pending: Arc<PendingLocators>,
 }
 
 impl<T> Default for LocatorTable<T> {
     fn default() -> Self {
         Self {
             map: Mutex::new((std::collections::HashMap::new(), 0)),
+            pending: Arc::default(),
+        }
+    }
+}
+
+/// The Locators a listener's peers may hold before the sessions they name
+/// are registered: those of sessions it presented on carriers it has not
+/// classified yet (their parameters went out). A join that names one waits
+/// until the session is registered or its presentation is dropped; the
+/// Locator itself names no session before.
+#[derive(Default)]
+pub(crate) struct PendingLocators {
+    map: Mutex<PendingMap>,
+    /// The joins waiting on a pending Locator, for tests.
+    #[cfg(all(feature = "test-hooks", feature = "tokio"))]
+    async_waiters: tokio::sync::watch::Sender<usize>,
+    /// The same count, for the std driver's tests.
+    #[cfg(all(feature = "test-hooks", feature = "blocking"))]
+    blocking_waiters: (StdMutex<usize>, Condvar),
+}
+
+/// The pending Locators: their holds and the wakers of the joins waiting.
+type PendingMap = std::collections::HashMap<Vec<u8>, (usize, Vec<Waker>)>;
+
+/// A join waiting on a pending Locator ([`PendingLocators::waiting`]).
+pub(crate) struct WaitingJoin<'a>(&'a PendingLocators);
+
+impl Drop for WaitingJoin<'_> {
+    fn drop(&mut self) {
+        #[cfg(all(feature = "test-hooks", feature = "tokio"))]
+        self.0.async_waiters.send_modify(|n| *n -= 1);
+        #[cfg(all(feature = "test-hooks", feature = "blocking"))]
+        self.0.count(false);
+        let _ = self.0;
+    }
+}
+
+impl PendingLocators {
+    /// Counts a join that waits on a pending Locator while the result lives.
+    pub(crate) fn waiting(&self) -> WaitingJoin<'_> {
+        #[cfg(all(feature = "test-hooks", feature = "tokio"))]
+        self.async_waiters.send_modify(|n| *n += 1);
+        #[cfg(all(feature = "test-hooks", feature = "blocking"))]
+        self.count(true);
+        WaitingJoin(self)
+    }
+
+    #[cfg(all(feature = "test-hooks", feature = "blocking"))]
+    fn count(&self, more: bool) {
+        let (n, changed) = &self.blocking_waiters;
+        let mut n = n.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        if more {
+            *n += 1;
+        } else {
+            *n -= 1;
+        }
+        changed.notify_all();
+    }
+
+    /// Blocks until at least `n` joins wait on a pending Locator.
+    #[cfg(all(feature = "test-hooks", feature = "blocking"))]
+    pub(crate) fn wait_joins_waiting(&self, n: usize) {
+        let (count, changed) = &self.blocking_waiters;
+        let held = count
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        drop(
+            changed
+                .wait_while(held, |c| *c < n)
+                .unwrap_or_else(std::sync::PoisonError::into_inner),
+        );
+    }
+
+    /// Resolves once at least `n` joins wait on a pending Locator.
+    #[cfg(all(feature = "test-hooks", feature = "tokio"))]
+    pub(crate) async fn joins_waiting(&self, n: usize) {
+        let _ = self.async_waiters.subscribe().wait_for(|w| *w >= n).await;
+    }
+
+    /// Holds `locator` pending until the returned hold is dropped.
+    pub(crate) fn hold(self: &Arc<Self>, locator: Vec<u8>) -> PendingLocator {
+        super::sync::lock(&self.map)
+            .entry(locator.clone())
+            .or_default()
+            .0 += 1;
+        PendingLocator {
+            set: self.clone(),
+            locator,
+        }
+    }
+
+    /// Whether a presented session holds `locator`.
+    pub(crate) fn is_pending(&self, locator: &[u8]) -> bool {
+        super::sync::lock(&self.map).contains_key(locator)
+    }
+
+    /// Ready once no presented session holds `locator`.
+    pub(crate) fn settled<'a>(&'a self, locator: &'a [u8]) -> impl Future<Output = ()> + 'a {
+        std::future::poll_fn(move |cx| {
+            let mut map = super::sync::lock(&self.map);
+            match map.get_mut(locator) {
+                None => Poll::Ready(()),
+                Some((_, wakers)) => {
+                    if !wakers.iter().any(|w| w.will_wake(cx.waker())) {
+                        wakers.push(cx.waker().clone());
+                    }
+                    Poll::Pending
+                }
+            }
+        })
+    }
+}
+
+/// A presented session's hold on its Locator ([`PendingLocators::hold`]):
+/// dropped once the session is registered, or with the presentation; its
+/// waiting joins are woken then.
+pub(crate) struct PendingLocator {
+    set: Arc<PendingLocators>,
+    locator: Vec<u8>,
+}
+
+impl Drop for PendingLocator {
+    fn drop(&mut self) {
+        let wakers = {
+            let mut map = super::sync::lock(&self.set.map);
+            match map.get_mut(&self.locator) {
+                Some((holds, _)) if *holds > 1 => {
+                    *holds -= 1;
+                    Vec::new()
+                }
+                Some(_) => map.remove(&self.locator).map(|e| e.1).unwrap_or_default(),
+                None => Vec::new(),
+            }
+        };
+        for w in wakers {
+            w.wake();
         }
     }
 }
@@ -531,10 +680,7 @@ pub struct State<D: Driver> {
     /// Pipe state changes and suspensions seen so far ([`Session::pipes_changed_op`]).
     pipe_changes: u64,
     pub(super) control: Option<Box<ControlState>>,
-    /// The outcome slots of the unretired pipes that have handles
-    /// ([`Pipe::end`]).
-    pipe_ends: std::collections::HashMap<u64, Weak<PipeOutcome>>,
-    /// The common single-pipe session needs no table or wait slot until a handle is taken.
+    pipe_ends: PipeOutcomes,
     bootstrap: Weak<Attachment>,
     protocol: Option<String>,
     /// The bootstrap carrier's TLS handshake, when this process ran it.
@@ -658,14 +804,14 @@ impl<D: Driver> State<D> {
         let mut paths = self.core.pipes_at(now);
         let bootstrap = self.bootstrap.upgrade();
         for path in &mut paths {
-            let end = self.pipe_ends.get(&path.pipe.0).and_then(Weak::upgrade);
+            let end = self.pipe_ends.get(path.pipe.0);
             let cache = if path.pipe == PipeId(0) {
                 bootstrap
                     .as_ref()
                     .and_then(|pipe| pipe.sample_cache())
-                    .or_else(|| end.as_ref().and_then(|end| end.sample.get()))
+                    .or_else(|| end.and_then(|end| end.sample.get()))
             } else {
-                end.as_ref().and_then(|end| end.sample.get())
+                end.and_then(|end| end.sample.get())
             };
             path.carrier_loss = cache.and_then(|cache| cache.loss(now));
         }
@@ -733,41 +879,28 @@ impl<D: Driver> State<D> {
         })
     }
 
-    /// A session on a bootstrap carrier: the core with the carrier attached.
-    pub(crate) fn new(
+    /// The core of a session on a bootstrap carrier, with the carrier
+    /// attached and before any I/O: everything its parameters announce is
+    /// fixed here, so that a listener may write them before it classifies
+    /// the carrier (SPEC.md Section 13.2 rule 7) and start the session on
+    /// this core ([`Self::with_core`]).
+    pub(crate) fn bootstrap_core(
         config: Arc<Config>,
         role: Role,
         transport: Option<Role>,
         locator: Option<&[u8]>,
-        carrier: CarrierInfo,
-        io: D::Io,
+        carrier: BootstrapShape,
         listener_budget: Option<Arc<crate::proto::memory::Ledger>>,
-    ) -> Result<Self, ConnectError> {
+    ) -> Result<core::SessionCore, ConnectError> {
         let now = config.clock_domain.now_with(D::now);
-        if config.pipe_auth.exporter && carrier.exporter.is_none() {
+        if carrier.first_mode.is_none() && config.pipe_auth.exporter && !carrier.exporter {
             return Err(ConnectError::InvalidConfig(crate::InvalidConfig::new(
                 "pipe_auth",
                 "the exporter on a carrier without an exporter",
             )));
         }
         check_pipe_record_limit(carrier.max_record).map_err(ConnectError::InvalidConfig)?;
-        let events = EventQueue::new();
-        let mut window_hook = WindowHook::new(&config);
-        // A tracer starts the hook context with the session.
-        let id = crate::SessionId::next();
-        let traces = TraceQueue::new(&config, id).map(Box::new);
-        let start_hook = traces.as_deref().is_some_and(TraceQueue::has_callback);
-        if start_hook {
-            window_hook.mark_started();
-        }
-        let datagram_limiter = config.datagram_limiter.clone();
-        let log_dropped = Arc::new(std::sync::atomic::AtomicU64::new(0));
-        let logger = session_logger(&config, id, &log_dropped);
-        let carrier_memory = carrier.connection_memory;
-        #[cfg(feature = "tokio")]
-        let carrier_memory = carrier_memory
-            .checked_add(carrier.writer_memory)
-            .ok_or(ConnectError::MemoryBudget)?;
+        let carrier_memory = carrier.memory.ok_or(ConnectError::MemoryBudget)?;
         let mut core = core::SessionCore::new_in(
             config,
             role,
@@ -779,12 +912,9 @@ impl<D: Driver> State<D> {
         if let Some(l) = locator {
             core.set_locator(l).map_err(ConnectError::InvalidConfig)?;
         }
-        if carrier.exporter.is_some() {
+        if carrier.exporter {
             core.announce_bootstrap_exporter();
         }
-        // A session on the secure carrier takes its source from there, and
-        // pipe_auth then names none; any other first pipe needs a source of
-        // pipe_auth for multipath or resume.
         core.config()
             .check_source(carrier.first_mode.is_some())
             .map_err(ConnectError::InvalidConfig)?;
@@ -794,6 +924,29 @@ impl<D: Driver> State<D> {
         core.complete_establish(carrier.establish_receipts)
             .map_err(ConnectError::InvalidConfig)?;
         core.attach_bootstrap(carrier.inbound, carrier.outbound, now);
+        Ok(core)
+    }
+
+    /// A session on `core`, made by [`Self::bootstrap_core`] for `carrier`.
+    pub(crate) fn with_core(
+        mut core: core::SessionCore,
+        transport: Option<Role>,
+        carrier: CarrierInfo,
+        io: D::Io,
+    ) -> Result<Self, ConnectError> {
+        let events = EventQueue::new();
+        let config = core.config();
+        let mut window_hook = WindowHook::new(config);
+        // A tracer starts the hook context with the session.
+        let id = crate::SessionId::next();
+        let traces = TraceQueue::new(config, id).map(Box::new);
+        let start_hook = traces.as_deref().is_some_and(TraceQueue::has_callback);
+        if start_hook {
+            window_hook.mark_started();
+        }
+        let datagram_limiter = config.datagram_limiter.clone();
+        let log_dropped = Arc::new(std::sync::atomic::AtomicU64::new(0));
+        let logger = session_logger(config, id, &log_dropped);
         carrier
             .attachment
             .enable_accounting(&mut core, id, PipeId(0), carrier.accounting_sources.clone())
@@ -804,6 +957,10 @@ impl<D: Driver> State<D> {
             carrier.attachment.hold_reader_memory(grant);
         }
         carrier.describe(&mut core, PipeId(0));
+        #[cfg(feature = "tokio")]
+        if let Some(defaults) = carrier.attachment.pool_defaults() {
+            core.set_bootstrap_carrier_defaults(defaults.fate_group, defaults.liveness);
+        }
         let admitted = carrier.admitted.clone();
         let boot_exporter = carrier.exporter.clone().map(Box::new);
         Ok(Self {
@@ -823,7 +980,11 @@ impl<D: Driver> State<D> {
             control: None,
             locator_hook: None,
             bootstrap: Arc::downgrade(&carrier.attachment),
-            pipe_ends: std::collections::HashMap::new(),
+            pipe_ends: PipeOutcomes {
+                bootstrap: None,
+                bootstrap_rtt: None,
+                joined: std::collections::HashMap::new(),
+            },
             protocol: carrier.protocol,
             tls: carrier.tls,
             window_hook,
@@ -858,14 +1019,47 @@ impl<D: Driver> State<D> {
         let mut snapshot = self
             .core
             .capacity_snapshot(authorizing, joined_carriers + bootstrap);
-        snapshot.observed = self.pipe_changes;
-        {
-            snapshot.reserved_attachments = self.reserved_joins();
-            if let Some(resources) = &self.join_resources {
-                snapshot.observed = snapshot.observed.wrapping_add(resources.released());
+        snapshot.reserved_attachments = self.reserved_joins();
+        snapshot.observed = self.capacity_observed();
+        snapshot
+    }
+
+    pub(super) fn capacity_observed(&self) -> u64 {
+        self.pipe_changes.wrapping_add(
+            self.join_resources
+                .as_deref()
+                .map_or(0, JoinResources::released),
+        )
+    }
+
+    pub(super) fn attempt_progress(
+        &self,
+        pipes: &[(PipeId, Arc<PipeOutcome>)],
+    ) -> (Vec<PipeId>, Vec<PipeId>, Option<PipeError>) {
+        let mut replied = Vec::new();
+        let mut confirmed = Vec::new();
+        let mut failure = None;
+        for (id, end) in pipes {
+            match attachment_result(&self.core, *id, end) {
+                Some(Ok(())) => {
+                    replied.push(*id);
+                    confirmed.push(*id);
+                }
+                Some(Err(error)) => {
+                    failure.get_or_insert(error);
+                }
+                None => {
+                    if self
+                        .core
+                        .pipe_joined(*id)
+                        .is_some_and(|result| result.is_ok())
+                    {
+                        replied.push(*id);
+                    }
+                }
             }
         }
-        snapshot
+        (replied, confirmed, failure)
     }
 
     pub(super) fn observe_carrier_release(&mut self) -> tokio::sync::watch::Receiver<()> {
@@ -898,29 +1092,20 @@ impl<D: Driver> State<D> {
         super::attachment::CarrierReservation::new(resources, count, limit)
     }
 
-    /// The outcome slot that the handles of pipe `id` share.
-    pub(super) fn verified_reply(&self, id: PipeId, at: Instant) {
-        if let Some(end) = self.pipe_ends.get(&id.0).and_then(Weak::upgrade) {
-            end.verified_reply(at);
-        }
-    }
-
     pub(super) fn pipe_end(&mut self, id: PipeId) -> Arc<PipeOutcome> {
-        if let Some(end) = self.pipe_ends.get(&id.0).and_then(Weak::upgrade) {
-            return end;
+        if let Some(end) = self.pipe_ends.get(id.0) {
+            return end.clone();
         }
-        let end = if id == PipeId(0)
+        if id == PipeId(0)
             && let Some(carrier) = self.bootstrap.upgrade()
         {
-            carrier.outcome().clone()
-        } else {
-            // A handle first requested after retirement has no live resources.
-            // Even this empty group completes through the last-owner destructor.
-            let end = Arc::<PipeOutcome>::default();
-            end.released.finish_into(&mut WakeList::default());
-            end
-        };
-        self.pipe_ends.insert(id.0, Arc::downgrade(&end));
+            let end = carrier.outcome().clone();
+            self.pipe_ends.bootstrap = Some(end.clone());
+            return end;
+        }
+        // A pipe that has already retired has no remaining carrier work.
+        let end = Arc::<PipeOutcome>::default();
+        end.released.finish_into(&mut WakeList::default());
         end
     }
 
@@ -928,7 +1113,18 @@ impl<D: Driver> State<D> {
     /// snapshot (the latter stays empty for a pipe the core does not hold).
     fn pipe_slots(&mut self, id: PipeId) -> PipeSlots {
         let last = self.core.pipe_final(id).unwrap_or_default();
-        (self.pipe_end(id), last)
+        let end = self.pipe_end(id);
+        self.note_pipe_direction(id);
+        (end, last)
+    }
+
+    fn note_pipe_direction(&mut self, id: PipeId) {
+        if self.core.pipe_state(id, PipeHalf::Outbound).is_none()
+            && self.core.pipe_state(id, PipeHalf::Inbound).is_some()
+        {
+            self.pipe_ends
+                .commit_first_rtt(id, Err(PipeError::WrongDirection));
+        }
     }
 
     /// Drains the core's events and wakes the operations they concern.
@@ -945,9 +1141,54 @@ impl<D: Driver> State<D> {
         let _ = self.revision.send(());
     }
 
+    fn dispatch_pipe_retired(
+        &mut self,
+        pipe: PipeId,
+        join_failure: Option<crate::PipeFailure>,
+        failed: bool,
+    ) {
+        self.pipe_changes += 1;
+        // Set before the waits wake: a join that ended unconfirmed
+        // (refused, say) keeps its error for its handles.
+        if let Some(end) = self.pipe_ends.remove(pipe.0) {
+            if let Some(f) = join_failure {
+                let _ = end.join.set(Err(PipeError::Failed(f)));
+            }
+            let error = end
+                .join
+                .get()
+                .and_then(|result| result.as_ref().err())
+                .cloned()
+                .unwrap_or(PipeError::UnknownPipe);
+            end.first_rtt.get_or_init(|| Err(Box::new(error)));
+        }
+        if pipe == PipeId(0) {
+            self.pipe_ends
+                .commit_first_rtt(pipe, Err(PipeError::UnknownPipe));
+        }
+        self.waiters.wake_list(List::Pipes, &mut self.wakes);
+        self.waiters.wake_list(List::Channel, &mut self.wakes);
+        if self.traces.is_some() {
+            let e = TraceQueue::retired(pipe, failed);
+            self.trace(&TraceRecord::Event(e));
+        }
+        self.events.retire(pipe.0, failed);
+        self.waiters.wake_list(List::Events, &mut self.wakes);
+    }
+
     fn dispatch_events(&mut self) {
         let mut members_retired = false;
         while let Some(e) = self.core.poll_event() {
+            let addition_ended = match &e {
+                CoreEvent::PipeHealthChanged(change)
+                    if change.after.state == crate::PipeHealthState::Ended =>
+                {
+                    Some(change.pipe)
+                }
+                CoreEvent::PipeState { pipe, state, .. } if state.is_terminal() => Some(*pipe),
+                CoreEvent::PipeRetired { pipe, .. } => Some(*pipe),
+                _ => None,
+            };
             let w = &mut self.waiters;
             let wakes = &mut self.wakes;
             members_retired |= matches!(e, CoreEvent::PipeRetired { .. });
@@ -1004,7 +1245,7 @@ impl<D: Driver> State<D> {
                     }
                 }
                 CoreEvent::PipeHealthChanged(change) => {
-                    if let Some(end) = self.pipe_ends.get(&change.pipe.0).and_then(Weak::upgrade) {
+                    if let Some(end) = self.pipe_ends.get(change.pipe.0) {
                         end.report_health(&change);
                     }
                     self.pipe_changes += 1;
@@ -1017,8 +1258,25 @@ impl<D: Driver> State<D> {
                 CoreEvent::MemberRotationDue => {
                     self.notify_capacity_change();
                 }
+                CoreEvent::PipeFirstRtt(pipe) => {
+                    self.pipe_ends.commit_first_rtt(pipe, Ok(()));
+                    w.wake_list(List::Pipes, wakes);
+                }
+                CoreEvent::PipeSendEnded { pipe, failure } => {
+                    let error = self
+                        .pipe_ends
+                        .get(pipe.0)
+                        .and_then(|end| end.join.get())
+                        .and_then(|result| result.as_ref().err())
+                        .cloned()
+                        .unwrap_or_else(|| {
+                            failure.map_or(PipeError::UnknownPipe, PipeError::Failed)
+                        });
+                    self.pipe_ends.commit_first_rtt(pipe, Err(error));
+                    w.wake_list(List::Pipes, wakes);
+                }
                 CoreEvent::PipeAttached { pipe } => {
-                    if let Some(end) = self.pipe_ends.get(&pipe.0).and_then(Weak::upgrade) {
+                    if let Some(end) = self.pipe_ends.get(pipe.0) {
                         let _ = end.join.set(Ok(()));
                     }
                     self.enroll_confirmed_members(Some(pipe));
@@ -1030,22 +1288,7 @@ impl<D: Driver> State<D> {
                     join_failure,
                     failed,
                 } => {
-                    self.pipe_changes += 1;
-                    // Set before the waits wake: a join that ended unconfirmed
-                    // (refused, say) keeps its error for its handles.
-                    if let Some(end) = self.pipe_ends.remove(&pipe.0).and_then(|end| end.upgrade())
-                        && let Some(f) = join_failure
-                    {
-                        let _ = end.join.set(Err(PipeError::Failed(f)));
-                    }
-                    self.waiters.wake_list(List::Pipes, &mut self.wakes);
-                    self.waiters.wake_list(List::Channel, &mut self.wakes);
-                    if self.traces.is_some() {
-                        let e = TraceQueue::retired(pipe, failed);
-                        self.trace(&TraceRecord::Event(e));
-                    }
-                    self.events.retire(pipe.0, failed);
-                    self.waiters.wake_list(List::Events, &mut self.wakes);
+                    self.dispatch_pipe_retired(pipe, join_failure, failed);
                 }
                 CoreEvent::JoinAuthFailed { reason } => {
                     self.app_event(AppEvent::JoinAuthFailed { reason, count: 1 });
@@ -1082,6 +1325,15 @@ impl<D: Driver> State<D> {
                     standby,
                     weight,
                     source,
+                }),
+                CoreEvent::PipeHold {
+                    pipe,
+                    held,
+                    held_by,
+                } => self.app_event(AppEvent::PipeHold {
+                    pipe,
+                    held,
+                    held_by,
                 }),
                 CoreEvent::TierSaturation {
                     priority,
@@ -1146,10 +1398,7 @@ impl<D: Driver> State<D> {
                     super::capacity_change::close_batches(self);
                     self.transfer_controller_feedback(None);
                     let (w, wakes) = (&mut self.waiters, &mut self.wakes);
-                    for end in self.pipe_ends.values().filter_map(Weak::upgrade) {
-                        end.join
-                            .get_or_init(|| Err(PipeError::SessionLost(e.clone())));
-                    }
+                    self.pipe_ends.close(&e);
                     w.close(wakes);
                     // From CLOSED on nothing enters the queue, and the
                     // tracer's `closed` is the last call.
@@ -1162,6 +1411,9 @@ impl<D: Driver> State<D> {
                     self.waiters.wake_list(List::Close, &mut self.wakes);
                 }
                 _ => {}
+            }
+            if let Some(pipe) = addition_ended {
+                super::capacity_change::addition_ended(self, pipe);
             }
         }
         if members_retired {
@@ -1549,6 +1801,13 @@ impl<D: Driver> Shared<D> {
         r
     }
 
+    #[cfg(feature = "tokio")]
+    pub(super) fn application_handle(self: &Arc<Self>) -> Session<D> {
+        Session {
+            conn: ConnRef::new(self.clone()),
+        }
+    }
+
     /// Abandons the session if it is not established yet: closed without
     /// `CONNECTION_CLOSE` (the core's `abandon`).
     pub(crate) fn abandon(&self) {
@@ -1894,6 +2153,7 @@ impl<D: Driver> Shared<D> {
     }
 
     /// Admits an authenticated carrier and captures its authorization work.
+    #[allow(clippy::too_many_arguments)]
     pub(super) fn begin_join_authorization(
         self: &Arc<Self>,
         join: &core::PeerJoin,
@@ -1902,12 +2162,13 @@ impl<D: Driver> Shared<D> {
         sources: &crate::CarrierHalfSources,
         carrier: &Attachment,
         deadline: Option<Instant>,
+        report: Option<super::activation::InboundReport>,
     ) -> Result<Option<crate::Decision<bool>>, JoinError> {
         let mut st = self.lock();
         Self::check_join_admission(&mut st, deadline)?;
         let policy = st.core.session_policy();
         let auth_generation = join.auth_generation();
-        if policy.auth_generation != auth_generation {
+        if st.core.auth_generation() != auth_generation {
             return Err(JoinError::AuthorizationChanged);
         }
         if !policy.permits_join_sources(Some(sources), join.halves()) {
@@ -1949,9 +2210,20 @@ impl<D: Driver> Shared<D> {
         Ok(Some(crate::Decision::later(async move {
             let work = D::join_callback(move || {
                 let answer = authorize.allows(request);
+                // Armed the moment the host says yes: the report is owed
+                // whatever happens to this Join afterwards.
+                if matches!(answer, crate::Decision::Now(Some(true)))
+                    && let Some(report) = &report
+                {
+                    report.arm();
+                }
                 crate::Decision::later(async move {
                     let _permit = permit;
-                    answer.settle().await == Some(Some(true))
+                    let allowed = answer.settle().await == Some(Some(true));
+                    if allowed && let Some(report) = &report {
+                        report.arm();
+                    }
+                    allowed
                 })
             })
             .await;
@@ -2018,11 +2290,16 @@ impl<D: Driver> Shared<D> {
         if let ConfirmedJoin::Attached { pipe, .. } = &v {
             // Before the session's first record on it.
             let pipe = *pipe;
-            st.pipe_ends.insert(pipe.0, Arc::downgrade(outcome));
+            st.pipe_ends.joined.insert(pipe.0, outcome.clone());
+            st.note_pipe_direction(pipe);
             st.core.set_pipe_carrier(pipe, kind);
             st.core.set_pipe_write_overhead(pipe, overhead);
             st.core.set_pipe_reports_failure(pipe, reports_failure);
             st.core.set_pipe_admitted(pipe, admitted);
+            // Attached and settled; nothing more until the activation hook returns.
+            if st.core.config().before_active.is_some() {
+                st.core.hold_active(pipe, now);
+            }
         }
         st.after_command();
         Ok(v)
@@ -2088,10 +2365,8 @@ impl<D: Driver> Drop for CloseOnDrop<'_, D> {
 /// Aborts a pipe that `add_pipe` started unless the call succeeded, also
 /// when its future is dropped: a failed or cancelled call leaves no pipe
 /// behind.
-#[cfg(feature = "test-hooks")]
 pub(crate) struct AbortUnlessAdded<'a, D: Driver>(pub(crate) Option<&'a Pipe<D>>);
 
-#[cfg(feature = "test-hooks")]
 impl<D: Driver> AbortUnlessAdded<'_, D> {
     /// The call succeeded: the pipe stays.
     pub(crate) fn added(mut self) {
@@ -2099,18 +2374,18 @@ impl<D: Driver> AbortUnlessAdded<'_, D> {
     }
 }
 
-#[cfg(feature = "test-hooks")]
 impl<D: Driver> Drop for AbortUnlessAdded<'_, D> {
     fn drop(&mut self) {
         if let Some(p) = self.0.take() {
-            p.command(|core, id| {
+            p.conn.command(|state| {
+                let now = state.now();
                 withdraw_join(
-                    core,
-                    id,
+                    &mut state.core,
+                    p.id,
                     &p.end,
                     false,
                     PipeError::CallerCancelled(None),
-                    D::now(),
+                    now,
                 );
             });
         }
@@ -2319,7 +2594,10 @@ impl<D: Driver> Session<D> {
         self.command(|st| st.core.drain_attachments(pipes, st.now(), |_| Ok(())))
     }
 
-    /// Commits a newer local capacity and authorization policy.
+    /// Commits a newer local capacity and authorization policy. A replacement
+    /// authorizer applies to future calls. Set
+    /// [`crate::SessionPolicy::revoke_join_authorization`] to revoke existing
+    /// Join authorizations in the same commit.
     ///
     /// # Errors
     ///
@@ -2449,7 +2727,12 @@ impl<D: Driver> Session<D> {
         Open::new(
             &self.conn.inner,
             di(dir),
-            move |st: &mut State<D>| attempt::<D>(&mut st.core, dir, preamble),
+            // A waiting open also waits for receive memory: the core wakes
+            // openers after the budget's next release.
+            move |st: &mut State<D>| match attempt::<D>(&mut st.core, dir, preamble) {
+                Attempt::Failed(OpenError::MemoryBudget) => Attempt::Blocked,
+                a => a,
+            },
             |st: &mut State<D>, waits: bool| {
                 if waits {
                     st.core.count_credit_wait();
@@ -2668,6 +2951,13 @@ impl<D: Driver> Session<D> {
         )>,
     ) -> Result<Pipe<D>, PipeError> {
         let c = D::carrier_info(&mut pipe);
+        #[cfg(feature = "tokio")]
+        let merged = c
+            .attachment
+            .pool_defaults()
+            .map(|defaults| defaults.merge(opts.clone()));
+        #[cfg(feature = "tokio")]
+        let opts = merged.as_ref().unwrap_or(opts);
         let end = c.attachment.outcome().clone();
         (|| {
             D::check_carrier(&self.conn.0, &pipe)?;
@@ -2730,17 +3020,11 @@ impl<D: Driver> Session<D> {
                     return Err(PipeError::Failed(d.cause()));
                 }
                 let accounting = st.core.config().accounting;
-                if accounting.strict
-                    && c.accounting_sources.over_budget(
-                        outbound.is_some(),
-                        inbound.is_some(),
-                        accounting,
-                    )
-                {
-                    return Err(PipeError::InvalidOptions(crate::InvalidConfig::new(
-                        "accounting",
-                        "carrier source limit",
-                    )));
+                if accounting.enabled {
+                    c.attachment
+                        .accounting_sources(c.accounting_sources.clone())
+                        .check(outbound.is_some(), inbound.is_some(), accounting)
+                        .map_err(PipeError::InvalidOptions)?;
                 }
                 if submission.is_none()
                     && st.reserved_joins() != 0
@@ -2769,7 +3053,7 @@ impl<D: Driver> Session<D> {
                     .map_err(PipeError::InvalidOptions)?;
                 end.id.set(id).expect("one ID per submitted carrier");
                 c.describe(&mut st.core, id);
-                st.pipe_ends.insert(id.0, Arc::downgrade(&end));
+                st.pipe_ends.joined.insert(id.0, end.clone());
                 if let Some((submission, _)) = &submission {
                     submission.record(st, id, now);
                 }
@@ -2798,7 +3082,6 @@ impl<D: Driver> Session<D> {
     }
 
     /// The configured deadline for an individual submitted carrier.
-    #[cfg(feature = "test-hooks")]
     pub(crate) fn join_deadline(&self) -> Option<core::JoinDeadline> {
         let mut st = self.conn.lock();
         let now = st.now();
@@ -2876,7 +3159,7 @@ impl<D: Driver> Session<D> {
         if let Err(e) = D::attach(&self.conn.0, id.0, pipe) {
             drop(end);
             self.command(|st| {
-                st.pipe_ends.remove(&id.0);
+                st.pipe_ends.remove(id.0);
                 let _ = st.core.remove_pipe(id, false, st.now());
             });
             return Err(e);
@@ -2899,7 +3182,7 @@ impl<D: Driver> Session<D> {
             if let Some(e) = st.events.pop() {
                 return Some(Some(e));
             }
-            (st.core.error().is_some()).then_some(None)
+            st.core.error().is_some().then_some(None)
         })
     }
 
@@ -2971,6 +3254,37 @@ impl<D: Driver> Pipe<D> {
         domain: Option<std::num::NonZeroU64>,
     ) -> Result<(), PipeError> {
         self.command(|core, id| core.set_pipe_replica_domain(id, domain))
+    }
+
+    /// Replaces the provider source of this pipe's outgoing datagram
+    /// evidence for one carrier mode: the generation that
+    /// [`DatagramLossSample::source_generation`](crate::DatagramLossSample)
+    /// reports through [`Session::report_datagram_loss`].
+    /// `generation` must be strictly higher than the current one. The
+    /// path's loss and timing evidence are cleared, also when the first
+    /// source is installed, and the first sample of the new generation is
+    /// accepted whatever the time of the earlier ones. To declare the first
+    /// source and keep the evidence, report a sample with zero finalized
+    /// attempts instead.
+    ///
+    /// # Errors
+    ///
+    /// [`PipeError::NotEstablished`] before the session is established,
+    /// [`PipeError::UnknownPipe`] without a live sending direction, and
+    /// [`PipeError::InvalidArgument`] when the path keeps no datagram
+    /// evidence (no same-family peer, or no native channel) or the
+    /// generation is not strictly higher.
+    pub fn set_datagram_source_generation(
+        &self,
+        channel: crate::DatagramChannelKind,
+        generation: u64,
+    ) -> Result<(), PipeError> {
+        self.conn.command(|state| {
+            let now = state.now();
+            state
+                .core
+                .set_datagram_source_generation(self.id, channel, generation, now)
+        })
     }
 
     #[cfg(feature = "blocking")]
@@ -3059,7 +3373,6 @@ fn added_result(
     attachment_result(core, id, end).or_else(|| reply.then(|| core.pipe_joined(id)).flatten())
 }
 
-#[cfg(feature = "test-hooks")]
 fn withdraw_join(
     core: &mut core::SessionCore,
     id: PipeId,
@@ -3124,10 +3437,28 @@ impl<D: Driver> Pipe<D> {
         self.conn.command(|st| f(&mut st.core, self.id))
     }
 
+    pub(crate) fn first_rtt_op(&self) -> impl Future<Output = Result<(), PipeError>> + '_ {
+        Wait::new(
+            &self.conn.inner,
+            List::Pipes,
+            move |state: &mut State<D>| {
+                if state.core.pipe_ack_unavailable() {
+                    return Some(Err(PipeError::NotNegotiated));
+                }
+                let result = if self.id == PipeId(0) {
+                    state.pipe_ends.bootstrap_rtt.as_ref()
+                } else {
+                    self.end.first_rtt.get()
+                }?;
+                Some(result.as_ref().copied().map_err(|error| (**error).clone()))
+            },
+        )
+    }
+
     /// Waits until the pipe's join is confirmed (the outbound pipe ACTIVE,
     /// an inbound-only pipe open; pipe 0 once established), or fails: the
     /// join failed or timed out ([`PipeError::Failed`]), the pipe is gone,
-    /// the session ended. Adding a pipe never waits; this does.
+    /// the session ended.
     pub(crate) fn joined_op(&self) -> impl Future<Output = Result<(), PipeError>> + '_ {
         let (id, end) = (self.id, &self.end);
         Wait::new(&self.conn.inner, List::Pipes, move |st: &mut State<D>| {
@@ -3139,37 +3470,6 @@ impl<D: Driver> Pipe<D> {
 impl<D: Driver> Pipe<D> {
     pub(super) fn into_attempt_attachment(self) -> (PipeId, Arc<PipeOutcome>) {
         (self.id, self.end)
-    }
-
-    pub(super) fn attempt_progress(
-        shared: &Shared<D>,
-        pipes: &[(PipeId, Arc<PipeOutcome>)],
-    ) -> (Vec<PipeId>, Vec<PipeId>, Option<PipeError>) {
-        let state = shared.lock();
-        let mut replied = Vec::new();
-        let mut confirmed = Vec::new();
-        let mut failure = None;
-        for (id, end) in pipes {
-            match attachment_result(&state.core, *id, end) {
-                Some(Ok(())) => {
-                    replied.push(*id);
-                    confirmed.push(*id);
-                }
-                Some(Err(error)) => {
-                    failure.get_or_insert(error);
-                }
-                None => {
-                    if state
-                        .core
-                        .pipe_joined(*id)
-                        .is_some_and(|result| result.is_ok())
-                    {
-                        replied.push(*id);
-                    }
-                }
-            }
-        }
-        (replied, confirmed, failure)
     }
 
     /// Waits until the peer attached the pipe (see the core's
@@ -3945,36 +4245,85 @@ impl<D: Driver> SendStream<D> {
     }
 
     /// Selects the representation and queues a datagram in the session owner.
-    pub(crate) fn admit_packet(
+    /// Sends a packet on this packet stream in the core: as a datagram or
+    /// as a capsule in the stream's capsule queue. Never waits.
+    pub(crate) fn send_packet(
         &self,
         context: u64,
         data: Bytes,
         options: crate::DatagramSendOptions,
         policy: core::SendPolicy,
-    ) -> Result<core::PacketAdmission, DatagramError> {
+        shape: (usize, bool),
+    ) -> Result<core::PacketSent, DatagramError> {
         if self.conn.0.datagram_limiter.send.is_none() {
             return stream_command(&self.conn.0, self.key, |core, key| {
                 let now = core.config().clock_domain.now_with(D::now);
-                core.admit_stream_packet((key, context), data, options, policy, true, now)
+                core.send_stream_packet((key, context), data, options, policy, true, now, shape)
             });
         }
-        let (options, representation) = stream_command(&self.conn.0, self.key, |c, key| {
+        let representation = stream_command(&self.conn.0, self.key, |c, key| {
             let now = c.config().clock_domain.now_with(D::now);
-            c.prepare_stream_packet((key, context), data.len(), options, policy, now)
+            let r = c.prepare_stream_packet((key, context), data.len(), options, policy, now);
+            if let Err(e) = &r {
+                c.count_packet_result(key, &Err(e.clone()));
+            }
+            r
         })?;
-        if matches!(representation, core::PacketRepresentation::Capsule) {
-            return Ok(core::PacketAdmission::Capsule {
-                data,
-                deadline: options.deadline,
+        if let (options, core::PacketRepresentation::Capsule) = representation {
+            return stream_command(&self.conn.0, self.key, |core, key| {
+                core.queue_capsule(key, context, &data, options.deadline, shape.1, shape.0)
             });
         }
+        let options = representation.0;
         let allowance = self.conn.datagram_allowed(data.len());
         let queued = stream_command(&self.conn.0, self.key, |core, key| {
             core.tick(core.config().clock_domain.now_with(D::now));
-            core.commit_stream_packet(key, context, data, options, allowance.allowed())
+            let r = core
+                .commit_stream_packet(key, context, data, options, allowance.allowed())
+                .map(|()| core::PacketSent::Datagram);
+            core.count_packet_result(key, &r);
+            r.map(|_| ())
         });
         allowance.queued(queued)?;
-        Ok(core::PacketAdmission::Datagram)
+        Ok(core::PacketSent::Datagram)
+    }
+
+    /// The outcome of the blocking capsule write `id`, registering `waker`
+    /// to be woken by the stream's progress or end while it is queued.
+    pub(crate) fn poll_capsule(
+        &self,
+        waker: &Waker,
+        slot: &mut Option<Ticket>,
+        id: u64,
+    ) -> Poll<core::CapsuleOutcome> {
+        let mut st = self.conn.lock();
+        st.leave_stream(List::Writable(self.key), slot);
+        let outcome = st.core.capsule_outcome(self.key, id);
+        if outcome.is_none() {
+            st.wait_stream(List::Writable(self.key), slot, waker);
+        }
+        D::finish_write(&self.conn, st);
+        outcome.map_or(Poll::Pending, Poll::Ready)
+    }
+
+    /// Withdraws the blocking capsule write `id`; `true` when it was still
+    /// queued, and now will never be sent.
+    pub(crate) fn withdraw_capsule(&self, id: u64, expired: bool) -> bool {
+        stream_command(&self.conn.0, self.key, |core, key| {
+            core.withdraw_capsule(key, id, expired)
+        })
+    }
+
+    /// The packet stream's send counters.
+    pub(crate) fn packet_send_counts(&self) -> core::PacketSendCounts {
+        self.conn.lock().core.packet_send_counts(self.key)
+    }
+
+    /// Drops the stream's queued capsules, as its write closes.
+    pub(crate) fn close_capsules(&self) {
+        stream_command(&self.conn.0, self.key, |core, key| {
+            core.close_capsules(key, &StreamError::ClosedLocally);
+        });
     }
 
     pub(crate) fn resolve_splice_datagram_options(
@@ -4025,12 +4374,6 @@ impl<D: Driver> SendStream<D> {
         self.conn.lock().core.config().clock_domain.clone()
     }
 
-    pub(crate) fn expire_packet(&self) -> DatagramError {
-        stream_command(&self.conn.0, self.key, |core, _| {
-            core.drop_datagram_admission(crate::DatagramDrop::Deadline)
-        })
-    }
-
     /// Whether `recv` is the receiving part of this part's stream.
     #[must_use]
     pub fn same_stream(&self, recv: &RecvStream<D>) -> bool {
@@ -4060,19 +4403,6 @@ impl<D: Driver> SendStream<D> {
         st.core.write_room(self.key)?;
         st.wait_stream(List::Writable(self.key), slot, waker);
         Ok(())
-    }
-
-    /// Writes as much of `data` as the buffers take without copying,
-    /// advancing it: `Pending` (the writer registered) when they take
-    /// nothing.
-    pub(crate) fn poll_write_part(
-        &self,
-        waker: &Waker,
-        slot: &mut Option<Ticket>,
-        data: &mut crate::Chunk,
-    ) -> Poll<Result<usize, StreamError>> {
-        self.poll_write_part_before(waker, slot, data, None, None)
-            .map_ok(|written| written.expect("write without a deadline"))
     }
 
     /// Serializes expiry with first-byte acceptance by the target writer.
@@ -4538,13 +4868,15 @@ impl<D: Driver> RecvStream<D> {
         key: StreamKey,
         max: usize,
     ) -> Option<Result<Option<crate::Chunk>, StreamError>> {
-        Self::segment_step(core, key, max).map(|read| {
-            read.map(|chunk| {
-                chunk.map(|segment| crate::Chunk::backed(segment.bytes, segment.backing))
-            })
-        })
+        match core.read_chunk(key, max) {
+            Ok(None) => None,
+            Ok(Some((b, true))) if b.is_empty() => Some(Ok(None)),
+            Ok(Some((b, _))) => Some(Ok(Some(b))),
+            Err(e) => Some(Err(e)),
+        }
     }
 
+    #[cfg(feature = "tokio")]
     fn segment_step(
         core: &mut core::SessionCore,
         key: StreamKey,
@@ -5284,14 +5616,14 @@ impl<D: Driver> SessionApi<D> for Session<D> {
             let mut pipes = st.core.pipes();
             let bootstrap = st.bootstrap.upgrade();
             for stats in &mut pipes {
-                let end = st.pipe_ends.get(&stats.pipe.0).and_then(Weak::upgrade);
+                let end = st.pipe_ends.get(stats.pipe.0);
                 let cache = if stats.pipe == PipeId(0) {
                     bootstrap
                         .as_ref()
                         .and_then(|attachment| attachment.sample_cache())
-                        .or_else(|| end.as_ref().and_then(|end| end.sample.get()))
+                        .or_else(|| end.and_then(|end| end.sample.get()))
                 } else {
-                    end.as_ref().and_then(|end| end.sample.get())
+                    end.and_then(|end| end.sample.get())
                 };
                 if let Some(cache) = cache {
                     let (sample, refresh) = cache.read(now);
@@ -5864,6 +6196,57 @@ pub(crate) use session_adapter;
 
 /// The shared slots of a [`Pipe`] handle: how its join ended and its last
 /// options.
+/// A protocol attachment retains its result even when its carrier workers
+/// already exited. Keep the bootstrap slot inline with the session.
+struct PipeOutcomes {
+    bootstrap: Option<Arc<PipeOutcome>>,
+    bootstrap_rtt: Option<Result<(), Box<PipeError>>>,
+    joined: std::collections::HashMap<u64, Arc<PipeOutcome>>,
+}
+
+impl PipeOutcomes {
+    fn commit_first_rtt(&mut self, id: PipeId, result: Result<(), PipeError>) {
+        if id == PipeId(0) {
+            self.bootstrap_rtt
+                .get_or_insert_with(|| result.map_err(Box::new));
+        } else if let Some(end) = self.joined.get(&id.0) {
+            end.first_rtt.get_or_init(|| result.map_err(Box::new));
+        }
+    }
+
+    fn close(&mut self, cause: &SessionError) {
+        self.commit_first_rtt(PipeId(0), Err(PipeError::SessionLost(cause.clone())));
+        for end in self.values() {
+            end.join
+                .get_or_init(|| Err(PipeError::SessionLost(cause.clone())));
+        }
+        for end in self.joined.values() {
+            end.first_rtt
+                .get_or_init(|| Err(Box::new(PipeError::SessionLost(cause.clone()))));
+        }
+    }
+
+    fn get(&self, id: u64) -> Option<&Arc<PipeOutcome>> {
+        if id == 0 {
+            self.bootstrap.as_ref()
+        } else {
+            self.joined.get(&id)
+        }
+    }
+
+    fn remove(&mut self, id: u64) -> Option<Arc<PipeOutcome>> {
+        if id == 0 {
+            self.bootstrap.take()
+        } else {
+            self.joined.remove(&id)
+        }
+    }
+
+    fn values(&self) -> impl Iterator<Item = &Arc<PipeOutcome>> {
+        self.bootstrap.iter().chain(self.joined.values())
+    }
+}
+
 type PipeSlots = (Arc<PipeOutcome>, Arc<OnceLock<core::PipeFinal>>);
 
 /// The Pipe operations both drivers share: the public methods of each
@@ -5875,6 +6258,7 @@ pub(crate) trait PipeApi<D: Driver> {
     fn close(&self) -> Result<(), PipeError>;
     fn abort(&self) -> Result<(), PipeError>;
     fn update(&self, update: &crate::proto::session::PipeUpdate) -> Result<(), PipeError>;
+    fn set_hold(&self, hold: bool) -> Result<(), PipeError>;
     fn set_shaper(&self, shaper: Option<Box<dyn core::shaping::Shaper>>) -> Result<(), PipeError>;
     fn options(&self) -> PipeOptions;
     fn revalidate(&self) -> Result<(), PipeError>;
@@ -5911,6 +6295,10 @@ impl<D: Driver> PipeApi<D> for Pipe<D> {
 
     fn update(&self, update: &crate::proto::session::PipeUpdate) -> Result<(), PipeError> {
         self.command(|c, p| c.update_pipe(p, update))
+    }
+
+    fn set_hold(&self, hold: bool) -> Result<(), PipeError> {
+        self.command(|c, p| c.set_pipe_hold(p, hold))
     }
 
     fn set_shaper(&self, shaper: Option<Box<dyn core::shaping::Shaper>>) -> Result<(), PipeError> {
@@ -6007,6 +6395,17 @@ macro_rules! pipe_api {
         /// `PIPE_STATUS`, only when it differs from the request in force.
         pub fn update(&self, update: &crate::PipeUpdate) -> Result<(), crate::PipeError> {
             <Self as crate::driver::handle::PipeApi<$d>>::update(self, update)
+        }
+
+        /// Holds (`true`) or releases (`false`) the attachment for this
+        /// end (MULTIPATH Section 9.1): a held attachment stays joined and
+        /// probed and carries no traffic in either direction. Only the peer
+        /// releases its own hold. Holding the last serving attachment
+        /// suspends the session (resume) or closes it with `NO_VIABLE_PATH`.
+        /// Returns `PipeError::NotNegotiated` if the peer did not negotiate
+        /// hold. In that case the pipe keeps its current state.
+        pub fn set_hold(&self, hold: bool) -> Result<(), crate::PipeError> {
+            <Self as crate::driver::handle::PipeApi<$d>>::set_hold(self, hold)
         }
 
         /// Installs `shaper` on the pipe's outbound direction until the

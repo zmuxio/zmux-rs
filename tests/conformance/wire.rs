@@ -14,7 +14,9 @@ use zmux::proto::params::{
 };
 use zmux::proto::{Gates, record, varint};
 
-use crate::model::{FrameSpec, Int, ParamId, ParamSpec, ParamValue, PipeStatusName, RoleName};
+use crate::model::{
+    AckEntrySpec, FrameSpec, Int, ParamId, ParamSpec, ParamValue, PipeStatusName, RoleName,
+};
 use crate::support::to_hex;
 
 /// Appends `frame` to `out`, checking that `encoded_len` is exact.
@@ -136,7 +138,88 @@ pub fn param_block(list: &[ParamSpec]) -> Vec<u8> {
 /// Resolves a `$sent` placeholder: the bytes written on a lane of a pipe.
 pub type Sent<'a> = &'a dyn Fn(u64, u64) -> u64;
 
+/// `PIPE_ACK`, written by hand so that invalid entry orders can be encoded;
+/// a `$sent` value is written as a 4-byte varint, so that the record's
+/// length does not depend on it.
+fn encode_pipe_ack(
+    entries: &[AckEntrySpec],
+    ack_time: Option<u64>,
+    out: &mut Vec<u8>,
+    sent: Sent<'_>,
+) {
+    let mut put = |v: u64, width: usize| {
+        let start = out.len();
+        out.resize(start + width, 0);
+        varint::encode_with_width(v, width, &mut out[start..]).expect("varint");
+    };
+    put(FrameType::PIPE_ACK.0, varint::len(FrameType::PIPE_ACK.0));
+    if let Some(t) = ack_time {
+        put(t, varint::len(t));
+    }
+    put(entries.len() as u64, varint::len(entries.len() as u64));
+    for e in entries {
+        put(e.pipe, varint::len(e.pipe));
+        put(e.lane, varint::len(e.lane));
+        match e.position {
+            Int::Value(v) => put(v, varint::len(v)),
+            Int::Sent(s) => put(sent(s.pipe, s.lane) + s.plus, 4),
+        }
+        put(e.delay, varint::len(e.delay));
+    }
+}
+
 /// Encodes one frame object; `sent` resolves `$sent` placeholders.
+fn encode_pipe_quality(
+    batch_sequence: u64,
+    entries: &[crate::model::QualityEntrySpec],
+    out: &mut Vec<u8>,
+) {
+    let mut field = |value| {
+        let mut buf = [0; 8];
+        let n = varint::encode(value, &mut buf).unwrap();
+        out.extend_from_slice(&buf[..n]);
+    };
+    field(FrameType::PIPE_QUALITY.0);
+    field(batch_sequence);
+    field(entries.len() as u64);
+    for entry in entries {
+        for value in [
+            entry.pipe,
+            entry.interval_us,
+            entry.report_delay_us,
+            entry.delivered,
+            entry.load,
+            entry.flags,
+        ] {
+            field(value);
+        }
+        entry
+            .sent
+            .into_iter()
+            .chain(entry.lost)
+            .for_each(&mut field);
+    }
+}
+
+/// `PIPE_STATUS`, held (Status 2) as `Frame::PipeHold`.
+fn pipe_status(pipe: u64, seq: u64, status: PipeStatusName, priority: u64) -> Frame<'static> {
+    match status {
+        PipeStatusName::Held => {
+            Frame::PipeHold(zmux::proto::frame::PipeHold::new(pipe, seq, priority))
+        }
+        PipeStatusName::Available | PipeStatusName::Standby => Frame::PipeStatus(PipeStatus {
+            pipe_id: pipe,
+            sequence: seq,
+            status: if status == PipeStatusName::Standby {
+                PipeStatusValue::Standby
+            } else {
+                PipeStatusValue::Available
+            },
+            priority,
+        }),
+    }
+}
+
 pub fn encode_frame(spec: &FrameSpec, out: &mut Vec<u8>, sent: Sent<'_>) {
     let dir = |bidi: bool| if bidi { Dir::Bidi } else { Dir::Uni };
     match spec {
@@ -316,26 +399,12 @@ pub fn encode_frame(spec: &FrameSpec, out: &mut Vec<u8>, sent: Sent<'_>) {
                 priority: Priority::new(*urgency, *incremental).expect("urgency"),
             }),
         ),
-        FrameSpec::PipeAck { entries } => {
-            // Written by hand so that invalid entry orders can be encoded;
-            // a `$sent` value is written as a 4-byte varint, so that the
-            // record's length does not depend on it.
-            let mut put = |v: u64, width: usize| {
-                let start = out.len();
-                out.resize(start + width, 0);
-                varint::encode_with_width(v, width, &mut out[start..]).expect("varint");
-            };
-            put(FrameType::PIPE_ACK.0, varint::len(FrameType::PIPE_ACK.0));
-            put(entries.len() as u64, varint::len(entries.len() as u64));
-            for e in entries {
-                put(e.pipe, varint::len(e.pipe));
-                put(e.lane, varint::len(e.lane));
-                match e.position {
-                    Int::Value(v) => put(v, varint::len(v)),
-                    Int::Sent(s) => put(sent(s.pipe, s.lane) + s.plus, 4),
-                }
-                put(e.delay, varint::len(e.delay));
-            }
+        FrameSpec::PipeAck { entries, ack_time } => encode_pipe_ack(entries, *ack_time, out, sent),
+        FrameSpec::PipeQuality {
+            batch_sequence,
+            entries,
+        } => {
+            encode_pipe_quality(*batch_sequence, entries, out);
         }
         FrameSpec::PipeLane {
             lane_key,
@@ -362,18 +431,7 @@ pub fn encode_frame(spec: &FrameSpec, out: &mut Vec<u8>, sent: Sent<'_>) {
             seq,
             status,
             priority,
-        } => push(
-            out,
-            &Frame::PipeStatus(PipeStatus {
-                pipe_id: *pipe,
-                sequence: *seq,
-                status: match status {
-                    PipeStatusName::Available => PipeStatusValue::Available,
-                    PipeStatusName::Standby => PipeStatusValue::Standby,
-                },
-                priority: *priority,
-            }),
-        ),
+        } => push(out, &pipe_status(*pipe, *seq, *status, *priority)),
         FrameSpec::SessionEpoch {
             phase,
             epoch,
@@ -549,7 +607,39 @@ pub fn frame_json(frame: &Frame<'_>) -> Value {
                     })
                 })
                 .collect();
-            json!({"type": "PIPE_ACK", "entries": entries})
+            let mut v = json!({"type": "PIPE_ACK", "entries": entries});
+            if let Some(t) = f.ack_time() {
+                v["ack_time"] = json!(t);
+            }
+            v
+        }
+        Frame::PipeQuality(f) => {
+            let integer = |value| {
+                if value >= (1 << 53) {
+                    json!(u64::to_string(&value))
+                } else {
+                    json!(value)
+                }
+            };
+            let entries: Vec<_> = f
+                .entries()
+                .map(|entry| {
+                    let mut value = json!({
+                        "pipe": entry.pipe_id,
+                        "interval_us": entry.interval,
+                        "report_delay_us": integer(entry.report_delay),
+                        "delivered": entry.delivered,
+                        "load": entry.load,
+                        "flags": u64::from(entry.loss.is_some())
+                    });
+                    if let Some((sent, lost)) = entry.loss {
+                        value["sent"] = json!(sent);
+                        value["lost"] = json!(lost);
+                    }
+                    value
+                })
+                .collect();
+            json!({"type": "PIPE_QUALITY", "batch_sequence": integer(f.sequence()), "entries": entries})
         }
         Frame::PipeLane(f) => json!({
             "type": "PIPE_LANE", "lane_key": to_hex(&f.lane_key), "pipe": f.pipe_id,
@@ -566,6 +656,10 @@ pub fn frame_json(frame: &Frame<'_>) -> Value {
                 PipeStatusValue::Standby => "standby",
             },
             "priority": f.priority,
+        }),
+        Frame::PipeHold(f) => json!({
+            "type": "PIPE_STATUS", "pipe": f.pipe_id, "seq": f.sequence,
+            "status": "held", "priority": f.priority,
         }),
         Frame::SessionEpoch(f) => {
             use zmux::proto::frame::EpochPhase as P;

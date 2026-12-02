@@ -103,9 +103,7 @@ error at the other end, never a clean end.
   admitted request body or as a header on an encrypted downlink `GET`.
   HTTP exchange uses its request envelope for authentication. When an
   endpoint serves carriers protected by prefix tickets, configure exchange
-  with a PSK and a separate listener for the authenticated envelope.
-  `Endpoint::new` and `Options::validate_server` reject unauthenticated
-  exchange in that configuration with `InvalidInput`. Exchange client
+  with a separate listener for the authenticated envelope. Exchange client
   options accept application credentials for the creating request and
   reject `PrefixAuth`.
 - Redirects: a carrier request follows a redirect within its origin (the

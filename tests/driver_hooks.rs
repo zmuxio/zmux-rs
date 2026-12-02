@@ -157,7 +157,7 @@ async fn custom_transfer(mode: Mode, len: usize) -> (zmux::SessionStats, Arc<Lea
     .unwrap();
     // The view the policy answers for is complete before the first chunk.
     client
-        .test_join(
+        .add_pipe(
             PipeIo::from_tcp(TcpStream::connect(addr).await.unwrap()),
             PipeOptions::default(),
         )

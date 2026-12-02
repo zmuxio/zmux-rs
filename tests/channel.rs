@@ -87,6 +87,44 @@ fn negotiated_datagrams_go_on_the_channel() {
 }
 
 #[test]
+fn a_channel_datagram_can_overtake_its_senders_parameters() {
+    let mut p = Pair::attached(dgram_config(), dgram_config());
+    p.a.set_pipe_channel(P0, Some(ID), MAX, MAX);
+    p.b.set_pipe_channel(P0, Some(ID), MAX, MAX);
+
+    // The dialer sees the listener's parameters. Hold the dialer's own
+    // first reliable batch while the independent datagram channel runs.
+    assert!(p.send(false) > 0);
+    p.a.poll_transmit(P0, p.now, &mut p.out);
+    p.wire.clear();
+    p.out.copy_to_vec(&mut p.wire);
+    let len = p.out.stream_len();
+    assert!(len > 0);
+    p.a.transmit_progress(P0.into(), &mut p.out, len, true, p.now);
+    p.a.pipe_written(P0, len, p.now);
+    assert!(p.a.is_established() && !p.b.is_established());
+
+    let before = p.b.stats().datagrams_dropped_recv;
+    p.a.send_datagram(Bytes::from_static(b"too early"), true, p.now)
+        .unwrap();
+    assert_eq!(move_channel(&mut p.a, &mut p.b, p.now), 1);
+    assert_eq!(p.b.stats().datagrams_dropped_recv, before + 1);
+    assert_eq!(p.b.stats().datagrams_received_channel, 0);
+
+    assert_eq!(p.b.receive_in_place(P0, &p.wire, p.now), p.wire.len());
+    p.a.ping().unwrap();
+    p.pump();
+    assert!(p.b.is_established());
+    p.a.send_datagram(Bytes::from_static(b"ready"), true, p.now)
+        .unwrap();
+    assert_eq!(move_channel(&mut p.a, &mut p.b, p.now), 1);
+    assert_eq!(
+        p.b.recv_datagram(p.now).unwrap().as_deref(),
+        Some(&b"ready"[..])
+    );
+}
+
+#[test]
 fn records_without_a_negotiated_channel() {
     // The peer's carrier has no channel: it does not send the parameter.
     let mut p = pair(Some(MAX), None);
@@ -167,7 +205,7 @@ impl Shaper for NativeShaper {
     }
 
     fn on_event(&mut self, event: &Event, _: &mut Effects) {
-        self.0.lock().unwrap().push(*event);
+        self.0.lock().unwrap().push(event.clone());
     }
 }
 
@@ -624,8 +662,10 @@ impl Shaper for FlowDelay {
         Caps::PLAN | Caps::DATAGRAM_PLAN
     }
 
-    fn plan(&mut self, _: &zmux::shaping::RecordView, plan: &mut zmux::shaping::RecordPlan) {
+    fn sample_record(&mut self, _: &zmux::shaping::RecordView) -> zmux::shaping::RecordPlan {
+        let mut plan = zmux::shaping::RecordPlan::default();
         plan.delay = Duration::from_millis(2);
+        plan
     }
 
     fn plan_datagram(&mut self, _: &DatagramView, plan: &mut DatagramPlan) {
@@ -793,7 +833,7 @@ fn g4_native_original_keeps_session_and_flow_queue_charges() {
         let mut config = dgram_config();
         let datagram = config.datagram_config_mut();
         datagram.send_flow_queue = slots;
-        datagram.send_flow_bytes = flow_bytes;
+        datagram.stream_receive_bytes = Some(flow_bytes);
         datagram.send_bytes = session_bytes;
         let mut p = Pair::attached(config, dgram_config());
         p.a.set_pipe_channel(P0, Some(ID), MAX, MAX);
@@ -820,10 +860,16 @@ fn g4_native_original_keeps_session_and_flow_queue_charges() {
                 p.a.send_stream_datagram(stream, 1, Bytes::from_static(b"x"), true, p.now)
             }
         };
-        assert!(matches!(
-            send(&mut p),
-            Err(DatagramError::Dropped(DatagramDrop::QueueOverflow))
-        ));
+        if other_flow {
+            assert!(matches!(
+                send(&mut p),
+                Err(DatagramError::Dropped(DatagramDrop::QueueOverflow))
+            ));
+        } else {
+            // A full stream budget with nothing evictable takes the new
+            // packet alone; the native charge stays.
+            send(&mut p).unwrap();
+        }
         let receipt = out.pop().unwrap().outcome;
         p.a.channel_done(P0, receipt, NativeDatagramResult::Rejected, p.now);
         send(&mut p).unwrap();

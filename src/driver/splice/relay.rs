@@ -27,7 +27,7 @@ use crate::{
 };
 
 use super::{
-    AbortSlot, ControlledSpliceOptions, POLL_STEPS, STEP, SpliceAbort, SpliceBudget,
+    AbortSlot, ControlledSpliceOptions, POLL_STEPS, Progress, STEP, SpliceAbort, SpliceBudget,
     SpliceCommandError as CommandError, SpliceControl, SpliceController, SpliceDirection,
     SpliceDisposition, SpliceDropReason as DropReason, SpliceDrops, SpliceEnd, SpliceError,
     SpliceEvent, SpliceEventSink, SpliceInjection, SpliceInjectionStatus as Status, SpliceKind,
@@ -78,7 +78,7 @@ fn controlled(
 ) -> Result<(SpliceController, impl Future<Output = SpliceResult> + Send), SpliceError> {
     validate_halves(&a, &b)?;
     let limits = opts.forwarding.resolve(packets, opts.limits)?;
-    if !opts.a_to_b_hooks.valid(packets, limits) || !opts.b_to_a_hooks.valid(packets, limits) {
+    if !opts.a_to_b_hooks.valid(packets) || !opts.b_to_a_hooks.valid(packets) {
         return Err(SpliceError::InvalidOptions);
     }
     let bounds = UnitBounds::from(&opts.forwarding);
@@ -169,6 +169,8 @@ async fn run(
             (Some(a), Some(b)) => {
                 ab.discard_datagrams(a);
                 ba.discard_datagrams(b);
+                ab.progress.finish();
+                ba.progress.finish();
                 Poll::Ready(SpliceResult {
                     a_to_b: ab.result(a),
                     b_to_a: ba.result(b),
@@ -188,8 +190,10 @@ struct Counts {
     replacements: u64,
     mirror_misses: u64,
     wait_us: u64,
-    bytes: u64,
-    dg_bytes: u64,
+    /// Bytes the target accepted, capsule headers included: what
+    /// `complete_output` advances by (the result's `bytes` and
+    /// `datagram_bytes` are the progress accumulator's).
+    output: u64,
     drops: SpliceDrops,
     converted: u64,
     capsules: u64,
@@ -262,6 +266,19 @@ impl Group {
 
     fn capsule(&self) -> bool {
         self.fallback() || matches!(self.kind, SpliceKind::Capsule { .. })
+    }
+
+    /// Which progress field the group's output completes.
+    fn account(&self) -> Account {
+        match self.kind {
+            _ if self.fallback() => Account::Datagram,
+            SpliceKind::Datagram { .. } => Account::Datagram,
+            SpliceKind::Capsule { ty, .. } if ty.into_inner() == capsule::DATAGRAM => {
+                Account::Datagram
+            }
+            SpliceKind::Capsule { .. } => Account::Opaque,
+            SpliceKind::Stream => Account::Stream,
+        }
     }
 
     fn deadline_active(&self) -> bool {
@@ -435,6 +452,19 @@ struct Assembly {
 struct TransparentCapsule {
     remaining: usize,
     output: Output,
+    /// A DATAGRAM capsule: its payload completes as a datagram.
+    datagram: bool,
+}
+
+/// What a reliable output's accepted bytes complete.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Account {
+    /// Stream bytes, every one.
+    Stream,
+    /// An opaque capsule: its Value, not its header.
+    Opaque,
+    /// A DATAGRAM capsule: its payload once the last byte is accepted.
+    Datagram,
 }
 
 impl Assembly {
@@ -636,6 +666,7 @@ struct Relay<'a> {
     datagram_hooks: Option<Arc<Semaphore>>,
     mirror: Option<MirrorPublisher>,
     events: Option<&'a SpliceEventSink>,
+    progress: Progress<'a>,
     hooks: HookChain,
     commands: Option<Inbox>,
     read_batch: ReadBatch,
@@ -672,6 +703,7 @@ impl Drop for Relay<'_> {
     fn drop(&mut self) {
         if let Some(end) = self.end {
             self.discard_datagrams(end);
+            self.progress.finish();
         } else {
             let _ = self.r.stop_shared(VarInt::ZERO);
             let _ = self
@@ -741,6 +773,7 @@ impl<'a> Relay<'a> {
             datagram_hooks: None,
             mirror: mirror.map(SpliceMirror::attach),
             events: opts.policy.and_then(|policy| policy.events.as_ref()),
+            progress: Progress::new(route, forwarding.progress.as_ref()),
             read_batch: ReadBatch::default(),
             hooks,
             commands,
@@ -775,8 +808,8 @@ impl<'a> Relay<'a> {
     fn result(&self, end: SpliceEnd) -> SpliceDirection {
         let n = &self.counts;
         SpliceDirection {
-            bytes: n.bytes,
-            datagram_bytes: n.dg_bytes,
+            bytes: self.progress.bytes(),
+            datagram_bytes: self.progress.datagram_bytes(),
             datagrams_as_capsules: n.converted,
             input_units: n.input_units,
             input_bytes: n.input_bytes,
@@ -819,6 +852,10 @@ impl<'a> Relay<'a> {
         }
         if end != SpliceEnd::Finished {
             self.discard_datagrams(end);
+            // Nothing of this direction can complete any more: the final
+            // progress precedes DirectionFinished. After a FIN, datagrams
+            // complete until the splice ends (`run`).
+            self.progress.finish();
         }
         self.event(SpliceEvent::DirectionFinished { end });
         if let Some(inbox) = self.commands.take() {
@@ -826,9 +863,12 @@ impl<'a> Relay<'a> {
         }
     }
 
-    fn event(&self, event: SpliceEvent) {
-        if let Some(sink) = self.events {
-            sink.emit(self.route, event);
+    fn event(&mut self, event: SpliceEvent) {
+        if let Some(sink) = self.events
+            && !sink.emit(self.route, event)
+        {
+            // A panicking observer is detached from this direction.
+            self.events = None;
         }
     }
 
@@ -1805,7 +1845,7 @@ impl<'a> Relay<'a> {
                     allowance.commit();
                 }
                 self.counts.enqueued_items += group.items.len() as u64;
-                self.counts.dg_bytes += cost;
+                self.progress.add_datagram(cost);
                 self.counts.accepted_bytes += cost;
                 group.disposition.enqueued_items = group.items.len() as u64;
                 group.disposition.accepted_bytes = cost;
@@ -2101,6 +2141,7 @@ impl<'a> Relay<'a> {
                     assembly.transparent = Some(TransparentCapsule {
                         remaining: header.payload,
                         output,
+                        datagram: header.ty == capsule::DATAGRAM,
                     });
                     return self.stream_capsule(cx, assembly, readable);
                 }
@@ -2282,6 +2323,7 @@ impl<'a> Relay<'a> {
         if let Poll::Ready(Write::Progress(n)) = status {
             self.permit = None;
             direct.offset += n as u64;
+            self.progress.add_bytes(n as u64);
         }
         if self.end.is_none() && !direct.data.is_empty() {
             self.direct = Some(direct);
@@ -2294,13 +2336,20 @@ impl<'a> Relay<'a> {
     fn write(&mut self, cx: &mut Context<'_>, group: &mut Group) -> bool {
         let capsule = group.capsule();
         let fallback = group.fallback();
+        let account = group.account();
         let Some(out) = group.items.front_mut() else {
             return true;
         };
         let deadline = (group.write_state == GroupWrite::FallbackFirstByte)
             .then_some(group.readiness.expires_at)
             .flatten();
-        match self.write_output(cx, out, capsule, fallback, &mut group.grant, deadline) {
+        match self.write_output(
+            cx,
+            out,
+            (capsule, fallback, account),
+            &mut group.grant,
+            deadline,
+        ) {
             Poll::Pending => false,
             Poll::Ready(Write::Failed) => true,
             Poll::Ready(Write::Expired) => {
@@ -2319,12 +2368,14 @@ impl<'a> Relay<'a> {
                     self.counts.enqueued_items += 1;
                     if capsule {
                         self.counts.capsules += 1;
-                        self.complete_output = self.output_start + self.counts.bytes;
+                        self.complete_output = self.output_start + self.counts.output;
                     }
                     group.disposition.enqueued_items += 1;
                     if group.fallback() {
                         self.counts.converted += 1;
-                        self.counts.dg_bytes += out.payload_len as u64;
+                    }
+                    if account == Account::Datagram {
+                        self.progress.add_datagram(out.payload_len as u64);
                     }
                     self.permit = None;
                 }
@@ -2357,8 +2408,19 @@ impl<'a> Relay<'a> {
             return true;
         }
         let step = if state.output.header.is_some() || !state.output.pieces.is_empty() {
-            self.write_output(cx, &mut state.output, true, false, &mut None, None)
-                .is_ready()
+            let account = if state.datagram {
+                Account::Datagram
+            } else {
+                Account::Opaque
+            };
+            self.write_output(
+                cx,
+                &mut state.output,
+                (true, false, account),
+                &mut None,
+                None,
+            )
+            .is_ready()
         } else if state.remaining > 0 {
             if self.source.drained() {
                 self.packet_error();
@@ -2398,7 +2460,10 @@ impl<'a> Relay<'a> {
                 self.permit = None;
                 self.counts.enqueued_items += 1;
                 self.counts.capsules += 1;
-                self.complete_output = self.output_start + self.counts.bytes;
+                self.complete_output = self.output_start + self.counts.output;
+                if state.datagram {
+                    self.progress.add_datagram(state.output.payload_len as u64);
+                }
             } else {
                 self.assembly = Some(assembly);
             }
@@ -2410,11 +2475,11 @@ impl<'a> Relay<'a> {
         &mut self,
         cx: &mut Context<'_>,
         out: &mut Output,
-        capsule: bool,
-        fallback: bool,
+        (capsule, fallback, account): (bool, bool, Account),
         grant: &mut Option<Grant>,
         deadline: Option<Instant>,
     ) -> Poll<Write> {
+        let header = out.header.is_some();
         let Some(piece) = out.header.as_mut().or_else(|| out.pieces.front_mut()) else {
             return Poll::Ready(Write::Progress(0));
         };
@@ -2448,6 +2513,9 @@ impl<'a> Relay<'a> {
         if let Poll::Ready(Write::Progress(n)) = result {
             if !capsule {
                 self.permit = None;
+            }
+            if account == Account::Stream || (account == Account::Opaque && !header) {
+                self.progress.add_bytes(n as u64);
             }
             out.left -= n as u64;
             if piece.is_empty() {
@@ -2534,7 +2602,7 @@ impl<'a> Relay<'a> {
             }
             Poll::Ready(Ok(None)) => Poll::Ready(Write::Expired),
             Poll::Ready(Ok(Some(n))) => {
-                self.counts.bytes += n as u64;
+                self.counts.output += n as u64;
                 self.counts.accepted_bytes += n as u64;
                 Poll::Ready(Write::Progress(n))
             }

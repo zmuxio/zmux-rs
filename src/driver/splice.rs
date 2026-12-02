@@ -45,6 +45,7 @@ mod control;
 mod hooks;
 mod mirror;
 mod permit;
+mod progress;
 mod relay;
 
 pub use control::{
@@ -57,6 +58,8 @@ pub use hooks::{
     SpliceMeta, SplicePayloads, SpliceRoute, SpliceSignal, SpliceUnit, SpliceWait,
 };
 pub use mirror::{SpliceMirror, SpliceMirrorMode, SpliceMirrorReceiver, SpliceSample};
+use progress::Progress;
+pub use progress::{SpliceProgress, SpliceProgressSink};
 pub use relay::{controlled_splice, controlled_splice_packets};
 
 /// The most a direction waits to take at once before it forwards less.
@@ -98,6 +101,9 @@ pub struct SpliceOptions {
     pub max_packet_payload: usize,
     /// Maximum Value size of an opaque reliable capsule.
     pub max_opaque_value: usize,
+    /// Observer of each direction's completion progress, on the static and
+    /// controlled entries alike. Setting it selects no other path.
+    pub progress: Option<SpliceProgressSink>,
 }
 
 impl Default for SpliceOptions {
@@ -111,6 +117,7 @@ impl Default for SpliceOptions {
             abort: None,
             max_packet_payload: crate::helpers::DEFAULT_MAX_PACKET,
             max_opaque_value: crate::helpers::DEFAULT_MAX_PACKET,
+            progress: None,
         }
     }
 }
@@ -126,6 +133,7 @@ impl fmt::Debug for SpliceOptions {
             .field("abort", &self.abort)
             .field("max_packet_payload", &self.max_packet_payload)
             .field("max_opaque_value", &self.max_opaque_value)
+            .field("progress", &self.progress.is_some())
             .finish()
     }
 }
@@ -163,7 +171,7 @@ impl SpliceOptions {
         use crate::helpers::capsule::MAX_WIRE_HEADER;
 
         let invalid = SpliceError::InvalidOptions;
-        let max_value = crate::util::usize_sat(crate::VarInt::MAX.into_inner());
+        let max_value = crate::util::usize_sat(VarInt::MAX.into_inner());
         if self.chunk == 0
             || self.max_packet_payload == 0
             || self.max_opaque_value == 0
@@ -367,10 +375,15 @@ impl Drop for AbortSlot<'_> {
 #[derive(Debug, Clone)]
 #[non_exhaustive]
 pub struct SpliceDirection {
-    /// Stream bytes forwarded: read from the upstream part and taken by the
-    /// downstream part.
+    /// Reliable payload completed: taken by the downstream part's send
+    /// buffer. For [`splice`] the stream bytes; for [`splice_packets`] the
+    /// Value bytes of non-DATAGRAM capsules, without any capsule header and
+    /// without the datagrams carried as capsules.
     pub bytes: u64,
-    /// Payload bytes of the stream datagrams forwarded.
+    /// Payload bytes of the stream datagrams completed: admitted to the
+    /// downstream send queue, or, carried as a DATAGRAM capsule (forwarded
+    /// or produced by fallback), once the capsule's last byte was taken;
+    /// without Type, Length and Context ID.
     pub datagram_bytes: u64,
     /// Stream datagrams a packet relay forwarded as DATAGRAM capsules on
     /// the downstream stream because they did not fit a datagram there,
@@ -586,19 +599,21 @@ async fn splice_transparent(
 ) -> Result<SpliceResult, SpliceError> {
     let ab_handoffs = opts.a_to_b.as_ref().map(|_| SpliceHandoffs::default());
     let ba_handoffs = opts.b_to_a.as_ref().map(|_| SpliceHandoffs::default());
+    let ab_progress = Progress::new(SpliceRoute::AtoB, opts.progress.as_ref());
+    let ba_progress = Progress::new(SpliceRoute::BtoA, opts.progress.as_ref());
     let mut ab = Direction::new(
         &a_recv,
         &b_send,
         opts.a_to_b.as_ref(),
         ab_handoffs.as_ref(),
-        opts.chunk,
+        (opts.chunk, &ab_progress),
     );
     let mut ba = Direction::new(
         &b_recv,
         &a_send,
         opts.b_to_a.as_ref(),
         ba_handoffs.as_ref(),
-        opts.chunk,
+        (opts.chunk, &ba_progress),
     );
     let mut ab_datagrams = Datagrams::default();
     let mut ba_datagrams = Datagrams::default();
@@ -609,7 +624,7 @@ async fn splice_transparent(
             opts.a_to_b.as_ref().zip(ab_handoffs.as_ref()),
             opts.a_to_b_datagrams,
             opts.max_packet_payload,
-            &mut ab_datagrams,
+            (&mut ab_datagrams, &ab_progress),
         ));
         let mut dg_ba = pin!(forward_datagrams(
             &b_recv,
@@ -617,7 +632,7 @@ async fn splice_transparent(
             opts.b_to_a.as_ref().zip(ba_handoffs.as_ref()),
             opts.b_to_a_datagrams,
             opts.max_packet_payload,
-            &mut ba_datagrams,
+            (&mut ba_datagrams, &ba_progress),
         ));
         let (mut dg_ab_done, mut dg_ba_done) = (false, false);
         let (mut ab_end, mut ba_end) = (None, None);
@@ -659,30 +674,33 @@ async fn splice_transparent(
         })
         .await
     };
+    // The join point: every path of both directions has exited.
+    drop((ab, ba));
+    ab_progress.finish();
+    ba_progress.finish();
     Ok(SpliceResult {
-        a_to_b: ab_datagrams.result(ab.bytes, ab_end, ab_handoffs.clone()),
-        b_to_a: ba_datagrams.result(ba.bytes, ba_end, ba_handoffs.clone()),
+        a_to_b: ab_datagrams.result(&ab_progress, ab_end, ab_handoffs.clone()),
+        b_to_a: ba_datagrams.result(&ba_progress, ba_end, ba_handoffs.clone()),
     })
 }
 
-/// The datagrams of one direction.
+/// The datagram drops of one direction.
 #[derive(Default)]
 struct Datagrams {
-    bytes: u64,
     drops: SpliceDrops,
 }
 
 impl Datagrams {
-    /// With what the direction wrote of the capsules queued in `inserts`.
     fn result(
         &self,
-        bytes: u64,
+        progress: &Progress<'_>,
         end: SpliceEnd,
         handoffs: Option<SpliceHandoffs>,
     ) -> SpliceDirection {
+        let (bytes, datagram_bytes) = (progress.bytes(), progress.datagram_bytes());
         SpliceDirection {
             bytes,
-            datagram_bytes: self.bytes,
+            datagram_bytes,
             // Only those dropped for their size: a capsule that could not be
             // written for another reason is only dropped.
             datagrams_as_capsules: 0,
@@ -694,7 +712,7 @@ impl Datagrams {
             mirror_misses: 0,
             wait_us: 0,
             capsule_count: 0,
-            accepted_bytes: bytes + self.bytes,
+            accepted_bytes: bytes + datagram_bytes,
             handoffs,
             end,
             cause: None,
@@ -713,7 +731,7 @@ async fn forward_datagrams(
     prepaid: Option<(&Arc<dyn Limiter>, &SpliceHandoffs)>,
     options: crate::DatagramSendOptions,
     max_packet_payload: usize,
-    count: &mut Datagrams,
+    (count, progress): (&mut Datagrams, &Progress<'_>),
 ) {
     while let Ok(crate::StreamDatagram { context, payload }) = r.read_datagram().await {
         if payload.len() > max_packet_payload {
@@ -727,7 +745,7 @@ async fn forward_datagrams(
             w.send_datagram_with(context, payload, options)
         };
         match result {
-            Ok(()) => count.bytes += len,
+            Ok(()) => progress.add_datagram(len),
             Err(error) => count.drops.count(SpliceDropReason::from_datagram(&error)),
         }
     }
@@ -802,8 +820,8 @@ struct Direction<'a> {
     /// A chunk read from `r` that `w` has not taken whole.
     held: Option<crate::Chunk>,
     pending_grant: Option<Permit<'a>>,
-    /// Bytes `w` took.
-    bytes: u64,
+    /// Bytes `w` took: the direction's completion accumulator.
+    progress: &'a Progress<'a>,
     phase: Phase,
 }
 
@@ -813,7 +831,7 @@ impl<'a> Direction<'a> {
         w: &'a SendStream,
         limiter: Option<&'a Arc<dyn Limiter>>,
         handoffs: Option<&'a SpliceHandoffs>,
-        chunk: usize,
+        (chunk, progress): (usize, &'a Progress<'a>),
     ) -> Self {
         Self {
             r,
@@ -825,14 +843,14 @@ impl<'a> Direction<'a> {
             chunk,
             held: None,
             pending_grant: None,
-            bytes: 0,
+            progress,
             phase: Phase::Run,
         }
     }
 
     fn poll(&mut self, cx: &mut Context<'_>) -> Poll<SpliceEnd> {
         let waker = cx.waker();
-        let start = self.bytes;
+        let start = self.progress.bytes();
         let mut steps = 0u32;
         loop {
             let step = match self.phase {
@@ -849,7 +867,7 @@ impl<'a> Direction<'a> {
                 return Poll::Pending;
             }
             steps += 1;
-            if steps >= POLL_STEPS || self.bytes - start >= POLL_BYTES {
+            if steps >= POLL_STEPS || self.progress.bytes() - start >= POLL_BYTES {
                 // A fast direction does not hold the task: it yields and
                 // continues on the next poll.
                 waker.wake_by_ref();
@@ -954,7 +972,8 @@ impl<'a> Direction<'a> {
         );
         match output {
             Poll::Ready(Ok(n)) => {
-                self.bytes += n.expect("write without a deadline") as u64;
+                self.progress
+                    .add_bytes(n.expect("write without a deadline") as u64);
                 if held.is_empty() {
                     self.held = None;
                     self.pending_grant = None;
@@ -1018,8 +1037,9 @@ impl<'a> Direction<'a> {
     /// left to forward, at once. The wait for credit ends early only when
     /// `w` ends.
     fn reliable(&mut self, waker: &Waker, code: VarInt, reliable: u64) -> Poll<()> {
-        if self.bytes < reliable {
-            let need = usize::try_from(reliable - self.bytes).unwrap_or(usize::MAX);
+        let bytes = self.progress.bytes();
+        if bytes < reliable {
+            let need = usize::try_from(reliable - bytes).unwrap_or(usize::MAX);
             if let Some(held) = &mut self.held {
                 // Only the part below the Reliable Size is owed.
                 if held.len() > need {

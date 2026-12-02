@@ -74,10 +74,6 @@ impl Value {
         self.low
     }
 
-    pub(crate) fn upper(&self) -> u64 {
-        self.segments.iter().map(|s| s.hi).max().unwrap_or(0)
-    }
-
     pub(crate) fn reachable(&self) -> impl Iterator<Item = (u64, u64)> + '_ {
         let mut previous = 0;
         self.segments.iter().filter_map(move |segment| {
@@ -113,19 +109,73 @@ pub(crate) const fn jitter_with(u: u64, v: u64, j: u32) -> u64 {
 }
 
 /// Draws numbers from a [`Source`].
-pub struct Sampler(Box<dyn Source>);
+pub struct Sampler {
+    source: Entropy,
+    draws: u64,
+}
+
+enum Entropy {
+    Os(Box<crate::random::OsSeeded>),
+    Custom(Box<dyn Source>),
+}
+
+impl Clone for Sampler {
+    fn clone(&self) -> Self {
+        Self {
+            draws: self.draws,
+            source: match &self.source {
+                Entropy::Os(src) => Entropy::Os(src.clone()),
+                Entropy::Custom(src) => Entropy::Custom(src.fork()),
+            },
+        }
+    }
+
+    fn clone_from(&mut self, other: &Self) {
+        if let (Entropy::Os(dst), Entropy::Os(src)) = (&mut self.source, &other.source) {
+            dst.clone_from(src);
+            self.draws = other.draws;
+        } else {
+            *self = other.clone();
+        }
+    }
+}
 
 impl Sampler {
     /// A sampler over `source`.
     #[must_use]
     pub fn new(source: Box<dyn Source>) -> Self {
-        Self(source)
+        Self {
+            source: Entropy::Custom(source),
+            draws: 0,
+        }
+    }
+
+    pub(crate) fn os() -> Self {
+        Self {
+            source: Entropy::Os(Box::new(crate::random::OsSeeded::new())),
+            draws: 0,
+        }
+    }
+
+    pub(crate) fn accept(&mut self, snapshot: &Self) {
+        match &self.source {
+            Entropy::Os(_) => self.clone_from(snapshot),
+            Entropy::Custom(_) => {
+                for _ in self.draws..snapshot.draws {
+                    self.next_u64();
+                }
+            }
+        }
     }
 
     /// The next raw value.
     #[inline]
     pub fn next_u64(&mut self) -> u64 {
-        self.0.next_u64()
+        self.draws += 1;
+        match &mut self.source {
+            Entropy::Os(src) => src.next_u64(),
+            Entropy::Custom(src) => src.next_u64(),
+        }
     }
 
     /// A draw of `v`. One segment takes no value to choose it, and a point none to
@@ -136,14 +186,14 @@ impl Sampler {
             [one] => one,
             all => {
                 let total = all.last().map_or(0, |s| s.acc);
-                let c = mulhi64(self.0.next_u64(), total);
+                let c = mulhi64(self.next_u64(), total);
                 &all[all.partition_point(|s| s.acc <= c)]
             }
         };
         if s.lo == s.hi {
             return s.lo;
         }
-        s.lo + mulhi64(self.0.next_u64(), s.hi - s.lo + 1)
+        s.lo + mulhi64(self.next_u64(), s.hi - s.lo + 1)
     }
 
     /// Whether an event of `p` parts per million happens.
@@ -155,7 +205,7 @@ impl Sampler {
         if p >= 1_000_000 {
             return true;
         }
-        mulhi64(self.0.next_u64(), 1_000_000) < p
+        mulhi64(self.next_u64(), 1_000_000) < p
     }
 
     /// `v` reduced by a random amount of up to `j` parts per million (at
@@ -165,7 +215,7 @@ impl Sampler {
         if j == 0 {
             return v;
         }
-        jitter_with(self.0.next_u64(), v, j.min(999_999))
+        jitter_with(self.next_u64(), v, j.min(999_999))
     }
 }
 

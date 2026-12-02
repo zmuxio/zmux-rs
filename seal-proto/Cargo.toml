@@ -1,6 +1,6 @@
 [package]
 name = "zmux-seal-proto"
-version = "1.4.0"
+version = "1.4.1"
 edition = "2024"
 rust-version = "1.95"
 license = "Apache-2.0"
@@ -17,11 +17,11 @@ test-vectors = ["zmux/test-hooks"]
 [dependencies]
 # The ML-DSA-44 of proofs (KeyAlg 3), on its portable code.
 libcrux-ml-dsa = { version = "=0.0.12", default-features = false, features = ["std", "mldsa44"] }
-zmux = { version = "1.4.0", path = "..", default-features = false, features = ["seal-chacha"] }
+zmux = { version = "1.4.1", path = "..", default-features = false, features = ["seal-chacha"] }
 
 [dev-dependencies]
 libcrux-sha3 = "=0.0.12"
-serde_json = "1"
+serde_json = "1.0.154"
 zmux-seal-proto = { path = ".", features = ["test-vectors"] }
 
 [lints]

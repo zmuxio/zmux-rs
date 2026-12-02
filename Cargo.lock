@@ -514,9 +514,9 @@ dependencies = [
 
 [[package]]
 name = "curve25519-dalek"
-version = "5.0.0"
+version = "5.1.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "b5eed333089e2e1c1ac8c6c0398e5e2497b4c9926ca6d0365ed1e099afa5bc23"
+checksum = "94c1aa5a9b7626ed65ac0cf5ea9d4f1547af89017fbac20bd4de40022fff516f"
 dependencies = [
  "cfg-if",
  "cpufeatures",
@@ -754,14 +754,12 @@ dependencies = [
 
 [[package]]
 name = "generator"
-version = "0.8.12"
+version = "0.8.13"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "ea6c6a73cd1aa4f4f00c02b109fa55d3a9d6ecc2fc4f53177b74ed6ee23b0c53"
+checksum = "66831419d9074e766421508dff218bf79d99616bc5e56e34599d3b433714a4a4"
 dependencies = [
- "cc",
  "libc",
  "log",
- "rustversion",
  "windows-core",
  "windows-sys 0.61.2",
 ]
@@ -963,9 +961,9 @@ dependencies = [
 
 [[package]]
 name = "http"
-version = "1.5.0"
+version = "1.6.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "918d3568bebf352712bc2ef3d46a8bcf1a75b373be6539de198e9105cbbf9ce0"
+checksum = "a07dc2d082802d1782faa5b3c8ac252f3a4fc89f51e76c3f37dc2d1a5b857c05"
 dependencies = [
  "bytes",
  "itoa",
@@ -1460,9 +1458,9 @@ checksum = "d6790f58c7ff633d8771f42965289203411a5e5c68388703c06e14f24770b41e"
 
 [[package]]
 name = "owo-colors"
-version = "4.4.1"
+version = "4.4.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "83aa311bb2fea0015723819d8bb5a009ed8587a124a6e05e5d2a7462b23f7edc"
+checksum = "87951d615e539b79093477ecd12fd25e8870d41a7f842dfb76bbda747f971117"
 
 [[package]]
 name = "page_size"
@@ -1521,9 +1519,9 @@ checksum = "9b4f627cb1b25917193a259e49bdad08f671f8d9708acfd5fe0a8c1455d87220"
 
 [[package]]
 name = "pin-project-lite"
-version = "0.2.18"
+version = "0.2.19"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "c938015719552d665fd0553b90d96cd7ff58e83e4c061ca99e6bb78865a72752"
+checksum = "f120c8d5021b34abd2f2ffd7ee96687cbcd6c54a3e68d86b6169f4a5cd480ffe"
 
 [[package]]
 name = "pkg-config"
@@ -1898,9 +1896,9 @@ dependencies = [
 
 [[package]]
 name = "rustls"
-version = "0.23.46"
+version = "0.23.47"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "48e13bd8c0e9365c43cfa5c9e8f9ad49d3c8444926c9aac819e0e4dc503c8fdf"
+checksum = "4ac0e747c10d93d873fd4c50b26ef47ad92d1bfb48f6922003bb514070f6e88c"
 dependencies = [
  "aws-lc-rs",
  "once_cell",
@@ -2022,9 +2020,9 @@ dependencies = [
 
 [[package]]
 name = "sha2"
-version = "0.11.2"
+version = "0.11.3"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "5b0e5c7d67bc53f435386b2130fdc900488c5703770f6d8a4633060e34288a27"
+checksum = "820083d430c52864bf834423fc988cbcf61685d6f9d22a765a64e3f6cfe3521c"
 dependencies = [
  "cfg-if",
  "cpufeatures",
@@ -2048,9 +2046,9 @@ checksum = "f8fadd59c855ef2080decdef8ff161eb6661b86933c9d82e5ba29dc602a55aba"
 
 [[package]]
 name = "shuttle"
-version = "0.9.10"
+version = "0.9.11"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "1fce0202e2bfb3a4bbdba196709368f2f7b5eb6129898e7526a2e42fcd4f19b1"
+checksum = "ab4592014347e98a97c65ee0910d442f9b7fbdcb95aa20571b5f0919042fc807"
 dependencies = [
  "bitvec",
  "cfg-if",
@@ -2070,9 +2068,9 @@ dependencies = [
 
 [[package]]
 name = "shuttle-engine"
-version = "0.1.8"
+version = "0.1.9"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "c0419bad464f0ca6f72baa2b4f0ae60fdd6ed2a413711697192754437fd9b872"
+checksum = "bd7943045405bed0b9b330a93b0077985e329446507457dfcda8fd0112e5dceb"
 dependencies = [
  "assoc",
  "bitvec",
@@ -2104,9 +2102,9 @@ dependencies = [
 
 [[package]]
 name = "shuttle-std"
-version = "0.1.5"
+version = "0.1.6"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "320b7adce8256548602d4930ef030ac473815a892fd252099702bebcca0d33f8"
+checksum = "7d7d2b53bdcf9b28735ca6cf448a5ac7643ccca26bd2523d80b233292fd60c33"
 dependencies = [
  "assoc",
  "owo-colors",
@@ -2695,6 +2693,12 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "9b39de7c7fe78858b0144c50c3fc000bab3be17d5e9b85b1053871693c7f7415"
 
 [[package]]
+name = "windows-link"
+version = "0.101.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "f4e57b2aae53a240c62b65069a63eaf8d5fa747f5d0d8e670c5210a98847bce4"
+
+[[package]]
 name = "windows-result"
 version = "0.100.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -2737,6 +2741,15 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "ae137229bcbd6cdf0f7b80a31df61766145077ddf49416a728b02cb3921ff3fc"
 dependencies = [
  "windows-link 0.2.1",
+]
+
+[[package]]
+name = "windows-sys"
+version = "0.101.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "eed2df9f5f458664c87437f6758f0d93085b06433bf66b2b84c23c19f3d2012c"
+dependencies = [
+ "windows-link 0.101.0",
 ]
 
 [[package]]
@@ -2968,7 +2981,7 @@ checksum = "29666d0abbfad1e3dc4dcf6144730dd3a3ab225bbbdac83319345b1b44ccfc1b"
 
 [[package]]
 name = "zmux"
-version = "1.4.0"
+version = "1.4.1"
 dependencies = [
  "aes-gcm",
  "atomic-waker",
@@ -2989,7 +3002,7 @@ dependencies = [
  "time",
  "tokio",
  "tokio-rustls",
- "windows-sys 0.61.2",
+ "windows-sys 0.101.0",
  "x25519-dalek",
  "zmux",
  "zmux-testcert",
@@ -3010,23 +3023,27 @@ dependencies = [
 
 [[package]]
 name = "zmux-h3"
-version = "1.4.0"
+version = "1.4.1"
 dependencies = [
  "bytes",
  "h3",
  "h3-quinn",
  "http",
+ "qpack",
  "quinn",
  "rustls",
+ "serde",
+ "serde_json",
  "tokio",
  "zmux",
  "zmux-quinn",
  "zmux-testcert",
+ "zmux-webtransport",
 ]
 
 [[package]]
 name = "zmux-http"
-version = "1.4.0"
+version = "1.4.1"
 dependencies = [
  "base64",
  "bytes",
@@ -3048,7 +3065,7 @@ dependencies = [
 
 [[package]]
 name = "zmux-http-head"
-version = "1.4.0"
+version = "1.4.1"
 dependencies = [
  "http",
  "zmux",
@@ -3056,12 +3073,14 @@ dependencies = [
 
 [[package]]
 name = "zmux-quinn"
-version = "1.4.0"
+version = "1.4.1"
 dependencies = [
  "bytes",
  "quinn",
  "quinn-proto",
  "rustls",
+ "serde",
+ "serde_json",
  "tokio",
  "zmux",
  "zmux-testcert",
@@ -3069,7 +3088,7 @@ dependencies = [
 
 [[package]]
 name = "zmux-rustls"
-version = "1.4.0"
+version = "1.4.1"
 dependencies = [
  "rustls",
  "tokio",
@@ -3080,8 +3099,9 @@ dependencies = [
 
 [[package]]
 name = "zmux-seal"
-version = "1.4.0"
+version = "1.4.1"
 dependencies = [
+ "serde",
  "serde_json",
  "tokio",
  "x25519-dalek",
@@ -3092,7 +3112,7 @@ dependencies = [
 
 [[package]]
 name = "zmux-seal-proto"
-version = "1.4.0"
+version = "1.4.1"
 dependencies = [
  "libcrux-ml-dsa",
  "libcrux-sha3",
@@ -3103,10 +3123,11 @@ dependencies = [
 
 [[package]]
 name = "zmux-shaping"
-version = "1.4.0"
+version = "1.4.1"
 dependencies = [
  "getrandom 0.4.3",
  "rand_chacha 0.10.0",
+ "serde",
  "serde_json",
  "tokio",
  "zmux",
@@ -3150,14 +3171,14 @@ dependencies = [
 
 [[package]]
 name = "zmux-websocket"
-version = "1.4.0"
+version = "1.4.1"
 dependencies = [
- "bytes",
  "futures-util",
  "httparse",
  "hyper",
  "hyper-util",
  "rustls",
+ "serde_json",
  "tokio",
  "tokio-rustls",
  "tokio-tungstenite",
@@ -3172,7 +3193,7 @@ dependencies = [
 
 [[package]]
 name = "zmux-webtransport"
-version = "1.4.0"
+version = "1.4.1"
 dependencies = [
  "bytes",
  "futures-util",

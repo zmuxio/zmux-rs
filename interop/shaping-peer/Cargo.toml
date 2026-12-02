@@ -12,7 +12,7 @@ description = "A zmux peer that runs one traffic-shaping definition, for cross-i
 [dependencies]
 zmux = { path = "../.." }
 zmux-shaping = { path = "../../shaping" }
-tokio = { version = "1.54", features = ["full"] }
+tokio = { version = "1.54.1", features = ["full"] }
 
 [lints]
 workspace = true

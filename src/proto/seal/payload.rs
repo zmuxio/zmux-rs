@@ -6,6 +6,8 @@ use super::wire::{put_varint, read_shortest};
 const CREDENTIALS: u64 = 1;
 const APP_DATA: u64 = 2;
 const FIRST_BYTES: u64 = 3;
+/// Message 1 capability to receive carrier first bytes in message 2.
+pub const ACCEPT_FIRST_BYTES: u64 = 4;
 const JOIN_PIPE: u64 = 5;
 const FRAMES: u64 = 6;
 const JOIN_DECISION: u64 = 7;
@@ -59,7 +61,8 @@ pub struct JoinPipe {
     pub fate_group: u64,
     /// The priority.
     pub priority: u64,
-    /// Whether the pipe is a standby.
+    /// Whether the pipe is a standby (Status 1). With Status 2 (held,
+    /// [`JoinPipe::status_held`]) it is false.
     pub standby: bool,
 }
 
@@ -77,11 +80,11 @@ impl JoinPipe {
         let (fate_group, used) = get_item_varint(rest)?;
         let rest = &rest[used..];
         let (priority, used) = get_item_varint(rest)?;
-        let (standby, rest) = byte(&rest[used..])?;
+        let (status, rest) = byte(&rest[used..])?;
         if !rest.is_empty() {
             return Err(Error::TlvTruncated);
         }
-        if direction > 2 || standby > 1 {
+        if direction > 2 || status > 2 {
             return Err(Error::BadField);
         }
         Ok(JoinPipe {
@@ -89,7 +92,7 @@ impl JoinPipe {
             direction,
             fate_group,
             priority,
-            standby: standby == 1,
+            standby: status == 1,
         })
     }
 
@@ -103,6 +106,24 @@ impl JoinPipe {
         put_varint(&mut out, self.priority);
         out.push(u8::from(self.standby));
         out
+    }
+
+    /// Encodes the item with Status 2: the joiner holds the attachment from
+    /// its first byte (MULTIPATH Section 9.1; valid only when
+    /// `zmux_pipe_hold` is negotiated, with no first batch).
+    #[must_use]
+    pub fn encode_held(&self) -> Vec<u8> {
+        let mut out = self.encode();
+        if let Some(last) = out.last_mut() {
+            *last = 2;
+        }
+        out
+    }
+
+    /// Whether an item value carries Status 2 (held).
+    #[must_use]
+    pub fn status_held(value: &[u8]) -> bool {
+        Self::decode(value).is_ok() && value.last() == Some(&2)
     }
 }
 
@@ -218,10 +239,22 @@ impl Payload {
         self.value(FIRST_BYTES)
     }
 
+    /// Whether message 1 offers to receive carrier first bytes in message 2.
+    #[must_use]
+    pub fn accepts_first_bytes(&self) -> bool {
+        self.has(ACCEPT_FIRST_BYTES)
+    }
+
     /// The join pipe, if present and known in this message.
     #[must_use]
     pub fn join_pipe(&self) -> Option<JoinPipe> {
         JoinPipe::decode(self.value(JOIN_PIPE)?).ok()
+    }
+
+    /// Whether the join pipe item carries Status 2 (held).
+    #[must_use]
+    pub fn join_pipe_held(&self) -> bool {
+        self.value(JOIN_PIPE).is_some_and(JoinPipe::status_held)
     }
 
     /// Encoded zmux frames, for the session layer.
@@ -325,10 +358,21 @@ pub(super) const JOIN_REPLY_REQUIRED: u64 = JOIN_DECISION;
 mod tests {
     use super::*;
 
-    /// Type 4 is unassigned: a receiver skips it (even), a sender never
-    /// sends it.
     #[test]
-    fn type_4_is_skipped_and_never_sent() {
+    fn join_pipe_status_byte() {
+        let pipe = |status: u8| [2u8, 2, 0, 0, status];
+        let held = JoinPipe::decode(&pipe(2)).unwrap();
+        assert!(JoinPipe::status_held(&pipe(2)) && !held.standby);
+        assert_eq!(held.encode_held(), pipe(2));
+        assert!(!JoinPipe::status_held(&pipe(1)));
+        assert!(JoinPipe::decode(&pipe(1)).unwrap().standby);
+        assert_eq!(JoinPipe::decode(&pipe(3)), Err(Error::BadField));
+    }
+
+    /// Type 4 is unknown in Join Reply: a receiver skips it and a sender
+    /// cannot send it there.
+    #[test]
+    fn type_4_is_unknown_in_join_reply() {
         let raw = encode_payload(&[(4, &[1, 2][..]), (FRAMES, &[][..])]);
         let p = Payload::validate(raw.clone(), JOIN_REPLY_KNOWN).unwrap();
         assert_eq!(p.frames(), Some(&[][..]));

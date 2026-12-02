@@ -30,7 +30,7 @@ fn dial(
 }
 
 /// Refusal is a setup result even when the peer cannot yet read its close.
-#[tokio::test]
+#[tokio::test(start_paused = true)]
 async fn backlog_refusal_returns_before_close_flush() {
     let mut limits = ListenerConfig::default();
     limits.max_unaccepted = Some(0);

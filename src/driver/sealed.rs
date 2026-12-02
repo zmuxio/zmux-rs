@@ -115,6 +115,13 @@ pub(crate) struct SealedRead {
 }
 
 impl SealedRead {
+    pub(crate) fn set_accounting(
+        &mut self,
+        ledger: Arc<crate::proto::session::accounting::Ledger>,
+    ) {
+        self.records.set_accounting(ledger);
+    }
+
     /// Whether the reader can free resources.
     pub(crate) fn idle_buffer(&self) -> bool {
         self.remainder.is_none() && self.records.idle_buffer()
@@ -191,7 +198,7 @@ impl AsyncRead for SealedRead {
 pub(crate) struct SealedWrite {
     lower: Writer,
     records: SealedWriter,
-    memory_wait: Option<std::sync::Arc<crate::proto::memory::BudgetWait>>,
+    memory_wait: Option<Arc<crate::proto::memory::BudgetWait>>,
     /// The error that failed the direction after its write was reported.
     error: Option<io::ErrorKind>,
 }
@@ -199,7 +206,7 @@ pub(crate) struct SealedWrite {
 impl SealedWrite {
     pub(super) fn set_workspace(
         &mut self,
-        workspace: Option<std::sync::Arc<crate::proto::memory::WriteWorkspace>>,
+        workspace: Option<Arc<crate::proto::memory::WriteWorkspace>>,
     ) {
         self.records.set_workspace(workspace);
     }
@@ -322,14 +329,27 @@ async fn write_unit_progress(
     accepted: &mut usize,
     attempted: &mut bool,
 ) -> io::Result<()> {
-    if unit.is_empty() {
-        return Ok(());
-    }
+    let atomic = p.framing == Framing::Records;
     let w = p
         .writer
         .as_mut()
         .ok_or(io::Error::from(io::ErrorKind::BrokenPipe))?;
-    let atomic = p.framing == Framing::Records;
+    write_writer_unit(w, atomic, unit, accepted, attempted).await
+}
+
+/// [`write_unit`] on a carrier's writer taken out of it: `atomic` on a
+/// message carrier. Run it to the end: a writer of chunks may have taken
+/// part of a unit when the future is dropped.
+pub(crate) async fn write_writer_unit(
+    w: &mut Writer,
+    atomic: bool,
+    unit: &[u8],
+    accepted: &mut usize,
+    attempted: &mut bool,
+) -> io::Result<()> {
+    if unit.is_empty() {
+        return Ok(());
+    }
     let mut rest = crate::Chunk::copy_from_slice(unit);
     std::future::poll_fn(|cx| {
         while !rest.is_empty() {
@@ -543,9 +563,7 @@ mod tests {
             far.read_exact(&mut got).await.unwrap();
             got
         });
-        std::future::poll_fn(|cx| w.as_mut().poll_flush(cx))
-            .await
-            .unwrap();
+        poll_fn(|cx| w.as_mut().poll_flush(cx)).await.unwrap();
         let got = reader.await.unwrap();
         assert_eq!(o.open(&got[2..]).unwrap(), data);
     }

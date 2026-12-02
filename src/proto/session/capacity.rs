@@ -58,8 +58,14 @@ pub struct MemberSnapshot {
     pub covered: Directions,
     /// Directions with current evidence that have completed their hold.
     pub stable: Directions,
-    /// Every promised attachment is confirmed and provides its directions.
+    /// Every promised attachment is confirmed and its health provides its
+    /// directions; a held attachment counts by its health, not its hold.
     pub complete: bool,
+    /// Graceful removal of at least one attachment has started.
+    pub draining: bool,
+    /// Its held attachments (MULTIPATH Section 9.1): kept and probed, but
+    /// covering no direction.
+    pub held: Vec<super::PipeId>,
 }
 
 #[derive(Debug, Clone)]
@@ -143,6 +149,9 @@ pub struct CapacitySnapshot {
     pub covered: Directions,
     /// Covered directions which have settled.
     pub stable: Directions,
+    /// Unretired held attachments (MULTIPATH Section 9.1), counted apart:
+    /// they cover no direction.
+    pub held_attachments: usize,
 }
 
 /// Local limits for protocol attachments and carrier work.
@@ -205,8 +214,10 @@ impl CapacityLimits {
 pub struct SessionPolicy {
     /// Policy revision. An update must increase this value.
     pub revision: u64,
-    /// Authorization generation. Increase it to publish new authorization rules.
-    pub auth_generation: u64,
+    /// Revokes prior Join authorizations as part of this update. The
+    /// session advances its authorization generation and drains previously
+    /// authorized incoming attachments. This flag applies to one commit.
+    pub revoke_join_authorization: bool,
     /// Authorization of authenticated incoming Joins. The default allows them.
     pub authorize_join: Option<AuthorizeJoin>,
     /// Known routes for incoming Joins. When set, every requested half
@@ -218,6 +229,8 @@ pub struct SessionPolicy {
         Option<Arc<std::collections::BTreeMap<CandidateId, super::DirectionExclusion>>>,
     /// Local capacity limits.
     pub limits: CapacityLimits,
+    /// Continuous health required before a pipe can replace existing service.
+    pub stability: super::StabilityPolicy,
 }
 
 impl SessionPolicy {
@@ -268,7 +281,7 @@ impl SessionPolicy {
 pub enum SessionPolicyError {
     /// The session has closed.
     Closed(SessionError),
-    /// The revision failed to increase or the authorization generation regressed.
+    /// The revision failed to increase.
     Conflict {
         /// Current revision.
         revision: u64,
@@ -332,6 +345,8 @@ impl SessionCore {
                     covered: Directions::NONE,
                     stable: Directions::NONE,
                     complete: true,
+                    draining: false,
+                    held: Vec::new(),
                 };
                 if let Some(binding) = binding {
                     member.candidate.clone_from(&binding.candidate);
@@ -339,13 +354,22 @@ impl SessionCore {
                 }
                 (member, binding.map_or(1, |b| b.attachments))
             });
-            let (covered, stable) = self
+            let (health, health_stable) = self
                 .pipe_health(pipe)
                 .map_or((Directions::NONE, Directions::NONE), covered_directions);
+            // A held attachment serves no direction, but completeness looks
+            // through the hold: a warm attachment is not broken.
+            let (covered, stable) = if attachment.held() {
+                member.held.push(pipe);
+                (Directions::NONE, Directions::NONE)
+            } else {
+                (health, health_stable)
+            };
+            member.draining |= attachment.draining();
             member.pipes.push(pipe);
             member.covered = member.covered.union(covered);
             member.stable = member.stable.union(stable);
-            member.complete &= covered.contains(directions) && *promised_count > 0;
+            member.complete &= health.contains(directions) && *promised_count > 0;
         }
         members
             .into_values()
@@ -370,7 +394,7 @@ impl SessionCore {
             observed: 0,
             reserved_attachments: 0,
             policy_revision: policy.revision,
-            auth_generation: policy.auth_generation,
+            auth_generation: self.auth_generation,
             limits: policy.limits,
             protocol_envelope: self.config.initial_capacity().envelope(),
             local_carrier_limit: self.local_carrier_limit(),
@@ -383,6 +407,11 @@ impl SessionCore {
             required: Directions::BOTH,
             covered,
             stable,
+            held_attachments: self
+                .atts
+                .iter()
+                .filter(|a| !a.unattached() && a.held())
+                .count(),
         }
     }
 
@@ -391,8 +420,14 @@ impl SessionCore {
         &self.config.session_policy
     }
 
+    /// The authorization generation owned by this session.
+    pub(crate) fn auth_generation(&self) -> u64 {
+        self.auth_generation
+    }
+
     /// Installs a newer policy atomically. The protocol envelope and replay
-    /// history survive local limit changes.
+    /// history survive local limit changes. The authorizer applies to future
+    /// calls. Revocation also invalidates existing authorizations.
     ///
     /// # Errors
     ///
@@ -409,10 +444,10 @@ impl SessionCore {
             return Err(SessionPolicyError::Closed(error.clone()));
         }
         let current = self.session_policy();
-        if policy.revision <= current.revision || policy.auth_generation < current.auth_generation {
+        if policy.revision <= current.revision {
             return Err(SessionPolicyError::Conflict {
                 revision: current.revision,
-                auth_generation: current.auth_generation,
+                auth_generation: self.auth_generation,
             });
         }
         policy
@@ -426,20 +461,23 @@ impl SessionCore {
                 "above the initial protocol envelope",
             )));
         }
-        let auth_changed = policy.auth_generation != current.auth_generation;
+        crate::util::checked_clock_deadline(now, policy.stability.hold_for, "stability.hold_for")
+            .map_err(SessionPolicyError::Capacity)?;
+        let hold_changed = policy.stability.hold_for != current.stability.hold_for;
+        let revoke = std::mem::take(&mut policy.revoke_join_authorization);
         let source_changed = policy.join_source_routes != current.join_source_routes;
         let topology_changed = policy.candidate_exclusions != current.candidate_exclusions;
-        if !auth_changed {
-            policy.authorize_join.clone_from(&current.authorize_join);
-        }
         let config = Arc::make_mut(&mut self.config);
         config
             .initial_capacity
             .get_or_insert_with(|| Box::new(initial_capacity));
         config.session_policy = policy;
+        if revoke {
+            self.auth_generation = self.auth_generation.wrapping_add(1);
+        }
         if self.mp.is_some() && self.state < State::Closing {
-            if auth_changed || source_changed {
-                self.revoke_peer_attachments(auth_changed, now);
+            if revoke || source_changed {
+                self.revoke_peer_attachments(revoke, now);
             }
             if topology_changed {
                 for member in self.members() {
@@ -450,6 +488,9 @@ impl SessionCore {
                         }
                     }
                 }
+            }
+            if hold_changed {
+                self.sync_all_pipe_health();
             }
             self.release_deferred_joins(now);
         }

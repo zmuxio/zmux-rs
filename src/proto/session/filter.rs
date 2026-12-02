@@ -16,9 +16,12 @@ pub(super) const LOOP_SPAN: Duration = Duration::from_secs(300);
 /// given with each sample: the best sample, and the best ones of later
 /// sub-windows ready to take over when it expires (the running minimum of
 /// Linux's `win_minmax`).
-#[derive(Debug, Clone, Copy, Default)]
+#[derive(Debug, Clone, Default)]
 pub(crate) struct WinFilter<T, const MAX: bool> {
-    s: Option<[(Instant, T); 3]>,
+    best: Option<(Instant, T)>,
+    // Until a later sub-window has a distinct candidate, all three
+    // samples equal the best. Reuse the pair after its first divergence.
+    later: Option<Box<[(Instant, T); 2]>>,
 }
 
 /// A windowed minimum.
@@ -33,45 +36,56 @@ impl<T: Copy + Ord, const MAX: bool> WinFilter<T, MAX> {
     /// The best sample, `None` before the first one. The best sample
     /// expires only as later samples arrive.
     pub(crate) fn get(&self) -> Option<T> {
-        self.s.map(|s| s[0].1)
+        self.best.map(|s| s.1)
     }
 
     /// Adds a sample taken at `now`, for a minimum or maximum over `span`.
     pub(crate) fn update(&mut self, now: Instant, v: T, span: Duration) {
         let x = (now, v);
-        let Some(s) = &mut self.s else {
-            self.s = Some([x; 3]);
+        let Some(best) = &mut self.best else {
+            self.best = Some(x);
             return;
         };
-        if Self::better(v, s[0].1) || now.saturating_duration_since(s[2].0) > span {
-            *s = [x; 3];
+        let newest = self.later.as_ref().map_or(best.0, |s| s[1].0);
+        if Self::better(v, best.1) || now.saturating_duration_since(newest) > span {
+            *best = x;
+            if let Some(pair) = &mut self.later {
+                **pair = [x; 2];
+            }
             return;
         }
-        if Self::better(v, s[1].1) {
-            s[1] = x;
-            s[2] = x;
-        } else if Self::better(v, s[2].1) {
-            s[2] = x;
+        let age = now.saturating_duration_since(best.0);
+        if self.later.is_none() && age <= span / 4 {
+            return;
         }
-        // Expire the best sample, and refresh the sub-window samples.
-        let age = now.saturating_duration_since(s[0].0);
+        let pair = self.later.get_or_insert_with(|| Box::new([*best; 2]));
+        if Self::better(v, pair[0].1) {
+            **pair = [x; 2];
+        } else if Self::better(v, pair[1].1) {
+            pair[1] = x;
+        }
         if age > span {
-            *s = [s[1], s[2], x];
-            if now.saturating_duration_since(s[0].0) > span {
-                *s = [s[1], s[2], x];
+            *best = pair[0];
+            **pair = [pair[1], x];
+            if now.saturating_duration_since(best.0) > span {
+                *best = pair[0];
+                **pair = [x; 2];
             }
-        } else if s[1].0 == s[0].0 && age > span / 4 {
-            s[1] = x;
-            s[2] = x;
-        } else if s[2].0 == s[1].0 && age > span / 2 {
-            s[2] = x;
+        } else if pair[0].0 == best.0 && age > span / 4 {
+            **pair = [x; 2];
+        } else if pair[1].0 == pair[0].0 && age > span / 2 {
+            pair[1] = x;
         }
+    }
+
+    pub(crate) fn heap_bytes(&self) -> usize {
+        self.later.as_deref().map_or(0, size_of_val)
     }
 }
 
 impl MinFilter {
     pub(super) fn observation(&self) -> Option<(Instant, Duration)> {
-        self.s.map(|s| s[0])
+        self.best
     }
 
     /// Adds an RTT sample (at least 1 ns) taken at `now`, for a minimum

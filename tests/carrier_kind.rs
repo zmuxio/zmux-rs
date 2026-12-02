@@ -10,7 +10,7 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use tokio::net::{TcpListener, TcpStream};
-use zmux::shaping::{Caps, Factory, RecordPlan, RecordView, ShapedPipe, Shaper};
+use zmux::shaping::{Caps, Factory, ShapedPipe, Shaper};
 use zmux::{
     Candidate, CarrierKind, Config, Listener, ListenerConfig, PipeAuth, PipeHint, PipeId, PipeIo,
     PipeOptions, Session, SessionEvent,
@@ -24,6 +24,7 @@ struct Recording {
 }
 
 struct Counting {
+    pipe: u64,
     planned: Arc<Mutex<HashMap<u64, u64>>>,
 }
 
@@ -32,13 +33,8 @@ impl Shaper for Counting {
         Caps::PLAN
     }
 
-    fn plan(&mut self, view: &RecordView, _: &mut RecordPlan) {
-        *self
-            .planned
-            .lock()
-            .unwrap()
-            .entry(view.pipe.get())
-            .or_default() += 1;
+    fn finish_records(&mut self, accepted: usize) {
+        *self.planned.lock().unwrap().entry(self.pipe).or_default() += accepted as u64;
     }
 }
 
@@ -46,6 +42,7 @@ impl Factory for Recording {
     fn shaper(&self, pipe: &ShapedPipe) -> Option<Box<dyn Shaper>> {
         self.seen.lock().unwrap().push(pipe.clone());
         Some(Box::new(Counting {
+            pipe: pipe.id.get(),
             planned: self.planned.clone(),
         }))
     }

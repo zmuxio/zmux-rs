@@ -21,10 +21,6 @@
 //! The node's static key is 32 bytes of 0x5a, pinned by the client; the Handle
 //! and pre-shared key derive from the multipath test PSK with domain `interop`.
 //!
-//! `matrix-server <scenario>` and `matrix-client <scenario> <addr> [...]` run
-//! one scenario of the secure carrier's matrix, as
-//! `zmux-spec/interop/seal-matrix/matrix.py` defines them (`src/matrix.rs`).
-//!
 //! The peer under test drives; this side answers. A bidirectional stream
 //! carries its command in the stream preamble (`OPEN_INFO`):
 //!
@@ -53,6 +49,8 @@
 //! session datagrams are echoed. The process exits when the session ends and
 //! prints `CLOSED <reason>`.
 
+#[cfg(zmux_dev_checkout)]
+#[rustfmt::skip]
 mod matrix;
 mod support;
 
@@ -109,6 +107,7 @@ async fn run(args: &[String]) {
     let mut endpoint = None;
     let mut serving = None;
     let session = match mode {
+        #[cfg(zmux_dev_checkout)]
         "matrix-server" | "matrix-client" => {
             matrix::main(mode == "matrix-server", &args[2..]).await
         }

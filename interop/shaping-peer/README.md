@@ -18,8 +18,5 @@ prints `STATS wire_spent=<n> injected=<n> dropped=<n> clamped=<n> faults=<n>`
 and `OK`; a shaped side fails when it added no wire bytes or counted a fault.
 A 60-second deadline ends the process.
 
-A driver starts the server, reads its `LISTEN` line, starts the client with the
-address, and checks both exit statuses and the `OK` lines, for every
-combination of shaped and unshaped sides and each definition. The Java test
-`ShapingInterop` (`ZMUX_SHAPING_PEER`) drives the same contract; `cargo test
--p zmux-shaping-peer` drives the peer against itself.
+Start the client with the address from the server's `LISTEN` line. Check that
+both processes exit successfully and print `OK`.

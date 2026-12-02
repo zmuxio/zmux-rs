@@ -1,4 +1,4 @@
-//! Executes carrier-cache-v2 vectors through the public cache API.
+//! Executes carrier-cache vectors through the public cache API.
 
 use std::collections::HashMap;
 use std::future::Future;
@@ -45,8 +45,15 @@ pub(super) struct Corpus {
 #[derive(Deserialize)]
 struct Case {
     name: String,
+    profile: Option<Profile>,
     backoff: Option<BackoffSettings>,
     steps: Vec<Step>,
+}
+
+#[derive(Clone, Copy, Deserialize)]
+#[serde(rename_all = "snake_case")]
+enum Profile {
+    ShortDropResilient,
 }
 
 #[derive(Clone, Copy, Deserialize)]
@@ -121,10 +128,10 @@ struct TestTime {
 }
 
 #[derive(Clone)]
-pub(super) struct VectorClock(Arc<Mutex<TestTime>>);
+pub(crate) struct VectorClock(Arc<Mutex<TestTime>>);
 
 impl VectorClock {
-    pub(super) fn new(wall: OffsetDateTime) -> Self {
+    pub(crate) fn new(wall: OffsetDateTime) -> Self {
         Self(Arc::new(Mutex::new(TestTime {
             mono: Instant::now(),
             wall,
@@ -135,7 +142,7 @@ impl VectorClock {
         *self.0.lock().unwrap()
     }
 
-    pub(super) fn advance(&self, elapsed: Duration) {
+    pub(crate) fn advance(&self, elapsed: Duration) {
         let mut clock = self.0.lock().unwrap();
         clock.mono += elapsed;
         clock.wall += elapsed;
@@ -162,14 +169,29 @@ impl zmux::MonotonicClock for VectorClock {
 }
 
 impl<'a> Harness<'a> {
-    fn new(wall: &str, key: &'a [String; 3], backoff: Option<BackoffSettings>) -> Self {
+    fn new(
+        wall: &str,
+        key: &'a [String; 3],
+        backoff: Option<BackoffSettings>,
+        profile: Option<Profile>,
+    ) -> Self {
         let clock = VectorClock::new(OffsetDateTime::parse(wall, &Rfc3339).unwrap());
         let mut config = CarrierCacheConfig::default().with_wall_clock({
             let clock = clock.clone();
             move || clock.read().wall.into()
         });
         config.clock_domain = zmux::ClockDomain::with_source(clock.clone());
-        if let Some(backoff) = backoff {
+        if let Some(Profile::ShortDropResilient) = profile {
+            config = config.with_short_drop_resilience();
+            if let Some(backoff) = backoff {
+                assert_eq!(config.backoff.min, Duration::from_millis(backoff.min_ms));
+                assert_eq!(config.backoff.max, Duration::from_millis(backoff.max_ms));
+                assert!(matches!(
+                    (backoff.jitter_down, backoff.jitter_up),
+                    (0.0, 0.0)
+                ));
+            }
+        } else if let Some(backoff) = backoff {
             config.backoff = Backoff::new(
                 Duration::from_millis(backoff.min_ms),
                 Duration::from_millis(backoff.max_ms),
@@ -275,7 +297,6 @@ impl<'a> Harness<'a> {
                     );
                     let want = match error.as_deref() {
                         None => Ok(()),
-                        Some("unsupported-version") => Err(CarrierCacheError::Version),
                         Some("malformed-snapshot") => Err(CarrierCacheError::Format),
                         Some("invalid-value") => Err(CarrierCacheError::Value),
                         Some(error) => panic!("unknown error {error}"),
@@ -312,11 +333,21 @@ impl Corpus {
         let mut cases = self.cases.iter().filter(|case| case.name == selector);
         let case = cases.next().expect("unknown carrier-cache case");
         assert!(cases.next().is_none(), "duplicate carrier-cache case");
-        Harness::new(&self.clock_start, &self.default_key, case.backoff).run(
-            selector,
-            &case.steps,
-            tolerance,
-        );
+        let scenario = || {
+            Harness::new(
+                &self.clock_start,
+                &self.default_key,
+                case.backoff,
+                case.profile,
+            )
+            .run(selector, &case.steps, tolerance);
+        };
+        if case.profile.is_some() {
+            // Keep the production profile intact and sample its nominal delays.
+            zmux::test_hooks::with_backoff_jitter(0.5, scenario);
+        } else {
+            scenario();
+        }
     }
 
     fn snapshot(&self, selector: &str) -> &CrossClock {
@@ -328,7 +359,7 @@ impl Corpus {
 
     pub(super) fn export(&self, selector: &str, tolerance: Tolerance) -> String {
         let case = self.snapshot(selector);
-        let mut exporter = Harness::new(&self.clock_start, &self.default_key, case.backoff);
+        let mut exporter = Harness::new(&self.clock_start, &self.default_key, case.backoff, None);
         exporter.run(selector, &case.exporter, tolerance);
         String::from_utf8(exporter.cache.export().unwrap()).unwrap()
     }
@@ -340,7 +371,7 @@ impl Corpus {
         tolerance: Tolerance,
     ) -> HashMap<String, Value> {
         let case = self.snapshot(selector);
-        let mut importer = Harness::new(&case.import_at, &self.default_key, case.backoff);
+        let mut importer = Harness::new(&case.import_at, &self.default_key, case.backoff, None);
         importer.cache.import(snapshot.as_bytes()).unwrap();
         importer.run(selector, &case.importer, tolerance);
         importer.observed
@@ -379,7 +410,7 @@ impl Corpus {
 }
 
 #[test]
-fn shared_carrier_cache_v2() {
+fn shared_carrier_cache() {
     let data = include_str!("../../testdata/carrier-cache/vectors.json");
     let corpus: Corpus = serde_json::from_str(data).unwrap();
     corpus.run_all(Tolerance {

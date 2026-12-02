@@ -315,7 +315,7 @@ fn add_pipe_releases_a_failed_carrier_once() {
         let (x, _y) = tcp_pair();
         let (io, c) = counted(x);
         assert!(matches!(
-            client.test_join(io, PipeOptions::default()).err(),
+            client.add_pipe(io, PipeOptions::default()).err(),
             Some(WaitError::Failed(PipeError::NotNegotiated))
         ));
         released(&c, "add_pipe without multipath");
@@ -339,14 +339,14 @@ fn add_pipe_releases_a_failed_carrier_once() {
             let _ = y.read(&mut buf);
             drop(y);
         });
-        assert!(client.test_join(io, PipeOptions::default()).is_err());
+        assert!(client.add_pipe(io, PipeOptions::default()).is_err());
         released(&c, "add_pipe: the peer closed the join");
         silent.join().unwrap();
         // A join nobody answers: the join timeout.
         let (x, _y) = tcp_pair();
         let (io, c) = counted(x);
         assert!(matches!(
-            client.test_join(io, PipeOptions::default()).err(),
+            client.add_pipe(io, PipeOptions::default()).err(),
             Some(WaitError::Failed(PipeError::Failed(
                 zmux::PipeFailure::JoinTimedOut
             )))
@@ -366,8 +366,11 @@ fn add_pipe_releases_a_failed_carrier_once() {
     });
 }
 
+/// Holds the flush of the listener's Join reply: the second, after the
+/// parameters every new carrier gets first (SPEC.md Section 13.2 rule 7).
 struct ReplyWriter {
     buffered: io::BufWriter<TcpStream>,
+    flushes: usize,
     gate: Option<(mpsc::Sender<()>, mpsc::Receiver<()>)>,
 }
 
@@ -376,7 +379,10 @@ impl Write for ReplyWriter {
         self.buffered.write(b)
     }
     fn flush(&mut self) -> io::Result<()> {
-        if let Some((entered, release)) = self.gate.take() {
+        self.flushes += 1;
+        if self.flushes == 2
+            && let Some((entered, release)) = self.gate.take()
+        {
             entered.send(()).unwrap();
             release.recv_timeout(Duration::from_secs(3)).unwrap();
         }
@@ -402,7 +408,7 @@ fn authenticated_refusal_returns_before_reply_flush() {
             thread::spawn(move || listener.handle_pipe(PipeIo::from_tcp(peer), PipeHint::default()))
         };
         client
-            .test_join(PipeIo::from_tcp(local), PipeOptions::default())
+            .add_pipe(PipeIo::from_tcp(local), PipeOptions::default())
             .unwrap();
         // Client-side Join completion can precede release of the listener's setup slot.
         joined.join().unwrap().unwrap();
@@ -415,6 +421,7 @@ fn authenticated_refusal_returns_before_reply_flush() {
         let (result, setup) = mpsc::channel();
         let writer = ReplyWriter {
             buffered: io::BufWriter::new(far.try_clone().unwrap()),
+            flushes: 0,
             gate: Some((entered, gate)),
         };
         let closer = far.try_clone().unwrap();
@@ -517,7 +524,7 @@ fn pipe_closed_waits_for_the_blocking_reader() {
         let io = PipeIo::from_halves(reader, stream).with_closer(move |how| {
             let _ = closer.shutdown(how);
         });
-        let pipe = client.test_join(io, PipeOptions::default()).unwrap();
+        let pipe = client.add_pipe(io, PipeOptions::default()).unwrap();
         pipe.abort().unwrap();
         at_drop.recv_timeout(Duration::from_secs(3)).unwrap();
         assert!(matches!(
@@ -898,7 +905,7 @@ fn replace_pipes_replaces_every_pipe() {
             c.epoch_policy = zmux::EpochPolicy::MANUAL;
             c.liveness.probe_interval = Some(Duration::from_secs(1));
             c.liveness.probe_jitter = 0.0;
-            c.stability.hold_for = Duration::from_millis(20);
+            c.session_policy.stability.hold_for = Duration::from_millis(20);
             c
         };
         let (l, addr) = listening(manual());
@@ -930,7 +937,7 @@ fn replace_pipes_replaces_every_pipe() {
             .unwrap();
         assert_eq!(c.epoch(), Some(0));
         // The exchange runs over a pipe joined Sealed or Bound.
-        c.test_join(
+        c.add_pipe(
             PipeIo::from_tcp(TcpStream::connect(addr).unwrap()),
             PipeOptions::new(),
         )
@@ -1072,7 +1079,7 @@ fn dropped_streams_are_released_after_pipe_0_went() {
             .ok()
             .flatten()
             .unwrap();
-        let p1 = c.test_join(dial(), PipeOptions::default()).unwrap();
+        let p1 = c.add_pipe(dial(), PipeOptions::default()).unwrap();
         c.pipe(PipeId::new(0)).unwrap().abort().unwrap();
         let end = Instant::now() + Duration::from_secs(5);
         while s.pipe(PipeId::new(0)).is_some_and(|p| {
@@ -1157,7 +1164,7 @@ fn one_way_handoff_ends_only_the_unused_tcp_direction() {
                     let _ = closer.shutdown(how);
                 }
             });
-        let added = client.test_join(observed, options).unwrap();
+        let added = client.add_pipe(observed, options).unwrap();
         handled
             .recv_timeout(Duration::from_secs(2))
             .unwrap()
@@ -1167,7 +1174,7 @@ fn one_way_handoff_ends_only_the_unused_tcp_direction() {
         let mut reverse = PipeOptions::new();
         reverse.direction = zmux::PipeDirection::In;
         let _reverse = client
-            .test_join(PipeIo::from_tcp(TcpStream::connect(addr).unwrap()), reverse)
+            .add_pipe(PipeIo::from_tcp(TcpStream::connect(addr).unwrap()), reverse)
             .unwrap();
         added.attached().unwrap();
         client.pipe(PipeId::new(0)).unwrap().abort().unwrap();
@@ -1350,24 +1357,166 @@ fn close_during_bootstrap_transport_handoff() {
                 let _ = closer.shutdown(how);
             });
         let _ = listener.handle_pipe(pipe, PipeHint::default());
-        match client.join().unwrap() {
-            Ok(session) => assert!(matches!(
-                session.closing().unwrap(),
-                zmux::SessionError::ApplicationClosed {
-                    code: VarInt::ZERO,
+        // The listener's first write is the parameters it presents before it
+        // classifies the carrier; closed under it, no session exists yet: the
+        // carrier ends with CONNECTION_CLOSE(NO_ERROR) after them.
+        let closed_with = |e: &zmux::SessionError| {
+            matches!(
+                e,
+                zmux::SessionError::TransportClosed {
+                    code: zmux::TransportErrorCode::NO_ERROR,
                     remote: true,
                     ..
                 }
-            )),
-            Err(WaitError::Failed(ConnectError::SessionLost(
-                zmux::SessionError::ApplicationClosed {
-                    code: VarInt::ZERO,
+            )
+        };
+        match client.join().unwrap() {
+            Ok(session) => {
+                let e = session.closing().unwrap();
+                assert!(closed_with(&e), "{e:?}");
+            }
+            Err(WaitError::Failed(ConnectError::SessionLost(e))) if closed_with(&e) => {}
+            Err(e) => panic!("peer did not see the close: {e:?}"),
+        }
+    });
+}
+
+/// The close of a listener reaches a carrier presenting its parameters before
+/// it was classified, with input arriving after the close. Sync points fix the
+/// order: the listener reads only after its close, bytes from the client side
+/// arrive between the parameters and the close, and the client reads only once
+/// the listener let the carrier go. A TCP socket shut for reading resets on
+/// input arriving after (macOS), one closed with input unread resets (Linux),
+/// and the reset discards the close at the client, which saw `ConnectionReset`.
+#[test]
+fn close_before_classification_reaches_the_client() {
+    /// The listener's writes: the first closes the listener, then input
+    /// reaches it before anything else goes out.
+    struct Gate(
+        SharedSocket,
+        Option<(Listener, mpsc::Sender<()>, SharedSocket)>,
+    );
+    impl Write for Gate {
+        fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
+            let Some((listener, closed, mut client)) = self.1.take() else {
+                return self.0.write(bytes);
+            };
+            listener.close();
+            let _ = closed.send(());
+            let n = self.0.write(bytes)?;
+            // On loopback the bytes are in the listener's receive buffer
+            // once the write returns; the listener ignores them, closing.
+            let _ = client.write_all(&[0; 16]);
+            Ok(n)
+        }
+        fn flush(&mut self) -> io::Result<()> {
+            self.0.flush()
+        }
+    }
+    /// A reader whose first read waits for a signal.
+    struct Held(SharedSocket, Option<mpsc::Receiver<()>>);
+    impl Read for Held {
+        fn read(&mut self, out: &mut [u8]) -> io::Result<usize> {
+            if let Some(go) = self.1.take() {
+                let _ = go.recv();
+            }
+            self.0.read(out)
+        }
+    }
+    fn pipe(reader: Held, writer: impl Write + Send + 'static) -> PipeIo {
+        let Held(socket, _) = &reader;
+        let closer = PipeIo::tcp_closer(socket.0.clone());
+        PipeIo::from_halves(reader, writer).with_closer(closer)
+    }
+    watchdog(5, "closing before the carrier is classified", || {
+        let listener = Listener::new(Config::default(), ListenerConfig::default(), None).unwrap();
+        let (a, b) = tcp_pair();
+        let a = SharedSocket(Arc::new(a));
+        let b = SharedSocket(Arc::new(b));
+        let (handled, client_reads) = mpsc::channel();
+        let (closed, listener_reads) = mpsc::channel();
+        let injected = a.clone();
+        let client_pipe = pipe(Held(a.clone(), Some(client_reads)), a);
+        let client = thread::spawn(move || Session::connect(client_pipe, Config::default()));
+        let server_pipe = pipe(
+            Held(b.clone(), Some(listener_reads)),
+            Gate(b, Some((listener.clone(), closed, injected))),
+        );
+        let r = listener.handle_pipe(server_pipe, PipeHint::default());
+        let _ = handled.send(());
+        assert!(matches!(r, Err(HandleError::Refused)), "{r:?}");
+        let closed_with = |e: &zmux::SessionError| {
+            matches!(
+                e,
+                zmux::SessionError::TransportClosed {
+                    code: zmux::TransportErrorCode::NO_ERROR,
                     remote: true,
                     ..
-                },
-            ))) => {}
-            Err(e) => panic!("peer did not see an application close: {e:?}"),
+                }
+            )
+        };
+        match client.join().unwrap() {
+            Ok(session) => {
+                let e = session.closing().unwrap();
+                assert!(closed_with(&e), "{e:?}");
+            }
+            Err(WaitError::Failed(ConnectError::SessionLost(e))) if closed_with(&e) => {}
+            Err(e) => panic!("peer did not see the close: {e:?}"),
         }
+    });
+}
+
+/// The close of a listener reaches a carrier classified as a new session
+/// while its parameters are still being written: the write waits for the
+/// classification ([`Listener::wait_first_records`]), then closes the
+/// listener. The carrier still presents, so it ends with the close after the
+/// parameters; it was shut down under the write instead, the close lost.
+#[test]
+fn close_after_classification_reaches_the_client() {
+    struct Gate(TcpStream, Option<Listener>);
+    impl Write for Gate {
+        fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
+            if let Some(listener) = self.1.take() {
+                listener.wait_first_records(1);
+                listener.close();
+            }
+            self.0.write(bytes)
+        }
+        fn flush(&mut self) -> io::Result<()> {
+            self.0.flush()
+        }
+    }
+    watchdog(5, "closing after the carrier is classified", || {
+        let listener = Listener::new(Config::default(), ListenerConfig::default(), None).unwrap();
+        let (a, b) = tcp_pair();
+        let client =
+            thread::spawn(move || Session::connect(PipeIo::from_tcp(a), Config::default()));
+        let closer = b.try_clone().unwrap();
+        let reader = b.try_clone().unwrap();
+        let pipe =
+            PipeIo::from_halves(reader, Gate(b, Some(listener.clone()))).with_closer(move |how| {
+                let _ = closer.shutdown(how);
+            });
+        let r = listener.handle_pipe(pipe, PipeHint::default());
+        let closed_with = |e: &zmux::SessionError| {
+            matches!(
+                e,
+                zmux::SessionError::TransportClosed {
+                    code: zmux::TransportErrorCode::NO_ERROR,
+                    remote: true,
+                    ..
+                }
+            )
+        };
+        match client.join().unwrap() {
+            Ok(session) => {
+                let e = session.closing().unwrap();
+                assert!(closed_with(&e), "{e:?}");
+            }
+            Err(WaitError::Failed(ConnectError::SessionLost(e))) if closed_with(&e) => {}
+            Err(e) => panic!("peer did not see the close: {e:?}"),
+        }
+        assert!(matches!(r, Err(HandleError::Refused)), "{r:?}");
     });
 }
 
@@ -1452,7 +1601,7 @@ fn caller_deadline_aborts_a_locally_installed_replacement() {
             Session::connect(PipeIo::from_tcp(TcpStream::connect(addr).unwrap()), cfg).unwrap();
         let _server = listener.accept().unwrap();
         let old = client
-            .test_join(
+            .add_pipe(
                 PipeIo::from_tcp(TcpStream::connect(addr).unwrap()),
                 PipeOptions::new(),
             )

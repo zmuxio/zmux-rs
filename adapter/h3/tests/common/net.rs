@@ -6,8 +6,14 @@ use std::net::{Ipv4Addr, SocketAddr};
 /// A server endpoint with a fresh certificate and a client endpoint that
 /// trusts it, over loopback.
 pub(super) fn endpoints(opts: &zmux_h3::Options) -> (quinn::Endpoint, quinn::Endpoint, SocketAddr) {
-    let (client_tls, tls) = tls::configs(&Ipv4Addr::LOCALHOST.to_string(), Vec::new());
-    // The configuration helpers add `h3`.
+    endpoints_with_alpn(opts, Vec::new())
+}
+
+pub(super) fn endpoints_with_alpn(
+    opts: &zmux_h3::Options,
+    alpn: Vec<Vec<u8>>,
+) -> (quinn::Endpoint, quinn::Endpoint, SocketAddr) {
+    let (client_tls, tls) = tls::configs(&Ipv4Addr::LOCALHOST.to_string(), alpn);
     let server_config = zmux_h3::server_config(tls, opts).unwrap();
     let server =
         quinn::Endpoint::server(server_config, SocketAddr::from((Ipv4Addr::LOCALHOST, 0))).unwrap();

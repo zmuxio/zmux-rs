@@ -61,6 +61,7 @@ pub enum Failure {
 pub struct SealedReader {
     framing: Framing,
     opener: Opener,
+    accounting: Option<std::sync::Arc<crate::proto::session::accounting::Ledger>>,
     limit: usize,
     prefix: std::io::Cursor<Vec<u8>>,
     head: [u8; SEALED_LEN as usize],
@@ -95,6 +96,7 @@ impl SealedReader {
         Self {
             framing,
             opener,
+            accounting: None,
             limit,
             prefix: std::io::Cursor::new(prefix),
             head: [0; SEALED_LEN as usize],
@@ -105,6 +107,15 @@ impl SealedReader {
             eof: false,
             failed: None,
         }
+    }
+
+    /// Accounts the actual Sealed framing, before publishing plaintext.
+    #[cfg(all(any(feature = "tokio", feature = "blocking"), not(loom)))]
+    pub(crate) fn set_accounting(
+        &mut self,
+        accounting: std::sync::Arc<crate::proto::session::accounting::Ledger>,
+    ) {
+        self.accounting = Some(accounting);
     }
 
     /// Takes the next authenticated record, or requests more input.
@@ -149,6 +160,9 @@ impl SealedReader {
             let remain = prefix.get_ref().len() - offset;
             if self.framing == Framing::Records {
                 if !(usize::from(SEALED_TAG)..=self.limit).contains(&remain) {
+                    if let Some(accounting) = &self.accounting {
+                        accounting.pending_read(0, remain as u64);
+                    }
                     return Err(self.fail(Failure::Invalid));
                 }
                 return self.open(ReceiveBuffer::from_vec(prefix.into_inner()), offset, remain);
@@ -167,6 +181,12 @@ impl SealedReader {
     fn open(&mut self, mut buffer: ReceiveBuffer, start: usize, n: usize) -> Result<Read, Failure> {
         let ciphertext = &mut buffer.space()[start..start + n];
         let plain = self.opener.open_in_place(ciphertext);
+        if let Some(accounting) = &self.accounting {
+            accounting.sealed_receive_complete(
+                (self.head_len + n) as u64,
+                matches!(plain, Err(Error::Auth)),
+            );
+        }
         let valid = plain.map_err(|_| self.fail(Failure::Invalid))?.len();
         self.expected = None;
         self.head_len = 0;
@@ -196,6 +216,9 @@ impl SealedReader {
     pub fn filled(&mut self, n: usize) -> Result<(), Failure> {
         if self.framing == Framing::Records {
             if !(usize::from(SEALED_TAG)..=self.limit).contains(&n) {
+                if let Some(accounting) = &self.accounting {
+                    accounting.pending_read(0, n as u64);
+                }
                 return Err(self.fail(Failure::Invalid));
             }
             self.expected = Some(n);
@@ -208,6 +231,9 @@ impl SealedReader {
             return Err(self.fail(Failure::Invalid));
         };
         *filled = end;
+        if let Some(accounting) = &self.accounting {
+            accounting.pending_read(0, (self.head_len + self.filled) as u64);
+        }
         Ok(())
     }
 

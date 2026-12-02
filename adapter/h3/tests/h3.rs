@@ -516,7 +516,8 @@ async fn early_data_is_too_early_and_a_setup_failure() {
 async fn host_connections_bind_request_identity_across_reuse_and_migration() {
     tokio::time::timeout(Duration::from_secs(45), async {
         let options = adopted_options(Options::default());
-        let (server, endpoint, addr) = endpoints(&options);
+        let (server, endpoint, addr) =
+            net::endpoints_with_alpn(&options, vec![b"host-http3".to_vec()]);
         let listener = Listener::new(Config::default(), ListenerConfig::default()).unwrap();
         let connect = || async {
             tokio::join!(
@@ -534,7 +535,7 @@ async fn host_connections_bind_request_identity_across_reuse_and_migration() {
         };
         let first_serving = serve(peer.clone());
         let other_serving = serve(other_peer.clone());
-        let origin = format!("https://127.0.0.1:{}", addr.port());
+        let origin = "https://LOCALHOST";
         let (one, two) = tokio::join!(
             Carrier::new(
                 host.clone(),
@@ -543,16 +544,15 @@ async fn host_connections_bind_request_identity_across_reuse_and_migration() {
             ),
             Carrier::new(
                 host.clone(),
-                format!("{origin}/two").parse().unwrap(),
+                "https://localhost:443/two".parse().unwrap(),
                 &options
             ),
         );
         let (one, two) = (one.unwrap(), two.unwrap());
-        assert!(Arc::ptr_eq(one.datagrams(), two.datagrams()));
         assert_eq!(one.connection().stable_id(), host.stable_id());
         let wrong_origin = Carrier::new(
             host.clone(),
-            "https://localhost/wrong".parse().unwrap(),
+            "https://localhost:444/wrong".parse().unwrap(),
             &options,
         )
         .await
@@ -641,10 +641,11 @@ async fn carrier_sample(session: &Session) -> zmux::CarrierSample {
     }
 }
 
-/// A session with datagrams enabled sends them as HTTP Datagrams of its
-/// request stream, the pipe's datagram channel, both ways.
+/// A session with datagrams enabled sends them in records on its request
+/// and response bodies, both ways, even though both ends enabled HTTP
+/// Datagrams in their SETTINGS: a POST request has no datagram channel.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn datagrams_ride_http_datagrams_of_the_request() {
+async fn datagrams_ride_records_of_the_request_despite_http_datagram_settings() {
     tokio::time::timeout(Duration::from_secs(60), async {
         let mut config = Config::default();
         config.enable_datagrams = true;
@@ -657,16 +658,6 @@ async fn datagrams_ride_http_datagrams_of_the_request() {
         let server = h3.listener.accept().await.unwrap();
         while !carrier.http_datagrams() {
             tokio::task::yield_now().await;
-        }
-        // The core refreshes the cached native size when a datagram wakes
-        // the channel task. Observe a native delivery in each direction
-        // before measuring the next batch.
-        for (sender, receiver) in [(&client, &server), (&server, &client)] {
-            while receiver.stats().datagrams_received_channel == 0 {
-                let probe = bytes::Bytes::from_static(b"channel ready");
-                sender.send_datagram(probe.clone()).unwrap();
-                assert_eq!(receiver.read_datagram().await.unwrap(), probe);
-            }
         }
         let (before_client, before_server) = (client.stats(), server.stats());
         let before_native = carrier.connection().stats();
@@ -682,29 +673,19 @@ async fn datagrams_ride_http_datagrams_of_the_request() {
         }
         let (c, s) = (client.stats(), server.stats());
         let native = carrier.connection().stats();
-        assert_eq!(
-            c.datagrams_sent_channel - before_client.datagrams_sent_channel,
-            20
-        );
-        assert_eq!(
-            s.datagrams_sent_channel - before_server.datagrams_sent_channel,
-            20
-        );
-        assert_eq!(
-            c.datagrams_received_channel - before_client.datagrams_received_channel,
-            20
-        );
-        assert_eq!(
-            s.datagrams_received_channel - before_server.datagrams_received_channel,
-            20
-        );
+        for (after, before) in [(&c, &before_client), (&s, &before_server)] {
+            assert_eq!(after.datagrams_sent_channel, 0);
+            assert_eq!(after.datagrams_received_channel, 0);
+            assert_eq!(after.datagrams_sent - before.datagrams_sent, 20);
+            assert_eq!(after.datagrams_received - before.datagrams_received, 20);
+        }
         assert_eq!(
             native.frame_tx.datagram - before_native.frame_tx.datagram,
-            20
+            0
         );
         assert_eq!(
             native.frame_rx.datagram - before_native.frame_rx.datagram,
-            20
+            0
         );
         client.close().await;
         let _ = server.closing().await;

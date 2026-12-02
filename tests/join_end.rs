@@ -74,7 +74,12 @@ async fn dropping_setup_releases_the_carrier_before_and_during_classification() 
         }
         drop(setup);
         assert_eq!(closed.load(SeqCst), 1);
-        assert_eq!(peer.read(&mut [0]).await.unwrap(), 0);
+        // Once polled, the listener has written the parameters of the
+        // session the carrier would start (SPEC.md Section 13.2 rule 7):
+        // nothing before, and the carrier ends after them.
+        let mut rest = Vec::new();
+        peer.read_to_end(&mut rest).await.unwrap();
+        assert!(started || rest.is_empty());
     }
 }
 
@@ -431,6 +436,7 @@ struct ReplyWriter {
     buffered: tokio::io::BufWriter<tokio::io::WriteHalf<DuplexStream>>,
     entered: Option<oneshot::Sender<()>>,
     release: oneshot::Receiver<()>,
+    parameters_flushed: bool,
 }
 
 impl AsyncWrite for ReplyWriter {
@@ -443,6 +449,13 @@ impl AsyncWrite for ReplyWriter {
     }
 
     fn poll_flush(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        // The first flush is the listener's parameters (SPEC.md Section
+        // 13.2 rule 7), written before the carrier is classified.
+        if !self.parameters_flushed {
+            std::task::ready!(Pin::new(&mut self.buffered).poll_flush(cx))?;
+            self.parameters_flushed = true;
+            return Poll::Ready(Ok(()));
+        }
         if let Some(entered) = self.entered.take() {
             entered.send(()).unwrap();
         }
@@ -478,7 +491,7 @@ async fn authenticated_refusal_returns_before_reply_flush() {
     let client = Session::connect(carrier(), dialer).await.unwrap();
     let _server = listener.accept().await.unwrap();
     client
-        .test_join(carrier(), PipeOptions::default())
+        .add_pipe(carrier(), PipeOptions::default())
         .await
         .unwrap();
     let (near, far) = duplex(1 << 16);
@@ -489,6 +502,7 @@ async fn authenticated_refusal_returns_before_reply_flush() {
         buffered: tokio::io::BufWriter::new(write),
         entered: Some(entered),
         release: gate,
+        parameters_flushed: false,
     };
     let refused = client
         .test_begin_join(PipeIo::new(near), PipeOptions::default())
@@ -743,7 +757,7 @@ async fn an_expired_join_cannot_be_revived_by_a_late_confirm() {
         let joining = client.clone();
         let adding = tokio::spawn(async move {
             joining
-                .test_join(PipeIo::new(carrier), PipeOptions::new())
+                .add_pipe(PipeIo::new(carrier), PipeOptions::new())
                 .await
         });
         entered.notified().await;
@@ -807,6 +821,9 @@ struct ReplyReceipt {
     released: oneshot::Receiver<()>,
     dropped: Option<oneshot::Sender<usize>>,
     accepted: usize,
+    /// The listener's parameters, written before the carrier is classified
+    /// (SPEC.md Section 13.2 rule 7), are taken: the Reply comes next.
+    parameters: bool,
 }
 
 impl ReplyReceipt {
@@ -821,8 +838,12 @@ impl AsyncWrite for ReplyReceipt {
     fn poll_write(
         mut self: Pin<&mut Self>,
         _: &mut Context<'_>,
-        _: &[u8],
+        b: &[u8],
     ) -> Poll<io::Result<usize>> {
+        if !self.parameters {
+            self.parameters = true;
+            return Poll::Ready(Ok(b.len()));
+        }
         self.entered();
         Poll::Pending
     }
@@ -842,6 +863,14 @@ impl zmux::adapter::ChunkWrite for ReplyReceipt {
         cx: &mut Context<'_>,
         chunks: &mut [zmux::Chunk],
     ) -> Poll<io::Result<usize>> {
+        if !self.parameters {
+            self.parameters = true;
+            let n = chunks.iter().map(zmux::Chunk::len).sum();
+            for c in chunks.iter_mut() {
+                bytes::Buf::advance(c, c.len());
+            }
+            return Poll::Ready(Ok(n));
+        }
         self.entered();
         std::task::ready!(Pin::new(&mut self.released).poll(cx)).unwrap();
         let [chunk] = chunks else {
@@ -911,6 +940,7 @@ async fn g4_cancelled_join_settles_only_a_submitted_adapters_late_prefix() {
                 released,
                 dropped: Some(dropped),
                 accepted: 0,
+                parameters: false,
             };
             let io = if chunked {
                 PipeIo::from_chunk_halves(reader, writer)

@@ -1,6 +1,6 @@
-//! Local limits and a candidate's budget, parsed from JSON.
+//! Local limits and a session's directional budgets, parsed from JSON.
 
-use std::sync::{Arc, Mutex};
+use std::sync::Mutex;
 use std::time::Duration;
 
 use zmux::shaping::{
@@ -9,7 +9,8 @@ use zmux::shaping::{
 
 use crate::error::{Error, err};
 use crate::json::{Json, known, parse};
-use crate::value::{BUDGET_SCOPES, Family, Reader, Sampler, Value, int, parse_value, to_u64};
+use crate::machine::Options;
+use crate::value::{BUDGET_SCOPES, Family, Reader, Value, int, parse_value, to_u64};
 
 const TIME: u64 = 1_000_000_000_000_000;
 const ACCOUNT: [(&str, Family, u64); 4] = [
@@ -18,14 +19,6 @@ const ACCOUNT: [(&str, Family, u64); 4] = [
     ("per_mb", Family::Rate, MAX_ACCOUNT_RATE),
     ("per_sec", Family::Rate, MAX_ACCOUNT_RATE),
 ];
-
-/// A candidate's parsed budget.
-#[derive(Debug, Clone, Default)]
-pub(crate) struct BudgetDef {
-    wire: Option<[Value; 4]>,
-    pub(crate) profile: Option<ProfileLimits>,
-    no_injection: bool,
-}
 
 fn account<T>(
     wire: &Json,
@@ -89,45 +82,65 @@ fn profile(x: &Json) -> Result<ProfileLimits, Error> {
     ))
 }
 
-pub(crate) fn parse_budget(x: &Json, reader: &Reader<'_>) -> Result<BudgetDef, Error> {
-    known(x, &["wire", "profile", "no_injection"], "budget")?;
-    let wire = x
-        .get("wire")
-        .map(|w| {
+pub(crate) fn direction_budget(
+    x: Option<&Json>,
+    dir: &str,
+    reader: &Reader<'_>,
+    options: &Options,
+    required: Duration,
+) -> Result<Option<ShapingBudget>, Error> {
+    let mut base = Budget::default();
+    base.required_gate_wait = required;
+    let mut accounts = [None, None];
+    if let Some(x) = x {
+        known(x, &["wire", "grant", "profile", "no_injection"], "budget")?;
+        base.profile = x.get("profile").map(profile).transpose()?;
+        base.no_injection = switch(x, "no_injection")?;
+        for (slot, name) in accounts.iter_mut().zip(["wire", "grant"]) {
+            let Some(w) = x.get(name) else { continue };
             let values = account(
                 w,
                 |v, k, family, _| parse_value(v, family, reader, BUDGET_SCOPES, k),
                 || Value::constant(0),
             )?;
-            if values[1].upper() > values[0].lower() {
+            let ceiling = values[0]
+                .reachable()
+                .map(|(lo, _)| lo)
+                .min()
+                .expect("positive weight");
+            let initial = values[1]
+                .reachable()
+                .map(|(_, hi)| hi)
+                .max()
+                .expect("positive weight");
+            if initial > ceiling {
                 return Err(err("range", "sampled initial can exceed ceiling"));
             }
-            Ok(values)
-        })
-        .transpose()?;
-    Ok(BudgetDef {
-        wire,
-        profile: x.get("profile").map(profile).transpose()?,
-        no_injection: switch(x, "no_injection")?,
-    })
-}
-
-impl BudgetDef {
-    fn draw(&self, s: &mut Sampler) -> Budget {
-        let wire = self.wire.as_ref().map(|fields| {
-            let [ceiling, initial, per_mb, per_sec] = std::array::from_fn(|i| s.draw(&fields[i]));
-            Account::new(ceiling, initial, per_mb, per_sec)
+            *slot = Some(values);
+        }
+    } else if required.is_zero() {
+        return Ok(None);
+    }
+    base.validate()
+        .map_err(|e| err("conflict", format!("session_budget.{dir}: {e}")))?;
+    if accounts.iter().all(Option::is_none) {
+        return Ok(Some(ShapingBudget::new(move || base)));
+    }
+    let sampler = Mutex::new(options.sampler());
+    Ok(Some(ShapingBudget::new(move || {
+        let mut s = sampler
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let mut budget = base;
+        [budget.wire, budget.grant] = accounts.each_ref().map(|fields| {
+            fields.as_ref().map(|fields| {
+                let [ceiling, initial, per_mb, per_sec] =
+                    std::array::from_fn(|i| s.draw(&fields[i]));
+                Account::new(ceiling, initial, per_mb, per_sec)
+            })
         });
-        Budget::new(wire, self.profile, self.no_injection)
-    }
-
-    pub(crate) fn source(self, s: Sampler) -> ShapingBudget {
-        let s = Arc::new(Mutex::new(s));
-        ShapingBudget::new(move || {
-            let mut s = s.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
-            self.draw(&mut s)
-        })
-    }
+        budget
+    })))
 }
 
 pub(crate) fn switch(x: &Json, key: &str) -> Result<bool, Error> {

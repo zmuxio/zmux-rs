@@ -917,6 +917,22 @@ impl Acceptor {
         hello: &JoinHello<'_>,
         keys: AcceptorKeys<'_>,
     ) -> Result<(Unconfirmed, Payload), Error> {
+        Self::open_with_hold(hello, keys, false)
+    }
+
+    /// As [`Acceptor::open`] in a session where holding attachments is
+    /// negotiated or not (`pipe_hold`): a join pipe with Status 2 is valid
+    /// only when it is, and then only with no first batch (Section 11.3);
+    /// `bad_field` otherwise.
+    ///
+    /// # Errors
+    ///
+    /// As [`Acceptor::open`].
+    pub fn open_with_hold(
+        hello: &JoinHello<'_>,
+        keys: AcceptorKeys<'_>,
+        pipe_hold: bool,
+    ) -> Result<(Unconfirmed, Payload), Error> {
         let suite = hello.suite;
         if keys.psk.len() != suite.hash.out_len() {
             return Err(Error::InvalidConfig);
@@ -934,6 +950,10 @@ impl Acceptor {
         let payload = Payload::validate(raw, JOIN_HELLO_KNOWN)?;
         if !payload.has(JOIN_HELLO_REQUIRED) {
             return Err(Error::MissingField);
+        }
+        // Status 2 only when hold is negotiated, and then with no first batch.
+        if payload.join_pipe_held() && (!pipe_hold || payload.frames().is_some()) {
+            return Err(Error::BadField);
         }
         let (group, share) = received_share(&payload, keys.groups, true)?;
         let next = Unconfirmed {

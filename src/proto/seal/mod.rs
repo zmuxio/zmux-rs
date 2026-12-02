@@ -27,7 +27,9 @@ pub use framed::{
 };
 pub use group::{Group, GroupInitiator, PRIVATE, SharedSecrets, combine};
 pub use join::{JoinRole, Suite, derive_join_psk, expand_join_psk, has_aes_hardware};
-pub use payload::{CredentialEntry, JoinPipe, Payload, Proof, encode_payload, get_item_varint};
+pub use payload::{
+    ACCEPT_FIRST_BYTES, CredentialEntry, JoinPipe, Payload, Proof, encode_payload, get_item_varint,
+};
 pub use record::{Opener, Sealer};
 pub(crate) use secret::ct_eq;
 pub use secret::{Secret, fill_random, wipe};

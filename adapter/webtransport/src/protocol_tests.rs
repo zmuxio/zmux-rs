@@ -3,6 +3,9 @@ use crate::Options;
 use crate::tests::common::Wt;
 use std::time::Duration;
 
+#[path = "protocol_host_tests.rs"]
+mod host;
+
 async fn connected(wt: &Wt) -> (Connection, Connection) {
     let server = wt.server.as_ref().unwrap();
     let (client, server) = tokio::join!(
@@ -89,17 +92,25 @@ async fn unknown_frames_and_capsules_are_ignored_and_drain_notifies() {
         let (client, server) = connected(&wt).await;
         let client = tokio::spawn(Session::connect(client, wt.url));
         let mut request = Request::accept(server).await.unwrap();
-        h3::write_response(&mut request.connect.0, StatusCode::NO_CONTENT)
+        h3::write_response(&mut request.connect.stream().0, StatusCode::NO_CONTENT)
             .await
             .unwrap();
         let client = client.await.unwrap().unwrap();
         let mut existing = client.open_uni().await.unwrap();
-        h3::write_frame(&mut request.setup.h3.send, 0x21, b"unknown control frame")
+        let session_id = request.id();
+        let RequestTransport::Dedicated(setup) = &mut request.transport else {
+            unreachable!();
+        };
+        h3::write_frame(&mut setup.h3.send, 0x21, b"unknown control frame")
             .await
             .unwrap();
-        h3::write_frame(&mut request.connect.0, 0x21, b"unknown request frame")
-            .await
-            .unwrap();
+        h3::write_frame(
+            &mut request.connect.stream().0,
+            0x21,
+            b"unknown request frame",
+        )
+        .await
+        .unwrap();
         let mut body = Vec::new();
         // WT_MAX_DATA, an unknown capsule, then DRAIN, each fragmented
         // across individual HTTP/3 DATA frames.
@@ -110,7 +121,7 @@ async fn unknown_frames_and_capsules_are_ignored_and_drain_notifies() {
         h3::put(&mut body, WT_DRAIN_SESSION);
         body.push(0);
         for encoded in body {
-            h3::write_frame(&mut request.connect.0, h3::DATA, [encoded])
+            h3::write_frame(&mut request.connect.stream().0, h3::DATA, [encoded])
                 .await
                 .unwrap();
         }
@@ -118,8 +129,8 @@ async fn unknown_frames_and_capsules_are_ignored_and_drain_notifies() {
         let _after_drain = client.open_bi().await.unwrap();
         existing.write_all(b"still live").await.unwrap();
         existing.finish().unwrap();
-        let (mut incoming, kind, id) = request.setup.uni.next(&request.setup.conn.0).await.unwrap();
-        assert_eq!((kind, id), (h3::WT_UNI, Some(request.id())));
+        let (mut incoming, kind, id) = setup.uni.next(&setup.conn.0).await.unwrap();
+        assert_eq!((kind, id), (h3::WT_UNI, Some(session_id)));
         assert_eq!(incoming.read_to_end(32).await.unwrap(), b"still live");
         // Drain leaves the session and its datagrams alive.
         client
@@ -133,11 +144,11 @@ async fn unknown_frames_and_capsules_are_ignored_and_drain_notifies() {
         h3::put(&mut close, WT_CLOSE_SESSION);
         close.extend_from_slice(&[5, 0, 0, 0, 17, b'x']);
         for encoded in close {
-            h3::write_frame(&mut request.connect.0, h3::DATA, [encoded])
+            h3::write_frame(&mut request.connect.stream().0, h3::DATA, [encoded])
                 .await
                 .unwrap();
         }
-        request.connect.0.finish().unwrap();
+        request.connect.stream().0.finish().unwrap();
         assert_eq!(
             client.closed().await,
             SessionEnd::Closed {
@@ -277,10 +288,10 @@ async fn connect_validates_origin_and_processes_informational_and_final_response
                 }
             } else {
                 let mut request = Request::accept(server).await.unwrap();
-                h3::write_response(&mut request.connect.0, StatusCode::EARLY_HINTS)
+                h3::write_response(&mut request.connect.stream().0, StatusCode::EARLY_HINTS)
                     .await
                     .unwrap();
-                h3::write_response(&mut request.connect.0, response)
+                h3::write_response(&mut request.connect.stream().0, response)
                     .await
                     .unwrap();
                 accepted = Some(request);
@@ -336,15 +347,15 @@ async fn clean_connect_fin_and_extra_payload_after_close() {
             let (client, server) = connected(&fixture).await;
             let client = tokio::spawn(Session::connect(client, fixture.url.clone()));
             let mut request = Request::accept(server).await.unwrap();
-            h3::write_response(&mut request.connect.0, StatusCode::OK).await.unwrap();
+            h3::write_response(&mut request.connect.stream().0, StatusCode::OK).await.unwrap();
             let session = client.await.unwrap().unwrap();
             if extra {
                 let mut body = Vec::new();
                 h3::put(&mut body, WT_CLOSE_SESSION);
                 body.extend_from_slice(&[4, 0, 0, 0, 42, 1]);
-                h3::write_frame(&mut request.connect.0, h3::DATA, body).await.unwrap();
+                h3::write_frame(&mut request.connect.stream().0, h3::DATA, body).await.unwrap();
             }
-            request.connect.0.finish().unwrap();
+            request.connect.stream().0.finish().unwrap();
             let end = session.closed().await;
             if extra {
                 assert_eq!(end, SessionEnd::Failed("payload after WebTransport CLOSE capsule".into()));
@@ -364,15 +375,17 @@ async fn close_aborts_active_stream_halves_with_wt_session_gone() {
         let (client, server) = connected(&fixture).await;
         let client = tokio::spawn(Session::connect(client, fixture.url.clone()));
         let mut request = Request::accept(server).await.unwrap();
-        h3::write_response(&mut request.connect.0, StatusCode::OK)
+        h3::write_response(&mut request.connect.stream().0, StatusCode::OK)
             .await
             .unwrap();
         let client = client.await.unwrap().unwrap();
 
         let (mut active, _recv) = client.open_bi().await.unwrap();
         active.write_all(b"open").await.unwrap();
-        let ((send, mut recv), ty, id) =
-            request.setup.bi.next(&request.setup.conn.0).await.unwrap();
+        let RequestTransport::Dedicated(setup) = &mut request.transport else {
+            unreachable!();
+        };
+        let ((send, mut recv), ty, id) = setup.bi.next(&setup.conn.0).await.unwrap();
         assert_eq!((ty, id), (h3::WT_BIDI, Some(0)));
         let mut data = [0; 4];
         recv.read_exact(&mut data).await.unwrap();
@@ -384,7 +397,7 @@ async fn close_aborts_active_stream_halves_with_wt_session_gone() {
         let (reset, stop, close) = tokio::join!(
             recv.received_reset(),
             send.stopped(),
-            capsules.receive(&mut request.connect.1, &drain),
+            capsules.receive(&mut request.connect.stream().1, &drain),
         );
         assert_eq!(reset.unwrap(), Some(WT_SESSION_GONE));
         assert_eq!(stop.unwrap(), Some(WT_SESSION_GONE));

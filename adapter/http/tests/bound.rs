@@ -27,29 +27,6 @@ async fn ticket_protected_endpoint_checks_exchange_and_pair_configuration() {
         zmux::PrefixRejection::Close,
     ));
     let protected = Listener::new(Config::default(), limits).unwrap();
-    let exchange = ExchangeServer::new(
-        &exchange_listener,
-        ExchangeOptions::default().with_unauthenticated(),
-    )
-    .unwrap();
-    assert!(
-        Endpoint::new(
-            exchange_listener.clone(),
-            Options::default().with_exchange(exchange.clone())
-        )
-        .is_ok()
-    );
-    let error = Endpoint::new(
-        protected.clone(),
-        Options::default().with_exchange(exchange),
-    )
-    .unwrap_err();
-    assert_eq!(error.kind(), std::io::ErrorKind::InvalidInput);
-    assert!(
-        error
-            .to_string()
-            .contains("requires PSK-authenticated exchange")
-    );
     let authenticated = ExchangeServer::new(
         &exchange_listener,
         ExchangeOptions::default().with_psk(b"test PSK"),

@@ -30,23 +30,36 @@ impl AccountingProbe {
     /// Panics if a new attachment already owns an accounting ledger.
     #[must_use]
     pub fn new(id: PipeId, send: Option<&str>, receive: Option<&str>, held: bool) -> Self {
-        let source = |name: Option<&str>| {
-            let mut source = CarrierHalfSource::new(CarrierKind::Streaming, None);
-            source.route = name.map(Arc::from);
-            source
-        };
-        let ledger = Arc::new(Ledger::new(
+        Self::with_policy(
             id,
-            CarrierHalfSources {
-                send: source(send),
-                receive: source(receive),
-            },
-            send.is_some(),
-            receive.is_some(),
+            send,
+            receive,
+            held,
             AccountingPolicy {
                 enabled: true,
                 ..AccountingPolicy::default()
             },
+        )
+    }
+
+    /// Starts a probe with the supplied accounting policy.
+    ///
+    /// # Panics
+    /// Panics if a new attachment already owns an accounting ledger.
+    #[must_use]
+    pub fn with_policy(
+        id: PipeId,
+        send: Option<&str>,
+        receive: Option<&str>,
+        held: bool,
+        policy: AccountingPolicy,
+    ) -> Self {
+        let ledger = Arc::new(Ledger::new(
+            id,
+            Self::sources(send, receive),
+            send.is_some(),
+            receive.is_some(),
+            policy,
         ));
         let owner = Arc::new(Attachment::default());
         let worker = held.then(|| Box::new(owner.worker()) as Box<dyn Send + Sync>);
@@ -60,6 +73,33 @@ impl AccountingProbe {
         }
     }
 
+    fn sources(send: Option<&str>, receive: Option<&str>) -> CarrierHalfSources {
+        fn source(name: Option<&str>) -> CarrierHalfSource {
+            name.map_or_else(CarrierHalfSource::default, |name| {
+                let mut source = CarrierHalfSource::new(CarrierKind::Streaming, None);
+                source.route = Some(Arc::from(name));
+                source
+            })
+        }
+
+        CarrierHalfSources {
+            send: source(send),
+            receive: source(receive),
+        }
+    }
+
+    /// Applies the production source switch used when admitting new lane I/O.
+    ///
+    /// # Errors
+    /// A new source would exceed the ledger policy.
+    pub fn switch_sources(
+        &self,
+        send: Option<&str>,
+        receive: Option<&str>,
+    ) -> Result<(), crate::InvalidConfig> {
+        self.ledger.switch(Self::sources(send, receive))
+    }
+
     /// Reports a complete encoded record at the provider boundary.
     pub fn record(&self, half: PipeHalf, lane: u64, bytes: u64) {
         match half {
@@ -68,6 +108,23 @@ impl AccountingProbe {
                 .ledger
                 .receive_complete(lane, bytes, Framing::ByteStream),
         }
+    }
+
+    /// Runs bytes through the Sealed reader at its real accounting boundary.
+    /// Returns the plaintext records published by the reader.
+    #[must_use]
+    pub fn sealed_read(&self, encoded: Vec<u8>) -> u64 {
+        use crate::proto::seal::{Opener, SealedRead, SealedReader, aes_256_gcm};
+        let opener = Opener::new(aes_256_gcm(), vec![0; 32]);
+        let mut reader = SealedReader::new(Framing::ByteStream, opener, encoded, None);
+        reader.set_accounting(self.ledger.clone());
+        reader.eof();
+        let mut published = 0;
+        while let Ok(SealedRead::Record(record)) = reader.read() {
+            published += record.as_ref().len() as u64;
+        }
+        self.ledger.finish_read(0);
+        published
     }
 
     /// Reports a partial write before its lane is settled.

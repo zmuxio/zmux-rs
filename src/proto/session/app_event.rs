@@ -232,6 +232,22 @@ pub enum SessionEvent {
         /// Immutable terminal reason.
         reason: crate::AttemptReason,
     },
+    /// A quota with carrier affinity changed its anchor candidate.
+    #[cfg(all(any(feature = "tokio", feature = "blocking"), not(loom)))]
+    QuotaCarrierChanged {
+        /// Group identity.
+        group: String,
+        /// Quota identity.
+        quota: String,
+        /// Previous anchor.
+        from: Option<super::CandidateId>,
+        /// New anchor; `None` when it left the target.
+        to: Option<super::CandidateId>,
+        /// Commit point of the change.
+        cause: crate::AffinityCause,
+        /// For a failover, why the previous anchor was unavailable.
+        blocker: Option<crate::AffinityBlocker>,
+    },
     /// Cover acceptance, rejection or carrier completion.
     Shaping(Box<super::shaping::Event>),
     /// A committed directional health transition. Sequence gaps indicate coalescing.
@@ -308,6 +324,16 @@ pub enum SessionEvent {
         weight: u64,
         /// Where the priority comes from.
         source: PrioritySource,
+    },
+    /// An attachment became held or was released, or who holds it
+    /// changed (MULTIPATH Section 9.1).
+    PipeHold {
+        /// The pipe.
+        pipe: PipeId,
+        /// Whether it is held.
+        held: bool,
+        /// Who holds it.
+        held_by: crate::HoldSource,
     },
     /// An outbound pipe's estimates left its quality band
     /// ([`crate::QualityBand`]): the band now centres
@@ -523,6 +549,7 @@ impl SessionEvent {
             | Self::PipeFailed { pipe, .. }
             | Self::PipeClosed { pipe, .. }
             | Self::PipePriorityChanged { pipe, .. }
+            | Self::PipeHold { pipe, .. }
             | Self::PipeQualityChanged { pipe, .. } => Some(*pipe),
             Self::Shaping(event) => Some(event.pipe),
             _ => None,

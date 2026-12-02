@@ -17,6 +17,7 @@ use crate::proto::seal::{
     self, Group, HANDSHAKE_MESSAGE_FLOOR, JoinPipe, JoinRole, Opener, Payload, RecordMode, Sealer,
     Secret, Suite, derive_join_psk, encode_payload,
 };
+use crate::proto::session::pipes::RequestStatus;
 use crate::proto::session::pipes::{
     Attachment, InPipe, InState, OutPipe, OutState, PipeHalf, SentFrame,
 };
@@ -24,6 +25,7 @@ use crate::proto::session::shaping::{
     JoinUnit, PlanAnswer, UnitPlan, first_batch_limit, fit_item, join_hello_len, join_reply_len,
     message_len, reply_room, varint_len,
 };
+use crate::proto::session::stream::SendState;
 use crate::proto::session::{
     CoreEvent, InvalidConfig, JoinFirstBatch, PipeDirection, PipeError, PipeFailure, PipeId,
     PipeOptions, SessionCore, State, check_record_limit,
@@ -266,12 +268,10 @@ pub(in crate::proto::session) struct LocalJoin {
     framing: Option<Framing>,
     overhead: u16,
     suite: Option<&'static Suite>,
-    sent: Option<HelloSent>,
+    verifier: Option<ReplyVerifier>,
     /// The Reply verified: what Confirm is made from.
-    proven: Option<Proven>,
-    /// The one leading transport parameters record was consumed.
-    leading_seen: bool,
-    work: Option<super::super::memory::JoinWork>,
+    proven: Option<Box<Proven>>,
+    work: Option<super::memory::JoinWork>,
 }
 
 impl std::fmt::Debug for LocalJoin {
@@ -288,7 +288,7 @@ impl LocalJoin {
         mode: RecordMode,
         binding: Vec<u8>,
         group: Option<u64>,
-        work: Option<super::super::memory::JoinWork>,
+        work: Option<super::memory::JoinWork>,
     ) -> Self {
         Self {
             id,
@@ -297,6 +297,89 @@ impl LocalJoin {
             group,
             work,
             ..Self::default()
+        }
+    }
+}
+
+/// Verifies the Reply independently of the session's attachment lifetime.
+pub(crate) struct ReplyVerifier {
+    framing: Framing,
+    sent: Option<HelloSent>,
+    leading_seen: bool,
+}
+
+pub(crate) enum CheckedReply {
+    More {
+        consumed: usize,
+        need: usize,
+    },
+    Authenticated {
+        consumed: usize,
+        proven: Box<Proven>,
+    },
+    Failed,
+}
+
+impl CheckedReply {
+    #[cfg(all(any(feature = "tokio", feature = "blocking"), not(loom)))]
+    pub(crate) fn accepted(&self) -> bool {
+        matches!(self, Self::Authenticated { proven, .. }
+            if proven.payload().join_accepted() != Some(false))
+    }
+}
+
+impl ReplyVerifier {
+    pub(crate) fn read(&mut self, input: &[u8]) -> CheckedReply {
+        if input.len() > JOIN_READ_BOUND {
+            return CheckedReply::Failed;
+        }
+        let mut skip = 0;
+        let mut bytes = input;
+        if bytes.first().is_some_and(|&x| x != seal::join::REPLY_TYPE) {
+            if self.leading_seen {
+                return CheckedReply::Failed;
+            }
+            match leading_record(bytes, self.framing) {
+                Ok(None) => {
+                    return CheckedReply::More {
+                        consumed: 0,
+                        need: input.len() + 1,
+                    };
+                }
+                Ok(Some(n)) => {
+                    self.leading_seen = true;
+                    skip = n;
+                    bytes = &bytes[n..];
+                    if self.framing == Framing::Records {
+                        return CheckedReply::More {
+                            consumed: skip,
+                            need: 1,
+                        };
+                    }
+                }
+                Err(()) => return CheckedReply::Failed,
+            }
+        }
+        let Some(sent) = &self.sent else {
+            return CheckedReply::Failed;
+        };
+        match sent.ready(bytes) {
+            Ok(()) => {}
+            Err(seal::Error::Incomplete { need }) => {
+                return CheckedReply::More {
+                    consumed: skip,
+                    need,
+                };
+            }
+            Err(_) => return CheckedReply::Failed,
+        }
+        let sent = self.sent.take().expect("Reply parsed for this Hello");
+        match sent.read_reply(bytes) {
+            Ok((proven, used)) => CheckedReply::Authenticated {
+                consumed: skip + used,
+                proven: Box::new(proven),
+            },
+            Err(_) => CheckedReply::Failed,
         }
     }
 }
@@ -317,7 +400,7 @@ pub struct JoinFinished {
     /// The handshake's exporter.
     pub finished: Box<Finished>,
     // Retains the grant until the caller has finished writing Confirm.
-    _work: Option<super::super::memory::JoinWork>,
+    _work: Option<super::memory::JoinWork>,
 }
 
 impl std::fmt::Debug for JoinFinished {
@@ -390,7 +473,7 @@ pub struct PeerJoin {
     suite: &'static Suite,
     payload: Payload,
     state: PeerJoinState,
-    _work: Option<super::super::memory::JoinWork>,
+    _work: Option<super::memory::JoinWork>,
 }
 
 enum PeerJoinState {
@@ -583,7 +666,7 @@ pub struct PeerCarrier {
     /// The listener's setup identity, when a listener owns this carrier.
     pub setup: Option<crate::proto::listener::CarrierId>,
     /// The adapter's verified routes for the carrier halves.
-    pub sources: super::super::CarrierHalfSources,
+    pub sources: super::CarrierHalfSources,
     /// The acceptor can read it.
     pub inbound: Option<Framing>,
     /// The acceptor can write it.
@@ -686,7 +769,7 @@ impl SessionCore {
     }
 
     #[cfg(all(any(feature = "tokio", feature = "blocking"), not(loom)))]
-    pub(crate) fn local_join_work(&self, pipe: PipeId) -> Option<super::super::memory::JoinWork> {
+    pub(crate) fn local_join_work(&self, pipe: PipeId) -> Option<super::memory::JoinWork> {
         self.mp
             .as_deref()?
             .local_joins
@@ -697,9 +780,9 @@ impl SessionCore {
     }
 
     fn other_usable(&self, id: u64) -> bool {
-        self.atts
-            .iter()
-            .any(|a| a.id() != id && !a.failed() && a.out().is_some_and(|o| o.usable(true)))
+        self.atts.iter().any(|a| {
+            a.id() != id && !a.held() && !a.failed() && a.out().is_some_and(|o| o.usable(true))
+        })
     }
 
     /// Writes the Hello of a prepared local join under `plan`, with a first batch while no
@@ -756,8 +839,14 @@ impl SessionCore {
             // The acceptor has no outbound direction on an up attachment.
             priority: if up { 0 } else { a.tier().receive_priority() },
             standby: !up && a.tier().receive_standby(),
-        }
-        .encode();
+        };
+        // A held join carries Status 2 and an empty first batch.
+        let held = !up && a.tier().hold_sources().0;
+        let item = if held {
+            item.encode_held()
+        } else {
+            item.encode()
+        };
         // The unit without its frames and padding: the join pipe and the key share.
         let item_len = item_size(item.len()) + key_share_item_len(group, true);
         let stream = framing == Framing::ByteStream;
@@ -779,6 +868,7 @@ impl SessionCore {
         // The frames item stays within what the Hello's ciphertext holds.
         let hello_room = (u16::MAX as usize).saturating_sub(item_len + suite.tag_len());
         let limit = fit_item(hello_room).map_or(0, |v| v.min(limit));
+        let limit = if held { 0 } else { limit };
         #[cfg(all(feature = "tokio", not(loom)))]
         let mut handoffs = Vec::new();
         let batch = self.first_batch(
@@ -812,7 +902,9 @@ impl SessionCore {
         let extra = padding.map_or(0, item_size);
         let offset = w - usize::from(overhead) - plain_len - suite.tag_len();
         let (wire, sent) = self
-            .seal_shaped_join(offset, extra, || joiner.write_hello(&payload))
+            .seal_shaped_join(id, usize::from(overhead), offset, extra, || {
+                joiner.write_hello(&payload)
+            })
             .map_err(|_| PipeError::InvalidArgument)?;
         #[cfg(all(feature = "tokio", not(loom)))]
         let wire = {
@@ -824,7 +916,11 @@ impl SessionCore {
         j.framing = Some(framing);
         j.overhead = overhead;
         j.suite = Some(suite);
-        j.sent = Some(sent);
+        j.verifier = Some(ReplyVerifier {
+            framing,
+            sent: Some(sent),
+            leading_seen: false,
+        });
         j.epoch = Some(epoch);
         j.binding = Vec::new();
         if let Some(a) = self.att_mut(id) {
@@ -872,78 +968,62 @@ impl SessionCore {
         if self.expire_join(pipe.0, now).is_some() {
             return JoinStep::Failed;
         }
+        let Some(verifier) = self
+            .mp
+            .as_deref_mut()
+            .and_then(|mp| mp.local_joins.iter_mut().find(|join| join.id == pipe.0))
+            .and_then(|join| join.verifier.as_mut())
+        else {
+            return JoinStep::Failed;
+        };
+        let checked = verifier.read(input);
+        self.commit_reply(pipe, checked, now)
+    }
+
+    #[cfg(all(any(feature = "tokio", feature = "blocking"), not(loom)))]
+    pub(crate) fn take_reply_verifier(&mut self, pipe: PipeId) -> Option<ReplyVerifier> {
+        self.mp
+            .as_deref_mut()?
+            .local_joins
+            .iter_mut()
+            .find(|join| join.id == pipe.0)?
+            .verifier
+            .take()
+    }
+
+    pub(crate) fn commit_reply(
+        &mut self,
+        pipe: PipeId,
+        checked: CheckedReply,
+        now: Instant,
+    ) -> JoinStep {
+        self.tick(now);
+        if self.expire_join(pipe.0, now).is_some() {
+            return JoinStep::Failed;
+        }
         let id = pipe.0;
         let Some(i) = self
             .mp
             .as_deref()
-            .and_then(|m| m.local_joins.iter().position(|j| j.id == id))
+            .and_then(|mp| mp.local_joins.iter().position(|join| join.id == id))
         else {
             return JoinStep::Failed;
         };
-        if input.len() > JOIN_READ_BOUND {
-            return self.join_failed(id, now);
-        }
-        let j = &self.mp().local_joins[i];
-        let Some(framing) = j.framing else {
-            return JoinStep::Failed;
-        };
-        let leading_seen = j.leading_seen;
-        let mut skip = 0;
-        let mut b = input;
-        if b.first().is_some_and(|&x| x != seal::join::REPLY_TYPE) {
-            if leading_seen {
-                return self.join_failed(id, now);
-            }
-            match leading_record(b, framing) {
-                Ok(None) => {
-                    return JoinStep::More {
-                        consumed: 0,
-                        need: input.len() + 1,
-                    };
+        match checked {
+            CheckedReply::More { consumed, need } => JoinStep::More { consumed, need },
+            CheckedReply::Failed => self.join_failed(id, now),
+            CheckedReply::Authenticated { consumed, proven } => {
+                self.mp_mut().counters.join_failures = 0;
+                if proven.payload().join_accepted() == Some(false) {
+                    self.mp_mut().end_local_join(id);
+                    self.join_declined(id, now);
+                    return JoinStep::Declined;
                 }
-                Ok(Some(n)) => {
-                    self.mp_mut().local_joins[i].leading_seen = true;
-                    skip = n;
-                    b = &b[n..];
-                    if framing == Framing::Records {
-                        return JoinStep::More {
-                            consumed: skip,
-                            need: 1,
-                        };
-                    }
-                }
-                Err(()) => return self.join_failed(id, now),
+                let mode = proven.mode();
+                self.mp_mut().local_joins[i].proven = Some(proven);
+                JoinStep::Verified { consumed, mode }
             }
         }
-        let Some(sent) = self.mp_mut().local_joins[i].sent.as_ref() else {
-            return JoinStep::Failed;
-        };
-        match sent.ready(b) {
-            Ok(()) => {}
-            Err(seal::Error::Incomplete { need }) => {
-                return JoinStep::More {
-                    consumed: skip,
-                    need,
-                };
-            }
-            Err(_) => return self.join_failed(id, now),
-        }
-        let Some(sent) = self.mp_mut().local_joins[i].sent.take() else {
-            return JoinStep::Failed;
-        };
-        let Ok((proven, used)) = sent.read_reply(b) else {
-            return self.join_failed(id, now);
-        };
-        let consumed = skip + used;
-        self.mp_mut().counters.join_failures = 0;
-        if proven.payload().join_accepted() == Some(false) {
-            self.mp_mut().end_local_join(id);
-            self.join_declined(id, now);
-            return JoinStep::Declined;
-        }
-        let mode = proven.mode();
-        self.mp_mut().local_joins[i].proven = Some(proven);
-        JoinStep::Verified { consumed, mode }
     }
 
     /// Makes the confirmation of a verified Reply under `plan`: the attachment becomes
@@ -992,7 +1072,7 @@ impl SessionCore {
             head
         };
         let Ok((confirm, finished)) =
-            self.seal_shaped_join(offset, zeros, || proven.write_confirm(zeros))
+            self.seal_shaped_join(id, overhead, offset, zeros, || proven.write_confirm(zeros))
         else {
             self.join_failed(id, now);
             return Err(PipeError::Failed(PipeFailure::JoinFailed));
@@ -1134,13 +1214,14 @@ impl SessionCore {
         let Ok(work) = self.reserve_join_work() else {
             return OpenedHello::MemoryBudget;
         };
-        let opened = Acceptor::open(
+        let opened = Acceptor::open_with_hold(
             hello,
             AcceptorKeys {
                 psk,
                 binding,
                 groups: &groups,
             },
+            self.features.pipe_hold,
         );
         let epoch = epoch.unwrap_or(0);
         let (opened, payload) = match opened {
@@ -1180,7 +1261,7 @@ impl SessionCore {
         OpenedHello::Verified(Box::new(PeerJoin {
             pipe,
             epoch,
-            auth_generation: self.session_policy().auth_generation,
+            auth_generation: self.auth_generation(),
             deadline: self.now.checked_add(self.config.join_wait()),
             pending: None,
             locator: hello.locator().to_vec(),
@@ -1206,7 +1287,7 @@ impl SessionCore {
         now: Instant,
     ) -> ClaimedHello {
         self.tick(now);
-        if join.auth_generation != self.session_policy().auth_generation {
+        if join.auth_generation != self.auth_generation() {
             return ClaimedHello::AuthorizationChanged;
         }
         if self.state >= State::Closing
@@ -1273,7 +1354,9 @@ impl SessionCore {
         let extra = padding.map_or(0, item_size);
         let offset = w - usize::from(carrier.overhead) - plain_len - join.suite.tag_len();
         let (reply, wait) =
-            match self.seal_shaped_join(offset, extra, || opened.write_reply(&payload)) {
+            match self.seal_shaped_join(id, usize::from(carrier.overhead), offset, extra, || {
+                opened.write_reply(&payload)
+            }) {
                 Ok(v) => v,
                 Err(seal::Error::Kex) => {
                     self.stats.join_auth_failures += 1;
@@ -1379,7 +1462,7 @@ impl SessionCore {
                 ConfirmedJoin::Close
             };
         }
-        if join.auth_generation != self.session_policy().auth_generation {
+        if join.auth_generation != self.auth_generation() {
             return ConfirmedJoin::AuthorizationChanged;
         }
         if !self
@@ -1436,9 +1519,28 @@ impl SessionCore {
                 .with_mp(self.detection(id, None), now)
                 .accepted(now);
             att = att.with_out(o);
-            att.tier_mut().join_request(j.standby, j.priority);
+            att.tier_mut().join_request(
+                if join.payload.join_pipe_held() {
+                    RequestStatus::Held
+                } else if j.standby {
+                    RequestStatus::Standby
+                } else {
+                    RequestStatus::Available
+                },
+                j.priority,
+            );
         }
         self.insert_attachment(att);
+        // A Hello with Status 2: the hold is reported once the pipe is
+        // active, at the activation release when the host holds it for
+        // activation (a Join refused there reports none).
+        #[cfg(all(any(feature = "tokio", feature = "blocking"), not(loom)))]
+        let report_hold = self.config.before_active.is_none();
+        #[cfg(any(not(any(feature = "tokio", feature = "blocking")), loom))]
+        let report_hold = true;
+        if report_hold {
+            self.report_hold(id);
+        }
         self.stats.pipes_added += 1;
         self.epoch_note_join();
         self.epoch_attached(id, join.epoch, now);
@@ -1532,7 +1634,7 @@ impl SessionCore {
         id: u64,
         limit: usize,
         #[cfg(all(feature = "tokio", not(loom)))] handoffs: &mut Vec<
-            super::super::splice_handoff::HandoffSpan,
+            super::splice_handoff::HandoffSpan,
         >,
     ) -> Vec<u8> {
         if limit == 0
@@ -1556,7 +1658,7 @@ impl SessionCore {
                 self.retransmit_budget()
                     .saturating_sub(self.mp().retained()),
             );
-            let Some((stream, frame, new)) = self
+            let Some((stream, frame, new, first)) = self
                 .streams
                 .get(key)
                 .and_then(|s| Some((s.id?, s.send.as_ref()?)))
@@ -1567,12 +1669,15 @@ impl SessionCore {
                         let app_start = frame.off.max(send.base);
                         let payload =
                             frame.data.len() - crate::util::usize_sat(app_start - frame.off);
-                        send.buf
-                            .visit_handoffs(app_start - send.mp().buf_floor, payload, |part| {
+                        send.buf.visit_handoffs(
+                            app_start - send.mp().buf_floor,
+                            payload,
+                            |_, part| {
                                 handoffs.push(part);
-                            });
+                            },
+                        );
                     }
-                    Some((id, frame, new))
+                    Some((id, frame, new, send.state == SendState::Ready))
                 })
             else {
                 continue;
@@ -1587,6 +1692,9 @@ impl SessionCore {
                     .batch_sent(new, chunks);
                 self.streams.sent(new, app);
                 self.mp_mut().retain(new);
+                if first {
+                    self.end_stream_cover(stream);
+                }
                 self.after_send_progress(key);
             }
             self.reinject_frame(
@@ -1630,11 +1738,7 @@ impl SessionCore {
         self.role == crate::proto::params::Role::Client
     }
 
-    fn batch_stream(
-        &mut self,
-        frame: crate::proto::frame::Stream<'_>,
-        now: Instant,
-    ) -> Result<(), Error> {
+    fn batch_stream(&mut self, frame: Stream<'_>, now: Instant) -> Result<(), Error> {
         let ty = Frame::Stream(frame).frame_type().0;
         self.on_stream(frame, ty, now, None)
     }

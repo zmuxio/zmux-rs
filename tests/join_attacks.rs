@@ -979,7 +979,7 @@ fn a_late_ack_cannot_attach_an_expired_installed_pipe() {
             ack_delay: 0,
         }];
         let mut ack = [0u8; 64];
-        let n = Frame::PipeAck(PipeAck::new(&entries))
+        let n = Frame::PipeAck(PipeAck::new(&entries).with_ack_time(0))
             .encode(&mut ack)
             .unwrap();
         let ack = framed(&ack[..n]);

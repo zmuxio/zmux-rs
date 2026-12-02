@@ -61,6 +61,14 @@ fn keys() -> HandlePsk {
 }
 
 fn listener(cred: Option<Credential>, psk: Vec<u8>) -> Listener {
+    listener_with_session_config(cred, psk, config())
+}
+
+fn listener_with_session_config(
+    cred: Option<Credential>,
+    psk: Vec<u8>,
+    session: Config,
+) -> Listener {
     let server = ServerConfig::new(
         Arc::new(TestGate { psk, cred }),
         StaticKey::from_scalar(NODE),
@@ -69,7 +77,7 @@ fn listener(cred: Option<Credential>, psk: Vec<u8>) -> Listener {
     .expect("valid server configuration");
     let mut lc = ListenerConfig::default();
     lc.inbound_transform = Some(server.transform());
-    Listener::new(config(), lc).expect("valid listener configuration")
+    Listener::new(session, lc).expect("valid listener configuration")
 }
 
 fn config() -> Config {
@@ -133,16 +141,20 @@ async fn a_wrong_key_is_refused_without_an_answer() {
     assert_eq!(l.stats().sessions, 0);
 }
 
-/// A session on the secure carrier: its secret from the exporter, with no configuration of a
-/// source, a Sealed join on top, both Profile families.
+/// A session on the secure carrier uses the Establish exporter for a Sealed
+/// join, even with different sources configured for unmanaged carriers.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_session_joins_a_sealed_pipe() {
-    for profile in [1, 3] {
-        let l = listener(None, keys().psk.to_vec());
+    for (profile, client_auth) in [(1, PipeAuth::exporter()), (3, PipeAuth::deferred_psk())] {
+        let mut server_config = config();
+        server_config.pipe_auth = PipeAuth::psk([42; 32]);
+        let l = listener_with_session_config(None, keys().psk.to_vec(), server_config);
         let mut cfg = client(Arc::new(PinVerifier::new(key_id(1, &node_public()))));
         cfg.allowed_profiles = vec![profile];
         let (p, _) = run(&l, &cfg).await.unwrap();
-        let c = Session::connect(p, config()).await.unwrap();
+        let mut client_config = config();
+        client_config.pipe_auth = client_auth;
+        let c = Session::connect(p, client_config).await.unwrap();
         let s = l.accept().await.unwrap();
         c.established().await.unwrap();
         assert_eq!(c.weakest_record_mode(), RecordMode::Sealed);
@@ -265,6 +277,49 @@ async fn a_split_carrier_is_established_after_pairing() {
             .unwrap();
         assert_eq!(l.stats().sessions, 1);
     }
+}
+
+/// The session configuration of a split carrier sees the PSK identity of the Establish
+/// that ran once its halves were paired.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_split_carrier_gives_the_hook_its_psk_identity() {
+    let server = ServerConfig::new(
+        Arc::new(TestGate {
+            psk: keys().psk.to_vec(),
+            cred: None,
+        }),
+        StaticKey::from_scalar(NODE),
+        ServerOptions::default(),
+    )
+    .expect("valid server configuration");
+    let seen: Arc<std::sync::Mutex<Vec<Option<Vec<u8>>>>> = Arc::default();
+    let s = seen.clone();
+    let mut lc = ListenerConfig::default();
+    lc.inbound_transform = Some(server.transform());
+    lc.session_config = Some(zmux::SessionConfigFn::new(move |carrier| {
+        s.lock().unwrap().push(carrier.psk_identity.clone());
+        Ok(None)
+    }));
+    let l = Listener::new(config(), lc).expect("valid listener configuration");
+    let (client_pipe, up, down) = split(None, false);
+    let first = hand_over(&l, up);
+    let second = hand_over(&l, down);
+    let cfg = client(Arc::new(PinVerifier::new(key_id(1, &node_public()))));
+    let (p, _) = tokio::time::timeout(Duration::from_secs(5), establish(client_pipe, &cfg))
+        .await
+        .unwrap()
+        .unwrap();
+    let c = Session::connect(p, config()).await.unwrap();
+    let s = l.accept().await.unwrap();
+    assert_eq!(*seen.lock().unwrap(), vec![Some(keys().handle)]);
+    c.close().await;
+    s.closing().await;
+    let _ = tokio::time::timeout(Duration::from_secs(5), first)
+        .await
+        .unwrap();
+    let _ = tokio::time::timeout(Duration::from_secs(5), second)
+        .await
+        .unwrap();
 }
 
 /// The security property: halves of a split carrier do not pass a server that requires
@@ -1717,4 +1772,27 @@ async fn g4_establish_uses_the_sampled_session_profile_before_writing() {
     })
     .await
     .unwrap();
+}
+
+#[tokio::test(start_paused = true)]
+async fn secure_bootstrap_handle_waits_for_protocol_rtt() {
+    let listener = listener(None, keys().psk.to_vec());
+    let config = client(Arc::new(PinVerifier::new(key_id(1, &node_public()))));
+    let (pipe_io, _) = run(&listener, &config).await.unwrap();
+    let client = Session::connect(pipe_io, self::config()).await.unwrap();
+    let _server = listener.accept().await.unwrap();
+    let pipe = client.pipe(zmux::PipeId::new(0)).unwrap();
+    assert_eq!(pipe.session().id(), client.id());
+    let (mut send, _recv) = client.open_bi().await.unwrap();
+    send.write_all(b"sample the sealed bootstrap")
+        .await
+        .unwrap();
+    send.finish().unwrap();
+    pipe.wait_first_rtt().await.unwrap();
+    client
+        .pipe(pipe.id())
+        .unwrap()
+        .wait_first_rtt()
+        .await
+        .unwrap();
 }

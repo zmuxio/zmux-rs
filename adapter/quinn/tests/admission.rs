@@ -308,7 +308,7 @@ async fn streams_reach_the_listener_only_after_the_first_is_accepted() {
     {
         let mut early = std::pin::pin!(server.listener.accept());
         assert!(
-            std::future::Future::poll(
+            Future::poll(
                 early.as_mut(),
                 &mut std::task::Context::from_waker(std::task::Waker::noop()),
             )

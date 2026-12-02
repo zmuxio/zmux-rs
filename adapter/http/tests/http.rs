@@ -578,7 +578,7 @@ async fn response_drop_after_accept_leaves_the_session_in_charge() {
     let server = listener.accept().await.unwrap();
     let (a, b) = tokio::io::duplex(1 << 16);
     let (added, handled) = tokio::join!(
-        client.test_join(zmux::PipeIo::new(a), PipeOptions::default()),
+        client.add_pipe(zmux::PipeIo::new(a), PipeOptions::default()),
         listener.handle_pipe(zmux::PipeIo::new(b), zmux::PipeHint::default())
     );
     added.unwrap();
@@ -1754,4 +1754,66 @@ async fn cancelled_response_head_owns_its_slot_until_the_writer_exits() {
         writer.await.unwrap();
         assert!(listener.adapter().enter(probe_peer, None).is_some());
     }
+}
+
+/// A request that starts a session gets its success status once it is
+/// classified, and the server's parameters follow as the first body bytes;
+/// one the listener refuses gets its status alone, and one the host's
+/// fallback answers gets the host's response alone: no zmux byte.
+#[test]
+fn the_parameters_follow_the_success_head_only() {
+    support::run(2, 90, || async {
+        // A client's first flight, as its first request body bytes.
+        let (near, mut far) = tokio::io::duplex(64 << 10);
+        let connecting = tokio::spawn(Session::connect(zmux::PipeIo::new(near), Config::default()));
+        let mut first = vec![0; 4096];
+        let n = tokio::io::AsyncReadExt::read(&mut far, &mut first)
+            .await
+            .unwrap();
+        first.truncate(n);
+        connecting.abort();
+        let (addr, _l) = server_with(Options::default()).await;
+        let (mut ours, theirs) = tokio::io::duplex(64 << 10);
+        tokio::io::AsyncWriteExt::write_all(&mut ours, &first)
+            .await
+            .unwrap();
+        let resp = tokio::time::timeout(
+            Duration::from_secs(5),
+            post(&addr, "/zmux", StreamBody(theirs)),
+        )
+        .await
+        .expect("answered once taken")
+        .unwrap();
+        assert_eq!(resp.status(), 200);
+        let mut body = IncomingReader(resp.into_body(), bytes::Bytes::new());
+        let mut params = vec![0; 4096];
+        let n = tokio::time::timeout(
+            Duration::from_secs(5),
+            tokio::io::AsyncReadExt::read(&mut body, &mut params),
+        )
+        .await
+        .expect("the parameters")
+        .unwrap();
+        assert!(n > 0);
+        drop(ours);
+
+        let (addr, l) = server_with(Options::default()).await;
+        let resp = post(&addr, "/zmux", fixed(BODY)).await.unwrap();
+        assert_eq!(resp.status(), 404);
+        assert_eq!(read_all(resp).await, Vec::<u8>::new());
+        assert_eq!(l.stats().rejected, 1);
+
+        // A request that is no zmux carrier reaches the host's handler, which
+        // alone answers it: no zmux byte goes before or in its response.
+        let host = zmux_http::Fallback::new(|_, _| async move {
+            http::Response::builder()
+                .status(203)
+                .body(zmux_http::PipeBody::full(b"host".to_vec()))
+                .unwrap()
+        });
+        let (addr, _l) = server_with(Options::default().with_fallback(host)).await;
+        let resp = post(&addr, "/zmux", fixed(BODY)).await.unwrap();
+        assert_eq!(resp.status(), 203);
+        assert_eq!(read_all(resp).await, b"host");
+    });
 }

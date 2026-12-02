@@ -594,7 +594,7 @@ async fn targetless_deferred_handoffs_and_setup_outcomes_reconcile() {
 }
 
 #[tokio::test]
-async fn labelled_admission_outcomes_reconcile_with_variant_overflow() {
+async fn labelled_admission_outcomes_count_every_variant() {
     let adm = Admission::new(1, |_, prefix| {
         AdmissionVerdict::Close.labelled(format!("variant-{}", prefix[0]))
     });
@@ -604,13 +604,12 @@ async fn labelled_admission_outcomes_reconcile_with_variant_overflow() {
         assert!(enter(&l).admit(CarrierInfo::new(), carrier).await.is_none());
     }
     let variants = l.variant_stats();
-    assert_eq!(variants.variants.len(), 64);
-    assert_eq!(variants.overflow.closed, 6);
-    let dedicated: u64 = variants.variants.values().map(|v| v.closed).sum();
-    assert_eq!(
-        dedicated + variants.overflow.closed,
-        l.stats().admission.closed
-    );
+    assert_eq!(variants.variants.len(), 70);
+    for i in 0..70 {
+        assert_eq!(variants.variants[format!("variant-{i}").as_str()].closed, 1);
+    }
+    let closed: u64 = variants.variants.values().map(|v| v.closed).sum();
+    assert_eq!(closed, l.stats().admission.closed);
     assert_eq!(counts(&l), [0, 0, 0, 70, 0, 0, 0, 0]);
 }
 

@@ -369,9 +369,7 @@ pub fn seed_datagram_sequence(session: &Session, next: u64) {
 #[must_use]
 pub fn tap_datagram_channel(
     mut pipe: PipeIo,
-    tap: impl FnOnce(
-        Arc<dyn super::channel::DatagramChannel>,
-    ) -> Arc<dyn super::channel::DatagramChannel>,
+    tap: impl FnOnce(Arc<dyn DatagramChannel>) -> Arc<dyn DatagramChannel>,
 ) -> PipeIo {
     if let Some(lanes) = &mut pipe.lanes {
         lanes.channel = lanes.channel.take().map(tap);
@@ -403,12 +401,174 @@ pub fn inject_stall_evidence(
     })
 }
 
+/// Feeds one outbound ACK-delivery interval from `start` to the fixture
+/// clock's current cut through the delivery owner, which classifies its
+/// load and offers backlogged capacity to the controller's cache.
+#[cfg(feature = "test-hooks")]
+pub fn record_ack_delivery(session: &Session, pipe: PipeId, start: Instant, delivered: u64) {
+    session.command(|state| {
+        let now = state.now();
+        state.core.fixture_ack_delivery(pipe, start, delivered, now);
+    });
+}
+
 /// Applies the regular timer owner at the fixture clock's current cut.
 #[cfg(feature = "test-hooks")]
 pub fn fire_session_timers(session: &Session) {
     session.command(|state| {
         let now = state.now();
         state.core.handle_timeout(now);
+    });
+}
+
+/// Wakes a parked session task without making any write work eligible.
+#[cfg(feature = "test-hooks")]
+pub fn stale_session_wake(session: &Session) {
+    session.shared().lock().wake_task();
+}
+
+/// Reads the work counters at a session cut.
+#[cfg(feature = "test-hooks")]
+#[must_use]
+pub fn driver_work(session: &Session) -> crate::proto::session::DriverWork {
+    session.shared().lock().core.driver_work.get()
+}
+
+/// Delivers an RTT probe and wakes the driver to check earlier deadlines.
+///
+/// # Panics
+/// The fixture pipe must have an outbound direction.
+#[cfg(feature = "test-hooks")]
+pub fn update_session_rtt(
+    session: &Session,
+    pipe: PipeId,
+    rtt: Duration,
+    valid_until: Option<Instant>,
+) {
+    session.command(|st| {
+        let now = st.now();
+        st.core.fixture_tick(now);
+        st.core.sample_fixture_path(pipe, Some(rtt), None);
+        if let Some(until) = valid_until {
+            st.core
+                .out_mut(pipe.0)
+                .expect("outbound fixture path")
+                .est_mut()
+                .fixture
+                .get_or_insert_with(Box::default)
+                .fixture_rtt_validity = Some(until.saturating_duration_since(now));
+        }
+        st.notify_capacity_change();
+        st.wake_task();
+    });
+}
+
+/// Publishes a fixture baseline with the expiry supplied by its source.
+///
+/// # Panics
+/// The fixture pipe must have an outbound direction.
+#[cfg(feature = "test-hooks")]
+pub fn publish_session_baseline_rtt(
+    session: &Session,
+    pipe: PipeId,
+    rtt: Duration,
+    valid_until: Instant,
+) {
+    session.command(|st| {
+        let now = st.now();
+        st.core.fixture_tick(now);
+        let estimator = st
+            .core
+            .out_mut(pipe.0)
+            .expect("outbound fixture path")
+            .est_mut();
+        estimator
+            .fixture
+            .get_or_insert_with(Box::default)
+            .fixture_baseline_rtt = Some((now, rtt, valid_until.saturating_duration_since(now)));
+        st.notify_capacity_change();
+    });
+}
+
+#[cfg(feature = "test-hooks")]
+pub use super::attachment::JoinFeedbackHold;
+
+/// Holds the next authenticated Reply on this carrier before publishing it.
+#[cfg(feature = "test-hooks")]
+#[must_use]
+pub fn hold_join_feedback(pipe: &mut PipeIo) -> JoinFeedbackHold {
+    JoinFeedbackHold::new(pipe.attachment().outcome().clone())
+}
+
+/// Checks whether a peer Join set its replay bit.
+#[cfg(feature = "test-hooks")]
+#[must_use]
+pub fn peer_join_claimed(session: &Session, pipe: PipeId) -> bool {
+    session.shared().lock().core.fixture_peer_join_claimed(pipe)
+}
+
+/// Simulates an error reported by an installed carrier's read side.
+#[cfg(feature = "test-hooks")]
+pub fn transport_failure(session: &Session, pipe: PipeId) {
+    session.command(|st| {
+        let now = st.now();
+        st.core
+            .pipe_ended(pipe, PipeEnd::Error(io::ErrorKind::ConnectionReset), now);
+    });
+}
+
+/// Captures one live member observation for later delivery across a takeover.
+#[cfg(feature = "test-hooks")]
+#[must_use]
+pub fn hold_member_rtt(session: &Session, pipe: PipeId, rtt: Duration) -> Option<impl FnMut()> {
+    session.command(|st| {
+        let now = st.now();
+        st.core.fixture_tick(now);
+        st.core.sample_fixture_path(pipe, Some(rtt), None);
+        let mut held = st.capture_fixture_member_rtt(pipe)?;
+        Some(move || held.deliver())
+    })
+}
+
+/// Delivers a matched-return acknowledgement for a replacement's proof.
+#[cfg(feature = "test-hooks")]
+pub fn prove_replacement_stability(session: &Session, pipe: PipeId) {
+    session.command(|st| {
+        let now = st.now();
+        st.core.fixture_prove_stability(pipe, now);
+    });
+}
+
+/// Reads a receive-only leg's inbound silence deadline.
+#[cfg(feature = "test-hooks")]
+#[must_use]
+pub fn inbound_silence_deadline(session: &Session, pipe: PipeId) -> Option<Instant> {
+    session.shared().lock().core.fixture_silence_deadline(pipe)
+}
+
+#[cfg(feature = "test-hooks")]
+fn report_fixture_writability(
+    core: &mut crate::proto::session::SessionCore,
+    pipes: &[PipeId],
+    now: Instant,
+    writable: bool,
+) {
+    for &pipe in pipes {
+        let write = crate::proto::session::PipeWrite::returned(now, now, 0, 0, !writable);
+        core.pipe_write(pipe, write, now);
+    }
+}
+
+/// Reports a controlled write refusal or release on fixture carriers.
+///
+/// The caller owns the carriers and keeps real writes quiescent while
+/// staging a contention set through the public stream and datagram APIs.
+#[cfg(feature = "test-hooks")]
+pub fn fixture_pipe_writability(session: &Session, pipes: &[PipeId], writable: bool) {
+    session.command(|state| {
+        let now = state.now();
+        report_fixture_writability(&mut state.core, pipes, now, writable);
+        state.wake_task();
     });
 }
 
@@ -423,8 +583,6 @@ pub fn expire_blocked_datagram(
     session: &Session,
     pipes: &[PipeId],
 ) -> Result<(u64, bool), &'static str> {
-    use crate::proto::session::{PipeWrite, SessionCore};
-
     session.command(|state| {
         let now = state.now();
         let core = &mut state.core;
@@ -435,12 +593,7 @@ pub fn expire_blocked_datagram(
         {
             return Err("deadline fixture requires writable pipes before injection");
         }
-        let report = |core: &mut SessionCore, at, refused| {
-            for &pipe in pipes {
-                core.pipe_write(pipe, PipeWrite::returned(at, at, 0, 0, refused), at);
-            }
-        };
-        report(core, now, true);
+        report_fixture_writability(core, pipes, now, false);
         let sequence = core.datagram_sequence();
         let drops = core.datagram_stats().drops.deadline;
         let deadline = now + Duration::from_micros(1);
@@ -463,7 +616,7 @@ pub fn expire_blocked_datagram(
         } else {
             Err("deadline fixture did not queue its datagram")
         };
-        report(core, deadline, false);
+        report_fixture_writability(core, pipes, deadline, true);
         result
     })
 }
@@ -557,6 +710,12 @@ pub struct PipeIo {
     /// Run after the carrier's graceful end ([`PipeIo::with_drain`]).
     pub(crate) drain: Option<Box<Drain>>,
     pub(crate) attachment: Option<Arc<Attachment>>,
+    /// The session a listener presented on the carrier before it was handed
+    /// over ([`PipeIo::with_presenter`]).
+    pub(crate) presenter: Option<Box<std::sync::Mutex<super::listen::Presenter>>>,
+    /// The PSK identity of the Establish the carrier ran
+    /// ([`PipeIo::with_psk_identity`]).
+    pub(crate) psk_identity: Option<Vec<u8>>,
 }
 
 /// How long a [`PipeIo::with_drain`] future may run at most when the
@@ -717,6 +876,9 @@ impl Drop for TellCloseCode {
 pub(crate) struct EarlyIo {
     pub(crate) io: Option<CarrierEarlyIo>,
     pub(crate) restart: Option<EarlyRestart>,
+    /// The carrier's handshake completion ([`PipeIo::with_early_data_in`]),
+    /// for the listener's gate.
+    pub(crate) complete: Option<Pin<Box<dyn Future<Output = ()> + Send>>>,
 }
 
 pub(crate) type EarlyRestart =
@@ -963,6 +1125,8 @@ impl PipeIo {
             close_code: None,
             drain: None,
             attachment: None,
+            presenter: None,
+            psk_identity: None,
             max_record: None,
             secure: false,
             split: false,
@@ -1055,6 +1219,8 @@ impl PipeIo {
             close_code: None,
             drain: None,
             attachment: None,
+            presenter: None,
+            psk_identity: None,
             max_record: None,
             secure: false,
             split: false,
@@ -1379,6 +1545,8 @@ impl PipeIo {
             })),
             (a, b) => a.or(b).map(|f| TellCloseCode(Some(f), VarInt::ZERO)),
         };
+        // The PSK identity of an Establish that ran on a half goes with the pair.
+        up.psk_identity = up.psk_identity.take().or_else(|| down.psk_identity.take());
         up.drain = match (up.drain.take(), down.drain.take()) {
             (Some(a), Some(b)) => Some(Box::new(Drain::join(*a, *b))),
             (a, b) => a.or(b),
@@ -1607,21 +1775,114 @@ impl PipeIo {
     /// replayed, and the streams it opens report so
     /// ([`RecvStream::is_replayable`](RecvStream#method.is_replayable)).
     /// The exporter ([`Self::with_exporter`]) gives its value from then on,
-    /// also when the handshake failed (it then gives none): a session with
-    /// `PipeAuth::exporter` feeds the first bytes to the core then, so that
-    /// reading the peer's parameters waits for the handshake, and nothing
-    /// else does. `handshake_done` returns a new future each time; each
-    /// resolves with the handshake.
+    /// and none when the handshake failed. Nothing the carrier delivers
+    /// reaches the session, or a listener's classification and pairing,
+    /// before then (SPEC.md Section 6.1, carrier handshake completion): the
+    /// bytes wait, the session's own parameters still leave, and a failed
+    /// handshake ends the session with
+    /// [`SessionError::HandshakeFailed`].
+    /// `handshake_done` returns a new future each time; each resolves with
+    /// the handshake.
     #[must_use]
     pub fn with_early_data_in<Fut>(mut self, mut handshake_done: impl FnMut() -> Fut) -> Self
     where
         Fut: Future<Output = ()> + Send + 'static,
     {
-        self.early.get_or_insert_default().io = Some(CarrierEarlyIo::In {
+        let early = self.early.get_or_insert_default();
+        early.io = Some(CarrierEarlyIo::In {
             done: Box::pin(handshake_done()),
         });
         self.exporter_ready = Some(Box::pin(handshake_done()));
+        early.complete = Some(Box::pin(handshake_done()));
         self
+    }
+
+    /// The completion of the carrier's handshake, when the carrier delivers
+    /// bytes before it (SPEC.md Section 6.1, carrier handshake completion):
+    /// taken out. After it resolves, a carrier with an exporter whose
+    /// handshake failed gives no value.
+    pub(crate) fn carrier_complete(&mut self) -> Option<Pin<Box<dyn Future<Output = ()> + Send>>> {
+        self.early.as_deref_mut()?.complete.take()
+    }
+
+    /// What of this carrier the core of a session on it takes
+    /// ([`super::present::bootstrap_core`]), read without holding the carrier.
+    pub(crate) fn bootstrap_pipe(&self) -> super::present::BootstrapPipe {
+        super::present::BootstrapPipe {
+            shape: handle::BootstrapShape {
+                exporter: self.exporter.is_some(),
+                max_record: self.max_record,
+                memory: self.conn().map_or(0, |_| self.conn_memory).checked_add(
+                    if self.writer.as_ref().is_some_and(Writer::needs_workspace) {
+                        crate::proto::memory::WriteWorkspace::COST
+                    } else {
+                        0
+                    },
+                ),
+                first_mode: self.first_mode,
+                establish_receipts: self.establish_receipts,
+                inbound: self.reader.is_some().then_some(self.framing),
+                outbound: self.writer.is_some().then_some(self.framing),
+            },
+            kind: self.carrier,
+            variant: self.variant.clone(),
+            write_overhead: self.write_overhead,
+            reports_failure: self.reports_failure,
+            admitted: self.admitted_value().cloned(),
+            low_water: self.low_water,
+            lanes: self.lanes_offered(),
+            channel: self.lanes.as_deref().and_then(|l| l.channel.clone()),
+        }
+    }
+
+    /// For carrier adapters: the carrier with the session a listener
+    /// presented on it before it was handed over ([`Presenter`](crate::adapter::Presenter)), whose first
+    /// flight the carrier carries already. [`Listener::handle_pipe`](crate::Listener::handle_pipe) starts
+    /// a new session on it without writing its parameters again; a carrier
+    /// that turns out a join, or is refused, drops it. A presenter of another
+    /// listener, or one whose carrier no longer matches what it was presented
+    /// for, fails the carrier's setup.
+    #[must_use]
+    pub fn with_presenter(mut self, presenter: super::listen::Presenter) -> Self {
+        self.presenter = Some(Box::new(std::sync::Mutex::new(presenter)));
+        self
+    }
+
+    /// For secure-carrier transforms: the PSK identity (the Handle) of the
+    /// Establish the carrier ran, which a listener's session configuration
+    /// sees ([`crate::SessionCarrier::psk_identity`]).
+    #[must_use]
+    pub fn with_psk_identity(mut self, identity: Vec<u8>) -> Self {
+        self.psk_identity = Some(identity);
+        self
+    }
+
+    /// The presenter of [`Self::with_presenter`], taken out.
+    pub(crate) fn take_presenter(&mut self) -> Option<super::listen::Presenter> {
+        self.presenter.take().map(|p| {
+            p.into_inner()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+        })
+    }
+
+    /// Whether the carrier holds a presenter ([`Self::with_presenter`]).
+    pub(crate) fn has_presenter(&self) -> bool {
+        self.presenter.is_some()
+    }
+
+    /// Whether the carrier delivers bytes before its handshake completed
+    /// ([`Self::carrier_complete`] not taken yet).
+    pub(crate) fn carrier_pending(&self) -> bool {
+        self.early.as_deref().is_some_and(|e| e.complete.is_some())
+    }
+
+    /// Whether the handshake of a carrier with a completion gate
+    /// ([`Self::carrier_complete`]) failed, asked once it resolved: its
+    /// exporter gives no value.
+    pub(crate) fn carrier_handshake_failed(&self) -> bool {
+        self.exporter
+            .as_ref()
+            .is_some_and(|e| e.is_resolved() && e.session_value().is_none())
     }
 
     /// The completion of the handshake of a server carrier that accepted
@@ -1758,7 +2019,12 @@ impl PipeIo {
         self
     }
 
-    pub(super) fn record_sources(&self) -> crate::CarrierHalfSources {
+    /// Returns the effective source attribution of both halves, including
+    /// the adapter's default connection identity. Update the returned
+    /// kinds and routes and pass them to [`Self::with_accounting_sources`]
+    /// to keep those connection identities.
+    #[must_use]
+    pub fn record_sources(&self) -> crate::CarrierHalfSources {
         self.accounting_sources
             .as_deref()
             .cloned()
@@ -1791,8 +2057,11 @@ impl PipeIo {
     }
 
     /// Says what the TLS or QUIC handshake that this process runs for the
-    /// carrier negotiated; `state` answers `None` while it is incomplete,
-    /// which counts as no TLS. Not to be set where TLS ends at a proxy.
+    /// carrier negotiated; `state` answers `None` while that is not known,
+    /// which counts as no TLS. The server name and application protocol are
+    /// known once the `ClientHello` is: a server carrier still in its
+    /// handshake (early data) may answer them, for the listener's session
+    /// configuration. Not to be set where TLS ends at a proxy.
     #[must_use]
     pub fn with_terminated_tls(
         mut self,
@@ -1878,6 +2147,9 @@ pub struct Io {
     /// Lanes, allocated with the first pipe whose carrier reports its
     /// connection or the first lane asked for.
     lanes: Option<Box<IoLanes>>,
+    /// The bootstrap pipe's activation hook runs: a session task that ends
+    /// meanwhile leaves the pipe's carrier here, closed after the hook.
+    activation: Option<Vec<PipeTask>>,
 }
 
 /// The lanes' part of the driver state, under the core lock.
@@ -1983,6 +2255,9 @@ fn read_through_on<'a>(
     let Some(read) = read.upgrade() else {
         return (locked, false);
     };
+    if locked.core.reads_held(id.0) {
+        return (locked, false);
+    }
     let (locked, unlocked) = read.read_through(
         &shared.inner,
         locked,
@@ -2137,6 +2412,10 @@ impl Driver for Tokio {
     }
 
     fn close_pipe(state: &mut State<Self>, pipe: u64, half: PipeHalf, abort: bool) {
+        // A carrier held for activation closes after its hook.
+        if state.core.holds_active(pipe) && state.io.activation.is_some() {
+            return;
+        }
         state.io.close_halves.push((pipe, half, abort));
     }
 
@@ -2272,7 +2551,6 @@ impl Driver for Tokio {
             .map(|evidence| *evidence)
             .unwrap_or_default();
         CarrierInfo {
-            connection_memory: carrier.conn().map_or(0, |_| carrier.conn_memory),
             writer_memory: if carrier.writer.as_ref().is_some_and(Writer::needs_workspace) {
                 crate::proto::memory::WriteWorkspace::COST
             } else {
@@ -2290,13 +2568,11 @@ impl Driver for Tokio {
             variant: carrier.variant.take(),
             write_overhead: carrier.write_overhead,
             max_record: carrier.max_record,
-            establish_receipts: carrier.establish_receipts,
             admitted: evidence.value,
             bound_prefix: evidence.bound_prefix,
             secure: carrier.secure,
             reports_failure: carrier.reports_failure,
             split: carrier.split,
-            first_mode: carrier.first_mode,
         }
     }
 
@@ -2501,6 +2777,21 @@ impl PipeIo {
         self.attachment().worker()
     }
 
+    pub(crate) fn hold_pool_lease(
+        &mut self,
+        fate_group: u64,
+        liveness: crate::PipeLiveness,
+        lease: impl Send + 'static,
+    ) {
+        self.attachment().hold_pool_lease(
+            super::attachment::PoolDefaults {
+                fate_group,
+                liveness,
+            },
+            lease,
+        );
+    }
+
     pub(crate) fn adopt_attachment(&mut self, lease: Arc<Attachment>) {
         lease.adopt(self.attachment.as_ref());
         self.attachment = Some(lease);
@@ -2563,17 +2854,29 @@ impl PipeIo {
         }
     }
 
+    /// Ends the writing half gracefully and arms the carrier's drain on success.
+    /// Used by transforms that have sent a final record before handing a carrier
+    /// to the session driver.
+    ///
+    /// # Errors
+    ///
+    /// Returns the carrier's shutdown error.
+    pub async fn shutdown_write(&mut self) -> io::Result<()> {
+        if let Some(mut w) = self.writer.take() {
+            std::future::poll_fn(|cx| w.poll_shutdown(cx)).await?;
+            Self::arm_drain(&mut self.drain);
+        }
+        Ok(())
+    }
+
     /// Ends what the attachment's direction does not use after the handshake.
     pub(crate) async fn end_unused(&mut self, inbound: bool, outbound: bool) {
         if !inbound {
             self.reader = None;
             self.prefix.clear();
         }
-        if !outbound
-            && let Some(mut w) = self.writer.take()
-            && std::future::poll_fn(|cx| w.poll_shutdown(cx)).await.is_ok()
-        {
-            Self::arm_drain(&mut self.drain);
+        if !outbound {
+            let _ = self.shutdown_write().await;
         }
     }
 }
@@ -2604,11 +2907,44 @@ impl Shared<Tokio> {
         listener_budget: Option<Arc<crate::proto::memory::Ledger>>,
         before_start: impl FnOnce(&Arc<Self>) -> Option<Weak<super::listen::ListenShared>>,
     ) -> Result<Arc<Self>, ConnectError> {
+        Self::create_on(
+            pending,
+            config,
+            role,
+            transport,
+            locator,
+            listener_budget,
+            None,
+            before_start,
+        )
+    }
+
+    /// [`Self::create`], on the core `presented` made for the pipe
+    /// ([`super::present::bootstrap_core`]) when it is given.
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn create_on(
+        pending: &mut Option<PipeIo>,
+        config: Arc<Config>,
+        role: Role,
+        transport: Option<Role>,
+        locator: Option<&[u8]>,
+        listener_budget: Option<Arc<crate::proto::memory::Ledger>>,
+        presented: Option<crate::proto::session::SessionCore>,
+        before_start: impl FnOnce(&Arc<Self>) -> Option<Weak<super::listen::ListenShared>>,
+    ) -> Result<Arc<Self>, ConnectError> {
         let pipe = pending.as_mut().expect("bootstrap carrier owned by setup");
+        let presented = match presented {
+            Some(core) => core,
+            None => super::present::bootstrap_core::<Tokio>(
+                &pipe.bootstrap_pipe(),
+                config,
+                (role, transport),
+                locator,
+                listener_budget,
+            )?,
+        };
         pipe.register_carrier_stats();
         let carrier = Tokio::carrier_info(pipe);
-        let low_water = pipe.low_water;
-        let lanes = pipe.lanes_offered();
         let conn = pipe.conn().cloned();
         let io = Io {
             runtime: tokio::runtime::Handle::current(),
@@ -2622,6 +2958,7 @@ impl Shared<Tokio> {
             input_pending: false,
             through: Vec::new(),
             account: None,
+            activation: None,
             lanes: conn.clone().map(|c| {
                 Box::new(IoLanes {
                     conns: vec![(0, ConnClaim::new(c, Some(carrier.attachment.clone())))],
@@ -2630,15 +2967,10 @@ impl Shared<Tokio> {
             }),
         };
         let writer_memory = carrier.writer_memory;
-        let mut state: State<Tokio> = State::new(
-            config,
-            role,
-            transport,
-            locator,
-            carrier,
-            io,
-            listener_budget,
-        )?;
+        let mut state: State<Tokio> = State::with_core(presented, transport, carrier, io)?;
+        if role == Role::Server && state.core.config().before_active.is_some() {
+            state.core.arm_bootstrap_hold();
+        }
         let mut pipe = pending.take().expect("admitted bootstrap carrier");
         let mut working = state.core.take_bootstrap_transport();
         if writer_memory != 0
@@ -2667,17 +2999,17 @@ impl Shared<Tokio> {
             Some(e) => (e.io, e.restart),
             None => (None, None),
         };
-        if !state.core.config().pipe_auth.exporter {
-            // Nothing needs the value at the first bytes: they do not wait.
-            pipe.exporter_ready = None;
-        }
         let mut first = PipeTask::new(PipeId(0), pipe, super::NOTSENT_LOWAT_SINGLE);
+        first.account_sealed_reads(state.core.pipe_ledger(PipeId(0)));
         let early = early.map(|e| match e {
             CarrierEarlyIo::Out {
                 remembered,
                 settled,
             } => {
-                let sent = state.core.assume_remembered(&remembered);
+                // Without usable remembered parameters the first bytes, the
+                // parameters, still go as the carrier's early data.
+                let sent = state.core.assume_remembered(&remembered)
+                    || state.core.carrier_early_parameters();
                 if sent && let Some(restart) = early_restart {
                     first.set_restart(restart);
                 }
@@ -2693,15 +3025,6 @@ impl Shared<Tokio> {
                 }
             }
         });
-        state.core.set_pipe_low_water(PipeId(0), low_water);
-        state.core.set_pipe_lanes(PipeId(0), lanes);
-        if let Some(ch) = &channel {
-            // Before the parameters are written: they announce it.
-            let (capacity, room) = ch.datagram_capacity();
-            state
-                .core
-                .set_pipe_channel(PipeId(0), ch.channel_prefix(), capacity, room);
-        }
         let lane_key = state
             .core
             .local_parameters()
@@ -2839,6 +3162,7 @@ impl Shared<Tokio> {
             // The caller gives the pipe up in the core.
             return Err(error);
         }
+        task.account_sealed_reads(st.core.pipe_ledger(id));
         st.core.set_pipe_low_water(id, low_water);
         st.core.set_pipe_lanes(id, lanes);
         let channel = channel.filter(|_| st.core.config().enable_datagrams);
@@ -2903,6 +3227,11 @@ impl WriteSide {
         let Some(writer) = self.writer.as_mut() else {
             return Poll::Ready(Ok(0));
         };
+        if self.needs_flush && self.out.at_write_boundary() {
+            std::task::ready!(writer.poll_flush(cx))?;
+            self.needs_flush = false;
+        }
+        let limit = self.out.clamp_write(limit);
         #[cfg(feature = "test-hooks")]
         let left = self.out.left();
         let uncertain = matches!(writer, Writer::Chunks(_) | Writer::Sealed(_));
@@ -3207,6 +3536,8 @@ enum LateExporter {
     },
     /// Read with the first bytes; goes to the core with them.
     Read(Option<Vec<u8>>),
+    /// The handshake failed: the first bytes were dropped.
+    Failed,
 }
 
 /// The first bytes of a bootstrap pipe with carrier early data wait for the
@@ -3474,22 +3805,20 @@ impl ReadSide {
             let Poll::Ready(read) = outcome else {
                 unreachable!();
             };
-            let value = exporter.session_value();
-            match ready {
-                Some(ready) if value.is_none() => {
-                    *late = LateExporter::Read(None);
-                    let outcome = self.keep(read);
-                    self.late = Some(Box::new(LateExporter::Waiting {
-                        exporter,
-                        ready,
-                        outcome,
-                    }));
-                }
-                _ => {
-                    *late = LateExporter::Read(value);
-                    return Poll::Ready(read);
-                }
-            }
+            // The carrier's first bytes wait for its handshake, whether or
+            // not the exporter has a value already (SPEC.md Section 6.1,
+            // carrier handshake completion).
+            let Some(ready) = ready else {
+                *late = LateExporter::Read(exporter.session_value());
+                return Poll::Ready(read);
+            };
+            *late = LateExporter::Read(None);
+            let outcome = self.keep(read);
+            self.late = Some(Box::new(LateExporter::Waiting {
+                exporter,
+                ready,
+                outcome,
+            }));
         }
         let Some(LateExporter::Waiting { ready, .. }) = self.late.as_deref_mut() else {
             unreachable!();
@@ -3502,12 +3831,12 @@ impl ReadSide {
             unreachable!();
         };
         // None: the handshake failed, which ends the read.
-        Poll::Ready(match exporter.session_value() {
-            Some(v) => {
-                self.late = Some(Box::new(LateExporter::Read(Some(v))));
-                outcome
-            }
-            None => ReadOutcome::Error(io::ErrorKind::ConnectionAborted),
+        Poll::Ready(if let Some(v) = exporter.session_value() {
+            self.late = Some(Box::new(LateExporter::Read(Some(v))));
+            outcome
+        } else {
+            self.late = Some(Box::new(LateExporter::Failed));
+            ReadOutcome::Error(io::ErrorKind::ConnectionAborted)
         })
     }
 
@@ -3540,7 +3869,13 @@ impl ReadSide {
         };
         match outcome {
             ReadOutcome::Chunk(chunk) => st.core.receive_segment(id, &chunk, now),
-            ReadOutcome::Message(record) => st.core.receive_message(id, record, now),
+            ReadOutcome::Message(record) => {
+                if matches!(self.reader, Some(Reader::Sealed(_))) {
+                    st.core.receive_sealed_message(id, record, now);
+                } else {
+                    st.core.receive_message(id, record, now);
+                }
+            }
             ReadOutcome::Idle(n) => IDLE_SCRATCH.with_borrow(|stack| {
                 let data = &stack[..n];
                 let used = st.core.receive_in_place(id, data, now);
@@ -3587,6 +3922,12 @@ impl ReadSide {
                 self.ended = self.reader.take();
             }
             ReadOutcome::Error(kind) => {
+                if matches!(self.late.as_deref(), Some(LateExporter::Failed)) {
+                    // No session existed: a handshake failure, without
+                    // CONNECTION_CLOSE.
+                    self.late = None;
+                    st.core.carrier_handshake_failed(now);
+                }
                 st.core.pipe_ended(id, PipeEnd::Error(kind), now);
                 self.ended = self.reader.take();
             }
@@ -3922,6 +4263,18 @@ impl LaneTask {
 }
 
 impl PipeTask {
+    fn account_sealed_reads(
+        &self,
+        ledger: Option<&Arc<crate::proto::session::accounting::Ledger>>,
+    ) {
+        if let Some(ledger) = ledger
+            && let Some(mut side) = self.read.try_side()
+            && let Some(Reader::Sealed(reader)) = &mut side.reader
+        {
+            reader.set_accounting(ledger.clone());
+        }
+    }
+
     /// The session is done with this pipe's carrier: its close-code hook
     /// gets the session's code once the session is closing, and 0 for a
     /// pipe that left a session that goes on, when the pipe is dropped.
@@ -4051,15 +4404,17 @@ impl PipeTask {
 
     /// Step 1 of the unsent queries of the pipe and its lanes, without
     /// the core lock: whether any ran.
-    fn query_unsent(&mut self, now: Instant) -> bool {
-        let queries = self.queries.as_deref_mut();
-        let mut ran = queries
-            .and_then(|q| q.unsent.as_mut())
-            .is_some_and(|q| q.query(now));
+    fn query_unsent(&mut self, now: Instant) -> u64 {
+        let mut count = u64::from(
+            self.queries
+                .as_deref_mut()
+                .and_then(|q| q.unsent.as_mut())
+                .is_some_and(|q| q.query(now)),
+        );
         for l in self.lanes_mut() {
-            ran |= l.unsent.as_mut().is_some_and(|q| q.query(now));
+            count += u64::from(l.unsent.as_mut().is_some_and(|q| q.query(now)));
         }
-        ran
+        count
     }
 
     /// Step 2, under the core lock: the counts go to the core.
@@ -4168,6 +4523,20 @@ impl PipeTask {
     /// ([`ReadSide::partial`]) is read again at once after it delivered,
     /// up to [`PARTIAL_READS`] reads or [`READ_BUFFER`] bytes a round:
     /// input is pending only while it still delivers, and the next write call is built knowing it.
+    /// [`Self::poll_read`] unless the bootstrap pipe's reads are `held` for
+    /// its activation hook.
+    fn poll_read_unless(
+        &mut self,
+        held: bool,
+        shared: &Shared<Tokio>,
+        cx: &mut Context<'_>,
+    ) -> (bool, bool) {
+        if held && self.id == PipeId(0) {
+            return (false, false);
+        }
+        self.poll_read(shared, cx)
+    }
+
     fn poll_read(&mut self, shared: &Shared<Tokio>, cx: &mut Context<'_>) -> (bool, bool) {
         let id = self.id;
         let mut datagrams = false;
@@ -4539,6 +4908,8 @@ struct Task {
     /// whether one waits to be applied in the next critical section.
     pick: PickRequest,
     pick_made: bool,
+    /// The bootstrap pipe's reads wait for its activation hook.
+    boot_reads_held: bool,
     /// Lanes to open and to reset, taken under the core lock and done
     /// after it, and requested lanes without an opener, refused in the
     /// next critical section; allocated with the first.
@@ -4559,6 +4930,19 @@ struct LaneWork {
 }
 
 impl Task {
+    /// Queries periodic TCP and carrier-unsent samples without the core lock.
+    fn probe_carriers(pipes: &mut [PipeTask], now: Instant) -> (bool, u64) {
+        let mut tcp = false;
+        let mut unsent = 0;
+        for pipe in pipes {
+            if let Some(probe) = pipe.queries.as_deref_mut().and_then(|q| q.probe.as_mut()) {
+                tcp |= probe.query(now);
+            }
+            unsent += pipe.query_unsent(now);
+        }
+        (tcp || unsent != 0, unsent)
+    }
+
     fn new(shared: Arc<Shared<Tokio>>, first: PipeTask) -> Self {
         let clock = shared.lock().core.config().clock_domain.clone();
         let active = Some(clock.now_with(now));
@@ -4574,6 +4958,7 @@ impl Task {
             final_deadline: None,
             pick: PickRequest::default(),
             pick_made: false,
+            boot_reads_held: false,
             lane_work: None,
             active,
             memory_wait: None,
@@ -4760,9 +5145,48 @@ fn end(pipes: &mut Vec<PipeTask>, st: &mut State<Tokio>, shared: &Shared<Tokio>)
     st.dispatch();
 }
 
+/// After the reports, under the lock: once the bootstrap pipe reached its
+/// activation point its hook starts off the task (it takes the lock only
+/// when polled). `held` follows the core: the pipe's reads stop with this
+/// round and resume after the release.
+fn take_activation(shared: &Arc<Shared<Tokio>>, st: &mut State<Tokio>, held: &mut bool) {
+    if st.core.take_active_point() {
+        st.io.activation = Some(Vec::new());
+        tokio::spawn(activate_bootstrap(shared.clone()));
+    }
+    *held = st.core.reads_held(0);
+}
+
+/// Runs the bootstrap pipe's activation hook, then releases the pipe, or
+/// aborts the session on an error without writing on the pipe. A carrier the
+/// session task left meanwhile closes here, after the hook.
+async fn activate_bootstrap(shared: Arc<Shared<Tokio>>) {
+    let admitted = shared.lock().core.pipe_admitted(PipeId(0));
+    let result =
+        super::activation::activate::<Tokio>(shared.clone(), PipeId(0), true, admitted).await;
+    let mut st = shared.lock();
+    let now = st.now();
+    match result {
+        Ok(()) => {
+            st.core.release_active(PipeId(0), now);
+        }
+        Err(_) => st.core.abort(VarInt::ZERO, b"activation hook failed", now),
+    }
+    let kept = st.io.activation.take();
+    st.after_command();
+    drop(st);
+    drop(kept);
+}
+
 /// The session task has released its carriers, the last of the session's
 /// work: [`Session::closed`] resolves.
 fn released(pipes: &mut Vec<PipeTask>, shared: &Shared<Tokio>) {
+    {
+        let mut st = shared.lock();
+        if let Some(kept) = st.io.activation.as_mut() {
+            kept.extend(pipes.extract_if(.., |p| p.id == PipeId(0)));
+        }
+    }
     pipes.clear();
     let mut st = shared.lock();
     st.io.released = true;
@@ -4851,7 +5275,7 @@ impl Future for Task {
             for p in &mut this.pipes {
                 // Input is pending while a read left bytes in its carrier:
                 // what the reads took whole is processed already.
-                let (read, left) = p.poll_read(shared, cx);
+                let (read, left) = p.poll_read_unless(this.boot_reads_held, shared, cx);
                 input |= left;
                 busy |= p.read_skipped;
                 progress |= read;
@@ -4862,22 +5286,20 @@ impl Future for Task {
                     progress |= moved;
                 }
             }
-            // The TCP carriers' periodic queries (`Probe`): the sockets are
-            // read without the core lock, the results go to the core in the
-            // critical section, and the socket options are set after it.
             let now = this.clock.now_with(now);
-            let mut probing = false;
-            for p in &mut this.pipes {
-                if let Some(probe) = p.queries.as_deref_mut().and_then(|q| q.probe.as_mut()) {
-                    probing |= probe.query(now);
-                }
-                probing |= p.query_unsent(now);
-            }
-
+            let (probing, unsent_queries) = Self::probe_carriers(&mut this.pipes, now);
+            #[cfg(not(feature = "test-hooks"))]
+            let _ = unsent_queries;
             // Suspended sessions the listener's account asks to close, after
             // the lock.
             let mut closing = Evictions::new();
             let mut st = shared.lock();
+            #[cfg(feature = "test-hooks")]
+            st.core.driver_work.update(|mut work| {
+                work.polls += u64::from(rounds == 0);
+                work.unsent_queries += unsent_queries;
+                work
+            });
             progress |= housekeeping(&mut this.pipes, &mut this.closes, &mut st);
             if let Some(w) = this.lane_work.as_deref_mut() {
                 for at in w.refusals.drain(..) {
@@ -4907,6 +5329,7 @@ impl Future for Task {
                     p.report_lanes(&mut st, now);
                 }
             }
+            take_activation(&this.shared, &mut st, &mut this.boot_reads_held);
             if engine::fire_timers(&mut st.core, now) {
                 progress = true;
                 st.dispatch();
@@ -4989,7 +5412,7 @@ impl Future for Task {
                     return Poll::Ready(());
                 }
             }
-            if st.core.wake_memory_writers() {
+            if st.core.wake_memory_waiters() {
                 st.dispatch();
             }
             // A custom scheduling decision: the core copies a value-only view here, the policy
@@ -5206,6 +5629,12 @@ impl Session {
     /// the first write or [`SendStream::pin_id`](SendStream#method.pin_id). Cancel-safe: a cancelled
     /// opener gives up its place.
     ///
+    /// The peer can accept this stream only after its first frame is sent:
+    /// data, FIN, or an explicit flush (`AsyncWriteExt::flush` on the send
+    /// part sends the opening frame even with nothing written, as does
+    /// [`SendStream::pin_id`](SendStream#method.pin_id)). A stream that is opened but never written
+    /// stays invisible to the peer.
+    ///
     /// The two parts are one connection for tokio's I/O traits:
     /// `tokio::io::join(recv, send)` is an `AsyncRead + AsyncWrite` whose
     /// shutdown finishes the stream.
@@ -5251,7 +5680,9 @@ impl Session {
     }
 
     /// Opens a unidirectional stream, waiting for stream credit (see
-    /// [`Session::open_bi`](Session#method.open_bi)). Cancel-safe.
+    /// [`Session::open_bi`](Session#method.open_bi), including when the peer
+    /// can accept it: only after the stream's first frame is sent).
+    /// Cancel-safe.
     ///
     /// # Errors
     ///
@@ -5361,10 +5792,9 @@ impl Session {
         self.capacity_changed_op(observed).await
     }
 
-    /// Runs a raw Join for protocol fixtures until the peer confirms it.
-    #[cfg(feature = "test-hooks")]
-    #[doc(hidden)]
-    pub fn test_join(
+    /// Adds a carrier to the session and returns its attachment once the peer confirms it.
+    /// The attachment can be used to wait for its first protocol RTT.
+    pub fn add_pipe(
         &self,
         pipe: PipeIo,
         opts: crate::PipeOptions,
@@ -5520,6 +5950,13 @@ pub(crate) fn pipe_stream(send: SendStream, recv: RecvStream, preamble: &Preambl
 }
 
 impl Pipe {
+    /// Waits for the first protocol RTT sample of this attachment's send direction.
+    /// The first result survives close. Dropping this future only cancels this wait.
+    /// Returns [`PipeError::NotNegotiated`] if pipe acknowledgements are not in use.
+    pub async fn wait_first_rtt(&self) -> Result<(), PipeError> {
+        self.first_rtt_op().await
+    }
+
     /// Waits for the local Join handshake. Use [`Pipe::attached`] to wait
     /// for peer confirmation. Cancel-safe.
     pub async fn joined(&self) -> Result<(), PipeError> {

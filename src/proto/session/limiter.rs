@@ -220,6 +220,8 @@ struct Probe {
     /// the probe measures (the samples of the bytes in flight when it began
     /// carry the queue it is there to drain).
     after_drain: Option<Duration>,
+    /// The forward delay sample of the sample that set `after_drain`.
+    after_fwd: Option<i64>,
     /// The largest recent bottleneck rate sample at its start.
     r_q: Option<u64>,
 }
@@ -245,8 +247,24 @@ pub(crate) struct Limiter {
     /// previous sample): `S_p` is its minimum minus the base.
     recent: MinFilter,
     last_sample: Option<Instant>,
+    /// The raw samples' minimum over the span of `recent`.
+    recent_raw: MinFilter,
     /// Bottleneck rate samples over max(500 ms, 4 x `RTT_base`) (`r_q`).
     bottleneck: SlidingMax,
+    /// The reverse excess u - `u_q` in nanoseconds, over max(`smoothed_rtt`,
+    /// the unit of the gain cycle): acknowledgements that waited behind
+    /// the peer's data, not in this pipe's queue.
+    rev: SlidingMax,
+    /// The smallest forward delay sample f (ACK Time - ACK Delay - the send
+    /// time, so an unknown clock offset plus the forward delay), kept as
+    /// the base is: only a probe replaces it.
+    fwd_min: Option<i64>,
+    /// `D_p` at the last acknowledgement: the reverse delay the in-flight
+    /// cap covers.
+    rev_d: Duration,
+    /// Its part measured from the forward delay samples (the drain exit
+    /// covers this one only).
+    rev_only: Duration,
     /// The largest bottleneck sample of the current round trip.
     round_max: u64,
     /// When a probe last set the rate bound `R_lo`.
@@ -272,8 +290,13 @@ impl Limiter {
             near_at: now,
             explained_at: now,
             recent: MinFilter::default(),
+            recent_raw: MinFilter::default(),
             last_sample: None,
             bottleneck: SlidingMax::default(),
+            rev: SlidingMax::default(),
+            fwd_min: None,
+            rev_d: Duration::ZERO,
+            rev_only: Duration::ZERO,
             round_max: 0,
             bound_set: None,
             tokens: None,
@@ -326,6 +349,9 @@ impl Limiter {
     /// Heap bytes held.
     pub(crate) fn memory(&self) -> usize {
         self.bottleneck.memory()
+            + self.rev.memory()
+            + self.recent.heap_bytes()
+            + self.recent_raw.heap_bytes()
     }
 
     /// The unit of the gain cycle: `max(RTT_base_p`, 1 ms).
@@ -333,9 +359,10 @@ impl Limiter {
         self.base(est).max(GRANULARITY)
     }
 
-    /// The 0.75 phase is over: at most `R_p` x `RTT_base_p` + A in flight.
+    /// The 0.75 phase is over: at most `R_p` x (`RTT_base_p` + the reverse
+    /// excess) + A in flight.
     fn down_done(&self, est: &Estimator, p: &Params) -> bool {
-        let bdp = u64_sat(f64_of(est.rate) * self.base(est).as_secs_f64());
+        let bdp = u64_sat(f64_of(est.rate) * (self.base(est) + self.rev_only).as_secs_f64());
         self.in_flight <= bdp.saturating_add(p.slack(est.rate))
     }
 
@@ -413,15 +440,15 @@ impl Limiter {
         }
     }
 
-    /// The in-flight cap: 2 x `R_p` x (`RTT_base_p` + B) + A, or A during a
-    /// probe.
+    /// The in-flight cap: `R_p` x (2 x (`RTT_base_p` + B) + `D_p`) + A, or A
+    /// during a probe.
     fn cap(&self, est: &Estimator, p: &Params) -> u64 {
         let a = p.slack(est.rate);
         if matches!(self.mode, Mode::Probe(_)) {
             return a;
         }
-        let span = self.base(est) + p.budget;
-        u64_sat(2.0 * f64_of(est.rate) * span.as_secs_f64()) + a
+        let span = (self.base(est) + p.budget) * 2 + self.rev_d;
+        u64_sat(f64_of(est.rate) * span.as_secs_f64()) + a
     }
 
     /// Bytes of stream data the pipe may take now: none while the bucket is
@@ -521,8 +548,22 @@ impl Limiter {
         }
         let rate = est.rate.max(1);
         let a_time = Params::at(p.slack(rate), rate);
+        // D_p: the reverse excess of the last loop, or the smoothed RTT
+        // above the recent raw minimum (and the base) less A / R_p, at most
+        // RTT_base: that term grows with a growing forward queue too, and
+        // unbounded it widened the cap that let the queue grow. Only with
+        // ACK Time samples; without them D_p is 0.
+        self.rev_only = self.rev_excess(now, est);
+        self.rev_d = self.rev_only;
+        if let Some(m) = self.recent_raw.get().filter(|_| self.fwd_min.is_some()) {
+            let base = self.base(est);
+            let above = est.srtt.saturating_sub(m.max(base));
+            self.rev_d = self.rev_d.max(above.saturating_sub(a_time).min(base));
+        }
         if let Some(s) = &ev.sample.rtt {
-            self.rtt_sample(now, s, est, p, a_time);
+            let raw = Self::raw(s, est);
+            let u = self.forward_u(now, s, raw, est);
+            self.rtt_sample(now, u, raw, s.fwd, s.sent_at, est, p, a_time);
         }
         let base = self.base(est);
         if let Some((rate, false)) = ev.sample.rate {
@@ -559,7 +600,9 @@ impl Limiter {
                 // more than B, S_p <= B may never hold either. Not the BDP
                 // plus A: that leaves up to A standing in the queue of
                 // every pipe, which then needs a probe.
-                let bdp = u64_sat(f64_of(est.rate) * base.as_secs_f64());
+                // The reverse excess is no queue of the pipe's: the
+                // acknowledgements of an empty queue arrive that much later.
+                let bdp = u64_sat(f64_of(est.rate) * (base + self.rev_only).as_secs_f64());
                 let a = p.slack(est.rate);
                 let exit = bdp.max(a);
                 if self.standing(est) <= p.budget || in_flight <= exit {
@@ -595,37 +638,81 @@ impl Limiter {
     pub(crate) fn ping_sample(&mut self, now: Instant, rtt: Duration, est: &Estimator, p: &Params) {
         let rate = est.rate.max(1);
         let a_time = Params::at(p.slack(rate), rate);
-        let s = RttSample {
-            latest: rtt,
-            adjusted: rtt,
-            unsent_ahead: 0,
-            sent_at: now.checked_sub(rtt).unwrap_or(now),
-        };
-        self.rtt_sample(now, &s, est, p, a_time);
+        let sent_at = now.checked_sub(rtt).unwrap_or(now);
+        // No ACK Time: no forward delay sample, u_q = u.
+        self.rtt_sample(now, rtt, rtt, None, sent_at, est, p, a_time);
     }
 
-    fn rtt_sample(
+    /// The raw sample u: the adjusted RTT less the time of the bytes queued
+    /// ahead of the sampled one at `R_p`.
+    fn raw(s: &RttSample, est: &Estimator) -> Duration {
+        s.adjusted
+            .saturating_sub(Params::at(s.unsent_ahead, est.rate))
+    }
+
+    /// `u_q`: the sample `raw` as the pipe's own queue sees it, `RTT_base`
+    /// (or `raw` when lower) plus the forward delay above its minimum; `raw`
+    /// itself without a forward delay sample. The rest, the reverse excess,
+    /// enters the window the in-flight cap covers.
+    fn forward_u(
         &mut self,
         now: Instant,
         s: &RttSample,
+        raw: Duration,
+        est: &Estimator,
+    ) -> Duration {
+        let Some(f) = s.fwd else {
+            return raw;
+        };
+        let f_min = *self.fwd_min.insert(self.fwd_min.map_or(f, |m| m.min(f)));
+        let base = self.base.map_or(raw, |b| b.min(raw));
+        let above = Duration::from_nanos(u64::try_from(f.saturating_sub(f_min)).unwrap_or(0));
+        let uq = base.saturating_add(above).min(raw);
+        let excess = u64::try_from(raw.saturating_sub(uq).as_nanos()).unwrap_or(u64::MAX);
+        self.rev.update(now, excess, est.srtt.max(self.unit(est)));
+        uq
+    }
+
+    /// The reverse excess the cap covers: the largest of the last loop.
+    fn rev_excess(&self, now: Instant, est: &Estimator) -> Duration {
+        self.rev
+            .within(now, est.srtt.max(self.unit(est)))
+            .map_or(Duration::ZERO, Duration::from_nanos)
+    }
+
+    /// An RTT sample: `u` as the pipe's queue sees it (`u_q`), `raw` the
+    /// sample itself, `fwd` its forward delay sample, `sent_at` the sampled
+    /// byte's send time. The base is the smallest raw sample; the standing
+    /// queue, the near-base and explained tests and a probe's measurement
+    /// take `u`.
+    #[allow(clippy::too_many_arguments)]
+    fn rtt_sample(
+        &mut self,
+        now: Instant,
+        u: Duration,
+        raw: Duration,
+        fwd: Option<i64>,
+        sent_at: Instant,
         est: &Estimator,
         p: &Params,
         a_time: Duration,
     ) {
-        let ahead = Params::at(s.unsent_ahead, est.rate);
-        let u = s.adjusted.saturating_sub(ahead);
         let gap = self
             .last_sample
             .map_or(Duration::ZERO, |t| now.saturating_duration_since(t));
-        self.recent.sample(now, u, (est.srtt / 2).max(gap));
+        let span = (est.srtt / 2).max(gap);
+        self.recent.sample(now, u, span);
+        self.recent_raw.sample(now, raw, span);
         self.last_sample = Some(now);
         if let Mode::Probe(probe) = &mut self.mode
-            && probe.drained_at.is_some_and(|d| s.sent_at >= d)
+            && probe.drained_at.is_some_and(|d| sent_at >= d)
+            && probe.after_drain.is_none_or(|m| u < m)
         {
-            probe.after_drain = Some(probe.after_drain.map_or(u, |m| m.min(u)));
+            probe.after_drain = Some(u);
+            probe.after_fwd = fwd;
         }
-        if self.base.is_none_or(|b| u < b) {
-            self.base = Some(u);
+        if self.base.is_none_or(|b| raw < b) {
+            self.base = Some(raw);
         }
         let base = self.base(est);
         let relative = base / BASE_TOLERANCE;
@@ -682,6 +769,7 @@ impl Limiter {
             drained_at: (ev.acked >= ev.sent).then_some(now),
             old_base: base,
             after_drain: None,
+            after_fwd: None,
             r_q: self.bottleneck.within(now, span),
         });
     }
@@ -699,13 +787,19 @@ impl Limiter {
         // The base is what the probe measured: older samples, from before
         // the path's delay may have changed, no longer count; when the
         // probe found the path slower, not longer, the old base stays.
-        let base = match probe.r_q.filter(|&r| unchanged && r < est.rate) {
-            Some(r_q) => {
-                est.set_rate_lo(Some(r_q));
-                self.bound_set = Some(now);
-                Some(old)
+        let base = if let Some(r_q) = probe.r_q.filter(|&r| unchanged && r < est.rate) {
+            est.set_rate_lo(Some(r_q));
+            self.bound_set = Some(now);
+            Some(old)
+        } else {
+            // A new, higher base: the forward minimum is the forward delay
+            // of the sample that set it.
+            if let (Some(u), Some(f), Some(_)) = (probe.after_drain, probe.after_fwd, self.fwd_min)
+                && self.base.is_some_and(|b| u > b)
+            {
+                self.fwd_min = Some(f);
             }
-            None => probe.after_drain,
+            probe.after_drain
         };
         if base.is_some() {
             self.base = base;
@@ -753,6 +847,17 @@ mod tests {
         round_end: u64,
         last_ack: (Instant, u64),
         release: Option<Instant>,
+        /// The extra delay of an acknowledgement written at a time since
+        /// the start (acknowledgements waiting behind the peer's data):
+        /// no queue of the pipe's.
+        reverse: fn(Duration) -> Duration,
+        /// The acknowledgements on their way back: arrival, position, and
+        /// when the peer wrote them.
+        returning: std::collections::VecDeque<(Instant, u64, Instant)>,
+        /// The peer's clock is `offset` ahead of ours, and its
+        /// acknowledgements carry ACK Time (`zmux_ack_time` in use).
+        ack_time: Option<Duration>,
+        start: Instant,
     }
 
     impl Path {
@@ -772,6 +877,10 @@ mod tests {
                 round_end: 0,
                 last_ack: (now, 0),
                 release: None,
+                reverse: |_| Duration::ZERO,
+                returning: std::collections::VecDeque::default(),
+                ack_time: None,
+                start: now,
             }
         }
 
@@ -782,17 +891,26 @@ mod tests {
             let p = params();
             self.now += MS;
             let now = self.now;
-            // Acknowledgements of bytes that arrived rtt/2 ago (one way
-            // each way).
-            let mut ack = None;
+            // The peer acknowledges what arrived at once; the
+            // acknowledgement takes rtt/2 plus the reverse excess, in order.
             while let Some(&(t, pos)) = self.arrivals.front() {
-                if t + self.rtt / 2 > now {
+                if t > now {
                     break;
                 }
                 self.arrivals.pop_front();
-                ack = Some(pos);
+                let back = t + self.rtt / 2 + (self.reverse)(t - self.start);
+                let back = self.returning.back().map_or(back, |r| r.0.max(back));
+                self.returning.push_back((back, pos, t));
             }
-            if let Some(pos) = ack.filter(|&p| p > self.acked) {
+            let mut ack = None;
+            while let Some(&(t, pos, written)) = self.returning.front() {
+                if t > now {
+                    break;
+                }
+                self.returning.pop_front();
+                ack = Some((pos, written));
+            }
+            if let Some((pos, written)) = ack.filter(|&(p, _)| p > self.acked) {
                 let &(t_sent, ..) = self.flight.iter().find(|f| f.1 >= pos).unwrap();
                 let rtt = now - t_sent;
                 self.est.rtt_sample(rtt, Duration::ZERO, false, now);
@@ -819,10 +937,18 @@ mod tests {
                 let sample = AckSample {
                     delivery: false,
                     rtt: Some(RttSample {
+                        first: false,
                         latest: rtt,
                         adjusted: rtt,
                         unsent_ahead: 0,
                         sent_at: t_sent,
+                        // ACK Time (the peer's clock at writing) less the
+                        // send time in ours.
+                        fwd: self.ack_time.map(|offset| {
+                            let peer = written - self.start + offset;
+                            i64::try_from(peer.as_nanos()).unwrap()
+                                - i64::try_from((t_sent - self.start).as_nanos()).unwrap()
+                        }),
                     }),
                     rate: Some((rate, false)),
                     round_end,
@@ -895,6 +1021,111 @@ mod tests {
         assert!(worst < 25 * MS, "queue {worst:?}");
     }
 
+    /// 50 MB/s x 200 ms whose acknowledgements wait 400 ms behind the
+    /// peer's data from 2 s on, but for 600 ms every 4 s (a loaded reverse
+    /// path whose queue drains now and then, keeping the base at the
+    /// path's): the goodput over the last 10 s of 20, in MB/s.
+    fn reverse_loaded(ack_time: bool) -> (f64, Limiter) {
+        let mut p = Path::new(50_000_000, 200 * MS);
+        p.ack_time = ack_time.then_some(Duration::from_secs(1000));
+        p.reverse = |t| {
+            let Some(t) = t.checked_sub(Duration::from_secs(2)) else {
+                return Duration::ZERO;
+            };
+            // 400 ms, but for 600 ms every 4 s.
+            if t.as_millis() % 4000 < 600 {
+                Duration::ZERO
+            } else {
+                400 * MS
+            }
+        };
+        p.run(Duration::from_secs(10));
+        let delivered = p.run(Duration::from_secs(10));
+        (f64_of(delivered) / 10.0 / 1e6, p.lim)
+    }
+
+    /// Two acknowledgements, 300 ms after their bytes left, of a pipe
+    /// cruising at 10 MB/s with a base of 100 ms: their forward delays
+    /// `fwd` (`None`: no ACK Time).
+    fn reverse_excess(fwd: [Option<i64>; 2]) -> (Limiter, Estimator) {
+        let p = params();
+        let t0 = Instant::now();
+        let mut est = Estimator::new(100 * MS, t0);
+        est.rate = 10_000_000;
+        est.srtt = 300 * MS;
+        let mut lim = Limiter::new(t0);
+        lim.cruise(100 * MS, t0);
+        for (i, f) in fwd.into_iter().enumerate() {
+            let now = t0 + 10 * MS * (1 + u32::try_from(i).unwrap());
+            let sample = AckSample {
+                rtt: Some(RttSample {
+                    first: false,
+                    latest: 300 * MS,
+                    adjusted: 300 * MS,
+                    unsent_ahead: 0,
+                    sent_at: now.checked_sub(300 * MS).unwrap(),
+                    fwd: f,
+                }),
+                ..AckSample::default()
+            };
+            let ev = AckEvent {
+                sample: &sample,
+                acked: 1000,
+                sent: 1000,
+                held: Held::default(),
+            };
+            lim.on_ack(now, &ev, &mut est, &p);
+        }
+        (lim, est)
+    }
+
+    #[test]
+    fn the_forward_delay_splits_the_queue_from_the_reverse_excess() {
+        let p = params();
+        let a = p.slack(10_000_000);
+        // The forward delay at its minimum: u_q is the base, and the 200 ms
+        // above it are the reverse path's, which the cap covers.
+        let (lim, est) = reverse_excess([Some(7_000_000_000), Some(7_000_000_000)]);
+        assert_eq!(lim.standing(&est), Duration::ZERO);
+        assert_eq!(lim.rev_only, 200 * MS);
+        assert_eq!(lim.rev_d, 200 * MS);
+        assert_eq!(lim.base, Some(100 * MS));
+        let span = (100 * MS + p.budget) * 2 + 200 * MS;
+        assert_eq!(lim.cap(&est, &p), u64_sat(1e7 * span.as_secs_f64()) + a);
+        // A forward delay 50 ms above its minimum is the pipe's queue.
+        let (lim, est) = reverse_excess([Some(7_000_000_000), Some(7_050_000_000)]);
+        assert_eq!(
+            lim.standing(&est),
+            Duration::ZERO,
+            "the window keeps the first"
+        );
+        assert_eq!(lim.recent.get(), Some(100 * MS));
+        assert_eq!(lim.rev_only, 200 * MS);
+        // Without ACK Time (zmux_ack_time not in use) there is no forward
+        // sample: the 200 ms are a standing queue, and D_p is 0.
+        let (lim, est) = reverse_excess([None, None]);
+        assert!(lim.fwd_min.is_none());
+        assert_eq!(lim.standing(&est), 200 * MS);
+        assert_eq!(lim.rev_only, Duration::ZERO);
+        assert_eq!(lim.rev_d, Duration::ZERO);
+        let span = (100 * MS + p.budget) * 2;
+        assert_eq!(lim.cap(&est, &p), u64_sat(1e7 * span.as_secs_f64()) + a);
+    }
+
+    #[test]
+    fn reverse_delay_is_not_a_queue() {
+        // With ACK Time the reverse excess widens the cap instead of
+        // reading as a standing queue of the pipe's own.
+        let (with, lim) = reverse_loaded(true);
+        assert!(with > 0.85 * 50.0, "{with} MB/s");
+        assert!(lim.fwd_min.is_some());
+        // Without it (zmux_ack_time not in use) the limiter has no forward
+        // sample: u_q = u and D_p = 0, the cap as before ACK Time.
+        let (without, lim) = reverse_loaded(false);
+        assert!(lim.fwd_min.is_none());
+        assert!(without < with, "{without} vs {with} MB/s");
+    }
+
     #[test]
     fn a_rate_drop_is_bounded_within_a_probe() {
         // 100 Mbit/s x 100 ms, then 20 Mbit/s.
@@ -950,9 +1181,11 @@ mod tests {
         let u = base * 3 / 2 + p2.budget + a_time;
         let late = AckSample {
             rtt: Some(RttSample {
+                first: false,
                 latest: u,
                 adjusted: u,
                 unsent_ahead: 0,
+                fwd: None,
                 sent_at: t,
             }),
             ..AckSample::default()
@@ -1132,10 +1365,12 @@ mod tests {
     fn ack(u: Option<(Duration, Instant)>) -> AckSample {
         AckSample {
             rtt: u.map(|(u, sent_at)| RttSample {
+                first: false,
                 latest: u,
                 adjusted: u,
                 unsent_ahead: 0,
                 sent_at,
+                fwd: None,
             }),
             ..AckSample::default()
         }

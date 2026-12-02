@@ -11,6 +11,7 @@ use std::time::Duration;
 
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream};
+use tokio::sync::watch;
 use zmux::{
     Candidate, CarrierCache, Config, ControllerOptions, Listener, ListenerConfig, Session,
     SessionController, SessionTarget,
@@ -221,6 +222,7 @@ async fn redirecting(
     listener: Listener,
     options: Options,
     redirects: &'static [(&'static str, u16, &'static str)],
+    redirect_gate: Option<watch::Receiver<bool>>,
 ) -> (
     std::net::SocketAddr,
     Listener,
@@ -235,6 +237,7 @@ async fn redirecting(
         loop {
             let (conn, peer) = tcp.accept().await.unwrap();
             let (l, count, options) = (l.clone(), counted.clone(), options.clone());
+            let redirect_gate = redirect_gate.clone();
             tokio::spawn(async move {
                 let route_l = l.clone();
                 zmux_http::serve_connection_with(
@@ -244,11 +247,15 @@ async fn redirecting(
                     &options.clone(),
                     move |req, peer, id| {
                         let (l, count, options) = (route_l.clone(), count.clone(), options.clone());
+                        let redirect_gate = redirect_gate.clone();
                         async move {
                             let path = req.uri().path().to_owned();
                             if let Some((_, status, to)) =
                                 redirects.iter().find(|(p, ..)| path.starts_with(p))
                             {
+                                if let Some(mut gate) = redirect_gate {
+                                    let _ = gate.wait_for(|&open| open).await;
+                                }
                                 count.fetch_add(1, Ordering::SeqCst);
                                 let to = to.replace("{addr}", &addr.to_string());
                                 return Ok(http::Response::builder()
@@ -283,6 +290,7 @@ fn http2_requests_follow_redirects_within_the_origin() {
                 ("/old", 307, "/zmux"),
                 ("/host", 308, "http://localhost:1/zmux"),
             ],
+            None,
         )
         .await;
         let options = Options::default().with_path("/old");
@@ -336,12 +344,8 @@ fn exchange_requests_follow_redirects_per_request() {
         let (addr, listener, count, server) = redirecting(
             listener,
             Options::default().with_exchange(exchange),
-            &[
-                ("/old/", 307, "/zmux/exchange"),
-                ("/moved/", 301, "/zmux/exchange"),
-                ("/host/", 308, "http://localhost:1/zmux/exchange"),
-                ("/loop/", 307, "/loop/exchange"),
-            ],
+            &[("/old/", 307, "/zmux/exchange")],
+            None,
         )
         .await;
         let options = exchange_options().with_path("/old/exchange");
@@ -356,6 +360,7 @@ fn exchange_requests_follow_redirects_per_request() {
         let n = count.load(Ordering::SeqCst);
         assert!(n >= 3, "{n}");
         cs.close().await;
+        server.abort();
 
         for (path, hops) in [
             ("/moved/exchange", 1),
@@ -365,16 +370,39 @@ fn exchange_requests_follow_redirects_per_request() {
                 zmux::adapter::redirect::DEFAULT_MAX_REDIRECTS + 1,
             ),
         ] {
-            count.store(0, Ordering::SeqCst);
+            let listener = Listener::new(Config::default(), ListenerConfig::default()).unwrap();
+            let exchange = zmux_http::ExchangeServer::new(&listener, exchange_options()).unwrap();
+            let (release, gate) = watch::channel(false);
+            let (addr, _listener, count, server) = redirecting(
+                listener,
+                Options::default().with_exchange(exchange),
+                &[
+                    ("/moved/", 301, "/zmux/exchange"),
+                    ("/host/", 308, "http://localhost:1/zmux/exchange"),
+                    ("/loop/", 307, "/loop/exchange"),
+                ],
+                Some(gate),
+            )
+            .await;
+            // Hold the uplink's redirect response so the working downlink
+            // delivers early parameters first. Local establishment cannot
+            // be used to decide whether the uplink worked.
             let options = exchange_options()
                 .with_path(path)
                 .with_down_path("/zmux/exchange");
             let io = zmux_http::dial_exchange(&addr.to_string(), &options).unwrap();
-            let r = within(Session::connect(io, Config::default())).await;
-            assert!(r.is_err(), "{path} established");
+            let session = within(Session::connect(io, Config::default()))
+                .await
+                .unwrap();
+            release.send_replace(true);
+            let end = within(session.closed()).await;
+            assert!(
+                matches!(end, zmux::SessionError::PipesLost { .. }),
+                "{path}: {end:?}"
+            );
             let n = count.load(Ordering::SeqCst);
             assert!(n >= hops, "{path}: {n}");
+            server.abort();
         }
-        server.abort();
     });
 }

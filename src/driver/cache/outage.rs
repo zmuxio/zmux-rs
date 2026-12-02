@@ -24,6 +24,9 @@ pub(in crate::driver) struct OutageJournal {
 /// so a later fault committed by another session stays in force.
 #[derive(Debug, Default)]
 struct Undo {
+    /// The resident entry this undo describes. Settlement applies only while
+    /// the key still holds that entry; a re-created key starts fresh.
+    id: u64,
     anchor: Option<Instant>,
     failure: f64,
     short: f64,
@@ -37,27 +40,34 @@ struct Undo {
 }
 
 impl OutageJournal {
-    fn undo(&mut self, key: &Key) -> &mut Undo {
-        let index = self
-            .keys
-            .iter()
-            .position(|(k, _)| k == key)
-            .unwrap_or_else(|| {
-                self.keys.push((key.clone(), Undo::default()));
-                self.keys.len() - 1
-            });
+    fn undo(&mut self, key: &Key, id: u64) -> &mut Undo {
+        let fresh = Undo {
+            id,
+            ..Undo::default()
+        };
+        let index = if let Some(index) = self.keys.iter().position(|(k, _)| k == key) {
+            // The recorded entry was evicted: its contributions left with it.
+            if self.keys[index].1.id != id {
+                self.keys[index].1 = fresh;
+            }
+            index
+        } else {
+            self.keys.push((key.clone(), fresh));
+            self.keys.len() - 1
+        };
         &mut self.keys[index].1
     }
 
     pub(super) fn history(
         &mut self,
         key: &Key,
+        id: u64,
         outcome: CacheOutcome,
         weight: f64,
         now: Instant,
         half_life: std::time::Duration,
     ) {
-        let undo = self.undo(key);
+        let undo = self.undo(key, id);
         if let Some(anchor) = undo.anchor {
             let factor = decay(now.saturating_duration_since(anchor), half_life);
             undo.failure *= factor;
@@ -76,23 +86,23 @@ impl OutageJournal {
     }
 
     /// During an outage a round is deferred instead of committed.
-    pub(super) fn defers(&mut self, key: &Key, reason: CooldownReason) -> bool {
+    pub(super) fn defers(&mut self, key: &Key, id: u64, reason: CooldownReason) -> bool {
         if self.active {
-            defer(&mut self.undo(key).deferred, reason);
+            defer(&mut self.undo(key, id).deferred, reason);
         }
         self.active
     }
 
     /// Captures the cooling state before the first provisional round.
     pub(super) fn before_cool(&mut self, key: &Key, entry: &Entry) {
-        let undo = self.undo(key);
+        let undo = self.undo(key, entry.id);
         if undo.cooling.is_none() {
             undo.cooling = Some((entry.cooling.clone(), None));
         }
     }
 
     pub(super) fn after_cool(&mut self, key: &Key, entry: &Entry, reason: CooldownReason) {
-        let undo = self.undo(key);
+        let undo = self.undo(key, entry.id);
         undo.rounds.push(reason);
         if let Some((_, episode)) = &mut undo.cooling {
             *episode = entry.cooling.local.map(|local| local.episode);
@@ -109,7 +119,7 @@ impl OutageJournal {
                 continue;
             };
             let rounds = std::mem::take(&mut undo.rounds);
-            if let Some(entry) = entries.get_mut(key)
+            if let Some(entry) = entries.get_mut(key).filter(|entry| entry.id == undo.id)
                 && entry.cooling.local.map(|local| local.episode) == Some(episode)
             {
                 restore(cache, key, entry, prior, episode, now);
@@ -127,7 +137,7 @@ impl OutageJournal {
         let now = cache.owner_clock();
         let mut entries = cache.entries();
         for (key, undo) in self.keys {
-            if let Some(entry) = entries.get_mut(&key)
+            if let Some(entry) = entries.get_mut(&key).filter(|entry| entry.id == undo.id)
                 && let Some(reason) = undo.deferred
             {
                 cache.cool(&key, entry, reason, now, now.mono);
@@ -137,8 +147,14 @@ impl OutageJournal {
         cache.notify();
     }
 
-    pub(super) fn recovery(&mut self, key: &Key, before: RecoveryCadence, after: RecoveryCadence) {
-        let undo = self.undo(key);
+    pub(super) fn recovery(
+        &mut self,
+        key: &Key,
+        id: u64,
+        before: RecoveryCadence,
+        after: RecoveryCadence,
+    ) {
+        let undo = self.undo(key, id);
         let prior = undo.recovery.map_or(before, |(prior, _)| prior);
         undo.recovery = Some((prior, after));
     }
@@ -151,7 +167,7 @@ impl OutageJournal {
         let half_life = cache.0.config.half_life;
         let mut entries = cache.entries();
         for (key, undo) in self.keys {
-            let Some(entry) = entries.get_mut(&key) else {
+            let Some(entry) = entries.get_mut(&key).filter(|entry| entry.id == undo.id) else {
                 continue;
             };
             if let Some(anchor) = undo.anchor {
@@ -197,6 +213,7 @@ fn restore(
     now: Clock,
 ) {
     entry.cooling = prior;
+    entry.last_fault = entry.prior_fault.take();
     if cache.0.cooldown_events.receiver_count() != 0 {
         let _ = cache.0.cooldown_events.send(CooldownEvent::Retracted {
             key: key.into(),

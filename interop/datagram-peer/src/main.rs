@@ -146,6 +146,10 @@ async fn run() {
             let s = zmux_quinn::connect(&ep, addr, "localhost", &opts, cfg())
                 .await
                 .unwrap();
+            // The listener can send its parameters before processing ours.
+            // Wait for a reply on the reliable stream before the first datagram
+            // can overtake the parameters and reach an unestablished session.
+            s.ping().await.expect("peer ready for datagrams");
             for i in 0..n {
                 let mut d = i.to_be_bytes().to_vec();
                 d.resize(100, 0);

@@ -36,7 +36,7 @@ impl ReceiveWindow {
     }
 
     pub(super) fn heap_bytes(&self) -> usize {
-        std::mem::size_of_val(&*self.bits)
+        size_of_val(&*self.bits)
     }
 
     fn slot(&self, sequence: u64) -> (usize, u64) {
@@ -219,7 +219,7 @@ pub enum DatagramDeadline {
     /// Overrides an inherited deadline.
     Never,
     /// Converts to an absolute deadline when this hop accepts the packet.
-    After(std::time::Duration),
+    After(Duration),
     /// An absolute instant on this process's monotonic clock.
     At(Instant),
 }
@@ -251,14 +251,6 @@ pub enum SendPolicy {
 pub(crate) enum PacketRepresentation {
     Datagram { stream_id: u64, context: u64 },
     Capsule,
-}
-
-pub(crate) enum PacketAdmission {
-    Datagram,
-    Capsule {
-        data: bytes::Bytes,
-        deadline: Option<Instant>,
-    },
 }
 
 /// How many copies to attempt for a datagram.
@@ -338,20 +330,25 @@ pub struct DatagramConfig {
     /// Maximum payload bytes held across all sending flows, including
     /// native submissions awaiting a carrier outcome.
     pub send_bytes: usize,
-    /// Maximum queued and submitted packets held in a single sending flow.
+    /// Maximum entries held for one sending stream (default 64): its
+    /// queued datagrams and capsules and its datagrams submitted to a
+    /// native channel. At the limit the oldest evictable entry makes room.
     pub send_flow_queue: usize,
-    /// Maximum payload bytes held in a single sending flow, including
-    /// native submissions awaiting a carrier outcome.
-    pub send_flow_bytes: usize,
-    /// Maximum bytes held for one receiving stream, if bounded separately.
+    /// Maximum payload bytes held for one stream in each direction
+    /// (default [`DEFAULT_DATAGRAM_STREAM_BYTES`](super::DEFAULT_DATAGRAM_STREAM_BYTES),
+    /// 512 KiB; `None` for no per-stream bound, unlimited). Receiving, the
+    /// stream's queued datagrams; sending, its queued and natively
+    /// submitted datagrams, its queued capsules and its committed capsule
+    /// bytes not yet sent. The oldest evictable entries make room; an
+    /// entry larger than the bound is taken alone.
     pub stream_receive_bytes: Option<usize>,
     /// Local lifetime of datagrams in a stream's receive queue.
     /// `None` leaves expiry to the queue's delay policy.
-    pub receive_lifetime: Option<std::time::Duration>,
+    pub receive_lifetime: Option<Duration>,
     /// Maximum datagrams held while waiting for a peer to open their streams.
     pub hold_packets: Option<usize>,
     /// Holding lifetime. The default uses one smoothed RTT.
-    pub hold_time: Option<std::time::Duration>,
+    pub hold_time: Option<Duration>,
     /// Maximum total copies of a logical datagram.
     pub copy_limit: std::num::NonZeroU8,
     /// Shared outgoing STREAM and datagram allowance, as a percentage of original bytes.
@@ -368,7 +365,6 @@ pub(super) const DEFAULT_DATAGRAM_CONFIG: DatagramConfig = DatagramConfig {
     dedup_window: 1024,
     send_bytes: 64 * u16::MAX as usize,
     send_flow_queue: 64,
-    send_flow_bytes: 64 * u16::MAX as usize,
     stream_receive_bytes: Some(super::config::DEFAULT_DATAGRAM_STREAM_BYTES),
     receive_lifetime: None,
     hold_packets: None,
@@ -442,14 +438,14 @@ type Flow = Option<(u64, u64)>;
 /// of the expiration order, because the RTT may change between arrivals.
 #[derive(Debug, Default)]
 pub(super) struct WaitingDatagrams {
-    arrivals: std::collections::BTreeMap<u64, super::WaitingDatagram>,
+    arrivals: BTreeMap<u64, super::WaitingDatagram>,
     expires: super::deadline::Deadlines<u64>,
 }
 
 impl WaitingDatagrams {
     pub(super) const fn new() -> Self {
         Self {
-            arrivals: std::collections::BTreeMap::new(),
+            arrivals: BTreeMap::new(),
             expires: super::deadline::Deadlines::new(),
         }
     }
@@ -459,8 +455,7 @@ impl WaitingDatagrams {
     }
 
     pub(super) fn heap_bytes(&self) -> usize {
-        self.arrivals.len() * std::mem::size_of::<(u64, super::WaitingDatagram)>()
-            + self.expires.heap_bytes()
+        self.arrivals.len() * size_of::<(u64, super::WaitingDatagram)>() + self.expires.heap_bytes()
     }
 
     pub(super) fn push(&mut self, packet: super::WaitingDatagram, until: Instant) {
@@ -638,6 +633,30 @@ impl SendDatagrams {
         self.native_flows.get(&stream).copied().unwrap_or_default()
     }
 
+    /// Items and payload bytes a stream's datagrams hold: queued, and
+    /// submitted to a native channel awaiting their outcome.
+    pub(super) fn stream_charge(&self, stream: u64) -> (usize, usize) {
+        let native = self.native_flow(Some(stream));
+        let flow = self.flows.iter().find(|q| q.stream == Some(stream));
+        (
+            native.items + flow.map_or(0, |q| q.packets.len()),
+            native.bytes + flow.map_or(0, |q| q.bytes),
+        )
+    }
+
+    /// The flow index and admission tag of a stream's oldest queued datagram.
+    pub(super) fn oldest_of(&self, stream: u64) -> Option<(usize, u64)> {
+        let i = self.flows.iter().position(|q| q.stream == Some(stream))?;
+        Some((i, self.flows[i].packets.front()?.tag))
+    }
+
+    /// The next admission tag, shared with a stream's queued capsules.
+    #[cfg(all(feature = "tokio", not(loom)))]
+    pub(super) fn next_admission(&mut self) -> u64 {
+        self.next_tag = self.next_tag.wrapping_add(1);
+        self.next_tag
+    }
+
     pub(super) fn bytes(&self) -> u64 {
         self.bytes as u64
     }
@@ -648,15 +667,15 @@ impl SendDatagrams {
 
     pub(super) fn heap_bytes(&self) -> usize {
         self.occupied_bytes()
-            + self.native_flows.len() * std::mem::size_of::<(Option<u64>, QueueCharge)>()
-            + self.flows.capacity() * std::mem::size_of::<FlowQueue>()
+            + self.native_flows.len() * size_of::<(Option<u64>, QueueCharge)>()
+            + self.flows.capacity() * size_of::<FlowQueue>()
             + (self.spare.capacity()
                 + self
                     .flows
                     .iter()
                     .map(|f| f.packets.capacity())
                     .sum::<usize>())
-                * std::mem::size_of::<OutDatagram>()
+                * size_of::<OutDatagram>()
     }
 
     pub(super) fn get(&self, flow: usize) -> Option<&OutDatagram> {
@@ -696,31 +715,27 @@ impl SendDatagrams {
         self.remove(flow)
     }
 
+    /// Whether a splice group fits beside the stream's current charge
+    /// (`stream_items`, `stream_bytes`: its datagrams and capsules).
     #[cfg(all(feature = "tokio", not(loom)))]
     fn splice_group_fits(
         &self,
-        stream: u64,
+        (stream_items, stream_bytes): (usize, usize),
         mut sizes: impl ExactSizeIterator<Item = usize>,
         config: &super::Config,
     ) -> bool {
         let settings = config.datagram_config();
-        let flow = self.flows.iter().find(|flow| flow.stream == Some(stream));
-        let native = self.native_flow(Some(stream));
         let slots = config
             .datagram_send_queue
             .saturating_sub(self.occupied())
-            .min(
-                settings
-                    .send_flow_queue
-                    .saturating_sub(native.items + flow.map_or(0, |flow| flow.packets.len())),
-            );
+            .min(settings.send_flow_queue.saturating_sub(stream_items));
         let room = settings
             .send_bytes
             .saturating_sub(self.occupied_bytes())
             .min(
                 settings
-                    .send_flow_bytes
-                    .saturating_sub(native.bytes + flow.map_or(0, |flow| flow.bytes)),
+                    .stream_receive_bytes
+                    .map_or(usize::MAX, |cap| cap.saturating_sub(stream_bytes)),
             );
         sizes.len() <= slots && sizes.try_fold(room, usize::checked_sub).is_some()
     }
@@ -731,27 +746,16 @@ impl SendDatagrams {
         config: &super::Config,
         turn: u64,
     ) -> (bool, u64) {
+        // The per-stream budget made room before (`make_stream_room`):
+        // only the session limits apply here.
         let settings = config.datagram_config();
         let len = packet.data.len();
         let stream = packet.flow.map(|(stream, _)| stream);
-        let native = self.native_flow(stream);
-        let flow_slots = settings.send_flow_queue.saturating_sub(native.items);
-        let flow_room = settings.send_flow_bytes.saturating_sub(native.bytes);
         let total_room = settings.send_bytes.saturating_sub(self.native.bytes);
-        if self.native.items >= config.datagram_send_queue
-            || flow_slots == 0
-            || len > flow_room.min(total_room)
-        {
+        if self.native.items >= config.datagram_send_queue || len > total_room {
             return (false, 1);
         }
         let mut dropped = 0;
-        while let Some(index) = self.flows.iter().position(|q| q.stream == stream)
-            && (self.flows[index].packets.len() >= flow_slots
-                || len > flow_room.saturating_sub(self.flows[index].bytes))
-        {
-            self.remove(index);
-            dropped += 1;
-        }
         while self.occupied() >= config.datagram_send_queue
             || len > total_room.saturating_sub(self.bytes)
         {
@@ -820,12 +824,7 @@ impl SendDatagrams {
         (before - self.packets) as u64
     }
 
-    pub(super) fn delayed(
-        &mut self,
-        flow: usize,
-        now: Instant,
-        target: Option<std::time::Duration>,
-    ) -> bool {
+    pub(super) fn delayed(&mut self, flow: usize, now: Instant, target: Option<Duration>) -> bool {
         let Some(q) = self.flows.get_mut(flow) else {
             return false;
         };
@@ -871,7 +870,7 @@ pub(super) struct DatagramReplica {
     require_native: bool,
     independent: bool,
     adaptive: Option<super::datagram_feedback::AdaptivePair>,
-    pub(super) shape_held: std::time::Duration,
+    pub(super) shape_held: Duration,
     #[cfg(all(feature = "tokio", not(loom)))]
     pub(super) handoff: Option<super::splice_handoff::HandoffSpan>,
 }
@@ -943,8 +942,8 @@ impl PendingCopies {
     }
 
     pub(super) fn heap_bytes(&self) -> usize {
-        std::mem::size_of::<Self>()
-            + self.queue.capacity() * std::mem::size_of::<DatagramReplica>()
+        size_of::<Self>()
+            + self.queue.capacity() * size_of::<DatagramReplica>()
             + self.occupied_bytes()
     }
 
@@ -1051,7 +1050,9 @@ impl SessionCore {
         gate: Option<&Gate>,
         affinity: Affinity,
     ) -> bool {
-        a.out().is_some_and(super::pipes::OutPipe::takes_new_data)
+        // Rule S1a: never on a held pipe, the opening pipe included (S7).
+        super::hold::may_send(a.held(), super::hold::SendClass::Data)
+            && a.out().is_some_and(super::pipes::OutPipe::takes_new_data)
             && match affinity {
                 Affinity::Wait => false,
                 Affinity::Follow(pipe) => pipe == a.id(),
@@ -1314,7 +1315,7 @@ impl SessionCore {
                     require_native: packet.require_native,
                     independent,
                     adaptive,
-                    shape_held: std::time::Duration::ZERO,
+                    shape_held: Duration::ZERO,
                 });
         }
         if queued {
@@ -1894,11 +1895,13 @@ impl SessionCore {
         }
         let largest = sizes.clone().max().unwrap_or(0);
         let selected = self.stream_packet_representation(flow, largest, options, policy)?;
-        if let PacketRepresentation::Datagram { stream_id, .. } = selected
-            && !self
-                .dgram()
-                .send
-                .splice_group_fits(stream_id, sizes, &self.config)
+        if let PacketRepresentation::Datagram { .. } = selected
+            && !{
+                let charge = self.stream_send_charge(flow.0);
+                self.dgram()
+                    .send
+                    .splice_group_fits(charge, sizes, &self.config)
+            }
         {
             return Err(super::DatagramError::Dropped(DatagramDrop::QueueOverflow));
         }
@@ -1963,7 +1966,7 @@ impl SessionCore {
             urgent: options.urgent,
             independent_fate: options.independent_fate,
             tag: 0,
-            shape_held: std::time::Duration::ZERO,
+            shape_held: Duration::ZERO,
             #[cfg(all(feature = "tokio", not(loom)))]
             handoff: None,
         }

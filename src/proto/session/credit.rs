@@ -28,25 +28,21 @@ pub(super) struct IncreaseState {
 impl SessionCore {
     /// The session receive buffer cap.
     pub(super) fn buffer_cap(&self) -> u64 {
-        let tp = self.local_tp();
+        let [local, remote, uni] = self.config.local_stream_windows();
         // The stream counts the peer may have open (constant once granted;
         // unidirectional credit may be granted lazily).
         let s = self
             .streams
             .remote_dir(super::BIDI)
             .initial
-            .saturating_mul(tp.window_bidi_remote)
+            .saturating_mul(remote)
             .saturating_add(
                 self.streams
                     .remote_dir(super::UNI)
                     .initial
-                    .saturating_mul(tp.window_uni),
+                    .saturating_mul(uni),
             )
-            .saturating_add(
-                self.streams
-                    .local_recv_open()
-                    .saturating_mul(tp.window_bidi_local),
-            );
+            .saturating_add(self.streams.local_recv_open().saturating_mul(local));
         let window = match self.config.max_connection_receive_window {
             Cap::Fixed(cap) => cap,
             Cap::Auto => self.streams.recv_flow().window,
@@ -89,8 +85,9 @@ impl SessionCore {
         if !paused {
             let rtt = self.autotune_rtt(None);
             let b = self.config.latency_budget;
-            if let Some(target) = self.streams.recv_flow().tuner.target(rtt, b) {
-                self.grow_session_window(target);
+            let flow = self.streams.recv_flow();
+            if let Some(target) = flow.tuner.target(rtt, b) {
+                self.grow_session_window(growth_step(target, flow.window));
             }
             if rtt.is_none() && self.streams.recv_flow().tuner.rate().is_some() {
                 self.probe_rtt(now);
@@ -134,7 +131,7 @@ impl SessionCore {
             return;
         }
         if self.config.allow_connection_window_increase.is_some() {
-            let w = &mut self.window_increase;
+            let w = self.window_increase.get_or_insert_with(Box::default);
             w.wanted = w.wanted.max(target);
             if w.proposal.is_none() {
                 let delta = target - self.streams.recv_flow().window;
@@ -152,7 +149,7 @@ impl SessionCore {
     /// `allow_connection_window_increase` (outside every lock): its
     /// generation and the increase. Each proposal is handed out once.
     pub fn take_window_increase(&mut self) -> Option<(u64, u64)> {
-        let w = &mut self.window_increase;
+        let w = self.window_increase.as_deref_mut()?;
         let p = w.proposal.filter(|_| !w.offered)?;
         w.offered = true;
         Some(p)
@@ -164,7 +161,9 @@ impl SessionCore {
     /// if the wanted window has moved on, the rest is proposed. A refusal
     /// leaves the window until the next growth decision.
     pub fn answer_window_increase(&mut self, generation: u64, approved: bool) {
-        let w = &mut self.window_increase;
+        let Some(w) = self.window_increase.as_deref_mut() else {
+            return;
+        };
         let Some((g, delta)) = w.proposal else {
             return;
         };
@@ -181,7 +180,7 @@ impl SessionCore {
         if self.error.is_some() {
             return;
         }
-        let wanted = std::mem::take(&mut self.window_increase.wanted);
+        let wanted = std::mem::take(&mut w.wanted);
         let target = (self.streams.recv_flow().window + delta).min(self.session_window_limit());
         if target > self.streams.recv_flow().window {
             self.streams.set_session_window(target);
@@ -222,7 +221,10 @@ impl SessionCore {
         if !paused && let Some(target) = r.tuner.target(rtt, b) {
             no_rtt = rtt.is_none();
             if target > r.window {
-                let w = target.min(r.max_window).min(allowance).max(r.window);
+                let w = growth_step(target, r.window)
+                    .min(r.max_window)
+                    .min(allowance)
+                    .max(r.window);
                 if w > r.window {
                     r.window = w;
                     grew = Some(w);
@@ -248,9 +250,47 @@ impl SessionCore {
     }
 }
 
+/// The window a target allows in one update: at most double the current
+/// one. One sample that is not a round trip of the path (a credit loop that
+/// waited on a stalled sender) then moves the window one step, not to the
+/// budget, while a path that grew longer still reaches its BDP in a few
+/// round trips.
+fn growth_step(target: u64, window: u64) -> u64 {
+    target.min(window.saturating_mul(2))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A blocked credit loop that waited 30 s on a stalled sender is not a
+    /// round trip of the path: the window it targets is far beyond the
+    /// path's BDP, and a window moves only one doubling towards it per
+    /// update (a relay whose downstream stalled grew a session window from
+    /// 8 MB to nearly its whole 1 GiB budget in one step).
+    #[test]
+    fn a_stalled_loop_grows_a_window_one_step() {
+        use super::super::tuner::Tuner;
+        let ms = std::time::Duration::from_millis;
+        let t0 = Instant::now();
+        let mut t = Tuner::default();
+        t.on_data(0, t0, Some(ms(10)), None);
+        t.on_data(10 << 20, t0 + ms(100), Some(ms(10)), None);
+        t.sent(10 << 20, 10 << 20, t0 + ms(100));
+        let stalled = t0 + ms(100) + std::time::Duration::from_secs(30);
+        assert!(
+            t.on_data((10 << 20) + 1, stalled, Some(ms(10)), None)
+                .is_some()
+        );
+        let rtt = Some(ms(10)).max(t.loop_rtt());
+        let target = t
+            .target(rtt, std::time::Duration::from_micros(100))
+            .unwrap();
+        let window = 8 << 20;
+        assert!(target > 100 * window, "the stall's target {target}");
+        assert_eq!(growth_step(target, window), 2 * window);
+        assert_eq!(growth_step(window + 1, window), window + 1);
+    }
     use crate::StreamError;
 
     /// Every reset releases the session credit of

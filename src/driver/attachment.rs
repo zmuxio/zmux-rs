@@ -84,8 +84,9 @@ pub(crate) struct PipeOutcome {
     /// Assigned under the same session lock as cancellation, before installation.
     pub(super) id: OnceLock<crate::PipeId>,
     pub(super) join: OnceLock<Result<(), PipeError>>,
+    pub(super) first_rtt: OnceLock<Result<(), Box<PipeError>>>,
     #[cfg(feature = "blocking")]
-    pub(super) successor: std::sync::atomic::AtomicU64,
+    pub(super) successor: AtomicU64,
     pub(super) released: super::wait::PipeDone,
     pub(super) sample: OnceLock<Arc<super::carrier_stats::Cache>>,
     pub(super) accounting: OnceLock<Arc<crate::proto::session::accounting::Ledger>>,
@@ -102,6 +103,75 @@ pub(super) struct FaultJournal {
 struct Reply {
     at: Option<std::time::Instant>,
     observer: Option<Arc<dyn super::capacity_change::OpenerAdmission>>,
+    #[cfg(all(feature = "test-hooks", feature = "tokio"))]
+    fixture_hold: Option<HeldReply>,
+}
+
+#[cfg(all(feature = "test-hooks", feature = "tokio"))]
+enum HeldReply {
+    Waiting,
+    Ready(std::time::Instant),
+}
+
+/// Holds publication of a successfully authenticated Reply observation.
+#[cfg(all(feature = "test-hooks", feature = "tokio"))]
+pub struct JoinFeedbackHold {
+    outcome: Arc<PipeOutcome>,
+    delivered: Option<std::time::Instant>,
+}
+
+#[cfg(all(feature = "test-hooks", feature = "tokio"))]
+impl std::fmt::Debug for JoinFeedbackHold {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("JoinFeedbackHold")
+            .field("ready", &self.ready())
+            .finish()
+    }
+}
+
+#[cfg(all(feature = "test-hooks", feature = "tokio"))]
+impl JoinFeedbackHold {
+    pub(super) fn new(outcome: Arc<PipeOutcome>) -> Self {
+        outcome
+            .reply
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .fixture_hold = Some(HeldReply::Waiting);
+        Self {
+            outcome,
+            delivered: None,
+        }
+    }
+
+    /// Whether the Reply was authenticated and captured by the driver.
+    #[must_use]
+    pub fn ready(&self) -> bool {
+        matches!(
+            self.outcome
+                .reply
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .fixture_hold,
+            Some(HeldReply::Ready(_))
+        )
+    }
+
+    /// Publishes or replays the held observation through its original carrier slot.
+    pub fn deliver(&mut self) {
+        let at = self
+            .outcome
+            .reply
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .fixture_hold
+            .take();
+        if let Some(HeldReply::Ready(at)) = at {
+            self.delivered = Some(at);
+        }
+        if let Some(at) = self.delivered {
+            self.outcome.verified_reply(at);
+        }
+    }
 }
 
 impl PipeOutcome {
@@ -117,6 +187,13 @@ impl PipeOutcome {
     pub(super) fn verified_reply(&self, at: std::time::Instant) {
         let mut reply = self.reply.lock().unwrap_or_else(PoisonError::into_inner);
         if reply.at.is_some() {
+            return;
+        }
+        #[cfg(all(feature = "test-hooks", feature = "tokio"))]
+        if let Some(held) = &mut reply.fixture_hold {
+            if matches!(held, HeldReply::Waiting) {
+                *held = HeldReply::Ready(at);
+            }
             return;
         }
         reply.at = Some(at);
@@ -174,6 +251,41 @@ struct MemberWork {
     resources: Vec<Box<dyn Send>>,
     #[cfg(feature = "tokio")]
     workers: Vec<std::sync::Weak<Worker>>,
+    #[cfg(feature = "tokio")]
+    pool: Option<Box<PooledCarrier>>,
+}
+
+#[cfg(feature = "tokio")]
+struct PooledCarrier {
+    defaults: PoolDefaults,
+    leases: Vec<Box<dyn Send>>,
+}
+
+#[cfg(feature = "tokio")]
+#[derive(Clone, Copy)]
+pub(super) struct PoolDefaults {
+    pub(super) fate_group: u64,
+    pub(super) liveness: crate::PipeLiveness,
+}
+
+#[cfg(feature = "tokio")]
+impl PoolDefaults {
+    pub(super) fn merge(self, mut opts: crate::PipeOptions) -> crate::PipeOptions {
+        fn inherit<T: Copy>(value: &mut crate::Inherit<T>, default: crate::Inherit<T>) {
+            if matches!(value, crate::Inherit::Session) {
+                *value = default;
+            }
+        }
+        if opts.fate_group == 0 {
+            opts.fate_group = self.fate_group;
+        }
+        let mut live = opts.own_liveness();
+        inherit(&mut live.suspect_floor, self.liveness.suspect_floor);
+        inherit(&mut live.dead_timeout, self.liveness.dead_timeout);
+        inherit(&mut live.probe_interval, self.liveness.probe_interval);
+        inherit(&mut live.probe_jitter, self.liveness.probe_jitter);
+        opts.with_liveness(live)
+    }
 }
 
 #[cfg(feature = "tokio")]
@@ -227,16 +339,29 @@ impl Attachment {
         let Some(original) = original.filter(|g| !Arc::ptr_eq(g, self)) else {
             return;
         };
-        let workers = {
-            let members = original
+        let (workers, pooled) = {
+            let mut members = original
                 .members
                 .lock()
                 .unwrap_or_else(PoisonError::into_inner);
-            let Some(work) = members.as_ref().and_then(|members| members.work.as_ref()) else {
+            let Some(work) = members.as_mut().and_then(|members| members.work.as_mut()) else {
                 return;
             };
-            work.workers.clone()
+            (work.workers.clone(), work.pool.take())
         };
+        if let Some(mut pooled) = pooled {
+            let mut members = self.members.lock().unwrap_or_else(PoisonError::into_inner);
+            let pool = &mut members
+                .get_or_insert_default()
+                .work
+                .get_or_insert_default()
+                .pool;
+            if let Some(existing) = pool {
+                existing.leases.append(&mut pooled.leases);
+            } else {
+                *pool = Some(pooled);
+            }
+        }
         for weak in workers {
             if let Some(worker) = weak.upgrade() {
                 let mut leases = worker.lock().unwrap_or_else(PoisonError::into_inner);
@@ -248,22 +373,35 @@ impl Attachment {
         }
     }
 
-    pub(super) fn enable_accounting(
+    #[cfg(feature = "tokio")]
+    pub(super) fn hold_pool_lease(&self, defaults: PoolDefaults, resource: impl Send + 'static) {
+        self.members
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .get_or_insert_default()
+            .work
+            .get_or_insert_default()
+            .pool
+            .get_or_insert_with(|| {
+                Box::new(PooledCarrier {
+                    defaults,
+                    leases: Vec::new(),
+                })
+            })
+            .leases
+            .push(Box::new(resource));
+    }
+
+    #[cfg(feature = "tokio")]
+    pub(super) fn pool_defaults(&self) -> Option<PoolDefaults> {
+        let members = self.members.lock().unwrap_or_else(PoisonError::into_inner);
+        Some(members.as_ref()?.work.as_ref()?.pool.as_ref()?.defaults)
+    }
+
+    pub(super) fn accounting_sources(
         &self,
-        core: &mut crate::proto::session::SessionCore,
-        session: crate::SessionId,
-        id: crate::PipeId,
         mut sources: crate::CarrierHalfSources,
-    ) -> Result<(), crate::InvalidConfig> {
-        use crate::PipeHalf;
-        let adapter_connection = [
-            sources.send.connection.as_ref(),
-            sources.receive.connection.as_ref(),
-        ]
-        .into_iter()
-        .flatten()
-        .find(|connection| connection.is_verified())
-        .cloned();
+    ) -> crate::CarrierHalfSources {
         if let Some(identity) = self.sample_cache().and_then(|sample| sample.identity()) {
             if sources
                 .send
@@ -275,26 +413,52 @@ impl Attachment {
             }
             sources.send.connection = Some(identity);
         }
+        sources
+    }
+
+    pub(super) fn enable_accounting(
+        &self,
+        core: &mut crate::proto::session::SessionCore,
+        session: crate::SessionId,
+        id: crate::PipeId,
+        sources: crate::CarrierHalfSources,
+    ) -> Result<(), crate::InvalidConfig> {
+        use crate::PipeHalf;
+        let adapter_connection = [
+            sources.send.connection.as_ref(),
+            sources.receive.connection.as_ref(),
+        ]
+        .into_iter()
+        .flatten()
+        .find(|connection| connection.is_verified())
+        .cloned();
+        let sources = self.accounting_sources(sources);
+        let policy = core.config().accounting;
+        let send = core.pipe_state(id, PipeHalf::Outbound).is_some();
+        let receive = core.pipe_state(id, PipeHalf::Inbound).is_some();
+        sources.check(send, receive, policy)?;
         if let Some(identity) = adapter_connection.or_else(|| sources.send.connection.clone()) {
             core.set_pipe_connection(id, identity);
         }
-        let policy = core.config().accounting;
+        if core.config().peer_quality
+            && let Some(cache) = self.sample_cache()
+            && let Some(attachment) = core.att_mut(id.get())
+        {
+            attachment.set_loss_cache(Arc::downgrade(cache));
+        }
         if !policy.enabled {
             return Ok(());
-        }
-        let send = core.pipe_state(id, PipeHalf::Outbound).is_some();
-        let receive = core.pipe_state(id, PipeHalf::Inbound).is_some();
-        if policy.strict && sources.over_budget(send, receive, policy) {
-            return Err(crate::InvalidConfig::new(
-                "accounting",
-                "carrier source limit",
-            ));
         }
         let end = self.outcome();
         let first = end.accounting.get().is_none();
         let ledger = end.accounting.get_or_init(|| {
             Arc::new(crate::proto::session::accounting::Ledger::new(
-                id, sources, send, receive, policy,
+                id,
+                sources,
+                send,
+                receive,
+                #[cfg(feature = "tokio")]
+                policy,
             ))
         });
         core.set_pipe_ledger(id, ledger.clone());

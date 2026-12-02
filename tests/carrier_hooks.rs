@@ -68,11 +68,11 @@ fn the_exporter_is_read_when_the_parameters_arrive_and_exports_for_the_host() {
         let reads = Arc::new(AtomicUsize::new(0));
         let a = exported(a, Some(reads.clone()));
         let c = Config::multipath(PipeAuth::exporter());
-        let client = watchdog(5, "connect", async {
+        let client = Box::pin(watchdog(5, "connect", async {
             let server = tokio::spawn(common::accept(exported(b, None), c.clone()));
             let client = Session::connect(a, c.clone()).await.unwrap();
             (client, server.await.unwrap().unwrap())
-        })
+        }))
         .await;
         let (client, server) = client;
         watchdog(5, "c", client.established()).await.unwrap();
@@ -587,8 +587,10 @@ async fn managed_dial_after_publishes_next_time_and_follows_binding_updates() {
     let target = SessionTarget {
         revision: 1,
         groups: vec![GroupTarget {
+            max_replace_batch: None,
             id: "main".into(),
             quotas: vec![MemberQuota {
+                affinity: None,
                 id: "extra".into(),
                 count: 1,
                 directions: Directions::BOTH,

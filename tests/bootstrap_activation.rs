@@ -1,0 +1,205 @@
+//! The bootstrap responder's activation point (design Z2, ZA-05, ZA-07,
+//! ZA-10): after its transport-parameters record and the peer's, before any
+//! other record. The responder's carrier logs every engine read and write;
+//! the hook logs its mark. Paused clock.
+
+use std::io;
+use std::pin::Pin;
+use std::sync::{Arc, Mutex};
+use std::task::{Context, Poll};
+use std::time::Duration;
+
+use tokio::io::{AsyncRead, AsyncWrite, DuplexStream, ReadBuf};
+use tokio::sync::{mpsc, oneshot};
+use zmux::{
+    ActivePoint, BeforeActive, Config, Listener, ListenerConfig, PipeHint, PipeIo, Session,
+};
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Ev {
+    Read,
+    Write,
+    Mark,
+}
+
+type Log = Arc<Mutex<Vec<Ev>>>;
+
+/// The accepting carrier: every engine read and write that moves bytes.
+struct Logged {
+    io: DuplexStream,
+    log: Log,
+}
+
+impl AsyncRead for Logged {
+    fn poll_read(
+        mut self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        buf: &mut ReadBuf<'_>,
+    ) -> Poll<io::Result<()>> {
+        let before = buf.filled().len();
+        let r = Pin::new(&mut self.io).poll_read(cx, buf);
+        if buf.filled().len() > before {
+            self.log.lock().unwrap().push(Ev::Read);
+        }
+        r
+    }
+}
+
+impl AsyncWrite for Logged {
+    fn poll_write(
+        mut self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        data: &[u8],
+    ) -> Poll<io::Result<usize>> {
+        let r = Pin::new(&mut self.io).poll_write(cx, data);
+        if matches!(r, Poll::Ready(Ok(n)) if n > 0) {
+            self.log.lock().unwrap().push(Ev::Write);
+        }
+        r
+    }
+
+    fn poll_flush(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        Pin::new(&mut self.io).poll_flush(cx)
+    }
+
+    fn poll_shutdown(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        Pin::new(&mut self.io).poll_shutdown(cx)
+    }
+}
+
+struct Call {
+    point: ActivePoint,
+    release: oneshot::Sender<Result<(), zmux::ActivationError>>,
+}
+
+struct Rig {
+    client: Session,
+    listener: Listener,
+    calls: mpsc::UnboundedReceiver<Call>,
+    log: Log,
+}
+
+fn config() -> Config {
+    let mut c = Config::default();
+    c.max_idle_timeout = None;
+    c
+}
+
+async fn rig() -> Rig {
+    let log = Log::default();
+    let (calls_tx, calls) = mpsc::unbounded_channel();
+    let hook_log = log.clone();
+    let server_config = config().with_before_active(BeforeActive::new_async(move |point| {
+        hook_log.lock().unwrap().push(Ev::Mark);
+        let (release, gate) = oneshot::channel();
+        calls_tx.send(Call { point, release }).unwrap();
+        async move { gate.await.unwrap_or(Ok(())) }
+    }));
+    let listener = Listener::new(server_config, ListenerConfig::default()).unwrap();
+    let (near, far) = tokio::io::duplex(256 * 1024);
+    let far = PipeIo::new(Logged {
+        io: far,
+        log: log.clone(),
+    });
+    let l = listener.clone();
+    tokio::spawn(async move {
+        l.handle_pipe(far, PipeHint::from_peer(([127, 0, 0, 1], 0).into()))
+            .await
+    });
+    let client = Session::connect(PipeIo::new(near), config()).await.unwrap();
+    Rig {
+        client,
+        listener,
+        calls,
+        log,
+    }
+}
+
+impl Rig {
+    fn after_mark(&self, what: Ev) -> usize {
+        let log = self.log.lock().unwrap();
+        let mark = log.iter().position(|e| *e == Ev::Mark).expect("marked");
+        log[mark + 1..].iter().filter(|e| **e == what).count()
+    }
+
+    fn before_mark(&self, what: Ev) -> usize {
+        let log = self.log.lock().unwrap();
+        let mark = log.iter().position(|e| *e == Ev::Mark).expect("marked");
+        log[..mark].iter().filter(|e| **e == what).count()
+    }
+}
+
+/// The next message. Host hooks run on blocking threads, which a paused
+/// clock does not wait for: small steps keep it from jumping to a distant
+/// timer meanwhile.
+async fn next<T>(rx: &mut mpsc::UnboundedReceiver<T>) -> T {
+    loop {
+        if let Ok(v) = rx.try_recv() {
+            return v;
+        }
+        tokio::time::sleep(Duration::from_millis(1)).await;
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn za05_the_responder_holds_after_its_parameters() {
+    tokio::time::timeout(Duration::from_mins(5), async {
+        let mut rig = rig().await;
+        let call = next(&mut rig.calls).await;
+        assert!(call.point.bootstrap);
+        assert_eq!(call.point.pipe.to_string(), "0");
+        let server = rig.listener.accept().await.unwrap();
+        // Established at the activation point.
+        server.established().await.unwrap();
+        // Only the parameters record went out; without shaping it is one write.
+        assert_eq!(rig.before_mark(Ev::Write), 1);
+        let (mut send, mut recv) = rig.client.open_bi().await.unwrap();
+        send.write_all(b"held").await.unwrap();
+        send.finish().unwrap();
+        tokio::time::sleep(Duration::from_secs(5)).await;
+        assert_eq!(rig.after_mark(Ev::Write) + rig.after_mark(Ev::Read), 0);
+        call.release.send(Ok(())).unwrap();
+        let (mut back, mut got) = server.accept_bi().await.unwrap();
+        assert_eq!(got.read_to_end(16).await.unwrap(), b"held");
+        back.write_all(b"ok").await.unwrap();
+        back.finish().unwrap();
+        assert_eq!(recv.read_to_end(16).await.unwrap(), b"ok");
+        assert!(rig.after_mark(Ev::Write) > 0);
+    })
+    .await
+    .unwrap();
+}
+
+#[tokio::test(start_paused = true)]
+async fn za07_an_activation_error_aborts_the_session_silently() {
+    tokio::time::timeout(Duration::from_mins(5), async {
+        let mut rig = rig().await;
+        let call = next(&mut rig.calls).await;
+        let server = rig.listener.accept().await.unwrap();
+        call.release.send(Err("host write failed".into())).unwrap();
+        let _ = server.closed().await;
+        tokio::time::sleep(Duration::from_secs(1)).await;
+        assert_eq!(rig.after_mark(Ev::Write), 0);
+    })
+    .await
+    .unwrap();
+}
+
+#[tokio::test(start_paused = true)]
+async fn za10_close_during_the_hook_is_bounded_and_silent() {
+    tokio::time::timeout(Duration::from_mins(5), async {
+        let mut rig = rig().await;
+        let call = next(&mut rig.calls).await;
+        let server = rig.listener.accept().await.unwrap();
+        server.close().await;
+        let _ = server.closed().await;
+        assert!(call.point.cancel.is_cancelled());
+        assert_eq!(rig.after_mark(Ev::Write), 0);
+        call.release.send(Ok(())).unwrap();
+        // The carrier closes after the hook: the client sees the end.
+        let _ = rig.client.closed().await;
+        assert_eq!(rig.after_mark(Ev::Write), 0);
+    })
+    .await
+    .unwrap();
+}

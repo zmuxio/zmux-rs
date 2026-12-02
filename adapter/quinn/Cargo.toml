@@ -1,6 +1,6 @@
 [package]
 name = "zmux-quinn"
-version = "1.4.0"
+version = "1.4.1"
 edition = "2024"
 rust-version = "1.95"
 license = "Apache-2.0"
@@ -19,19 +19,21 @@ rustls-ring = ["quinn/rustls-ring"]
 rustls-aws-lc-rs = ["quinn/rustls-aws-lc-rs"]
 
 [dependencies]
-bytes = "1"
+bytes = "1.12.2"
 quinn = { version = "0.11.12", default-features = false, features = ["runtime-tokio"] }
 quinn-proto = { version = "0.11.19", default-features = false }
-tokio = { version = "1.54", default-features = false, features = ["io-util", "macros", "rt", "sync", "time"] }
-zmux = { version = "1.4.0", path = "../.." }
+tokio = { version = "1.54.1", default-features = false, features = ["io-util", "macros", "rt", "sync", "time"] }
+zmux = { version = "1.4.1", path = "../.." }
 
 [dev-dependencies]
+serde = { version = "1.0.229", features = ["derive"] }
+serde_json = "1.0.154"
 zmux = { path = "../..", features = ["test-hooks"] }
 quinn = { version = "0.11.12", default-features = false, features = ["runtime-tokio", "rustls-ring"] }
-bytes = "1"
+bytes = "1.12.2"
 zmux-testcert = { path = "../../testcert" }
-rustls = { version = "0.23", default-features = false, features = ["ring", "std"] }
-tokio = { version = "1.54", features = ["full", "test-util"] }
+rustls = { version = "0.23.47", default-features = false, features = ["ring", "std"] }
+tokio = { version = "1.54.1", features = ["full", "test-util"] }
 
 [lints]
 workspace = true

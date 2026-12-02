@@ -324,9 +324,24 @@ impl Hop {
         packets: bool,
         opts: SpliceOptions,
     ) -> Self {
+        Self::build(next_hop_datagrams, burn, packets, opts, None).await
+    }
+
+    /// With `record` as the next hop's carrier record limit (a TLS record).
+    async fn build(
+        next_hop_datagrams: bool,
+        burn: usize,
+        packets: bool,
+        opts: SpliceOptions,
+        record: Option<usize>,
+    ) -> Self {
         let ((x, _), (y, _)) = duplex(1 << 20);
         let (a, ra) = connect(x, y, config(true), config(true)).await;
-        let ((x, _), (y, _)) = duplex(1 << 20);
+        let ((mut x, _), (mut y, _)) = duplex(1 << 20);
+        if let Some(record) = record {
+            x = x.with_max_record(record).unwrap();
+            y = y.with_max_record(record).unwrap();
+        }
         let (rb, b) = connect(x, y, config(next_hop_datagrams), config(next_hop_datagrams)).await;
         let mut keep = Vec::new();
         for _ in 0..burn {
@@ -440,6 +455,71 @@ fn a_packet_relay_turns_datagrams_into_capsules_towards_a_hop_without_datagrams(
         assert_eq!(watchdog(10, "end", p.recv()).await, Ok(None));
         let (ab, _) = watchdog(10, "relay", hop.relay).await.unwrap();
         assert_eq!(ab.datagrams_as_capsules, 20);
+    });
+}
+
+/// Lock 9, record-only: a datagram within the next hop's negotiated
+/// structural limit but above its carrier's record limit is dropped as too
+/// large, not turned into a capsule.
+#[test]
+fn a_packet_relay_drops_a_datagram_above_only_the_next_hop_record_limit() {
+    multi_thread(async {
+        let hop = Hop::build(true, 0, true, SpliceOptions::default(), Some(8192)).await;
+        let (s, r) = hop.a.open_bi().await.unwrap();
+        s.pin_id().unwrap();
+        let mut p = PacketStream::new(s, r);
+        assert_eq!(
+            p.send(Bytes::from(vec![1; 12_000])).await,
+            Ok(Sent::Datagram)
+        );
+        assert_eq!(
+            p.send(Bytes::from_static(b"fits")).await,
+            Ok(Sent::Datagram)
+        );
+        let (fs, fr) = watchdog(10, "accept", hop.b.accept_bi()).await.unwrap();
+        let mut q = PacketStream::new(fs, fr);
+        assert_eq!(next(&mut q).await, (0, Bytes::from_static(b"fits")));
+        p.close().await.unwrap();
+        assert_eq!(watchdog(10, "end", q.recv()).await, Ok(None));
+        q.close().await.unwrap();
+        assert_eq!(watchdog(10, "end", p.recv()).await, Ok(None));
+        let (ab, _) = watchdog(10, "relay", hop.relay).await.unwrap();
+        assert_eq!(
+            (
+                ab.datagrams_as_capsules,
+                ab.drops.total(),
+                ab.drops.dropped_too_large
+            ),
+            (0, 1, 1)
+        );
+    });
+}
+
+/// Lock 9, order: reliable X, a datagram converted at the structural
+/// limit, then reliable Y arrive as X, the whole capsule, Y.
+#[test]
+fn a_packet_relay_keeps_a_converted_datagram_between_its_neighbours() {
+    multi_thread(async {
+        let hop = Hop::new(true, 20, true).await;
+        let (mut s, r) = hop.a.open_bi().await.unwrap();
+        s.pin_id().unwrap();
+        let big = s.max_datagram_size(9).unwrap();
+        s.write_all(&capsule(1, b"X")).await.unwrap();
+        let (fs, fr) = watchdog(10, "accept", hop.b.accept_bi()).await.unwrap();
+        let mut q = PacketStream::new(fs, fr);
+        assert_eq!(next(&mut q).await, (1, Bytes::from_static(b"X")));
+        s.send_datagram(9, Bytes::from(vec![3; big])).unwrap();
+        assert_eq!(next(&mut q).await, (9, Bytes::from(vec![3; big])));
+        s.write_all(&capsule(1, b"Y")).await.unwrap();
+        assert_eq!(next(&mut q).await, (1, Bytes::from_static(b"Y")));
+        assert_eq!(q.stats().received_capsules, 3);
+        s.finish().unwrap();
+        assert_eq!(watchdog(10, "end", q.recv()).await, Ok(None));
+        q.close().await.unwrap();
+        let mut p = PacketStream::new(s, r);
+        assert_eq!(watchdog(10, "end", p.recv()).await, Ok(None));
+        let (ab, _) = watchdog(10, "relay", hop.relay).await.unwrap();
+        assert_eq!((ab.datagrams_as_capsules, ab.drops.total()), (1, 0));
     });
 }
 
@@ -640,12 +720,13 @@ fn a_send_cancelled_before_writing_anything_is_not_sent() {
 }
 
 #[test]
-fn a_send_cancelled_after_writing_part_is_completed_and_counted() {
+fn a_send_cancelled_while_queued_is_never_sent() {
     multi_thread(async {
-        // Capsules of 4097 bytes end the room inside one: the stalled send
-        // wrote part of it, and close completes it.
+        // Capsules of 4097 bytes end the room inside one: the stalled
+        // capsule waits whole in the capsule queue, never partly written,
+        // and its cancellation withdraws it without resetting the stream.
         let (received, sent, ok) = cancel_a_stalled_send(4097).await;
-        assert_eq!((received, sent), (ok + 1, ok + 1));
+        assert_eq!((received, sent), (ok, ok));
     });
 }
 
@@ -844,7 +925,12 @@ fn a_packet_relay_takes_one_whole_grant_per_capsule() {
         drop(r);
         q.close().await.unwrap();
         let (ab, _) = watchdog(10, "relay", hop.relay).await.unwrap();
-        assert_eq!(ab.bytes, raw.len() as u64);
+        // DATAGRAM capsules complete as datagram payload, the unknown
+        // capsule's Value as reliable bytes; no header counts.
+        assert_eq!(
+            (ab.bytes, ab.datagram_bytes, ab.accepted_bytes),
+            (2, sizes.iter().sum::<usize>() as u64, raw.len() as u64)
+        );
         assert_eq!(
             *rec.acquires.lock().unwrap(),
             want,

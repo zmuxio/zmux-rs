@@ -27,8 +27,11 @@ fn gates_from(bits: u8) -> Gates {
         priority: bits & 4 != 0,
         multipath: bits & 8 != 0,
         pipe_ack: bits & 16 != 0,
+        ack_time: bits & 0x18 != 0 && bits & 2 != 0,
+        peer_quality: bits & 4 != 0,
         datagram_ack: bits & 0x20 != 0,
         lanes: bits & 0x18 != 0 && bits & 1 != 0,
+        ..Gates::NONE
     }
 }
 
@@ -51,8 +54,9 @@ fn check_round_trip(frame: &Frame<'_>, gates: &Gates) {
     let (again, n) = Frame::decode(&buf, gates).expect("a re-encoded frame decodes");
     assert_eq!(n, len);
     assert_eq!(&again, frame);
+    assert_eq!(again.encoded_len(), len);
     let mut buf2 = vec![0u8; len];
-    again.encode(&mut buf2).unwrap();
+    assert_eq!(again.encode(&mut buf2), Ok(len));
     assert_eq!(buf, buf2, "the canonical encoding is not stable");
 }
 
@@ -99,6 +103,7 @@ fuzz_target!(|data: &[u8]| {
     match Frame::decode(bytes, &gates) {
         Ok((frame, n)) => {
             assert!(n > 0 && n <= bytes.len());
+            assert!(frame.encoded_len() <= n);
             check_round_trip(&frame, &gates);
         }
         Err(e) => assert_wire_code(e.code()),

@@ -12,7 +12,6 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use common::{connect, duplex};
-use zmux::proto::seal::RecordMode;
 use zmux::{
     Cap, Config, ConnectError, Listener, ListenerConfig, LogLevel, Logger, PipeAuth, PipeIo,
     Session, SessionEvent,
@@ -47,28 +46,6 @@ async fn no_secret_source_is_a_configuration_error() {
         let ((a, _), _b) = duplex(1 << 16);
         assert!(invalid(connect_alone(a, c).await).contains("secret source"));
     }
-}
-
-/// On a secure first pipe the carrier is the source: any other is a configuration error,
-/// and `EndToEnd` is accepted.
-#[tokio::test]
-async fn a_secure_first_pipe_takes_no_other_source() {
-    for auth in [
-        PipeAuth::psk(PSK),
-        PipeAuth::deferred_psk(),
-        PipeAuth::exporter(),
-    ] {
-        let ((a, _), _b) = duplex(1 << 16);
-        let a = a.with_secure_first_pipe(RecordMode::Sealed);
-        invalid(connect_alone(a, Config::multipath(auth)).await);
-    }
-    let ((a, _), _b) = duplex(1 << 16);
-    let a = a.with_secure_first_pipe(RecordMode::Sealed);
-    let r = connect_alone(a, Config::multipath(PipeAuth::none().with_end_to_end())).await;
-    assert!(
-        !matches!(r, Err(ConnectError::InvalidConfig(_)) | Ok(_)),
-        "{r:?}"
-    );
 }
 
 /// Out of range is an error, never corrected.

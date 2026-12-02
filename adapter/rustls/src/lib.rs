@@ -8,7 +8,11 @@
 //!   ([`Session::begin_change`], `SessionController`);
 //! - [`serve`] accepts TCP connections, runs each handshake in a task of
 //!   its own within the listener's `handshake_timeout`, and hands the
-//!   carriers to a [`Listener`].
+//!   carriers to a [`Listener`]. It reads each client hello first, so that
+//!   the session the carrier would start is configured with the client's
+//!   server name and the chosen ALPN identifier, and its parameters leave
+//!   as TLS 1.3 half-RTT data with the server's handshake flight, one round
+//!   trip earlier than after the handshake (see [`serve`]).
 //!
 //! The ALPN identifiers are the rustls configuration's, as configured:
 //! neither end fills any in. [`zmux::alpn_protocols`] gives zmux's (a
@@ -43,7 +47,9 @@
 //! - its reads, which return one TLS record's plaintext each: zmux reads
 //!   again before it decides that no input is pending
 //!   ([`PipeIo::with_partial_reads`]);
-//! - the negotiated ALPN identifier, as the session's protocol.
+//! - the negotiated ALPN identifier, as the session's protocol, and with
+//!   it, on a server, the client's server name, as the handshake the
+//!   session configuration sees ([`zmux::SessionCarrier::tls`]).
 //!
 //! [`over_tcp`] does the same for TLS over TCP, and adds the TCP socket
 //! below it: its minimum RTT, unsent bytes and low-water mark are used as
@@ -99,6 +105,7 @@
 //! handshake and needs none.
 #![forbid(unsafe_code)]
 
+use std::future::poll_fn;
 use std::io;
 use std::pin::Pin;
 use std::sync::{Arc, Mutex};
@@ -107,7 +114,7 @@ use std::task::{Context, Poll};
 use tokio::io::{AsyncRead, AsyncWrite, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream, ToSocketAddrs};
 use tokio_rustls::rustls::pki_types::ServerName;
-use tokio_rustls::rustls::{ClientConfig, ServerConfig};
+use tokio_rustls::rustls::{self, ClientConfig, HandshakeKind, ServerConfig};
 use tokio_rustls::{TlsAcceptor, TlsConnector, TlsStream};
 use zmux::{CarrierCredential, CarrierInfo, ConnectError, Listener, PipeIo, Session};
 
@@ -124,38 +131,60 @@ where
     IO: AsyncRead + AsyncWrite + Unpin + Send + 'static,
 {
     let stream = stream.into();
-    let alpn = stream
-        .get_ref()
-        .1
-        .alpn_protocol()
-        .map(|p| String::from_utf8_lossy(p).into_owned());
-    let bound = is_bound(stream.get_ref().1);
-    let done = !stream.get_ref().1.is_handshaking();
-    let state = zmux::TlsState::new(alpn.clone().map(String::into_bytes), None);
+    let server_name = match &stream {
+        TlsStream::Server(s) => s.get_ref().1.server_name().map(str::to_owned),
+        TlsStream::Client(_) => None,
+    };
+    let facts = Facts {
+        alpn: stream.get_ref().1.alpn_protocol().map(<[u8]>::to_vec),
+        server_name,
+        bound: is_bound(stream.get_ref().1),
+        done: !stream.get_ref().1.is_handshaking(),
+    };
     // Both halves share the connection, as a split would with a lock taken
     // per poll. The exporter does not keep it: once the halves are gone it
     // gives no value.
     let shared = Arc::new(Mutex::new(stream));
     let exporter = Arc::downgrade(&shared);
-    let mut io = PipeIo::from_halves(Half(shared.clone()), Half(shared))
-        .with_partial_reads()
-        .with_carrier(zmux::CarrierKind::Raw);
-    if done {
-        io = io.with_terminated_tls(move || Some(state.clone()));
+    facts.carrier(
+        PipeIo::from_halves(Half(shared.clone()), Half(shared)),
+        move |label, context, out| {
+            exporter
+                .upgrade()
+                .is_some_and(|s| lock(&s).export(label, context, out))
+        },
+    )
+}
+
+/// What of a TLS connection its pipe carrier declares ([`pipe`]): the one
+/// place that decides it, for a carrier and for the description of one a
+/// presented session is made for before the handshake completes.
+struct Facts {
+    alpn: Option<Vec<u8>>,
+    server_name: Option<String>,
+    bound: bool,
+    done: bool,
+}
+
+impl Facts {
+    fn carrier(
+        self,
+        io: PipeIo,
+        export: impl Fn(&str, &[u8], &mut [u8]) -> bool + Send + Sync + 'static,
+    ) -> PipeIo {
+        let state = zmux::TlsState::new(self.alpn.clone(), self.server_name);
+        let mut io = io.with_partial_reads().with_carrier(zmux::CarrierKind::Raw);
+        if self.done {
+            io = io.with_terminated_tls(move || Some(state.clone()));
+        }
+        if self.bound {
+            io = io.with_carrier_secure().with_exporter(export);
+        }
+        if let Some(alpn) = self.alpn {
+            io = io.with_protocol(String::from_utf8_lossy(&alpn).into_owned());
+        }
+        io
     }
-    if bound {
-        io = io
-            .with_carrier_secure()
-            .with_exporter(move |label, context, out| {
-                exporter
-                    .upgrade()
-                    .is_some_and(|s| lock(&s).export(label, context, out))
-            });
-    }
-    if let Some(alpn) = alpn {
-        io = io.with_protocol(alpn);
-    }
-    io
 }
 
 /// A pipe carrier from an established TLS stream over TCP: [`pipe`], plus
@@ -165,19 +194,39 @@ pub fn over_tcp(stream: impl Into<TlsStream<TcpStream>>) -> PipeIo {
     let stream = stream.into();
     let tcp = stream.get_ref().0;
     let _ = tcp.set_nodelay(true);
-    #[cfg(any(unix, windows))]
-    let socket = {
-        #[cfg(unix)]
-        let s = std::os::fd::AsFd::as_fd(tcp).try_clone_to_owned();
-        #[cfg(windows)]
-        let s = std::os::windows::io::AsSocket::as_socket(tcp).try_clone_to_owned();
-        s.ok()
+    let socket = tcp_socket(tcp);
+    with_socket(pipe(stream), socket.as_ref())
+}
+
+#[cfg(unix)]
+type Socket = std::os::fd::OwnedFd;
+#[cfg(windows)]
+type Socket = std::os::windows::io::OwnedSocket;
+#[cfg(not(any(unix, windows)))]
+type Socket = ();
+
+/// A duplicate of `tcp`'s socket, for [`PipeIo::with_tcp_socket`].
+fn tcp_socket(tcp: &TcpStream) -> Option<Socket> {
+    #[cfg(unix)]
+    let s = std::os::fd::AsFd::as_fd(tcp).try_clone_to_owned().ok();
+    #[cfg(windows)]
+    let s = std::os::windows::io::AsSocket::as_socket(tcp)
+        .try_clone_to_owned()
+        .ok();
+    #[cfg(not(any(unix, windows)))]
+    let s = {
+        let _ = tcp;
+        None
     };
-    let io = pipe(stream);
+    s
+}
+
+fn with_socket(io: PipeIo, socket: Option<&Socket>) -> PipeIo {
     #[cfg(any(unix, windows))]
     if let Some(s) = socket {
-        return io.with_tcp_socket(&s);
+        return io.with_tcp_socket(s);
     }
+    let _ = socket;
     io
 }
 
@@ -280,34 +329,168 @@ pub async fn connect(
     Session::connect(io, config).await
 }
 
-/// Serves TLS over a TCP listener until `listener` is closed
-/// ([`Listener::serve_streams`]): a connection from an intermediary the
-/// listener trusts to send the PROXY protocol
+/// Serves TLS over a TCP listener until `listener` is closed: a connection
+/// from an intermediary the listener trusts to send the PROXY protocol
 /// ([`zmux::TrustedProxies::proxy_protocol`]) has its header read first
 /// ([`zmux::adapter::proxied_source`]), and the client it reports is the carrier's
 /// source; the connection takes its source slot, its handshake runs in a
 /// task of its own within the listener's `handshake_timeout`, the
 /// listener's admission ([`zmux::ListenerConfig::admission`]) decides
 /// with its [`carrier_info`], and an accepted carrier goes to
-/// [`Listener::handle_pipe`] (new sessions to [`Listener::accept`]). With
-/// an admission, `tls` is used with TLS early data refused
+/// [`Listener::handle_pipe`] (new sessions to [`Listener::accept`]).
+///
+/// The client hello is read first, so that the session the carrier would
+/// start is configured ([`zmux::ListenerConfig::session_config`], which
+/// sees the server name the client asked for and the application protocol
+/// the server chooses) before the server answers. The server's zmux
+/// parameters then leave as TLS 1.3 half-RTT data
+/// (`send_half_rtt_data`, set on a copy of `tls` when it is not), with its
+/// handshake flight, ahead of the client's Finished; with TLS 1.2, or when
+/// the server asks for a client certificate, rustls holds them until the
+/// handshake completes. A `HelloRetryRequest` or a pending session configuration
+/// defers the parameters to the listener. A carrier that turns out to be a join
+/// discards them, and a refused carrier drops the session they were for. Nothing is
+/// written before the handshake completes, and the parameters wait for the
+/// carrier's classification, when the carrier must reach the listener
+/// before any zmux byte (an admission or an inbound transform is
+/// configured), when the listener would refuse a new session, or when a
+/// `before_active` hook holds them.
+///
+/// With an admission, `tls` is used with TLS early data refused
 /// (`max_early_data_size` 0, no data sent before the handshake
 /// completes), so that the first bytes are never early data.
 pub async fn serve(listener: Listener, tcp: TcpListener, tls: Arc<ServerConfig>) {
-    let tls = if listener.adapter().admission().is_some() {
-        without_early_data(tls)
-    } else {
-        tls
-    };
-    let acceptor = TlsAcceptor::from(tls);
+    if listener.adapter().admission().is_some() {
+        let acceptor = TlsAcceptor::from(without_early_data(tls));
+        listener
+            .serve_streams(
+                || tcp.accept(),
+                move |stream| acceptor.accept(stream),
+                carrier_info,
+                over_tcp,
+            )
+            .await;
+        return;
+    }
+    let tls = with_half_rtt(tls);
+    let l = listener.clone();
     listener
-        .serve_streams(
-            || tcp.accept(),
-            move |stream| acceptor.accept(stream),
-            carrier_info,
-            over_tcp,
+        .serve_connections(
+            || {
+                let next = tcp.accept();
+                async move { Some(next.await) }
+            },
+            move |(mut conn, peer): (TcpStream, std::net::SocketAddr)| {
+                let (l, tls) = (l.clone(), tls.clone());
+                async move {
+                    let adapter = l.adapter();
+                    let Ok(source) =
+                        zmux::adapter::proxied_source(&mut conn, peer, adapter.trusted_proxies())
+                            .await
+                    else {
+                        adapter.count_setup_failure();
+                        return Err(());
+                    };
+                    let entry = adapter.enter(peer, Some(source)).ok_or(())?;
+                    // A failed handshake counts with the entry dropped.
+                    let (stream, presenter) =
+                        accept_presenting(conn, &entry, tls).await.map_err(drop)?;
+                    Ok((stream, presenter, entry))
+                }
+            },
+            move |l, (stream, presenter, mut entry)| async move {
+                let meta = carrier_info(&stream);
+                let io = zmux::adapter::AdmitIo::stream(stream, move |s| {
+                    let io = over_tcp(s);
+                    match presenter {
+                        Some(p) => io.with_presenter(p),
+                        None => io,
+                    }
+                });
+                if let Some(io) = entry.admit(meta, io).await {
+                    let _ = l.handle_pipe(io, zmux::PipeHint::from_entry(entry)).await;
+                }
+            },
         )
         .await;
+}
+
+/// Presents parameters with the first handshake flight once rustls has
+/// processed the `ClientHello` and selected the application protocol.
+async fn accept_presenting(
+    tcp: TcpStream,
+    entry: &zmux::adapter::Entry,
+    tls: Arc<ServerConfig>,
+) -> io::Result<(ServerStream, Option<zmux::adapter::Presenter>)> {
+    let socket = tcp_socket(&tcp);
+    let start =
+        tokio_rustls::LazyConfigAcceptor::new(rustls::server::Acceptor::default(), tcp).await?;
+    let waker = poll_fn(|cx| Poll::Ready(cx.waker().clone())).await;
+    let mut presenter = None;
+    let mut pending = None;
+    let mut written = Ok(());
+    let accept = start.into_stream_with(tls, |conn| {
+        // ALPN is selected when rustls processes the second ClientHello.
+        if conn.handshake_kind() == Some(HandshakeKind::FullWithHelloRetryRequest) {
+            return;
+        }
+        let Some(p) = entry.presenter() else {
+            return;
+        };
+        let facts = Facts {
+            alpn: conn.alpn_protocol().map(<[u8]>::to_vec),
+            server_name: conn.server_name().map(str::to_owned),
+            bound: conn.protocol_version() == Some(rustls::ProtocolVersion::TLSv1_3),
+            done: true,
+        };
+        let state = zmux::TlsState::new(facts.alpn.clone(), facts.server_name.clone());
+        let mut configure = Box::pin(async move {
+            let mut p = p.with_tls(state);
+            let presenting = p.configure().await;
+            (p, presenting)
+        });
+        // tokio-rustls exposes the connection writer only during this callback.
+        // If configuration has to wait, finish it alongside the TLS handshake.
+        let Poll::Ready((mut p, presenting)) =
+            configure.as_mut().poll(&mut Context::from_waker(&waker))
+        else {
+            pending = Some(configure);
+            return;
+        };
+        if presenting {
+            let like = with_socket(
+                facts.carrier(
+                    PipeIo::from_halves(tokio::io::empty(), tokio::io::sink()),
+                    |_, _, _| false,
+                ),
+                socket.as_ref(),
+            );
+            for unit in p.first_flight(&like) {
+                if let Err(error) = io::Write::write_all(&mut conn.writer(), unit) {
+                    written = Err(error);
+                    return;
+                }
+            }
+        }
+        presenter = Some(p);
+    });
+    written?;
+    tokio::try_join!(accept, async {
+        if let Some(configure) = pending {
+            presenter = Some(configure.await.0);
+        }
+        Ok(presenter)
+    })
+}
+
+/// The server configuration that sends half-RTT data.
+fn with_half_rtt(tls: Arc<ServerConfig>) -> Arc<ServerConfig> {
+    if tls.send_half_rtt_data {
+        return tls;
+    }
+    let mut c = (*tls).clone();
+    c.send_half_rtt_data = true;
+    Arc::new(c)
 }
 
 /// The server's TLS stream over TCP.
@@ -323,7 +506,7 @@ pub fn carrier_info<IO>(stream: &tokio_rustls::server::TlsStream<IO>) -> Carrier
         conn.alpn_protocol(),
         conn.server_name(),
         !conn.is_handshaking(),
-        connection::is_bound(conn),
+        is_bound(conn),
         connection::snapshot_exporter(conn),
     )
 }
@@ -340,7 +523,7 @@ fn client_carrier_info(
         conn.alpn_protocol(),
         Some(server_name),
         !conn.is_handshaking(),
-        connection::is_bound(conn),
+        is_bound(conn),
         connection::snapshot_exporter(conn),
     );
     match tcp.peer_addr() {

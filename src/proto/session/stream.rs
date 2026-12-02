@@ -12,7 +12,7 @@ use bytes::{Buf, Bytes, BytesMut};
 use super::ranges::RangeSet;
 use super::reasm::Arrived;
 use super::recv_store::{ReceiveQueue, ReceiveStore, Source};
-use super::tuner::StreamTuner;
+use super::tuner::LazyTuner;
 use super::{Backing, Chunk};
 use crate::proto::frame::{Dir, Priority};
 use crate::proto::memory::{Ledger, WriteRoot};
@@ -405,7 +405,7 @@ impl SendBuf {
         &self,
         off: u64,
         len: usize,
-        mut visit: impl FnMut(super::splice_handoff::HandoffSpan),
+        mut visit: impl FnMut(usize, super::splice_handoff::HandoffSpan),
     ) {
         if !self.has_handoffs || len == 0 {
             return;
@@ -420,7 +420,7 @@ impl SendBuf {
             }
             let count = remaining.min(size - skip);
             if let Some(handoff) = &segment.bytes.handoff {
-                visit(handoff.slice(skip, count));
+                visit(len - remaining, handoff.slice(skip, count));
             }
             remaining -= count;
             if remaining == 0 {
@@ -1335,7 +1335,7 @@ pub(crate) struct RecvPart {
     /// session's memory allowance bounds instead.
     pub(crate) max_window: u64,
     /// Receive-window auto-tuning.
-    pub(crate) tuner: StreamTuner,
+    pub(crate) tuner: LazyTuner,
     /// A `MAX_STREAM_DATA` update is owed.
     pub(crate) update_pending: bool,
     /// Preamble size; application data starts here.
@@ -1419,7 +1419,7 @@ impl RecvPart {
             limit: window,
             window,
             initial_window: window,
-            tuner: StreamTuner::default(),
+            tuner: LazyTuner::default(),
             update_pending: false,
             cold: None,
             preamble_size: None,
@@ -1770,6 +1770,8 @@ pub(crate) struct StreamDatagrams {
     pub(crate) bytes: usize,
     /// Counts.
     pub(crate) counts: DatagramCounts,
+    /// The packet stream's send state, from its first packet.
+    pub(crate) packet: Option<Box<super::packet_send::PacketSend>>,
 }
 
 /// The counts of a stream's datagrams.

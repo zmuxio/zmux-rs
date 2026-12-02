@@ -506,6 +506,47 @@ fn blocking_read_timeout() {
     assert_eq!(sr.read(&mut b), Err(zmux::blocking::WaitError::TimedOut));
 }
 
+/// Whether `f` completes on one more poll.
+async fn ready_now<F: std::future::Future>(f: &mut std::pin::Pin<&mut F>) -> bool {
+    std::future::poll_fn(|cx| std::task::Poll::Ready(f.as_mut().poll(cx).is_ready())).await
+}
+
+/// An opened stream is invisible to the peer until its first frame: after
+/// a ping round trip (a sync point: whatever the opener sent before it has
+/// reached the peer) the peer's accept is still pending, and it completes
+/// once an empty flush or the first byte sends the opening frame.
+#[tokio::test]
+async fn an_opened_stream_stays_invisible_until_its_first_frame() {
+    let (client, server) = pair().await;
+
+    let (mut flushed, _r) = client.open_bi().await.unwrap();
+    client.ping().await.unwrap();
+    let mut accept = std::pin::pin!(server.accept_bi());
+    assert!(
+        !ready_now(&mut accept).await,
+        "an unwritten stream is visible"
+    );
+    flushed.flush().await.unwrap();
+    client.ping().await.unwrap();
+    assert!(
+        ready_now(&mut accept).await,
+        "a flushed stream is invisible"
+    );
+
+    let (mut written, _r2) = client.open_bi().await.unwrap();
+    client.ping().await.unwrap();
+    let mut accept = std::pin::pin!(server.accept_bi());
+    assert!(
+        !ready_now(&mut accept).await,
+        "an unwritten stream is visible"
+    );
+    written.write_all(b"x").await.unwrap();
+    tokio::time::timeout(Duration::from_secs(10), accept)
+        .await
+        .expect("accept after a write")
+        .unwrap();
+}
+
 #[tokio::test]
 async fn chunked_io_and_received_reset() {
     let (client, server) = pair().await;
@@ -677,8 +718,10 @@ async fn a_shaper_pads_the_records_of_a_session() {
         fn capabilities(&self) -> Caps {
             Caps::PLAN
         }
-        fn plan(&mut self, _: &RecordView, plan: &mut RecordPlan) {
+        fn sample_record(&mut self, _: &RecordView) -> RecordPlan {
+            let mut plan = RecordPlan::default();
             plan.pad_to = 1000;
+            plan
         }
     }
     struct F;
@@ -713,21 +756,21 @@ fn first_delay(all: bool) -> std::sync::Arc<dyn zmux::shaping::Factory> {
     use zmux::shaping::{Caps, RecordPlan, RecordView, Shaper};
     struct D {
         all: bool,
-        n: u64,
     }
     impl Shaper for D {
         fn capabilities(&self) -> Caps {
             Caps::PLAN
         }
-        fn plan(&mut self, _: &RecordView, plan: &mut RecordPlan) {
-            if self.n == 0 || self.all {
+        fn sample_record(&mut self, v: &RecordView) -> RecordPlan {
+            let mut plan = RecordPlan::default();
+            if v.seq == 0 || self.all {
                 plan.delay = Duration::from_millis(20);
             }
-            self.n += 1;
+            plan
         }
     }
     std::sync::Arc::new(move |_: &zmux::shaping::ShapedPipe| {
-        Some(Box::new(D { all, n: 0 }) as Box<dyn Shaper>)
+        Some(Box::new(D { all }) as Box<dyn Shaper>)
     })
 }
 

@@ -133,6 +133,16 @@ async fn two_pipes(first: TcpStream, second: TcpStream) -> Result<(), Box<dyn st
 or cancelled independently of a wait. A `SessionController` uses the
 same capacity transaction to manage a declarative target.
 
+Adapters that open several pipes on one transport connection can share a
+`carrier::CarrierPool` across sessions. Give it a connection dialer, a close
+callback and the per-connection limits. Take a lease with `pool.get().await`,
+open a pipe on `lease.connection()`, then pass `lease.bind(pipe_io)` to the
+usual bootstrap or Join API. The lease stays with the pipe through teardown.
+A connection policy can request a target count, retire specific fate groups,
+and set liveness defaults for subsequent leases. Shrinking cancels excess
+growth dials from newest to oldest and retires connections after their last
+pipe ends.
+
 A pipe whose acknowledgements stall turns suspect, traffic moves away from
 it, and it fails after `Liveness::dead_timeout` (a `DeadTimeout`: `Auto`,
 derived from the RTT and the idle timeout; `After(d)`, at least 1 s, any
@@ -314,7 +324,7 @@ let fallback = Fallback::new(|t: Takeover| async move {
   multipath session. Submit `SessionTarget` revisions to grow or replace
   members. The controller protects direction coverage and shares retry
   admission across its sessions. `CarrierCache::export` and `import`
-  persist v2 history across restarts.
+  persist carrier history across restarts.
 
 ## Memory and allocators
 

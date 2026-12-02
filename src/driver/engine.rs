@@ -4,13 +4,14 @@
 //! the reads and writes with their carriers.
 
 use std::io::IoSlice;
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use crate::Chunk;
 #[cfg(feature = "tokio")]
 use crate::proto::session::ChunkBuffer;
 #[cfg(feature = "tokio")]
-use std::{sync::Arc, task::Context};
+use std::task::Context;
 
 use super::CallLimit;
 use crate::proto::record::Framing;
@@ -182,7 +183,7 @@ impl Progress {
 /// bounded calls without it.
 struct BatchAccounting {
     lane: u64,
-    ledger: std::sync::Arc<crate::proto::session::accounting::Ledger>,
+    ledger: Arc<crate::proto::session::accounting::Ledger>,
     records: usize,
     complete: usize,
 }
@@ -367,6 +368,13 @@ impl Outbound {
             return false;
         }
         let blocking = self.calls == Calls::Blocking;
+        #[cfg(all(feature = "test-hooks", feature = "tokio", not(loom)))]
+        if !blocking {
+            core.driver_work.update(|mut work| {
+                work.batch_rents += 1;
+                work
+            });
+        }
         // A smaller batch while reads deliver data, and write calls bounded
         // while latency-sensitive work waits (whatever the carrier is: these
         // use zmux's own state and rate estimate).
@@ -386,6 +394,11 @@ impl Outbound {
                 limit
             };
             self.out.set_max_message(limit);
+        } else if core.plans_records(id.pipe) {
+            // The ordinary selection and its proposed Flush boundaries share
+            // the current carrier write opportunity.
+            self.out
+                .set_max_len(core.write_call_limit(id.pipe, batch, blocking, input, now));
         }
         let t = core.poll_transmit(id, now, &mut self.out);
         self.restart();
@@ -400,7 +413,7 @@ impl Outbound {
                     records: 0,
                     complete: 0,
                 });
-            if !std::sync::Arc::ptr_eq(ledger, &accounting.ledger) {
+            if !Arc::ptr_eq(ledger, &accounting.ledger) {
                 accounting.ledger = ledger.clone();
             }
         }
@@ -446,6 +459,23 @@ impl Outbound {
     #[cfg(feature = "tokio")]
     pub(crate) fn current_call_limit(&self) -> usize {
         self.call_limit
+    }
+
+    /// The end of this carrier write, or the end of the batch.
+    fn write_end(&self) -> usize {
+        let bounds = self.out.write_boundaries();
+        bounds
+            .get(bounds.partition_point(|&end| end <= self.pos))
+            .copied()
+            .unwrap_or_else(|| self.out.len())
+    }
+
+    pub(crate) fn clamp_write(&self, limit: usize) -> usize {
+        limit.min(self.write_end() - self.pos)
+    }
+
+    pub(crate) fn at_write_boundary(&self) -> bool {
+        self.out.write_boundaries().binary_search(&self.pos).is_ok()
     }
 
     /// The next call's bytes of a byte stream: at most `limit` of the rest
@@ -553,7 +583,7 @@ impl Outbound {
     #[cfg(feature = "tokio")]
     pub(crate) fn with_workspace(
         mut self,
-        workspace: Option<std::sync::Arc<crate::proto::memory::WriteWorkspace>>,
+        workspace: Option<Arc<crate::proto::memory::WriteWorkspace>>,
     ) -> Self {
         self.scratch.space = workspace;
         self
@@ -566,7 +596,8 @@ impl Outbound {
         let head = self.owned_head;
         if head == self.owned.len() {
             let (mut pos, mut index) = (self.pos, self.msg_index);
-            while pos < self.out.len() {
+            let end = self.write_end();
+            while pos < end {
                 let len = self
                     .out
                     .message_lens()
@@ -602,6 +633,9 @@ impl Outbound {
             && self.complete_prefix(core, id, done, now);
         if n > 0 {
             core.pipe_written(id, n, now);
+            if done {
+                core.batch_written(id);
+            }
         }
         let completed = self.shutdown == Shutdown::Complete;
         if completed {

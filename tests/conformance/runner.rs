@@ -32,7 +32,7 @@ use zmux::proto::error::{APPLICATION_ERRORS, TRANSPORT_ERRORS};
 use zmux::proto::frame::{Dir, Priority};
 use zmux::proto::keys::lane_key_eq;
 use zmux::proto::listener::{
-    CarrierId, Classified, Entered, ListenerConfig, ListenerCore, Paired, source_name,
+    CarrierId, Classified, Entered, ListenerConfig, ListenerCore, Paired, Slot, source_name,
 };
 use zmux::proto::params::{Features, Role, TransportParameters};
 use zmux::proto::record::{self, Framing};
@@ -46,9 +46,10 @@ use zmux::proto::session::{
 use zmux::proto::{Gates, VarInt, varint};
 
 use crate::model::{
-    Call, CloseSpec, ClosedHow, Direction, DownHow, ErrorSpace, EventName, Feature, FramingName,
-    Op, ParamId, ParamSpec, ParamValue, PipeState as PipeStateName, Profile, RoleName,
-    StatePattern, Step, StreamRef, Trace, TransportRole,
+    Call, CarrierHandshake, CloseSpec, ClosedHow, Direction, DownHow, EarlyVerdict, ErrorSpace,
+    EventName, Feature, FramingName, Op, ParamId, ParamSpec, ParamValue,
+    PipeState as PipeStateName, Profile, RoleName, StatePattern, Step, StreamRef, Trace,
+    TransportRole,
 };
 use crate::support::{read_json, to_hex};
 use crate::wire;
@@ -101,6 +102,13 @@ struct PipeIo {
     acceptor: Option<seal_join::Unconfirmed>,
     reply_in: Vec<u8>,
     framing: Option<Framing>,
+    /// The carrier's handshake, while it is pending (SPEC.md 6.1, carrier
+    /// handshake completion), with the peer's bytes the adapter buffers
+    /// meanwhile (and how they were chunked).
+    handshake: Option<CarrierHandshake>,
+    early_in: Vec<(Vec<u8>, Option<Vec<usize>>)>,
+    /// The local initiator's first bytes went as the carrier's early data.
+    early_out: bool,
 }
 
 impl PipeIo {
@@ -165,6 +173,20 @@ struct Carrier {
     /// The pipe of the join it accepted (TRACES.md 5.1: steps name the
     /// carrier by it), Unconfirmed until `pipe` is set.
     join_pipe: Option<u64>,
+    /// A carrier whose handshake is pending: the listener's slot it holds
+    /// meanwhile, its pairing token and source, and the bytes buffered.
+    pending: Option<Box<PendingHandshake>>,
+}
+
+/// A listener carrier before its handshake completed: it counts against the
+/// listener's bounds but is neither classified nor paired.
+struct PendingHandshake {
+    slot: Option<Slot>,
+    pairing: Option<[u8; 16]>,
+    source: Option<String>,
+    read: bool,
+    write: bool,
+    early: Vec<(Vec<u8>, Vec<Vec<u8>>)>,
 }
 
 /// One running trace.
@@ -277,6 +299,7 @@ impl Runner {
             keep_alive_period,
             handshake_timeout,
             enable_datagrams,
+            peer_quality,
             role,
             max_pipes,
             scheduler,
@@ -326,6 +349,7 @@ impl Runner {
         config.liveness.keep_alive_period = period(cfg.keep_alive_period.unwrap_or(0));
         config.max_idle_timeout = period(tp.max_idle_timeout.unwrap_or(0));
         config.enable_datagrams = cfg.enable_datagrams.unwrap_or(false);
+        config.peer_quality = cfg.peer_quality.unwrap_or(false);
         if let Some(d) = &hooks.datagram {
             let datagrams = config.datagram_config_mut();
             if let Some(window) = d.window {
@@ -749,7 +773,12 @@ impl Runner {
     }
 
     fn decode_record(&mut self, id: u64, lane: u64, body: &[u8]) -> Result<(), String> {
-        let mut frames = wire::decode_body(body, Gates::ALL)
+        // PIPE_ACK carries ACK Time once both endpoints sent zmux_ack_time.
+        let gates = Gates {
+            ack_time: self.session.features().ack_time,
+            ..Gates::ALL
+        };
+        let mut frames = wire::decode_body(body, gates)
             .map_err(|e| format!("the local endpoint wrote an undecodable record: {e:?}"))?;
         for f in &mut frames {
             if f["type"] == "SESSION_EPOCH" {
@@ -989,6 +1018,196 @@ impl Runner {
         }
     }
 
+    /// A listener carrier whose handshake is complete: paired with
+    /// `token`, or classified from its first record.
+    #[allow(clippy::too_many_arguments)]
+    fn listener_attach(
+        &mut self,
+        name: String,
+        mut c: Carrier,
+        token: Option<[u8; 16]>,
+        source: Option<&str>,
+        read: bool,
+        write: bool,
+        framing: Framing,
+        now: Instant,
+    ) -> Result<(), String> {
+        if let Some(token) = token {
+            // The pairing table lives in the listener; carriers that
+            // are paired form pipe 0.
+            let fake = CarrierId(u64::MAX - self.carriers.len() as u64);
+            match self.listener.pair(token, fake, read, now) {
+                Paired::Waiting => {
+                    c.pairing = Some(token);
+                    c.id = Some(fake);
+                    self.carriers.insert(name, c);
+                }
+                Paired::Complete(other) => {
+                    c.pairing = None;
+                    c.pipe = Some(0);
+                    self.carriers.insert(name.clone(), c);
+                    let other_name = self
+                        .carriers
+                        .iter()
+                        .find(|(_, x)| x.id == Some(other))
+                        .map(|(n, _)| n.clone())
+                        .ok_or("paired carrier unknown")?;
+                    let (oread, owrite, held) = {
+                        let o = self.carriers.get_mut(&other_name).expect("paired");
+                        o.pairing = None;
+                        o.pipe = Some(0);
+                        o.id = None;
+                        (o.can_read, o.can_write, std::mem::take(&mut o.held))
+                    };
+                    let inbound = (read || oread).then_some(framing);
+                    let outbound = (write || owrite).then_some(framing);
+                    self.session.attach_bootstrap(inbound, outbound, now);
+                    self.attach(0, Some(&name), read, write, framing);
+                    self.attach(0, Some(&other_name), oread, owrite, framing);
+                    for b in held {
+                        self.deliver(0, &b, None);
+                    }
+                    return self.flush();
+                }
+                Paired::Reject => {
+                    c.rejected = true;
+                    self.carriers.insert(name, c);
+                }
+            }
+            return Ok(());
+        }
+        let src = source_name(source.unwrap_or("default"));
+        match self.listener.enter(src) {
+            // Nothing stalls here, so no carrier is evicted.
+            Entered::Taken { slot, .. } => {
+                c.id = Some(self.listener.open(Some(slot), framing, now));
+            }
+            Entered::SourceFull | Entered::Full => c.rejected = true,
+        }
+        self.carriers.insert(name, c);
+        self.flush()
+    }
+
+    /// `carrier_handshake_done`: the buffered bytes go to the local endpoint
+    /// in order, after the carrier's verdict on the local early data.
+    fn handshake_done(
+        &mut self,
+        pipe: Option<u64>,
+        carrier: Option<&str>,
+        verdict: Option<EarlyVerdict>,
+    ) -> Result<(), String> {
+        let now = self.now();
+        if let Some(name) = carrier {
+            let mut c = self
+                .carriers
+                .remove(name)
+                .ok_or_else(|| format!("no carrier {name}"))?;
+            let pending = c
+                .pending
+                .take()
+                .ok_or("carrier_handshake_done without a handshake")?;
+            if let Some(slot) = pending.slot {
+                self.listener.release(slot);
+            }
+            if c.rejected {
+                self.carriers.insert(name.to_owned(), c);
+                return Ok(());
+            }
+            let framing = c.framing;
+            self.listener_attach(
+                name.to_owned(),
+                c,
+                pending.pairing,
+                pending.source.as_deref(),
+                pending.read,
+                pending.write,
+                framing,
+                now,
+            )?;
+            self.session.set_carrier_early_data(true);
+            for (bytes, msgs) in pending.early {
+                match self.carriers.get(name).and_then(|c| c.pipe) {
+                    Some(p) if msgs.is_empty() => self.deliver(p, &bytes, None),
+                    Some(p) => {
+                        for m in msgs {
+                            self.message(p, &m);
+                        }
+                    }
+                    None => self.carrier_bytes(name, &bytes, &msgs),
+                }
+            }
+            self.session.set_carrier_early_data(false);
+            return self.flush();
+        }
+        let id = pipe.ok_or("carrier_handshake_done without a pipe")?;
+        let p = self.pipes.get_mut(&id).ok_or(format!("no pipe {id}"))?;
+        if p.handshake.take().is_none() {
+            return Err(format!(
+                "pipe {id}: carrier_handshake_done without a handshake"
+            ));
+        }
+        let early_out = std::mem::take(&mut p.early_out);
+        let buffered = std::mem::take(&mut p.early_in);
+        if early_out {
+            let rejected = verdict == Some(EarlyVerdict::Rejected);
+            if rejected {
+                // The carrier dropped what was written before: frame
+                // expectations start afresh.
+                let closed = p.out.closed.take();
+                p.out = OutIo {
+                    closed,
+                    ..OutIo::default()
+                };
+            }
+            self.session.carrier_early_data_settled(!rejected, now);
+            self.drain_events();
+            self.flush()?;
+        }
+        if !buffered.is_empty() {
+            self.session.set_carrier_early_data(true);
+            for (bytes, chunks) in buffered {
+                self.deliver(id, &bytes, chunks.as_deref());
+            }
+            self.session.set_carrier_early_data(false);
+        }
+        self.flush()
+    }
+
+    /// `carrier_handshake_failed`: the buffered bytes are dropped with the
+    /// carrier, and no session exists for it.
+    fn handshake_failed(&mut self, pipe: Option<u64>, carrier: Option<&str>) -> Result<(), String> {
+        let now = self.now();
+        if let Some(name) = carrier {
+            let c = self
+                .carriers
+                .get_mut(name)
+                .ok_or_else(|| format!("no carrier {name}"))?;
+            let pending = c
+                .pending
+                .take()
+                .ok_or("carrier_handshake_failed without a handshake")?;
+            c.rejected = true;
+            if let Some(slot) = pending.slot {
+                self.listener.release(slot);
+            }
+            return Ok(());
+        }
+        let id = pipe.ok_or("carrier_handshake_failed without a pipe")?;
+        let p = self.pipes.get_mut(&id).ok_or(format!("no pipe {id}"))?;
+        if p.handshake.take().is_none() {
+            return Err(format!(
+                "pipe {id}: carrier_handshake_failed without a handshake"
+            ));
+        }
+        p.early_in.clear();
+        p.early_out = false;
+        p.out.closed.get_or_insert(ClosedHow::Abort);
+        p.in_closed.get_or_insert(ClosedHow::Abort);
+        self.session.carrier_handshake_failed(now);
+        self.drain_events();
+        Ok(())
+    }
+
     /// Hellos held until establishment or the join keys are offered again.
     fn retry_waiting(&mut self) {
         let names: Vec<String> = self
@@ -1011,6 +1230,10 @@ impl Runner {
             return;
         };
         if c.rejected {
+            return;
+        }
+        if let Some(pending) = c.pending.as_deref_mut() {
+            pending.early.push((bytes.to_vec(), messages.to_vec()));
             return;
         }
         if c.pairing.is_some() {
@@ -1552,6 +1775,7 @@ impl Runner {
                 conn,
                 channel,
                 remembered_plain,
+                handshake,
             } => {
                 let framing = match framing {
                     Some(FramingName::Records) => Framing::Records,
@@ -1593,6 +1817,7 @@ impl Runner {
                             lane: None,
                             inbuf: Vec::new(),
                             join_pipe: None,
+                            pending: None,
                         },
                     );
                     return Ok(());
@@ -1626,6 +1851,19 @@ impl Runner {
                     }
                     if conn.is_some() {
                         self.pipe_mut(pipe).conn.clone_from(conn);
+                    }
+                    if let Some(kind) = handshake {
+                        let p = self.pipe_mut(pipe);
+                        p.handshake = Some(*kind);
+                        // A local initiator may write its first bytes as
+                        // the carrier's early data.
+                        if pipe == 0
+                            && remembered_plain.is_none()
+                            && self.session.role() == zmux::proto::session::Role::Client
+                        {
+                            let early = self.session.carrier_early_parameters();
+                            self.pipe_mut(pipe).early_out = early;
+                        }
                     }
                     self.attach(pipe, None, read, write, framing);
                     // A driver writes the first record at once.
@@ -1664,63 +1902,45 @@ impl Runner {
                     lane: None,
                     inbuf: Vec::new(),
                     join_pipe: None,
+                    pending: None,
                 };
-                if let Some(token) = pairing {
-                    let token: [u8; 16] =
-                        token.0.clone().try_into().map_err(|_| "pairing length")?;
-                    // The pairing table lives in the listener; carriers that
-                    // are paired form pipe 0.
-                    let fake = CarrierId(u64::MAX - self.carriers.len() as u64);
-                    match self.listener.pair(token, fake, read, now) {
-                        Paired::Waiting => {
-                            c.pairing = Some(token);
-                            c.id = Some(fake);
-                            self.carriers.insert(name, c);
-                        }
-                        Paired::Complete(other) => {
-                            c.pairing = None;
-                            c.pipe = Some(0);
-                            self.carriers.insert(name.clone(), c);
-                            let other_name = self
-                                .carriers
-                                .iter()
-                                .find(|(_, x)| x.id == Some(other))
-                                .map(|(n, _)| n.clone())
-                                .ok_or("paired carrier unknown")?;
-                            let (oread, owrite, held) = {
-                                let o = self.carriers.get_mut(&other_name).expect("paired");
-                                o.pairing = None;
-                                o.pipe = Some(0);
-                                o.id = None;
-                                (o.can_read, o.can_write, std::mem::take(&mut o.held))
-                            };
-                            let inbound = (read || oread).then_some(framing);
-                            let outbound = (write || owrite).then_some(framing);
-                            self.session.attach_bootstrap(inbound, outbound, now);
-                            self.attach(0, Some(&name), read, write, framing);
-                            self.attach(0, Some(&other_name), oread, owrite, framing);
-                            for b in held {
-                                self.deliver(0, &b, None);
-                            }
-                            return self.flush();
-                        }
-                        Paired::Reject => {
-                            c.rejected = true;
-                            self.carriers.insert(name, c);
-                        }
+                let token = match pairing {
+                    Some(t) => {
+                        Some(<[u8; 16]>::try_from(t.0.clone()).map_err(|_| "pairing length")?)
                     }
+                    None => None,
+                };
+                if handshake.is_some() {
+                    // Not classified or paired before its handshake; it
+                    // holds a slot of the listener's bounds meanwhile.
+                    let src = source_name(source.as_deref().unwrap_or("default"));
+                    let slot = match self.listener.enter(src) {
+                        Entered::Taken { slot, .. } => Some(slot),
+                        Entered::SourceFull | Entered::Full => {
+                            c.rejected = true;
+                            None
+                        }
+                    };
+                    c.pending = Some(Box::new(PendingHandshake {
+                        slot,
+                        pairing: token,
+                        source: source.clone(),
+                        read,
+                        write,
+                        early: Vec::new(),
+                    }));
+                    self.carriers.insert(name, c);
                     return Ok(());
                 }
-                let src = source_name(source.as_deref().unwrap_or("default"));
-                match self.listener.enter(src) {
-                    // Nothing stalls here, so no carrier is evicted.
-                    Entered::Taken { slot, .. } => {
-                        c.id = Some(self.listener.open(Some(slot), framing, now));
-                    }
-                    Entered::SourceFull | Entered::Full => c.rejected = true,
-                }
-                self.carriers.insert(name, c);
-                self.flush()
+                self.listener_attach(name, c, token, source.as_deref(), read, write, framing, now)
+            }
+            Op::CarrierHandshakeDone {
+                pipe,
+                carrier,
+                early_data,
+            } => self.handshake_done(*pipe, carrier.as_deref(), *early_data),
+            Op::CarrierHandshakeFailed { pipe, carrier } => {
+                self.handshake_failed(*pipe, carrier.as_deref())
             }
             Op::PipeDown {
                 pipe,
@@ -1971,7 +2191,10 @@ impl Runner {
                     return Err(format!("Hello mode {got_mode}"));
                 }
                 if let Some(patterns) = step.raw["batch"].as_array() {
-                    let gates = Gates::ALL;
+                    let gates = Gates {
+                        ack_time: self.session.features().ack_time,
+                        ..Gates::ALL
+                    };
                     let mut frames: Vec<Value> = Vec::new();
                     let mut b = payload.frames().unwrap_or_default();
                     while !b.is_empty() {
@@ -2107,6 +2330,10 @@ impl Runner {
                 };
                 self.session.set_carrier_early_data(*carrier_early);
                 match (target, carrier) {
+                    (Some(p), _) if self.pipes.get(&p).is_some_and(|x| x.handshake.is_some()) => {
+                        // Carrier early data: the adapter buffers it.
+                        self.pipe_mut(p).early_in.push((bytes, chunks.clone()));
+                    }
                     (Some(p), _) => self.deliver(p, &bytes, chunks.as_deref()),
                     (None, Some(c))
                         if self.carriers.get(c).is_some_and(|c| {
@@ -2881,6 +3108,7 @@ fn session_fields(e: &SessionError) -> (ErrorSpace, Value, bool) {
         }
         SessionError::IdleTimeout { remote } => (ErrorSpace::Local, json!("IDLE_TIMEOUT"), *remote),
         SessionError::HandshakeTimeout => (ErrorSpace::Local, json!("HANDSHAKE_TIMEOUT"), false),
+        SessionError::HandshakeFailed => (ErrorSpace::Local, json!("HANDSHAKE_FAILED"), false),
         SessionError::EarlyDataRejected => (ErrorSpace::Local, json!("EARLY_DATA_REJECTED"), false),
         SessionError::PipesLost { .. } => (ErrorSpace::Local, json!("PIPES_LOST"), false),
         // Locally, CONNECTION_CLOSE(ZMUX_RESUME_TIMEOUT) (the resume deadline passed).
@@ -3004,6 +3232,8 @@ fn features_list(f: Features) -> Vec<Feature> {
         (f.priority, Feature::Priority),
         (f.multipath, Feature::Multipath),
         (f.pipe_ack, Feature::PipeAck),
+        (f.ack_time, Feature::AckTime),
+        (f.peer_quality, Feature::PeerQuality),
         (f.resume, Feature::Resume),
     ] {
         if on {

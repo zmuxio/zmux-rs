@@ -48,12 +48,13 @@ pub(crate) async fn plan_of<C: Carrier>(
 
 pub(crate) fn session_shaping_limits(
     session: &mut zmux::Config,
+    role: zmux::Role,
     local: Option<Limits>,
 ) -> Result<Limits, zmux::InvalidConfig> {
     if let Some(local) = local {
         local.validate()?;
     }
-    let mut limits = session.prepare_establish_shaping()?;
+    let mut limits = session.prepare_establish_shaping(role)?;
     if let Some(local) = local {
         limits.no_padding |= local.no_padding;
         limits.no_pause |= local.no_pause;
@@ -322,7 +323,11 @@ impl ClientConfig {
         &mut self,
         session: &mut zmux::Config,
     ) -> Result<(), zmux::InvalidConfig> {
-        self.shaping_limits = Some(session_shaping_limits(session, self.shaping_limits)?);
+        self.shaping_limits = Some(session_shaping_limits(
+            session,
+            zmux::Role::Client,
+            self.shaping_limits,
+        )?);
         Ok(())
     }
 }
@@ -508,10 +513,14 @@ pub(crate) async fn run_client<C: Carrier>(
     let clock = zmux::ClockDomain::default();
     let plan = plan_of::<C>(&p.wait(&clock), p.kind(), shaper, limits, "hello").await;
     let handle = psk;
+    let mut items = message_items(&[], &early, &[], &[]);
+    if psk {
+        items.push((zmux::proto::seal::ACCEPT_FIRST_BYTES, &[]));
+    }
     let (payload, mut hello_receipt) = shaped_payload(
         &plan,
         (0, profile),
-        &message_items(&[], &early, &[]),
+        &items,
         (
             |noise| establish_hello_len(profile.value(), handle, stream, noise, over),
             over,
@@ -540,6 +549,13 @@ pub(crate) async fn run_client<C: Carrier>(
     let auth = |e: Error| io::Error::new(io::ErrorKind::PermissionDenied, e);
     let verify = wait.read_reply(&reply).map_err(auth)?;
     let peer_key = verify.peer_static().to_vec();
+    // The start of the server's zmux bytes (Profiles 1 and 3), handed to zmux once the
+    // server is verified below, after the handshake (Section 6.2).
+    let first = verify
+        .payload()
+        .first_bytes()
+        .map(<[u8]>::to_vec)
+        .unwrap_or_default();
     let credential = verify
         .payload()
         .credential()
@@ -596,7 +612,7 @@ pub(crate) async fn run_client<C: Carrier>(
     let (payload, mut finish_receipt) = shaped_payload(
         &plan,
         (2, profile),
-        &message_items(&value, &late, &proof),
+        &message_items(&value, &late, &[], &proof),
         (|noise| message_len(stream, noise, over), over),
     )
     .map_err(invalid)?;
@@ -631,6 +647,7 @@ pub(crate) async fn run_client<C: Carrier>(
     };
     let pipe = p
         .finish(buf, complete, mode)
+        .first_bytes(first)
         .with_establish_receipts([Some(hello_receipt), Some(finish_receipt)]);
     Ok((pipe, peer))
 }

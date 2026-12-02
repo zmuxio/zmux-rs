@@ -204,13 +204,13 @@ async fn finish(
     .await;
 }
 
-/// A session over the carrier, without and with a PSK and base64 bodies:
+/// A session over the carrier, with binary and base64 bodies:
 /// a few MiB each way, several streams at once.
 #[test]
 fn sessions_over_the_carrier() {
     run(60, || async {
         for options in [
-            ExchangeOptions::default().with_unauthenticated(),
+            ExchangeOptions::default().with_psk(*b"another secret"),
             ExchangeOptions::default()
                 .with_psk(*b"a shared secret")
                 .with_encoding(BodyEncoding::Base64)
@@ -436,29 +436,23 @@ fn seeded_fault_mix() {
     });
 }
 
-/// Without a PSK the carrier must be chosen unauthenticated, and not both.
+/// A carrier without a PSK is refused at both ends.
 #[test]
-fn authentication_is_required_unless_declined() {
+fn a_carrier_without_a_psk_is_refused() {
     let _g = serial();
     let listener = Listener::new(Config::default(), ListenerConfig::default())
         .expect("valid listener configuration");
     let e = zmux_http::ExchangeEndpoint::tcp("127.0.0.1:1");
-    for o in [
-        ExchangeOptions::default(),
-        ExchangeOptions::default()
-            .with_psk(*b"k")
-            .with_unauthenticated(),
-    ] {
-        let kind = |r: std::io::Result<()>| r.unwrap_err().kind();
-        assert_eq!(
-            kind(ExchangeServer::new(&listener, o.clone()).map(drop)),
-            std::io::ErrorKind::InvalidInput
-        );
-        assert_eq!(
-            kind(zmux_http::dial_exchange_split(e.clone(), e.clone(), &o).map(drop)),
-            std::io::ErrorKind::InvalidInput
-        );
-    }
+    let o = ExchangeOptions::default();
+    let kind = |r: std::io::Result<()>| r.unwrap_err().kind();
+    assert_eq!(
+        kind(ExchangeServer::new(&listener, o.clone()).map(drop)),
+        std::io::ErrorKind::InvalidInput
+    );
+    assert_eq!(
+        kind(zmux_http::dial_exchange_split(e.clone(), e, &o).map(drop)),
+        std::io::ErrorKind::InvalidInput
+    );
 }
 
 /// A client with another PSK gets no result: its requests go to the
@@ -646,4 +640,32 @@ fn early_data_is_too_early_and_a_setup_failure() {
 #[should_panic(expected = "did not finish in time")]
 fn a_stalled_body_fails_at_its_watchdog() {
     support::run(1, 1, std::future::pending::<()>);
+}
+
+/// A pipe built on an exchange carrier reports its backlog, which declares
+/// the unsent-count capability: the pipe is backlog-bound (the core bounds
+/// it at the low-water mark and the limiter does not pace it).
+#[test]
+fn an_exchange_pipe_reports_its_backlog() {
+    run(60, || async {
+        let base = snapshot();
+        let options = quick();
+        let srv = server(options.clone()).await;
+        let ready = snapshot();
+        let client = zmux_http::connect_exchange(&srv.addr, &options, Config::default())
+            .await
+            .unwrap();
+        tokio::time::timeout(Duration::from_secs(20), async {
+            while !client
+                .pipes()
+                .iter()
+                .any(|p| p.stats().is_some_and(|st| st.queued_bytes.is_some()))
+            {
+                echo(&client, 4096, 7).await;
+            }
+        })
+        .await
+        .expect("the pipe reports a count");
+        finish(client, srv, Vec::new(), base, ready).await;
+    });
 }

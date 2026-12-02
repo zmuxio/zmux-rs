@@ -20,10 +20,21 @@ async fn the_bootstrap_ticket_outlives_the_session_and_matches_the_peer_records(
         let (a, b) = tokio::io::duplex(64 << 10);
         let tickets = AccountingTickets::default();
         let config = Config::default().with_accounting_tickets(&tickets);
-        let client = PipeIo::new(a).with_accounting_sources(CarrierHalfSources {
-            send: source("client-send"),
-            receive: source("client-receive"),
-        });
+        let transport = Arc::new(());
+        let connection = zmux::CarrierConnId::new(&transport);
+        let client = PipeIo::new(a).with_carrier_transport(CarrierKind::Quic, connection.clone());
+        let mut sources = client.record_sources();
+        for (half, route) in [
+            (&mut sources.send, "client-send"),
+            (&mut sources.receive, "client-receive"),
+        ] {
+            half.kind = Some(CarrierKind::Streaming);
+            half.route = Some(route.into());
+        }
+        assert_eq!(sources.send.connection.as_ref(), Some(&connection));
+        assert_eq!(sources.receive.connection.as_ref(), Some(&connection));
+        let client = client.with_accounting_sources(sources.clone());
+        assert_eq!(client.record_sources(), sources);
         let server = PipeIo::new(b).with_accounting_sources(CarrierHalfSources {
             send: source("server-send"),
             receive: source("server-receive"),
@@ -52,8 +63,15 @@ async fn the_bootstrap_ticket_outlives_the_session_and_matches_the_peer_records(
             .unwrap()
             .accounting
             .unwrap();
-        assert_eq!(active.send[0].source, source("client-send"));
-        assert_eq!(active.receive[0].source, source("client-receive"));
+        let mut send_source = source("client-send");
+        let mut receive_source = source("client-receive");
+        send_source.connection = active.send[0].source.connection.clone();
+        receive_source
+            .connection
+            .clone_from(&send_source.connection);
+        assert!(send_source.connection.is_some());
+        assert_eq!(active.send[0].source, send_source);
+        assert_eq!(active.receive[0].source, receive_source);
         assert!(active.send[0].records > 0 && active.receive[0].records > 0);
         client.close().await;
         server.closed().await;
@@ -71,7 +89,7 @@ async fn the_bootstrap_ticket_outlives_the_session_and_matches_the_peer_records(
         assert_eq!(a, client_ticket.wait().await);
         assert!(a.send[0].bytes >= active.send[0].bytes);
         assert!(a.receive[0].bytes >= active.receive[0].bytes);
-        assert_eq!(a.send[0].source, source("client-send"));
+        assert_eq!(a.send[0].source, send_source);
         assert_eq!(b.receive[0].source, source("server-receive"));
         // The data has crossed both directions before close. A peer may
         // still have transport control in flight when its reader stops.
@@ -82,6 +100,34 @@ async fn the_bootstrap_ticket_outlives_the_session_and_matches_the_peer_records(
     })
     .await
     .unwrap();
+}
+
+#[tokio::test(start_paused = true)]
+async fn accounting_setup_refuses_missing_or_excess_sources() {
+    let annotated = CarrierHalfSources {
+        send: source("outbound"),
+        receive: source("inbound"),
+    };
+    for (sources, strict, limit, reason) in [
+        (annotated, false, 1, "carrier source limit"),
+        (
+            CarrierHalfSources::default(),
+            true,
+            0,
+            "carrier source missing",
+        ),
+    ] {
+        let tickets = AccountingTickets::default();
+        let mut config = Config::default().with_accounting_tickets(&tickets);
+        config.accounting.source_limit = limit;
+        config.accounting.strict = strict;
+        let (local, _remote) = tokio::io::duplex(1 << 16);
+        let pipe = PipeIo::new(local).with_accounting_sources(sources);
+        let error = Session::connect(pipe, config).await.unwrap_err();
+        assert!(matches!(error, zmux::ConnectError::InvalidConfig(_)));
+        assert!(error.to_string().contains(reason), "{error}");
+        assert!(tickets.drain().is_empty());
+    }
 }
 
 #[tokio::test(start_paused = true)]

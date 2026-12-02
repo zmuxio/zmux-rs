@@ -104,15 +104,12 @@ pub struct SpliceMeta<'a> {
 #[derive(Clone, Copy, Debug)]
 #[non_exhaustive]
 pub struct SpliceLimits {
-    /// Maximum transform steps per shape.
-    pub hook_steps: usize,
-    /// Maximum items in a replacement group.
-    pub group_items: usize,
     /// Maximum logical output bytes, including reliable capsule headers.
     pub group_bytes: Option<usize>,
     /// Maximum distinct backing capacity held by a group at any instant.
     pub group_backing_bytes: Option<usize>,
-    /// Maximum retained payload descriptors per unit or group.
+    /// Maximum retained payload descriptors per unit or group. An empty output
+    /// costs one descriptor.
     pub descriptors: usize,
     /// Maximum pending items across a direction's queues.
     pub queue_items: usize,
@@ -132,8 +129,6 @@ pub struct SpliceLimits {
 impl Default for SpliceLimits {
     fn default() -> Self {
         Self {
-            hook_steps: 16,
-            group_items: 16,
             group_bytes: None,
             group_backing_bytes: None,
             descriptors: 256,
@@ -149,8 +144,6 @@ impl Default for SpliceLimits {
 
 #[derive(Clone, Copy, Debug)]
 pub(super) struct ResolvedLimits {
-    pub(super) hook_steps: usize,
-    pub(super) group_items: usize,
     pub(super) group_bytes: usize,
     pub(super) group_backing_bytes: usize,
     pub(super) descriptors: usize,
@@ -176,9 +169,7 @@ impl SpliceLimits {
                 duration
             }
         });
-        if self.hook_steps == 0
-            || self.group_items == 0
-            || self.descriptors == 0
+        if self.descriptors == 0
             || self.queue_items == 0
             || self.queue_items > tokio::sync::Semaphore::MAX_PERMITS
             || queue_bytes > tokio::sync::Semaphore::MAX_PERMITS
@@ -189,8 +180,6 @@ impl SpliceLimits {
             return None;
         }
         Some(ResolvedLimits {
-            hook_steps: self.hook_steps,
-            group_items: self.group_items,
             group_bytes,
             group_backing_bytes,
             descriptors: self.descriptors,
@@ -240,12 +229,9 @@ pub struct SpliceHooks {
 }
 
 impl SpliceHooks {
-    pub(super) fn valid(&self, packets: bool, limits: ResolvedLimits) -> bool {
+    pub(super) fn valid(&self, packets: bool) -> bool {
         let unused = if packets { &self.stream } else { &self.capsule };
         unused.is_empty()
-            && [&self.stream, &self.capsule, &self.datagram]
-                .iter()
-                .all(|chain| chain.len() <= limits.hook_steps)
     }
 }
 
@@ -488,7 +474,7 @@ pub struct SplicePayloads {
     input: Vec<Payload>,
     output: Vec<Payload>,
     size: usize,
-    pieces: usize,
+    descriptors: usize,
     cap: usize,
     kind: SpliceKind,
     limits: ResolvedLimits,
@@ -585,7 +571,7 @@ impl SplicePayloads {
             input,
             output: Vec::new(),
             size: 0,
-            pieces: 0,
+            descriptors: 0,
             cap,
             kind,
             limits,
@@ -633,10 +619,8 @@ impl SplicePayloads {
     }
 
     fn reserve(&mut self, len: usize, pieces: usize) -> Result<(), SpliceBudget> {
-        if len > self.cap
-            || self.output.len() >= self.limits.group_items
-            || pieces > self.limits.descriptors - self.pieces
-        {
+        let descriptors = pieces.max(1);
+        if len > self.cap || descriptors > self.limits.descriptors - self.descriptors {
             return self.fail(HookFailure::Budget);
         }
         let logical = if let SpliceKind::Capsule { ty, context } = self.kind {
@@ -656,7 +640,7 @@ impl SplicePayloads {
             return self.fail(HookFailure::Budget);
         };
         self.size += logical;
-        self.pieces += pieces;
+        self.descriptors += descriptors;
         Ok(())
     }
 
@@ -812,4 +796,31 @@ fn transform(
         }
     }
     Ok((payloads, readiness, replacements))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn empty_outputs_are_charged_to_the_descriptor_budget() {
+        let limits = SpliceLimits {
+            descriptors: 2,
+            ..SpliceLimits::default()
+        }
+        .resolve(16)
+        .unwrap();
+        let mut payloads = SplicePayloads::new(
+            vec![Payload::default()],
+            16,
+            SpliceKind::Datagram {
+                context: VarInt::from_u32(0),
+            },
+            limits,
+            Roots::default(),
+        );
+        payloads.write(0, |_| {}).unwrap();
+        payloads.slice(0, 0..0).unwrap();
+        assert_eq!(payloads.write(0, |_| {}), Err(SpliceBudget));
+    }
 }

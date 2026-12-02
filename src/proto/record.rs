@@ -122,6 +122,7 @@ pub struct RecordReader {
     state: State,
     scratch: Vec<u8>,
     position: u64,
+    pub(crate) quality: Option<Box<crate::proto::session::peer_quality::RecordQuality>>,
 }
 
 impl RecordReader {
@@ -141,6 +142,7 @@ impl RecordReader {
             state: State::SIZE,
             scratch: Vec::new(),
             position: 0,
+            quality: None,
         }
     }
 
@@ -195,6 +197,10 @@ impl RecordReader {
     /// Heap bytes held by the buffer for records that span reads.
     pub(crate) fn buffer_capacity(&self) -> usize {
         self.scratch.capacity()
+            + self.quality.as_deref().map_or(
+                0,
+                crate::proto::session::peer_quality::RecordQuality::heap_bytes,
+            )
     }
 
     /// Starts a record from a message of `len` bytes on a message-framed

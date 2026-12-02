@@ -347,9 +347,8 @@ pub(crate) fn tls_info(
     bound: bool,
     exporter: zmux::CarrierExporter,
 ) -> CarrierInfo {
-    let info = CarrierInfo::new()
-        .with_alpn(alpn)
-        .with_server_name(server_name);
+    let mut info = CarrierInfo::new().with_server_name(server_name);
+    info.alpn = alpn.map(Arc::from);
     if bound {
         info.with_prefix_binding(exporter)
     } else if complete {

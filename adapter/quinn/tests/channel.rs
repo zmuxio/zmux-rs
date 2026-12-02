@@ -27,7 +27,7 @@ impl Quic {
             transport.datagram_receive_buffer_size(None);
         }
         let (server, client) = common::endpoints(
-            vec![b"zmux".to_vec()],
+            zmux::next_protos(b""),
             Options::default().transport_config(),
             transport,
         );
@@ -180,7 +180,7 @@ async fn native_datagram_capacity_routing_and_cancellation() {
         let space = cc.datagram_send_buffer_space();
         let mut sending = outbound.send(frame);
         assert!(
-            std::future::Future::poll(
+            Future::poll(
                 sending.as_mut(),
                 &mut std::task::Context::from_waker(std::task::Waker::noop())
             )
@@ -231,7 +231,7 @@ async fn bound_pipe_datagrams_use_its_physical_quic_connection() {
         let receiver = listener.accept().await.unwrap();
 
         let pipe = sender
-            .test_join(
+            .add_pipe(
                 next.open_pipe().await.unwrap(),
                 zmux::PipeOptions::default().with_record_mode(zmux::RecordMode::Bound),
             )

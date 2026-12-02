@@ -232,28 +232,26 @@
     {
       "id": "core.handshake.missing_datagram_family_initiator",
       "file": "fixtures/traces/core/handshake/missing_datagram_family_initiator.ndjson",
-      "title": "Incompatible bootstrap parameters stop coalesced stream data",
+      "title": "A zmux peer without the family parameter is accepted without datagrams",
       "refs": [
         "SPEC.md#5.5",
-        "EXTENSIONS.md#6.2",
-        "SPEC.md#6.1.2"
+        "EXTENSIONS.md#6.2"
       ],
       "findings": [],
       "profile": "zmux-small",
-      "steps": 5
+      "steps": 7
     },
     {
       "id": "core.handshake.missing_datagram_family_responder",
       "file": "fixtures/traces/core/handshake/missing_datagram_family_responder.ndjson",
-      "title": "Incompatible bootstrap parameters stop coalesced stream data",
+      "title": "A zmux peer without the family parameter is accepted without datagrams",
       "refs": [
         "SPEC.md#5.5",
-        "EXTENSIONS.md#6.2",
-        "SPEC.md#6.1.2"
+        "EXTENSIONS.md#6.2"
       ],
       "findings": [],
       "profile": "zmux-small",
-      "steps": 5
+      "steps": 7
     },
     {
       "id": "core.handshake.family_carrier_early_application",
@@ -297,6 +295,78 @@
       "title": "Establishment is abandoned after the handshake timeout",
       "refs": [
         "SPEC.md#6.1"
+      ],
+      "findings": [],
+      "profile": "zmux-small",
+      "steps": 6
+    },
+    {
+      "id": "core.carrier_handshake.early_bytes_wait_pending",
+      "file": "fixtures/traces/core/carrier_handshake/early_bytes_wait_pending.ndjson",
+      "title": "Parameters and a PIPE_PING in TLS half-RTT data are not processed and get no reply before the carrier is complete; the server's own parameters have gone out with its first handshake flight and are not resent; at completion the session is established and the PIPE_PING acknowledged",
+      "refs": [
+        "SPEC.md#6.1",
+        "MULTIPATH.md#6.4"
+      ],
+      "findings": [],
+      "profile": "zmux-mp",
+      "steps": 11
+    },
+    {
+      "id": "core.carrier_handshake.early_bytes_wait_seal",
+      "file": "fixtures/traces/core/carrier_handshake/early_bytes_wait_seal.ndjson",
+      "title": "Parameters and a PIPE_PING in seal message 1 data are not processed and get no reply before the carrier is complete; the server's own parameters have gone out with its first handshake flight and are not resent; at completion the session is established and the PIPE_PING acknowledged",
+      "refs": [
+        "SPEC.md#6.1",
+        "MULTIPATH.md#6.4",
+        "secure-carrier/SPEC.md#5"
+      ],
+      "findings": [],
+      "profile": "zmux-mp",
+      "steps": 11
+    },
+    {
+      "id": "core.carrier_handshake.early_error_at_completion",
+      "file": "fixtures/traces/core/carrier_handshake/early_error_at_completion.ndjson",
+      "title": "Invalid first bytes that arrive before the carrier is complete are acted on only at completion",
+      "refs": [
+        "SPEC.md#6.1",
+        "SPEC.md#6.2"
+      ],
+      "findings": [],
+      "profile": "zmux-small",
+      "steps": 8
+    },
+    {
+      "id": "core.carrier_handshake.failure_drops_early_bytes_pending",
+      "file": "fixtures/traces/core/carrier_handshake/failure_drops_early_bytes_pending.ndjson",
+      "title": "A failed TLS handshake drops the early bytes: no session is established, nothing but the responder's own parameters is sent, and the local report is a handshake failure",
+      "refs": [
+        "SPEC.md#6.1"
+      ],
+      "findings": [],
+      "profile": "zmux-small",
+      "steps": 6
+    },
+    {
+      "id": "core.carrier_handshake.failure_drops_early_bytes_seal",
+      "file": "fixtures/traces/core/carrier_handshake/failure_drops_early_bytes_seal.ndjson",
+      "title": "A failed seal message 3 handshake drops the early bytes: no session is established, nothing but the responder's own parameters is sent, and the local report is a handshake failure",
+      "refs": [
+        "SPEC.md#6.1",
+        "secure-carrier/SPEC.md#5"
+      ],
+      "findings": [],
+      "profile": "zmux-small",
+      "steps": 6
+    },
+    {
+      "id": "core.carrier_handshake.rejected_early_parameters_resent",
+      "file": "fixtures/traces/core/carrier_handshake/rejected_early_parameters_resent.ndjson",
+      "title": "An initiator whose early parameters the carrier rejects sends them again, first, at completion",
+      "refs": [
+        "SPEC.md#6.1",
+        "SPEC.md#6.1.2"
       ],
       "findings": [],
       "profile": "zmux-small",
@@ -1411,6 +1481,30 @@
       "steps": 11
     },
     {
+      "id": "core.pipe_ack.ack_time_in_use",
+      "file": "fixtures/traces/core/pipe_ack/ack_time_in_use.ndjson",
+      "title": "With zmux_ack_time sent by both endpoints, every PIPE_ACK carries ACK Time, in both directions",
+      "refs": [
+        "MULTIPATH.md#3.5",
+        "MULTIPATH.md#6.2"
+      ],
+      "findings": [],
+      "profile": "zmux-small",
+      "steps": 9
+    },
+    {
+      "id": "core.pipe_ack.ack_time_one_sided",
+      "file": "fixtures/traces/core/pipe_ack/ack_time_one_sided.ndjson",
+      "title": "With zmux_ack_time sent by one endpoint only, PIPE_ACK keeps the encoding without ACK Time, as with a peer that predates it",
+      "refs": [
+        "MULTIPATH.md#3.5",
+        "MULTIPATH.md#6.2"
+      ],
+      "findings": [],
+      "profile": "zmux-small",
+      "steps": 9
+    },
+    {
       "id": "core.pipe_ack.after_quiet",
       "file": "fixtures/traces/core/pipe_ack/after_quiet.ndjson",
       "title": "With pipe acknowledgement, an ack-eliciting record on a pipe without a PIPE_ACK during the preceding zmux_max_ack_delay is acknowledged at once, and one within it waits for the threshold or the delay",
@@ -1558,7 +1652,7 @@
     {
       "id": "core.lanes.peer_opens_lane",
       "file": "fixtures/traces/core/lanes/peer_opens_lane.ndjson",
-      "title": "The peer opens lane 1 of pipe 0 with a record holding only PIPE_LANE, which is acknowledged; the lane's records are then processed as the pipe's, and every PIPE_ACK lists lanes 0 and 1 with their own positions",
+      "title": "The peer opens lane 1 of pipe 0 with a record holding only PIPE_LANE. After a quiet second, its next data record elicits an ACK listing both lane positions",
       "refs": [
         "MULTIPATH.md#2.5",
         "MULTIPATH.md#5.8",
@@ -1568,7 +1662,7 @@
       ],
       "findings": [],
       "profile": "zmux-small",
-      "steps": 17
+      "steps": 20
     },
     {
       "id": "core.lanes.head_of_line",
@@ -1837,6 +1931,18 @@
       "findings": [],
       "profile": "zmux-small",
       "steps": 24
+    },
+    {
+      "id": "core.lanes.close_wait_ends_without_inbound",
+      "file": "fixtures/traces/core/lanes/close_wait_ends_without_inbound.ndjson",
+      "title": "Without multipath, a close waiting for the acknowledgement of the other lanes goes on lane 0 at once when the last inbound lane ends, as no PIPE_ACK can then arrive",
+      "refs": [
+        "SPEC.md#6.5",
+        "MULTIPATH.md#5.8"
+      ],
+      "findings": [],
+      "profile": "zmux-small",
+      "steps": 23
     },
     {
       "id": "core.lanes.close_after_linger_without_lane_ack",
@@ -2816,6 +2922,28 @@
       "steps": 7
     },
     {
+      "id": "multipath.negotiation.ack_time_in_use",
+      "file": "fixtures/traces/multipath/negotiation/ack_time_in_use.ndjson",
+      "title": "With zmux_ack_time sent by both endpoints, a multipath session's PIPE_ACK carries ACK Time",
+      "refs": [
+        "MULTIPATH.md#6.2"
+      ],
+      "findings": [],
+      "profile": "zmux-mp",
+      "steps": 9
+    },
+    {
+      "id": "multipath.negotiation.ack_time_one_sided",
+      "file": "fixtures/traces/multipath/negotiation/ack_time_one_sided.ndjson",
+      "title": "With zmux_ack_time from one endpoint only, a multipath session's PIPE_ACK keeps the encoding without ACK Time",
+      "refs": [
+        "MULTIPATH.md#6.2"
+      ],
+      "findings": [],
+      "profile": "zmux-mp",
+      "steps": 9
+    },
+    {
       "id": "multipath.negotiation.one_sided",
       "file": "fixtures/traces/multipath/negotiation/one_sided.ndjson",
       "title": "With only one zmux_multipath parameter, PIPE_ACK is an unknown frame",
@@ -3064,9 +3192,21 @@
     {
       "id": "multipath.bootstrap.split_pairing",
       "file": "fixtures/traces/multipath/bootstrap/split_pairing.ndjson",
-      "title": "A split bootstrap is paired by its token; a third carrier with the token is closed",
+      "title": "A split bootstrap is paired by its token with an eight-byte instance prefix; a third carrier with the token is closed",
       "refs": [
         "SPEC.md#6.1.1"
+      ],
+      "findings": [],
+      "profile": "zmux-mp",
+      "steps": 8
+    },
+    {
+      "id": "multipath.bootstrap.split_pairing_waits_for_handshake",
+      "file": "fixtures/traces/multipath/bootstrap/split_pairing_waits_for_handshake.ndjson",
+      "title": "A carrier whose handshake is incomplete is not paired: it consumes no token, a complete carrier with the same token pairs instead, and its later failure closes nothing else",
+      "refs": [
+        "SPEC.md#6.1.1",
+        "SPEC.md#6.1"
       ],
       "findings": [],
       "profile": "zmux-mp",
@@ -3302,6 +3442,18 @@
       "findings": [],
       "profile": "zmux-mp",
       "steps": 8
+    },
+    {
+      "id": "multipath.ack.complete_on_next_ack_after_idle",
+      "file": "fixtures/traces/multipath/ack/complete_on_next_ack_after_idle.ndjson",
+      "title": "A quiet second sends no snapshot, and the next due ACK includes unchanged pipes",
+      "refs": [
+        "MULTIPATH.md#6.2",
+        "MULTIPATH.md#6.3"
+      ],
+      "findings": [],
+      "profile": "zmux-mp",
+      "steps": 17
     },
     {
       "id": "multipath.ack.ahead_of_sent",
@@ -3632,11 +3784,12 @@
       "file": "fixtures/traces/multipath/probe/answer_after_advance_has_no_ping.ndjson",
       "title": "The PIPE_ACK that answers a PIPE_PING carries a PIPE_PING of its own only when its pipe is unproven: no ack-eliciting byte sent and no advance of its acknowledged position for max(1 s, T_suspect)",
       "refs": [
+        "MULTIPATH.md#6.2",
         "MULTIPATH.md#6.4"
       ],
       "findings": [],
       "profile": "zmux-mp",
-      "steps": 22
+      "steps": 24
     },
     {
       "id": "multipath.idle.peer_idle_close",
@@ -4299,9 +4452,10 @@
     {
       "id": "multipath.epoch.answerer_switches_on_peer_join",
       "file": "fixtures/traces/multipath/epoch/answerer_switches_on_peer_join.ndjson",
-      "title": "An authorized epoch 1 Join switches the answering end after key exchange without an acknowledgement of the answer",
+      "title": "An authorized epoch 1 Join switches the answering end after key exchange without an acknowledgement of the answer and uses the peer's instance-prefixed Locator",
       "refs": [
         "MULTIPATH.md#10.7",
+        "MULTIPATH.md#3.1",
         "secure-carrier/SPEC.md#11.2"
       ],
       "findings": [],
@@ -4500,6 +4654,126 @@
       ],
       "findings": [],
       "profile": "zmux-mp",
+      "steps": 12
+    },
+    {
+      "id": "multipath.quality.gated_local_only",
+      "file": "fixtures/traces/multipath/quality/gated_local_only.ndjson",
+      "title": "One declaration leaves PIPE_QUALITY unavailable",
+      "refs": [
+        "MULTIPATH.md#6.7",
+        "SPEC.md#4.1"
+      ],
+      "findings": [],
+      "profile": "zmux-mp",
+      "steps": 7
+    },
+    {
+      "id": "multipath.quality.gated_peer_only",
+      "file": "fixtures/traces/multipath/quality/gated_peer_only.ndjson",
+      "title": "One declaration leaves PIPE_QUALITY unavailable",
+      "refs": [
+        "MULTIPATH.md#6.7",
+        "SPEC.md#4.1"
+      ],
+      "findings": [],
+      "profile": "zmux-mp",
+      "steps": 7
+    },
+    {
+      "id": "multipath.quality.gated_pipe_ack_disabled",
+      "file": "fixtures/traces/multipath/quality/gated_pipe_ack_disabled.ndjson",
+      "title": "Bilateral quality declarations require PIPE_ACK",
+      "refs": [
+        "MULTIPATH.md#6.7",
+        "SPEC.md#4.1"
+      ],
+      "findings": [],
+      "profile": "zmux-small",
+      "steps": 7
+    },
+    {
+      "id": "multipath.quality.plain_qmux",
+      "file": "fixtures/traces/multipath/quality/plain_qmux.ndjson",
+      "title": "A plain QMux peer can ignore the quality declaration",
+      "refs": [
+        "MULTIPATH.md#6.7",
+        "SPEC.md#4.1"
+      ],
+      "findings": [],
+      "profile": "zmux-small",
+      "steps": 8
+    },
+    {
+      "id": "multipath.quality.before_timed_ack",
+      "file": "fixtures/traces/multipath/quality/before_timed_ack.ndjson",
+      "title": "PIPE_QUALITY can precede a timed ACK in the same record",
+      "refs": [
+        "MULTIPATH.md#6.7",
+        "SPEC.md#4.1"
+      ],
+      "findings": [],
+      "profile": "zmux-mp",
+      "steps": 11
+    },
+    {
+      "id": "multipath.quality.report_with_data",
+      "file": "fixtures/traces/multipath/quality/report_with_data.ndjson",
+      "title": "A download record can carry PIPE_QUALITY",
+      "refs": [
+        "MULTIPATH.md#6.7",
+        "SPEC.md#4.1"
+      ],
+      "findings": [],
+      "profile": "zmux-mp",
+      "steps": 14
+    },
+    {
+      "id": "multipath.quality.entry_discard",
+      "file": "fixtures/traces/multipath/quality/entry_discard.ndjson",
+      "title": "Invalid entries leave the accompanying ACK and session usable",
+      "refs": [
+        "MULTIPATH.md#6.7",
+        "SPEC.md#4.1"
+      ],
+      "findings": [],
+      "profile": "zmux-mp",
+      "steps": 7
+    },
+    {
+      "id": "multipath.quality.malformed",
+      "file": "fixtures/traces/multipath/quality/malformed.ndjson",
+      "title": "A malformed quality frame fails decoding",
+      "refs": [
+        "MULTIPATH.md#6.7",
+        "SPEC.md#4.1"
+      ],
+      "findings": [],
+      "profile": "zmux-mp",
+      "steps": 6
+    },
+    {
+      "id": "multipath.quality.idle_no_report_multipath",
+      "file": "fixtures/traces/multipath/quality/idle_no_report_multipath.ndjson",
+      "title": "Idle endpoints send neither ACKs nor reports",
+      "refs": [
+        "MULTIPATH.md#6.7",
+        "SPEC.md#4.1"
+      ],
+      "findings": [],
+      "profile": "zmux-mp",
+      "steps": 12
+    },
+    {
+      "id": "multipath.quality.idle_no_report_single_pipe",
+      "file": "fixtures/traces/multipath/quality/idle_no_report_single_pipe.ndjson",
+      "title": "Idle endpoints send neither ACKs nor reports",
+      "refs": [
+        "MULTIPATH.md#6.7",
+        "SPEC.md#4.1"
+      ],
+      "findings": [],
+      "profile": "zmux-small",
       "steps": 12
     },
     {

@@ -36,6 +36,10 @@ impl Rig {
     }
 
     fn with_listener(lc: ListenerConfig) -> Self {
+        Self::with_configs(Config::default(), lc)
+    }
+
+    fn with_configs(config: Config, lc: ListenerConfig) -> Self {
         let opts = common::adopted_options(Options::default());
         let (server, client) = common::endpoints(
             zmux::alpn_protocols(&[]),
@@ -43,7 +47,7 @@ impl Rig {
             opts.transport_config(),
         );
         let addr = server.local_addr().unwrap();
-        let listener = Listener::new(Config::default(), lc).expect("valid listener configuration");
+        let listener = Listener::new(config, lc).expect("valid listener configuration");
         Self {
             server,
             client,
@@ -60,6 +64,37 @@ impl Rig {
         let (c, s) = tokio::join!(connecting, incoming);
         (c.unwrap(), s.unwrap())
     }
+}
+
+#[tokio::test]
+async fn adopted_quic_uses_the_hosts_alpn() {
+    tokio::time::timeout(LIMIT, async {
+        let mut rig = Rig::with_listener(ListenerConfig::default());
+        for actual in [Some(b"host-protocol".as_slice()), None] {
+            let protocols = actual.into_iter().map(<[u8]>::to_vec).collect();
+            (rig.server, rig.client) = common::endpoints(
+                protocols,
+                rig.opts.transport_config(),
+                rig.opts.transport_config(),
+            );
+            rig.addr = rig.server.local_addr().unwrap();
+            let (client, server) = rig.connect().await;
+            let borrowed = Carrier::borrow(&client, &rig.opts).await.unwrap();
+            assert!(
+                adopt_connection(&rig.listener, server, &rig.opts)
+                    .unwrap()
+                    .is_some()
+            );
+            assert_eq!(
+                zmux_quinn::Handshake::of(borrowed.connection())
+                    .alpn
+                    .as_deref(),
+                actual
+            );
+        }
+    })
+    .await
+    .unwrap();
 }
 
 #[tokio::test]
@@ -229,7 +264,7 @@ async fn stopping_admission_reaps_setup_and_keeps_existing_lanes() {
         late.write_all(b"after admission").await.unwrap();
         let mut next = std::pin::pin!(rig.listener.accept());
         assert!(
-            std::future::Future::poll(
+            Future::poll(
                 next.as_mut(),
                 &mut std::task::Context::from_waker(std::task::Waker::noop())
             )
@@ -240,6 +275,33 @@ async fn stopping_admission_reaps_setup_and_keeps_existing_lanes() {
         let _ = accepted.closed().await;
         service.wait().await.unwrap();
         let _ = connection.closed().await;
+    })
+    .await
+    .unwrap();
+}
+
+/// A connection the host handed over stays the host's: it is still open
+/// after the last pipe ended and every handle of it was dropped.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn an_adopted_connection_stays_open_after_its_last_pipe() {
+    tokio::time::timeout(Duration::from_secs(60), async {
+        let rig = Rig::new(None, 8);
+        let (connection, server) = rig.connect().await;
+        let service = adopt_connection(&rig.listener, server.clone(), &rig.opts)
+            .unwrap()
+            .unwrap();
+        let carrier = Carrier::borrow(&connection, &rig.opts).await.unwrap();
+        let client = Session::connect(carrier.open_pipe().await.unwrap(), Config::default())
+            .await
+            .unwrap();
+        let accepted = rig.listener.accept().await.unwrap();
+        client.close().await;
+        let _ = accepted.closed().await;
+        drop((client, accepted, carrier, service));
+        tokio::time::sleep(Duration::from_millis(300)).await;
+        assert!(server.close_reason().is_none());
+        assert!(connection.close_reason().is_none());
+        server.close(0u32.into(), b"");
     })
     .await
     .unwrap();

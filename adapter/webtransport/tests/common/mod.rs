@@ -22,7 +22,10 @@ pub(crate) struct Wt {
 
 impl Wt {
     pub(crate) fn new(opts: &Options) -> Self {
-        let alpn = vec![wt::ALPN.as_bytes().to_vec()];
+        Self::with_alpn(opts, vec![wt::ALPN.as_bytes().to_vec()])
+    }
+
+    pub(crate) fn with_alpn(opts: &Options, alpn: Vec<Vec<u8>>) -> Self {
         let (client_tls, tls) = tls::configs(&Ipv4Addr::LOCALHOST.to_string(), alpn);
         let mut server_config = quinn::ServerConfig::with_crypto(Arc::new(
             crypto::QuicServerConfig::try_from(tls).unwrap(),

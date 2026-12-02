@@ -15,14 +15,16 @@ use std::time::Duration;
 use zmux::proto::frame::Dir;
 use zmux::proto::session::{Config, Preamble};
 use zmux::shaping::{
-    Account, Caps, Effects, Event, EventKind, Factory, Gate, Injection, Limits, RecordPlan,
-    RecordView, Shaper, varint_len,
+    Account, Caps, Effects, Event, EventKind, Factory, Gate, Injection, InjectionAmount, Limits,
+    Placement, RecordPlan, RecordView, RuntimeReason, Shaper, varint_len,
 };
 
 #[path = "common/core_pair.rs"]
 mod core_pair;
 
 use core_pair::{CorePair as Pair, P0};
+
+type PlanFn = Box<dyn Fn(&RecordView, &mut RecordPlan) + Send>;
 
 type EventFn = Box<dyn FnMut(&Event, &mut Effects) + Send>;
 
@@ -34,7 +36,7 @@ fn wire(frames: usize) -> usize {
 /// A shaper made of closures.
 struct Fns {
     caps: Caps,
-    plan: Box<dyn FnMut(&mut RecordPlan) + Send>,
+    plan: PlanFn,
     event: EventFn,
 }
 
@@ -43,8 +45,10 @@ impl Shaper for Fns {
         self.caps
     }
 
-    fn plan(&mut self, _: &RecordView, plan: &mut RecordPlan) {
-        (self.plan)(plan);
+    fn sample_record(&mut self, v: &RecordView) -> RecordPlan {
+        let mut plan = RecordPlan::default();
+        (self.plan)(v, &mut plan);
+        plan
     }
 
     fn on_event(&mut self, e: &Event, r: &mut Effects) {
@@ -57,7 +61,7 @@ fn plan_factory(f: impl Fn(&mut RecordPlan) + Send + Sync + Clone + 'static) -> 
         let f = f.clone();
         Some(Box::new(Fns {
             caps: Caps::PLAN,
-            plan: Box::new(move |p| f(p)),
+            plan: Box::new(move |_, p| f(p)),
             event: Box::new(|_, _| {}),
         }) as Box<dyn Shaper>)
     })
@@ -70,7 +74,7 @@ fn event_factory(
         let f = f.clone();
         Some(Box::new(Fns {
             caps: Caps::NONE,
-            plan: Box::new(|_| {}),
+            plan: Box::new(|_, _| {}),
             event: Box::new(move |e, r| f(e, r)),
         }) as Box<dyn Shaper>)
     })
@@ -137,7 +141,12 @@ fn request_cover(e: &Event, effects: &mut Effects, len: usize, repeat: bool) {
     match e.kind {
         EventKind::Start => effects.wake = Some(Some(e.now + 1_000)),
         EventKind::Timer => {
-            effects.inject = Some(Some(Injection::new(e.now + 1, e.now, len)));
+            effects.inject = Some(Some(Injection::new(
+                e.now + 1,
+                e.now,
+                InjectionAmount::Len(len),
+                Placement::default(),
+            )));
             if repeat {
                 effects.wake = Some(Some(e.now + 1_000));
             }
@@ -189,7 +198,7 @@ fn injection_toward_a_zmux_peer() {
     assert!(
         st.injection_accepted_requests > 16
             && pad as u64 == st.injection_accepted_requests
-            && st.injection_rejected == 0,
+            && st.injection_rejected_requests == 0,
         "{st:?}, {pad}"
     );
     assert_eq!(p.b.state(), zmux::proto::session::State::Active);
@@ -216,7 +225,7 @@ fn injection_toward_a_plain_qmux_peer() {
         pad <= 16 && pad as u64 == st.injection_accepted_requests,
         "{st:?}, {pad}"
     );
-    assert!(pad > 0 && st.injection_rejected > 0, "{st:?}");
+    assert!(pad > 0 && st.injection_rejected_requests > 0, "{st:?}");
     assert_eq!(p.b.state(), zmux::proto::session::State::Active);
 }
 
@@ -232,7 +241,7 @@ fn injection_bounds() {
     assert_eq!((pad, st.injection_accepted_requests), (5, 5));
     assert_eq!(st.wire_spent, 5 * wire(20) as u64);
     assert_eq!(p.a.shaping_meters().wire_left, 0);
-    assert!(st.injection_rejected > 0);
+    assert!(st.injection_rejected_requests > 0);
 }
 
 #[test]
@@ -439,7 +448,6 @@ fn a_gate_applied_by_a_plan_bounds_its_batch() {
 struct FirstDelay {
     delay: Duration,
     all: bool,
-    n: u64,
 }
 
 impl Shaper for FirstDelay {
@@ -447,11 +455,12 @@ impl Shaper for FirstDelay {
         Caps::PLAN
     }
 
-    fn plan(&mut self, _: &RecordView, plan: &mut RecordPlan) {
-        if self.n == 0 || self.all {
+    fn sample_record(&mut self, v: &RecordView) -> RecordPlan {
+        let mut plan = RecordPlan::default();
+        if v.seq == 0 || self.all {
             plan.delay = self.delay;
         }
-        self.n += 1;
+        plan
     }
 }
 
@@ -467,11 +476,7 @@ fn a_delayed_first_record_keeps_the_parameters_first() {
     for all in [false, true] {
         let factory = || -> Arc<dyn Factory> {
             Arc::new(move |_: &zmux::shaping::ShapedPipe| {
-                Some(Box::new(FirstDelay {
-                    delay: DELAY,
-                    all,
-                    n: 0,
-                }) as Box<dyn Shaper>)
+                Some(Box::new(FirstDelay { delay: DELAY, all }) as Box<dyn Shaper>)
             })
         };
         let (mut ca, mut cb) = (Config::default(), Config::default());
@@ -536,7 +541,7 @@ fn an_account_refuses_injections_and_never_padding() {
             let d = d.clone();
             Some(Box::new(Fns {
                 caps: Caps::PLAN,
-                plan: Box::new(|p| p.pad_to = 8000),
+                plan: Box::new(|_, p| p.pad_to = 8000),
                 event: Box::new(move |e, r| {
                     request_cover(e, r, 500, false);
                     if e.kind == EventKind::InjectionRejected {
@@ -558,7 +563,10 @@ fn an_account_refuses_injections_and_never_padding() {
     }
     let st = p.a.shaping_stats();
     assert_eq!(
-        (st.injection_accepted_requests, st.injection_rejected),
+        (
+            st.injection_accepted_requests,
+            st.injection_rejected_requests
+        ),
         (0, 1),
         "{st:?}"
     );
@@ -605,7 +613,7 @@ fn a_budget_of_zeros_allows_no_injection() {
     }
     let st = p.a.shaping_stats();
     assert_eq!(st.injection_accepted_requests, 0, "{st:?}");
-    assert!(st.injection_rejected > 0, "{st:?}");
+    assert!(st.injection_rejected_requests > 0, "{st:?}");
 }
 
 /// A new shaper without a budget leaves the account unset; the spending stays.
@@ -638,9 +646,9 @@ fn shaping_limits_are_validated() {
     }
 }
 
-/// A record split without a priced baseline leaves the ordinary layout available.
+/// A sub-minimum `MaxLen` is clamped and still permits protocol output.
 #[test]
-fn a_record_split_without_a_cost_model_is_clamped() {
+fn a_record_split_below_the_minimum_is_clamped() {
     let mut p = Pair::new(Config::default(), Config::default());
     install(&mut p, Some(plan_factory(|p| p.max_len = 10)));
     transfer(&mut p, 3000, &mut Vec::new());
@@ -837,7 +845,7 @@ fn outbound_control_is_opt_in_and_observed_once() {
             P0,
             Some(Box::new(Fns {
                 caps,
-                plan: Box::new(|_| {}),
+                plan: Box::new(|_, _| {}),
                 event: Box::new(move |e, _| {
                     if e.kind == EventKind::Outbound {
                         log.lock().unwrap().push((e.data, e.control));
@@ -879,14 +887,12 @@ fn a_cover_reserved_before_a_lengthless_datagram_reduces_later_padding_room() {
     install(
         &mut p,
         Some(Arc::new(|_: &zmux::shaping::ShapedPipe| {
-            let mut planned = 0;
             Some(Box::new(Fns {
                 caps: Caps::PLAN,
-                plan: Box::new(move |plan| {
-                    if planned != 0 {
+                plan: Box::new(|view, plan| {
+                    if view.seq != 0 {
                         plan.pad = 100;
                     }
-                    planned += 1;
                 }),
                 event: Box::new(|e, effects| request_cover(e, effects, 2, false)),
             }) as Box<dyn Shaper>)
@@ -964,7 +970,12 @@ fn timer_cover_reuses_the_idle_floor_only_after_its_window_scrolls() {
     let factory = event_factory(|event, effects| match (event.kind, event.now) {
         (EventKind::Start, _) => effects.wake = Some(Some(event.now + 1_000_000)),
         (EventKind::Timer, now) => {
-            effects.inject = Some(Some(Injection::new(now, now, 7)));
+            effects.inject = Some(Some(Injection::new(
+                now,
+                now,
+                InjectionAmount::Len(7),
+                Placement::default(),
+            )));
             effects.wake = match now {
                 1_000_000 => Some(Some(2_000_000)),
                 2_000_000 => Some(Some(5_000_000)),
@@ -1033,10 +1044,10 @@ fn g4_a_pure_pipe_ack_proves_baseline_without_earning_cover() {
         let events = events.clone();
         Some(Box::new(Fns {
             caps: Caps::OUTBOUND | Caps::INCLUDE_CONTROL,
-            plan: Box::new(|_| {}),
+            plan: Box::new(|_, _| {}),
             event: Box::new(move |event, _| {
                 if event.kind == EventKind::Outbound {
-                    events.lock().unwrap().push(*event);
+                    events.lock().unwrap().push(event.clone());
                 }
             }),
         }) as Box<dyn Shaper>)
@@ -1072,4 +1083,1092 @@ fn g4_a_pure_pipe_ack_proves_baseline_without_earning_cover() {
     assert_eq!(after.wire_left, before.wire_left);
     assert!(p.b.shaping_stats().ledger.baseline_bytes > baseline);
     assert!(outbound.lock().unwrap().is_empty());
+}
+
+/// A shaper that asks for `len` bytes of cover when a stream gets its identifier.
+fn stream_open_cover(len: usize) -> Arc<dyn Factory> {
+    Arc::new(move |_: &zmux::shaping::ShapedPipe| {
+        Some(Box::new(Fns {
+            caps: Caps::STREAMS,
+            plan: Box::new(|_, _| {}),
+            event: Box::new(move |e, r| {
+                if e.kind == EventKind::StreamOpen {
+                    r.inject = Some(Some(Injection::new(
+                        e.stream.unwrap() + 1,
+                        e.now,
+                        InjectionAmount::Len(len),
+                        Placement::MergeStreamFirstFrame,
+                    )));
+                }
+            }),
+        }) as Box<dyn Shaper>)
+    })
+}
+
+/// `StreamOpen` drives cover with no timer: it is merged into the record of
+/// the stream's first frame, is charged like timer cover, and is refused with
+/// zero charge when the account cannot pay.
+#[test]
+fn stream_open_injects_without_a_timer() {
+    use zmux::proto::session::Transmit;
+
+    let mut p = deterministic_pair();
+    fund_cover(&mut p);
+    install(&mut p, Some(stream_open_cover(10)));
+    let stream = p.a.open(Dir::Bidi).unwrap();
+    assert_eq!(p.a.write(stream, &[7; 57]).unwrap(), 57);
+    let at = p.now;
+    assert_eq!(p.a.poll_transmit(P0, at, &mut p.out), Transmit::Data);
+    // The cover is merged into the record that carries the first frame.
+    let mut wire = Vec::new();
+    p.out.copy_to_vec(&mut wire);
+    let mut recs = Vec::new();
+    records(&wire, &mut recs);
+    assert_eq!(recs, [(73, 10)]);
+    let st = p.a.shaping_stats();
+    assert_eq!(
+        (
+            st.injection_accepted_requests,
+            st.injection_accepted_bytes,
+            st.wire_spent
+        ),
+        (1, 10, 11),
+        "{st:?}"
+    );
+
+    let mut p = deterministic_pair();
+    let mut limits = p.a.shaping_limits();
+    limits.wire = Some(Account::new(1, 1, 0, 0));
+    p.a.set_shaping_limits(limits).unwrap();
+    install(&mut p, Some(stream_open_cover(10)));
+    let stream = p.a.open(Dir::Bidi).unwrap();
+    assert_eq!(p.a.write(stream, &[7; 57]).unwrap(), 57);
+    let at = p.now;
+    assert_eq!(p.a.poll_transmit(P0, at, &mut p.out), Transmit::Data);
+    let st = p.a.shaping_stats();
+    assert_eq!(
+        (
+            st.injection_accepted_requests,
+            st.injection_rejected_requests,
+            st.wire_spent
+        ),
+        (0, 1, 0),
+        "{st:?}"
+    );
+    assert_eq!(p.a.shaping_meters().wire_left, 1);
+}
+
+/// A `StreamOpen` request the first frame's record cannot take (here the
+/// overhead allowance leaves it no room) is rejected at once with zero
+/// charge, and no cover record follows.
+#[test]
+fn stream_open_cover_that_does_not_fit_is_rejected() {
+    use zmux::proto::session::Transmit;
+    use zmux::shaping::ProfileLimits;
+
+    let mut p = deterministic_pair();
+    let mut limits = p.a.shaping_limits();
+    limits.wire = Some(Account::new(1_000_000, 1_000_000, 0, 0));
+    limits.profile = Some(ProfileLimits::new(10, 1, 1, Duration::from_micros(2000)));
+    p.a.set_shaping_limits(limits).unwrap();
+    install(&mut p, Some(stream_open_cover(10)));
+    let left = p.a.shaping_meters().wire_left;
+    let stream = p.a.open(Dir::Bidi).unwrap();
+    assert_eq!(p.a.write(stream, &[7; 57]).unwrap(), 57);
+    let at = p.now;
+    let mut recs = Vec::new();
+    for _ in 0..4 {
+        p.out.clear();
+        if p.a.poll_transmit(P0, at, &mut p.out) != Transmit::Data {
+            break;
+        }
+        let mut wire = Vec::new();
+        p.out.copy_to_vec(&mut wire);
+        records(&wire, &mut recs);
+        let written = p.out.stream_len();
+        p.a.transmit_progress(P0.into(), &mut p.out, written, true, at);
+    }
+    assert_eq!(recs, [(63, 0)]);
+    let st = p.a.shaping_stats();
+    assert_eq!(
+        (
+            st.injection_accepted_requests,
+            st.injection_rejected_requests,
+            st.wire_spent
+        ),
+        (0, 1, 0),
+        "{st:?}"
+    );
+    assert_eq!(st.injection_rejected_overhead_limit, 1, "{st:?}");
+    assert_eq!(p.a.shaping_meters().wire_left, left);
+}
+
+/// Delivers B's queued frames to A, then sends what A has at the same
+/// instant and returns A's records.
+fn exchange(p: &mut Pair) -> Vec<(usize, usize)> {
+    p.send(false);
+    p.drain_events();
+    let mut recs = Vec::new();
+    p.send_with(true, |w| records(w, &mut recs));
+    p.drain_events();
+    recs
+}
+
+/// A peer-opened bidirectional stream: the cover is merged into the record
+/// carrying our first frame on it, with no timer.
+#[test]
+fn stream_open_cover_of_a_peer_bidi_stream_rides_our_first_frame() {
+    let mut p = deterministic_pair();
+    fund_cover(&mut p);
+    install(&mut p, Some(stream_open_cover(10)));
+    let b = p.b.open(Dir::Bidi).unwrap();
+    assert_eq!(p.b.write(b, b"hi").unwrap(), 2);
+    let before = exchange(&mut p);
+    assert!(
+        before.iter().all(|&(_, z)| z == 0),
+        "cover before our frame: {before:?}"
+    );
+    let st = p.a.shaping_stats();
+    assert_eq!(
+        (
+            st.injection_accepted_requests,
+            st.injection_rejected_requests
+        ),
+        (0, 0),
+        "{st:?}"
+    );
+    let a = p.a.accept(Dir::Bidi).unwrap().expect("peer stream");
+    assert_eq!(p.a.write(a, b"reply").unwrap(), 5);
+    let recs = exchange(&mut p);
+    assert_eq!(recs.len(), 1, "{recs:?}");
+    assert_eq!(recs[0].1, 10, "{recs:?}");
+    assert!(recs[0].0 > 10, "{recs:?}");
+    let st = p.a.shaping_stats();
+    assert_eq!(
+        (
+            st.injection_accepted_requests,
+            st.injection_accepted_bytes,
+            st.injection_rejected_requests
+        ),
+        (1, 10, 0),
+        "{st:?}"
+    );
+}
+
+/// A peer-opened unidirectional stream creates no cover intent: nothing is
+/// rejected or charged.
+#[test]
+fn stream_open_of_a_peer_uni_stream_creates_no_intent() {
+    let mut p = deterministic_pair();
+    fund_cover(&mut p);
+    install(&mut p, Some(stream_open_cover(10)));
+    let left = p.a.shaping_meters().wire_left;
+    let b = p.b.open(Dir::Uni).unwrap();
+    assert_eq!(p.b.write(b, b"hi").unwrap(), 2);
+    let recs = exchange(&mut p);
+    assert!(recs.iter().all(|&(_, z)| z == 0), "{recs:?}");
+    assert!(p.a.accept(Dir::Uni).unwrap().is_some());
+    let st = p.a.shaping_stats();
+    assert_eq!(
+        (
+            st.injection_accepted_requests,
+            st.injection_rejected_requests,
+            st.wire_spent
+        ),
+        (0, 0, 0),
+        "{st:?}"
+    );
+    assert_eq!(p.a.shaping_meters().wire_left, left);
+}
+
+#[test]
+fn stream_open_cover_rejects_peer_bidi_closed_before_write() {
+    use zmux::proto::frame::{Frame, Gates};
+    use zmux::proto::record::{Event as RecordEvent, RecordReader};
+
+    let mut p = deterministic_pair().keep_events();
+    fund_cover(&mut p);
+    install(&mut p, Some(stream_open_cover(10)));
+    let b = p.b.open(Dir::Bidi).unwrap();
+    assert_eq!(p.b.write(b, b"hi").unwrap(), 2);
+    exchange(&mut p);
+    let a = p.a.accept(Dir::Bidi).unwrap().expect("peer stream");
+    p.a.release(a);
+    assert!(
+        p.send_with(true, |mut input| {
+            let mut reader = RecordReader::new(65_535);
+            while let Some(event) = reader.read(&mut input, &Gates::ALL).unwrap() {
+                if let RecordEvent::Frame(frame) = event {
+                    assert!(!matches!(frame, Frame::Padding(_)), "{frame:?}");
+                }
+            }
+        }) > 0
+    );
+    p.pump();
+    p.drain_events();
+    let st = p.a.shaping_stats();
+    assert_eq!(
+        (
+            st.injection_rejected_requests,
+            st.injection_accepted_requests,
+            st.wire_spent
+        ),
+        (1, 0, 0)
+    );
+    let rejected: Vec<_> = p
+        .events_a
+        .iter()
+        .filter_map(|e| match e {
+            zmux::proto::session::CoreEvent::Shaping(e)
+                if e.kind == EventKind::InjectionRejected =>
+            {
+                Some((e.reason, e.wire_cost))
+            }
+            _ => None,
+        })
+        .collect();
+    assert_eq!(rejected, [(Some(RuntimeReason::ClippedRoom), 0)]);
+}
+
+#[test]
+fn stream_open_cover_replacement_rejects_first() {
+    use zmux::proto::session::CoreEvent;
+
+    let mut p = deterministic_pair().keep_events();
+    fund_cover(&mut p);
+    install(&mut p, Some(stream_open_cover(10)));
+    for _ in 0..2 {
+        let b = p.b.open(Dir::Bidi).unwrap();
+        assert_eq!(p.b.write(b, b"hi").unwrap(), 2);
+        let recs = exchange(&mut p);
+        assert!(recs.iter().all(|&(_, pad)| pad == 0), "{recs:?}");
+    }
+    let st = p.a.shaping_stats();
+    assert_eq!(
+        (
+            st.injection_rejected_requests,
+            st.injection_accepted_requests,
+            st.wire_spent
+        ),
+        (1, 0, 0)
+    );
+    assert_eq!(st.injection_rejected_clipped_room, 1);
+    for expected_pad in [0, 10] {
+        let a = p.a.accept(Dir::Bidi).unwrap().expect("peer stream");
+        assert_eq!(p.a.write(a, b"reply").unwrap(), 5);
+        let recs = exchange(&mut p);
+        assert_eq!(
+            recs.iter().map(|&(_, pad)| pad).sum::<usize>(),
+            expected_pad
+        );
+    }
+    let st = p.a.shaping_stats();
+    assert_eq!(
+        (
+            st.injection_rejected_requests,
+            st.injection_accepted_requests
+        ),
+        (1, 1)
+    );
+    let outcomes: Vec<_> = p
+        .events_a
+        .iter()
+        .filter_map(|e| match e {
+            CoreEvent::Shaping(e)
+                if matches!(
+                    e.kind,
+                    EventKind::InjectionRejected | EventKind::InjectionAccepted
+                ) =>
+            {
+                Some((e.kind, e.request_id, e.reason))
+            }
+            _ => None,
+        })
+        .collect();
+    assert_eq!(
+        outcomes,
+        [
+            (
+                EventKind::InjectionRejected,
+                2,
+                Some(RuntimeReason::ClippedRoom)
+            ),
+            (EventKind::InjectionAccepted, 6, None),
+        ]
+    );
+}
+
+#[test]
+fn stream_open_cover_rejects_reset_before_reliable_prefix_is_sent() {
+    for local in [false, true] {
+        let mut p = deterministic_pair();
+        fund_cover(&mut p);
+        install(&mut p, Some(stream_open_cover(10)));
+        let a = if local {
+            let a = p.a.open(Dir::Bidi).unwrap();
+            p.a.stream_id(a).unwrap();
+            a
+        } else {
+            let b = p.b.open(Dir::Bidi).unwrap();
+            assert_eq!(p.b.write(b, b"hi").unwrap(), 2);
+            exchange(&mut p);
+            p.a.accept(Dir::Bidi).unwrap().expect("peer stream")
+        };
+        assert_eq!(p.a.write(a, b"prefix").unwrap(), 6);
+        p.a.set_reliable_boundary(a).unwrap();
+        p.a.reset(a, 0u8.into()).unwrap();
+
+        let st = p.a.shaping_stats();
+        assert_eq!(
+            (
+                st.injection_rejected_requests,
+                st.injection_accepted_requests,
+                st.wire_spent
+            ),
+            (1, 0, 0)
+        );
+        p.pump();
+        let st = p.a.shaping_stats();
+        assert_eq!(
+            (st.injection_rejected_requests, st.injection_sent_bytes),
+            (1, 0)
+        );
+    }
+}
+
+#[test]
+fn merge_next_survives_stream_end() {
+    let mut p = deterministic_pair();
+    fund_cover(&mut p);
+    let factory: Arc<dyn Factory> = Arc::new(|_: &zmux::shaping::ShapedPipe| {
+        Some(Box::new(Fns {
+            caps: Caps::STREAMS,
+            plan: Box::new(|_, _| {}),
+            event: Box::new(|event, effects| {
+                if event.kind == EventKind::StreamOpen && event.peer_uni {
+                    effects.inject = Some(Some(Injection::new(
+                        1,
+                        event.now,
+                        InjectionAmount::Len(10),
+                        Placement::MergeNext,
+                    )));
+                }
+            }),
+        }) as Box<dyn Shaper>)
+    });
+    install(&mut p, Some(factory));
+
+    let b = p.b.open(Dir::Uni).unwrap();
+    p.b.write(b, b"hi").unwrap();
+    p.b.finish(b).unwrap();
+    assert!(p.send(false) > 0);
+    let a = p.a.accept(Dir::Uni).unwrap().expect("peer stream");
+    let ended = p.a.peek_stream_id(a).unwrap();
+    let mut bytes = [0; 2];
+    assert_eq!(p.a.read(a, &mut bytes).unwrap(), Some((2, true)));
+    p.a.release(a);
+    assert!(p.a.stream_key(ended).is_none());
+    let stats = p.a.shaping_stats();
+    assert_eq!(
+        (
+            stats.injection_accepted_requests,
+            stats.injection_rejected_requests
+        ),
+        (0, 0)
+    );
+
+    let other = p.a.open(Dir::Bidi).unwrap();
+    p.a.write(other, b"data").unwrap();
+    let mut sent = Vec::new();
+    assert!(p.send_with(true, |data| records(data, &mut sent)) > 0);
+    assert_eq!(sent.len(), 1, "{sent:?}");
+    assert_eq!(sent[0].1, 10);
+    let stats = p.a.shaping_stats();
+    assert_eq!(
+        (
+            stats.injection_accepted_requests,
+            stats.injection_rejected_requests
+        ),
+        (1, 0)
+    );
+}
+
+#[test]
+fn a_waiting_target_uses_only_proved_output_and_feedback_waits_for_next_turn() {
+    use zmux::proto::session::Transmit;
+    use zmux::shaping::ObservationWindow;
+
+    let mut p = deterministic_pair();
+    fund_cover(&mut p);
+    let feedback = Arc::new(Mutex::new(Vec::new()));
+    let events = feedback.clone();
+    install(
+        &mut p,
+        Some(event_factory(move |event, effects| match event.kind {
+            EventKind::Start => {
+                effects.inject = Some(Some(Injection::new(
+                    1,
+                    event.now + 20,
+                    InjectionAmount::To {
+                        bytes: 10,
+                        window: ObservationWindow::default(),
+                    },
+                    Placement::MergeNext,
+                )));
+            }
+            EventKind::InjectionRejected => {
+                events.lock().unwrap().push((event.reason, event.now));
+                effects.inject = Some(Some(Injection::new(
+                    2,
+                    event.now,
+                    InjectionAmount::Len(7),
+                    Placement::Standalone,
+                )));
+            }
+            _ => {}
+        })),
+    );
+
+    let stream = p.a.open(Dir::Bidi).unwrap();
+    p.a.write(stream, &[7; 40]).unwrap();
+    assert_eq!(p.a.poll_transmit(P0, p.now, &mut p.out), Transmit::Data);
+    let volume = p.out.stream_len();
+    assert_eq!(p.a.shaping_meters().wire_out, 0);
+    assert_eq!(p.a.shaping_stats().injection_target_met_requests, 0);
+    p.a.transmit_progress(P0.into(), &mut p.out, volume, true, p.now);
+    assert_eq!(p.a.shaping_meters().wire_out, volume);
+    p.a.transmit_progress(P0.into(), &mut p.out, volume, true, p.now);
+    assert_eq!(p.a.shaping_meters().wire_out, volume);
+
+    p.now += Duration::from_micros(20);
+    p.a.handle_timeout(p.now);
+    assert_eq!(p.a.shaping_stats().injection_target_met_requests, 1);
+    assert_eq!(p.a.shaping_stats().injection_rejected_requests, 0);
+    assert_eq!(p.a.shaping_stats().wire_spent, 0);
+    assert!(feedback.lock().unwrap().is_empty());
+    assert_eq!(p.a.poll_transmit(P0, p.now, &mut p.out), Transmit::Data);
+    assert_eq!(feedback.lock().unwrap().len(), 1);
+    assert_eq!(
+        feedback.lock().unwrap()[0].0,
+        Some(RuntimeReason::TargetMet)
+    );
+    assert_eq!(p.a.shaping_stats().injection_accepted_bytes, 7);
+}
+
+#[test]
+fn record_plan_cover_uses_the_same_open_record() {
+    let mut p = deterministic_pair();
+    fund_cover(&mut p);
+    install(
+        &mut p,
+        Some(plan_factory(|plan| {
+            plan.effects.inject = Some(Some(Injection::new(
+                1,
+                0,
+                InjectionAmount::Len(10),
+                Placement::MergeNext,
+            )));
+        })),
+    );
+    let stream = p.a.open(Dir::Bidi).unwrap();
+    p.a.write(stream, &[7; 57]).unwrap();
+    let mut sent = Vec::new();
+    assert!(p.send_with(true, |data| records(data, &mut sent)) > 0);
+    assert_eq!(sent, [(73, 10)]);
+    assert_eq!(p.a.shaping_stats().injection_sent_bytes, 10);
+}
+
+#[test]
+fn cover_only_write_does_not_plan_an_ordinary_record() {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    let mut p = deterministic_pair();
+    fund_cover(&mut p);
+    let calls = Arc::new(AtomicUsize::new(0));
+    let plans = Arc::clone(&calls);
+    let factory: Arc<dyn Factory> = Arc::new(move |_: &zmux::shaping::ShapedPipe| {
+        let plans = Arc::clone(&plans);
+        Some(Box::new(Fns {
+            caps: Caps::PLAN | Caps::OUTBOUND,
+            plan: Box::new(move |_, _| {
+                plans.fetch_add(1, Ordering::Relaxed);
+            }),
+            event: Box::new(|event, effects| {
+                assert_ne!(event.kind, EventKind::Outbound);
+                if event.kind == EventKind::Start {
+                    effects.inject = Some(Some(Injection::new(
+                        1,
+                        event.now,
+                        InjectionAmount::Len(7),
+                        Placement::Standalone,
+                    )));
+                }
+            }),
+        }) as Box<dyn Shaper>)
+    });
+    install(&mut p, Some(factory));
+    let mut sent = Vec::new();
+    assert!(p.send_with(true, |data| records(data, &mut sent)) > 0);
+    assert_eq!(sent, [(7, 7)]);
+    assert_eq!(calls.load(Ordering::Relaxed), 0);
+    assert_eq!(p.a.shaping_stats().faults, 0);
+}
+
+#[test]
+fn control_progress_counts_wire_out_independently_of_subscription() {
+    for include_control in [false, true] {
+        let mut p = deterministic_pair();
+        let reported = Arc::new(Mutex::new(Vec::new()));
+        let events = Arc::clone(&reported);
+        install(
+            &mut p,
+            Some(Arc::new(move |_: &zmux::shaping::ShapedPipe| {
+                let events = Arc::clone(&events);
+                let caps = if include_control {
+                    Caps::OUTBOUND | Caps::INCLUDE_CONTROL
+                } else {
+                    Caps::OUTBOUND
+                };
+                Some(Box::new(Fns {
+                    caps,
+                    plan: Box::new(|_, _| {}),
+                    event: Box::new(move |event, _| {
+                        if event.kind == EventKind::Outbound {
+                            events
+                                .lock()
+                                .unwrap()
+                                .push((event.data, event.control, event.len));
+                        }
+                    }),
+                }) as Box<dyn Shaper>)
+            })),
+        );
+        let peer = p.b.open(Dir::Bidi).unwrap();
+        p.b.write(peer, b"hi").unwrap();
+        exchange(&mut p);
+        let stream = p.a.accept(Dir::Bidi).unwrap().unwrap();
+        let before = p.a.shaping_meters().wire_out;
+
+        p.a.finish(stream).unwrap();
+        let bytes = p.send(true);
+        assert!(bytes > 0);
+        assert_eq!(p.a.shaping_meters().wire_out, before + bytes as u64);
+        let events = reported.lock().unwrap();
+        if include_control {
+            assert_eq!(*events, [(false, true, bytes)]);
+        } else {
+            assert!(events.is_empty());
+        }
+    }
+}
+
+#[test]
+fn a_laid_out_cover_reservation_survives_baseline_expiry() {
+    use zmux::proto::session::Transmit;
+    use zmux::shaping::ProfileLimits;
+
+    let mut p = deterministic_pair();
+    fund_cover(&mut p);
+    let mut limits = p.a.shaping_limits();
+    limits.profile = Some(ProfileLimits::new(10, 50_000, 0, Duration::from_micros(50)));
+    p.a.set_shaping_limits(limits).unwrap();
+    p.now += Duration::from_secs(11);
+    p.a.handle_timeout(p.now);
+    let baseline = p.a.open(Dir::Bidi).unwrap();
+    p.a.write(baseline, &[0x61; 100]).unwrap();
+    assert!(p.send(true) >= 100);
+
+    p.now += Duration::from_micros(9_999_999);
+    p.a.handle_timeout(p.now);
+    install(
+        &mut p,
+        Some(event_factory(|event, effects| {
+            if event.kind == EventKind::Start {
+                effects.inject = Some(Some(Injection::new(
+                    1,
+                    event.now,
+                    InjectionAmount::Len(4),
+                    Placement::Standalone,
+                )));
+            }
+        })),
+    );
+    let window = |pair: &Pair| pair.a.shaping_stats().ledger.policy.unwrap();
+    assert_eq!(window(&p).reserved_bytes, 0);
+    assert_eq!(p.a.poll_transmit(P0, p.now, &mut p.out), Transmit::Data);
+    let wire_len = p.out.stream_len();
+    assert!(wire_len >= 5);
+    assert_eq!(window(&p).reserved_bytes, 5);
+
+    p.now += Duration::from_micros(2);
+    p.a.handle_timeout(p.now);
+    assert_eq!(window(&p).baseline_bytes, 0);
+    assert_eq!(window(&p).reserved_bytes, 5);
+    p.a.transmit_progress(P0.into(), &mut p.out, wire_len, true, p.now);
+    assert_eq!(window(&p).reserved_bytes, 0);
+    assert_eq!(window(&p).consumed_bytes, 5);
+
+    p.now += Duration::from_secs(10);
+    p.a.handle_timeout(p.now);
+    assert_eq!(window(&p).consumed_bytes, 0);
+    assert_eq!(p.a.shaping_stats().ledger.measured_bytes, 5);
+}
+
+#[test]
+fn ordinary_record_group_is_reserved_before_any_optional_boundary() {
+    use zmux::proto::session::Transmit;
+    use zmux::shaping::ProfileLimits;
+
+    struct Cuts {
+        second_unlimited: bool,
+        flush: bool,
+        grant_at: Option<u64>,
+        published: Arc<Mutex<Vec<usize>>>,
+    }
+
+    impl Shaper for Cuts {
+        fn capabilities(&self) -> Caps {
+            Caps::PLAN
+        }
+        fn sample_record(&mut self, view: &RecordView) -> RecordPlan {
+            let mut p = RecordPlan::default();
+            if view.seq == 0 || !self.second_unlimited {
+                p.max_len = 100;
+            }
+            p.flush = self.flush;
+            if view.seq == 0 {
+                p.effects.inject = Some(Some(Injection::new(
+                    1,
+                    view.now + 10_000,
+                    InjectionAmount::Len(1),
+                    Placement::Standalone,
+                )));
+            }
+            if self.grant_at == Some(view.seq) {
+                p.effects.grants.push(4);
+            }
+            p
+        }
+        fn finish_records(&mut self, accepted: usize) {
+            self.published.lock().unwrap().push(accepted);
+        }
+    }
+
+    for (floor, grant_at, unlimited, flush, overhead, n, lengths, cost, refused) in [
+        (2, None, false, false, 0, 3, &[207][..], 0, 2),
+        (4, None, false, false, 0, 3, &[69, 69, 69], 4, 0),
+        (2, None, true, false, 0, 3, &[69, 138], 2, 0),
+        (14, None, false, true, 5, 3, &[69, 69, 69], 14, 0),
+        (9, None, false, true, 5, 3, &[207], 0, 2),
+        (0, None, false, true, 0, 1, &[98], 0, 0),
+        (0, Some(0), false, false, 0, 3, &[69, 69, 69], 4, 0),
+        (0, Some(1), false, false, 0, 3, &[207], 0, 2),
+        (4, Some(1), false, false, 0, 3, &[69, 69, 69], 4, 0),
+    ] {
+        let mut p = deterministic_pair();
+        let mut streams = Vec::new();
+        for _ in 0..n {
+            let k = p.a.open(Dir::Bidi).unwrap();
+            p.a.write(k, &[1]).unwrap();
+            streams.push(k);
+        }
+        p.pump();
+        let mut limits = p.a.shaping_limits();
+        limits.profile = Some(ProfileLimits::new(10, 0, floor, Duration::ZERO));
+        p.a.set_shaping_limits(limits).unwrap();
+        p.a.set_pipe_write_overhead(P0, overhead);
+        let published = Arc::new(Mutex::new(Vec::new()));
+        let log = published.clone();
+        let mut budget =
+            zmux::shaping::Budget::new(Some(Account::new(10, 10, 0, 0)), limits.profile, false);
+        budget.grant = Some(Account::new(4, 4, 0, 0));
+        p.a.set_shaper_budgeted(
+            Some(Arc::new(move |_: &zmux::shaping::ShapedPipe| {
+                Some(Box::new(Cuts {
+                    second_unlimited: unlimited,
+                    flush,
+                    published: log.clone(),
+                    grant_at,
+                }) as Box<dyn Shaper>)
+            })),
+            budget,
+        )
+        .unwrap();
+        for k in streams {
+            p.a.write(k, &vec![7; if n == 1 { 93 } else { 64 }])
+                .unwrap();
+        }
+        assert_eq!(p.a.poll_transmit(P0, p.now, &mut p.out), Transmit::Data);
+        let mut wire = Vec::new();
+        p.out.copy_to_vec(&mut wire);
+        let mut recs = Vec::new();
+        records(&wire, &mut recs);
+        assert_eq!(recs.iter().map(|r| r.0).collect::<Vec<_>>(), lengths);
+        assert_eq!(*published.lock().unwrap(), [lengths.len()]);
+        assert_eq!(
+            p.out.write_boundaries().len(),
+            if flush { lengths.len() - 1 } else { 0 }
+        );
+        let stats = p.a.shaping_stats();
+        assert_eq!(
+            (
+                stats.record_splits,
+                stats.record_split_rejected_overhead_limit
+            ),
+            ((lengths.len() - 1) as u64, refused)
+        );
+        assert_eq!(stats.injection_accepted_requests, 0);
+        let grant_used = if grant_at == Some(0) { cost } else { 0 };
+        assert_eq!(
+            stats.ledger.policy.unwrap().reserved_bytes,
+            cost - grant_used
+        );
+        let end = p.out.stream_len();
+        p.a.transmit_progress(P0.into(), &mut p.out, end, true, p.now);
+        let settled = p.a.shaping_stats();
+        assert_eq!(settled.ledger.measured_bytes, cost);
+        assert_eq!(settled.grants.granted_used_bytes, grant_used);
+        assert_eq!(
+            settled.grants.granted_bytes,
+            if grant_at.is_some() && cost > 0 { 4 } else { 0 }
+        );
+    }
+}
+
+#[test]
+fn flush_between_protocol_records_needs_a_continuation_in_the_same_write() {
+    use zmux::proto::session::Transmit;
+    use zmux::shaping::ProfileLimits;
+
+    struct EndFirst(bool);
+    impl Shaper for EndFirst {
+        fn capabilities(&self) -> Caps {
+            Caps::PLAN
+        }
+        fn sample_record(&mut self, v: &RecordView) -> RecordPlan {
+            let mut p = RecordPlan::default();
+            p.flush = v.seq == 0;
+            if v.seq == 1 && self.0 {
+                p.delay = Duration::from_millis(1);
+            }
+            p
+        }
+    }
+    for (delay, floor, split, refused) in [
+        (false, 7, 1, 0),
+        (false, 6, 0, 1),
+        (true, 7, 0, 0),
+        (true, 6, 0, 0),
+    ] {
+        let mut cfg = Config::default();
+        cfg.max_send_record = 8192;
+        let mut pair = Pair::new(cfg.clone(), cfg);
+        pair.a.set_pipe_write_overhead(P0, 7);
+        let mut limits = pair.a.shaping_limits();
+        limits.profile = Some(ProfileLimits::new(10, 0, floor, Duration::from_millis(2)));
+        pair.a.set_shaping_limits(limits).unwrap();
+        install(
+            &mut pair,
+            Some(Arc::new(move |_: &zmux::shaping::ShapedPipe| {
+                Some(Box::new(EndFirst(delay)) as Box<dyn Shaper>)
+            })),
+        );
+        let k = pair.a.open(Dir::Bidi).unwrap();
+        pair.a.write(k, &vec![9; 9000]).unwrap();
+        assert_eq!(
+            pair.a.poll_transmit(P0, pair.now, &mut pair.out),
+            Transmit::Data
+        );
+        assert_eq!(pair.out.write_boundaries().len(), split);
+        let end = pair.out.stream_len();
+        pair.a
+            .transmit_progress(P0.into(), &mut pair.out, end, true, pair.now);
+        pair.a.pipe_written(P0, end, pair.now);
+        if delay {
+            pair.now += Duration::from_millis(1);
+            pair.a.handle_timeout(pair.now);
+            assert_eq!(
+                pair.a.poll_transmit(P0, pair.now, &mut pair.out),
+                Transmit::Data
+            );
+            let end = pair.out.stream_len();
+            pair.a
+                .transmit_progress(P0.into(), &mut pair.out, end, true, pair.now);
+        }
+        let stats = pair.a.shaping_stats();
+        assert_eq!(
+            (
+                stats.record_splits,
+                stats.record_split_rejected_overhead_limit
+            ),
+            (split as u64, refused)
+        );
+        assert_eq!(stats.ledger.measured_bytes, split as u64 * 7);
+    }
+}
+
+#[test]
+fn selected_stream_suffix_waits_with_its_original_plan_and_header_receipt() {
+    use zmux::proto::session::Transmit;
+    use zmux::shaping::ProfileLimits;
+    struct Cut(Arc<Mutex<Vec<(u64, bool)>>>);
+    impl Shaper for Cut {
+        fn capabilities(&self) -> Caps {
+            Caps::PLAN
+        }
+        fn sample_record(&mut self, v: &RecordView) -> RecordPlan {
+            self.0.lock().unwrap().push((v.seq, v.write_start));
+            let mut plan = RecordPlan::default();
+            if v.seq == 0 {
+                plan.max_len = 100;
+            }
+            if v.seq == 1 {
+                plan.delay = Duration::from_millis(1);
+            }
+            plan
+        }
+    }
+    for abort in [false, true] {
+        let mut p = deterministic_pair();
+        let k = p.a.open(Dir::Bidi).unwrap();
+        p.a.write(k, b"x").unwrap();
+        p.pump();
+        p.a.set_pipe_write_overhead(P0, 7);
+        let mut limits = p.a.shaping_limits();
+        limits.profile = Some(ProfileLimits::new(10, 0, 100, Duration::from_millis(2)));
+        p.a.set_shaping_limits(limits).unwrap();
+        let views = Arc::new(Mutex::new(Vec::new()));
+        let log = views.clone();
+        install(
+            &mut p,
+            Some(Arc::new(move |_: &zmux::shaping::ShapedPipe| {
+                Some(Box::new(Cut(log.clone())) as Box<dyn Shaper>)
+            })),
+        );
+        let data = vec![7; 6000];
+        p.a.write(k, &data).unwrap();
+        p.a.finish(k).unwrap();
+        assert_eq!(p.a.poll_transmit(P0, p.now, &mut p.out), Transmit::Data);
+        let first = p.out.stream_len();
+        assert_eq!(first, 93); // 100 including the carrier envelope.
+        let mut wire = Vec::new();
+        p.out.copy_to_vec(&mut wire);
+        p.a.transmit_progress(P0.into(), &mut p.out, first, true, p.now);
+        p.a.pipe_written(P0, first, p.now);
+        assert!(!p.a.wants_write(P0));
+        assert_eq!(p.a.poll_transmit(P0, p.now, &mut p.out), Transmit::Idle);
+        if abort {
+            assert!(p.a.shaping_stats().ledger.policy.unwrap().reserved_bytes > 0);
+            p.a.abort(zmux::VarInt::ZERO, b"close", p.now);
+            assert_eq!(p.a.shaping_stats().ledger.policy.unwrap().reserved_bytes, 0);
+            assert_eq!(p.a.poll_transmit(P0, p.now, &mut p.out), Transmit::Shutdown);
+            assert_eq!(*views.lock().unwrap(), [(0, true), (1, false)]);
+            continue;
+        }
+        p.now += Duration::from_millis(1);
+        p.a.handle_timeout(p.now);
+        assert!(p.a.wants_write(P0));
+        assert_eq!(p.a.poll_transmit(P0, p.now, &mut p.out), Transmit::Data);
+        p.out.copy_to_vec(&mut wire);
+        let end = p.out.stream_len();
+        // The continuation Size and STREAM header are both absent from the baseline.
+        p.a.transmit_progress(P0.into(), &mut p.out, 5, false, p.now);
+        assert_eq!(p.a.shaping_stats().ledger.measured_bytes, 5);
+        p.a.transmit_progress(P0.into(), &mut p.out, end, true, p.now);
+        assert_eq!(
+            p.a.shaping_stats().ledger.measured_bytes,
+            wire.len() as u64 - (6000 + 5 + 2) + 7
+        );
+        assert_eq!(*views.lock().unwrap(), [(0, true), (1, false)]);
+        assert_eq!(p.b.receive_in_place(P0, &wire, p.now), wire.len());
+        let peer = p.b.accept(Dir::Bidi).unwrap().unwrap();
+        let mut got = vec![0; 6001];
+        let mut off = 0;
+        while off < got.len() {
+            off += p.b.read(peer, &mut got[off..]).unwrap().unwrap().0;
+        }
+        assert_eq!(&got[1..], data);
+    }
+}
+
+#[test]
+fn frozen_cover_commits_at_delivery() {
+    use zmux::proto::session::Transmit;
+    use zmux::shaping::ProfileLimits;
+
+    #[derive(Clone, Copy, PartialEq, Eq)]
+    enum Finish {
+        Deliver,
+        Replace,
+        Cancel,
+        Disable,
+        Close,
+        ExpiredLen,
+        ExpiredTarget,
+        Unknown,
+    }
+    use Finish::{Cancel, Close, Deliver, Disable, ExpiredLen, ExpiredTarget, Replace, Unknown};
+
+    for place in [Placement::MergeNext, Placement::Standalone] {
+        for finish in [
+            Deliver,
+            Replace,
+            Cancel,
+            Disable,
+            Close,
+            ExpiredLen,
+            ExpiredTarget,
+            Unknown,
+        ] {
+            let mut p = deterministic_pair();
+            let stream = p.a.open(Dir::Bidi).unwrap();
+            p.a.write(stream, b"x").unwrap();
+            p.pump();
+            let expiry = matches!(finish, ExpiredLen | ExpiredTarget);
+            let mut limits = p.a.shaping_limits();
+            limits.wire = Some(Account::new(11, 11, 0, 0));
+            limits.profile = Some(ProfileLimits::new(10, 0, 100, Duration::from_millis(2)));
+            if expiry {
+                limits.profile = Some(ProfileLimits::new(1, 1_000_000, 0, Duration::from_secs(2)));
+            }
+            p.a.set_shaping_limits(limits).unwrap();
+            install(
+                &mut p,
+                Some(Arc::new(move |_: &zmux::shaping::ShapedPipe| {
+                    Some(Box::new(Fns {
+                        caps: Caps::PLAN,
+                        plan: Box::new(move |v, plan| match v.seq {
+                            0 => plan.max_len = 100,
+                            1 => {
+                                if finish == Cancel {
+                                    plan.effects.wake = Some(Some(v.now + 500));
+                                }
+                                plan.delay = if expiry {
+                                    Duration::from_secs(2)
+                                } else {
+                                    Duration::from_millis(1)
+                                };
+                                plan.effects.inject = Some(Some(Injection::new(
+                                    7,
+                                    v.now,
+                                    if matches!(finish, ExpiredTarget | Unknown) {
+                                        InjectionAmount::To {
+                                            bytes: 1_000_000,
+                                            window: zmux::shaping::ObservationWindow::default(),
+                                        }
+                                    } else {
+                                        InjectionAmount::Len(10)
+                                    },
+                                    place,
+                                )));
+                            }
+                            _ => {}
+                        }),
+                        event: Box::new(move |e, effects| {
+                            if e.kind == EventKind::Timer && finish == Cancel {
+                                effects.inject = Some(None);
+                            }
+                        }),
+                    }) as Box<dyn Shaper>)
+                })),
+            );
+            p.a.write(stream, &[7; 148]).unwrap();
+            p.a.finish(stream).unwrap();
+            assert_eq!(p.a.poll_transmit(P0, p.now, &mut p.out), Transmit::Data);
+            let end = p.out.stream_len();
+            let mut wire = Vec::new();
+            p.out.copy_to_vec(&mut wire);
+            if finish == Unknown {
+                p.a.transmit_progress_unknown(P0.into(), &mut p.out, end, p.now);
+            } else {
+                p.a.transmit_progress(P0.into(), &mut p.out, end, true, p.now);
+            }
+            p.a.pipe_written(P0, end, p.now);
+            let stats = p.a.shaping_stats();
+            assert_eq!(
+                (stats.injection_accepted_bytes, stats.wire_spent),
+                (0, 0),
+                "{place:?}"
+            );
+            assert!(stats.ledger.policy.unwrap().reserved_bytes >= 10);
+            if finish == Close {
+                p.a.abort(zmux::VarInt::ZERO, b"close", p.now);
+                assert_eq!(p.a.shaping_stats().ledger.policy.unwrap().reserved_bytes, 0);
+                assert_eq!(p.a.shaping_stats().wire_spent, 0);
+                assert_eq!(p.a.poll_transmit(P0, p.now, &mut p.out), Transmit::Shutdown);
+                continue;
+            }
+            if finish == Replace {
+                install(&mut p, None);
+            } else {
+                if finish == Disable {
+                    limits.no_injection = true;
+                    p.a.set_shaping_limits(limits).unwrap();
+                }
+                if finish == Cancel {
+                    p.now += Duration::from_micros(500);
+                    p.a.handle_timeout(p.now);
+                    let after = p.a.shaping_stats();
+                    assert_eq!(after.injection_rejected_clipped_room, 1);
+                    assert_eq!(
+                        stats.ledger.policy.unwrap().reserved_bytes
+                            - after.ledger.policy.unwrap().reserved_bytes,
+                        11
+                    );
+                    assert_eq!(p.a.poll_transmit(P0, p.now, &mut p.out), Transmit::Idle);
+                }
+                p.now += if expiry {
+                    Duration::from_secs(2)
+                } else {
+                    Duration::from_millis(1)
+                };
+                p.a.handle_timeout(p.now);
+            }
+            assert_eq!(p.a.poll_transmit(P0, p.now, &mut p.out), Transmit::Data);
+            p.out.copy_to_vec(&mut wire);
+            let mut recs = Vec::new();
+            records(&wire, &mut recs);
+            let pad = if matches!(finish, Deliver | ExpiredTarget) {
+                10
+            } else {
+                0
+            };
+            assert_eq!(recs.iter().map(|r| r.1).sum::<usize>(), pad);
+            assert_eq!(
+                recs.len(),
+                2 + usize::from(pad > 0 && place == Placement::Standalone)
+            );
+            let stats = p.a.shaping_stats();
+            assert_eq!(stats.injection_accepted_bytes, pad as u64);
+            assert_eq!(stats.injection_sent_bytes, 0);
+            assert_eq!(stats.wire_spent, if pad > 0 { 11 } else { 0 });
+            assert_eq!(
+                stats.injection_rejected_disabled,
+                u64::from(finish == Disable)
+            );
+            if expiry {
+                assert_eq!(stats.ledger.policy.unwrap().allowance_bytes, 0);
+            }
+            assert_eq!(
+                stats.injection_rejected_overhead_limit,
+                u64::from(matches!(finish, ExpiredLen | Unknown))
+            );
+            let end = p.out.stream_len();
+            if pad > 0 {
+                p.a.transmit_progress(P0.into(), &mut p.out, end - 3, false, p.now);
+                assert_eq!(p.a.shaping_stats().injection_sent_bytes, 7);
+            }
+            p.a.transmit_progress(P0.into(), &mut p.out, end, true, p.now);
+            p.a.transmit_progress(P0.into(), &mut p.out, end, true, p.now);
+            assert_eq!(p.a.shaping_stats().injection_sent_bytes, pad as u64);
+            assert_eq!(p.b.receive_in_place(P0, &wire, p.now), wire.len());
+            let peer = p.b.accept(Dir::Bidi).unwrap().unwrap();
+            let mut got = [0; 149];
+            let mut off = 0;
+            while off < got.len() {
+                off += p.b.read(peer, &mut got[off..]).unwrap().unwrap().0;
+            }
+            assert_eq!(&got[1..], &[7; 148]);
+        }
+    }
 }

@@ -1,4 +1,4 @@
-//! WebTransport over one dedicated Quinn connection.
+//! WebTransport over Quinn, with dedicated or host-dispatched HTTP/3.
 
 use std::collections::VecDeque;
 use std::future::Future;
@@ -6,14 +6,14 @@ use std::io;
 use std::net::{IpAddr, SocketAddr};
 use std::ops::Deref;
 use std::pin::Pin;
-use std::sync::Arc;
+use std::sync::{Arc, Weak};
 
 use bytes::{Buf as _, Bytes, BytesMut};
 use futures_util::stream::{FuturesUnordered, StreamExt as _};
 use http::{HeaderMap, StatusCode};
 use quinn::{Connection, RecvStream, SendStream, VarInt};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
-use tokio::sync::{Mutex, watch};
+use tokio::sync::{Mutex, mpsc, watch};
 use url::{Host, Url};
 
 use crate::h3;
@@ -332,13 +332,6 @@ struct Setup {
 impl Setup {
     async fn new(conn: Connection, peer_server: bool) -> io::Result<Self> {
         let conn = Dedicated(conn);
-        if zmux_quinn::Handshake::of(&conn.0)
-            .alpn
-            .as_deref()
-            .is_some_and(|alpn| alpn != ALPN.as_bytes())
-        {
-            return Err(h3::invalid("WebTransport requires HTTP/3 ALPN"));
-        }
         let mut uni = Uni::default();
         let h3 = H3::negotiate(&conn.0, &mut uni, peer_server).await?;
         Ok(Self {
@@ -348,13 +341,117 @@ impl Setup {
             uni,
         })
     }
+
+    fn start(self, connect: Bidi, request: ConnectRequest) -> Session {
+        let Self { conn, h3, bi, uni } = self;
+        Session::start(
+            conn.0.clone(),
+            Some((conn, h3)),
+            SessionStreams::Dedicated {
+                bi: Mutex::new(bi),
+                uni: Mutex::new(uni),
+            },
+            connect,
+            request,
+        )
+    }
 }
 
-/// An unanswered WebTransport CONNECT request on a dedicated H3 connection.
+/// Writes and flushes a final HTTP/3 response head on the supplied CONNECT.
+pub trait ResponseCommit: Send {
+    /// Returns success after the full response head has been flushed by the host.
+    ///
+    /// Leave the CONNECT send half open for capsules after a successful 2xx.
+    /// Report any write or flush failure, including after a partial write. The
+    /// adapter resets the CONNECT stream on failure or cancellation.
+    fn commit<'a>(
+        &'a mut self,
+        send: &'a mut SendStream,
+        status: StatusCode,
+    ) -> Pin<Box<dyn Future<Output = io::Result<()>> + Send + 'a>>;
+}
+
+/// The host's routes for a WebTransport session, backed by bounded channels.
+///
+/// Route by the full CONNECT stream ID for streams and its Quarter Stream ID
+/// for datagrams. Strip the stream association headers and the datagram's
+/// HTTP/3 prefix before delivery. The host can buffer arrivals while the
+/// response is pending, using the capacities it sets on the channels.
+pub struct SessionIncoming {
+    /// Peer-initiated bidirectional WebTransport streams.
+    pub bi: mpsc::Receiver<(SendStream, RecvStream)>,
+    /// Peer-initiated unidirectional WebTransport streams.
+    pub uni: mpsc::Receiver<RecvStream>,
+    /// WebTransport datagram payloads.
+    pub datagrams: mpsc::Receiver<Bytes>,
+}
+
+/// An unanswered WebTransport CONNECT request.
 pub struct Request {
-    setup: Setup,
-    connect: Bidi,
+    connect: PendingConnect,
+    transport: RequestTransport,
     head: ConnectRequest,
+}
+
+enum RequestTransport {
+    Dedicated(Box<Setup>),
+    Host {
+        conn: Connection,
+        incoming: SessionIncoming,
+        response: Box<dyn ResponseCommit>,
+    },
+}
+
+// Quinn's SendStream finishes on drop. Reset an uncommitted CONNECT instead,
+// including when the listener cancels the response future.
+struct PendingConnect(Option<Bidi>);
+
+impl PendingConnect {
+    fn id(&self) -> u64 {
+        h3::id(&self.0.as_ref().expect("pending CONNECT").0)
+    }
+
+    fn stream(&mut self) -> &mut Bidi {
+        self.0.as_mut().expect("pending CONNECT")
+    }
+
+    fn take(&mut self) -> Bidi {
+        self.0.take().expect("pending CONNECT")
+    }
+}
+
+impl Drop for PendingConnect {
+    fn drop(&mut self) {
+        if let Some(stream) = &mut self.0 {
+            reject_bidi(stream, H3_REQUEST_CANCELLED);
+        }
+    }
+}
+
+fn response_stopped(send: &SendStream) -> impl Future<Output = io::Error> + use<> {
+    let stopped = send.stopped();
+    async move {
+        match stopped.await {
+            Ok(Some(code)) => quinn::WriteError::Stopped(code).into(),
+            Ok(None) => quinn::WriteError::ClosedStream.into(),
+            Err(error) => error.into(),
+        }
+    }
+}
+
+// Observe either half without consuming capsule bytes. A normal request FIN
+// leaves the response usable, and stopped() also wakes on connection loss.
+fn connect_cancelled<'a>(
+    send: &SendStream,
+    recv: &'a mut RecvStream,
+) -> impl Future<Output = io::Error> + use<'a> {
+    let stopped = response_stopped(send);
+    async move {
+        tokio::select! {
+            error = stopped => error,
+            Ok(Some(code)) = recv.received_reset() => quinn::ReadError::Reset(code).into(),
+        }
+    }
 }
 
 impl Deref for Request {
@@ -408,33 +505,86 @@ impl Request {
                 ));
             }
             return Ok(Self {
-                setup,
-                connect: stream,
+                connect: PendingConnect(Some(stream)),
+                transport: RequestTransport::Dedicated(Box::new(setup)),
                 head: ConnectRequest { url, headers },
             });
         }
     }
 
+    /// Takes an Extended CONNECT dispatched by the HTTP/3 host.
+    ///
+    /// The host owns the connection and handles SETTINGS, HTTP/3 control
+    /// streams, request validation (including the WebTransport protocol and
+    /// Origin), and dispatch. Supply the two halves of this connection's
+    /// client-initiated CONNECT with its request head already consumed. The
+    /// session receives only the traffic routed to it through `incoming`.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the halves do not identify one client bidirectional
+    /// stream.
+    pub fn from_host(
+        conn: &Connection,
+        connect: (SendStream, RecvStream),
+        head: ConnectRequest,
+        incoming: SessionIncoming,
+        response: impl ResponseCommit + 'static,
+    ) -> io::Result<Self> {
+        let mut connect = PendingConnect(Some(connect));
+        let (send, recv) = connect.stream();
+        if send.id() != recv.id() || !h3::id(send).is_multiple_of(4) {
+            return Err(h3::invalid("invalid WebTransport CONNECT stream"));
+        }
+        Ok(Self {
+            connect,
+            transport: RequestTransport::Host {
+                conn: conn.clone(),
+                incoming,
+                response: Box::new(response),
+            },
+            head,
+        })
+    }
+
     /// The associated QUIC connection.
     #[must_use]
     pub fn conn(&self) -> &Connection {
-        &self.setup.conn.0
+        match &self.transport {
+            RequestTransport::Dedicated(setup) => &setup.conn.0,
+            RequestTransport::Host { conn, .. } => conn,
+        }
     }
 
     /// The full client bidirectional CONNECT stream ID.
     #[must_use]
     pub fn id(&self) -> u64 {
-        h3::id(&self.connect.0)
+        self.connect.id()
     }
 
-    /// Sends the accepting response and establishes the WT session.
+    pub(crate) fn cancelled(&mut self) -> impl Future<Output = io::Error> + '_ {
+        let (send, recv) = self.connect.stream();
+        connect_cancelled(send, recv)
+    }
+
+    /// Commits the accepting response, then starts the WebTransport session.
     ///
     /// # Errors
     ///
-    /// Returns the error if the response cannot be written.
+    /// Returns the error if writing or flushing the response fails.
     pub async fn ok(mut self) -> io::Result<Session> {
-        h3::write_response(&mut self.connect.0, StatusCode::OK).await?;
-        Ok(Session::start(self.setup, self.connect, self.head))
+        self.write_response(StatusCode::OK).await?;
+        let connect = self.connect.take();
+        Ok(match self.transport {
+            RequestTransport::Dedicated(setup) => setup.start(connect, self.head),
+            RequestTransport::Host { conn, incoming, .. } => Session::start(
+                conn,
+                None,
+                SessionStreams::Host(incoming.into()),
+                connect,
+                self.head,
+            ),
+        })
     }
 
     /// Sends a final refusal and waits for its delivery or cancellation.
@@ -446,7 +596,31 @@ impl Request {
         if status.is_success() || status.is_informational() {
             return Err(h3::invalid("a refusal requires a final non-2xx status"));
         }
-        reject_connect(&mut self.connect.0, status).await
+        self.write_response(status).await?;
+        finish_refusal(&mut self.connect.stream().0).await?;
+        self.connect.take();
+        Ok(())
+    }
+
+    async fn write_response(&mut self, status: StatusCode) -> io::Result<()> {
+        let (send, recv) = self.connect.stream();
+        let cancelled = connect_cancelled(send, recv);
+        tokio::select! {
+            biased;
+            error = cancelled => Err(error),
+            result = async {
+                match &mut self.transport {
+                    RequestTransport::Dedicated(_) => h3::write_response(send, status).await,
+                    RequestTransport::Host { response, .. } => response.commit(send, status).await,
+                }
+            } => result,
+        }
+    }
+
+    pub(crate) fn abort(self) {
+        if matches!(self.transport, RequestTransport::Dedicated(_)) {
+            self.conn().close(VarInt::from_u32(0), b"");
+        }
     }
 }
 
@@ -471,6 +645,10 @@ fn valid_origin(url: &Url, headers: &HeaderMap) -> bool {
 
 async fn reject_connect(send: &mut SendStream, status: StatusCode) -> io::Result<()> {
     h3::write_response(send, status).await?;
+    finish_refusal(send).await
+}
+
+async fn finish_refusal(send: &mut SendStream) -> io::Result<()> {
     send.finish().map_err(io::Error::other)?;
     match send.stopped().await {
         Ok(_)
@@ -500,7 +678,7 @@ pub enum SessionEnd {
     Failed(String),
 }
 
-/// One active WebTransport session on an owned Quinn connection.
+/// One active WebTransport session over Quinn.
 #[derive(Clone)]
 pub struct Session(Arc<State>);
 
@@ -508,13 +686,89 @@ struct State {
     conn: Connection,
     id: u64,
     request: ConnectRequest,
-    bi: Mutex<Incoming<Bidi>>,
-    uni: Mutex<Uni>,
+    incoming: SessionStreams,
     close: watch::Sender<Option<(u32, String)>>,
     end: watch::Receiver<Option<SessionEnd>>,
     drained: watch::Receiver<bool>,
     peer_draining: watch::Receiver<bool>,
     streams: Arc<Streams>,
+}
+
+enum SessionStreams {
+    Dedicated {
+        bi: Mutex<Incoming<Bidi>>,
+        uni: Mutex<Uni>,
+    },
+    Host(HostStreams),
+}
+
+struct HostStreams {
+    bi: HostChannel<Bidi>,
+    uni: HostChannel<RecvStream>,
+    datagrams: HostChannel<Bytes>,
+}
+
+impl From<SessionIncoming> for HostStreams {
+    fn from(incoming: SessionIncoming) -> Self {
+        Self {
+            bi: HostChannel::new(incoming.bi),
+            uni: HostChannel::new(incoming.uni),
+            datagrams: HostChannel::new(incoming.datagrams),
+        }
+    }
+}
+
+impl HostStreams {
+    fn close(&self) {
+        self.bi
+            .close(|mut stream| reject_bidi(&mut stream, WT_SESSION_GONE));
+        self.uni.close(|mut stream| {
+            let _ = stream.stop(WT_SESSION_GONE);
+        });
+        self.datagrams.close(drop);
+    }
+}
+
+struct HostChannel<T> {
+    reader: Mutex<()>,
+    rx: std::sync::Mutex<Option<mpsc::Receiver<T>>>,
+}
+
+impl<T> HostChannel<T> {
+    fn new(rx: mpsc::Receiver<T>) -> Self {
+        Self {
+            reader: Mutex::new(()),
+            rx: std::sync::Mutex::new(Some(rx)),
+        }
+    }
+
+    fn rx(&self) -> std::sync::MutexGuard<'_, Option<mpsc::Receiver<T>>> {
+        self.rx
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
+
+    async fn recv(&self) -> io::Result<T> {
+        // Only one receive may register its waker with the channel. Closing
+        // the route still works while that receive future is suspended.
+        let _reader = self.reader.lock().await;
+        std::future::poll_fn(|cx| match self.rx().as_mut() {
+            Some(rx) => rx.poll_recv(cx),
+            None => std::task::Poll::Ready(None),
+        })
+        .await
+        .ok_or_else(|| io::ErrorKind::NotConnected.into())
+    }
+
+    fn close(&self, mut discard: impl FnMut(T)) {
+        let Some(mut rx) = self.rx().take() else {
+            return;
+        };
+        rx.close();
+        while let Ok(item) = rx.try_recv() {
+            discard(item);
+        }
+    }
 }
 
 impl std::fmt::Debug for Session {
@@ -549,42 +803,58 @@ impl Session {
         if !status.is_success() {
             return Err(io::Error::other(ConnectRejected { status }));
         }
-        Ok(Self::start(setup, stream, request))
+        Ok(setup.start(stream, request))
     }
 
-    fn start(setup: Setup, connect: Bidi, request: ConnectRequest) -> Self {
+    fn start(
+        conn: Connection,
+        dedicated: Option<(Dedicated, H3)>,
+        incoming: SessionStreams,
+        connect: Bidi,
+        request: ConnectRequest,
+    ) -> Self {
         let id = h3::id(&connect.0);
-        let Setup { conn, h3, bi, uni } = setup;
         let (close, close_rx) = watch::channel(None);
         let (end_tx, end) = watch::channel(None);
         let (drained_tx, drained) = watch::channel(false);
         let (draining_tx, peer_draining) = watch::channel(false);
-        let connection = conn.0.clone();
         let streams = Arc::new(Streams::default());
-        tokio::spawn(drive_session(
+        let state = Arc::new(State {
             conn,
-            h3,
+            id,
+            request,
+            incoming,
+            close,
+            end,
+            drained,
+            peer_draining,
+            streams: streams.clone(),
+        });
+        tokio::spawn(drive_session(
+            dedicated,
             connect,
             close_rx,
             Lifecycle {
                 end: end_tx,
                 drained: drained_tx,
                 peer_draining: draining_tx,
-                streams: streams.clone(),
+                streams,
+                state: Arc::downgrade(&state),
             },
         ));
-        Self(Arc::new(State {
-            conn: connection,
-            id,
-            request,
-            bi: Mutex::new(bi),
-            uni: Mutex::new(uni),
-            close,
-            end,
-            drained,
-            peer_draining,
-            streams,
-        }))
+        Self(state)
+    }
+
+    pub(crate) fn is_dedicated(&self) -> bool {
+        matches!(self.0.incoming, SessionStreams::Dedicated { .. })
+    }
+
+    pub(crate) fn close_unclaimed(&self) {
+        if self.is_dedicated() {
+            self.0.conn.close(VarInt::from_u32(0), b"");
+        } else {
+            self.close(0, b"");
+        }
     }
 
     /// The full client bidirectional CONNECT stream ID.
@@ -634,32 +904,38 @@ impl Session {
     ///
     /// Returns an error when the session or connection ends.
     pub async fn accept_bi(&self) -> io::Result<(streams::SendStream, streams::RecvStream)> {
-        self.while_open(async {
-            let mut incoming = self.0.bi.lock().await;
-            loop {
-                let (mut stream, id) = if let Some((stream, id)) = incoming.early.pop_front() {
-                    (stream, Some(id))
-                } else {
-                    let (stream, _, id) = incoming.next(&self.0.conn).await?;
-                    (stream, id)
-                };
-                if id == Some(self.id()) {
-                    return Ok((
-                        self.0.streams.send(stream.0)?,
-                        self.0.streams.recv(stream.1)?,
-                    ));
-                }
-                reject_bidi(
-                    &mut stream,
-                    if id.is_some() {
-                        WT_BUFFERED_STREAM_REJECTED
-                    } else {
-                        H3_REQUEST_REJECTED
-                    },
-                );
+        let (send, recv) = self.while_open(self.next_bi()).await?;
+        Ok((self.0.streams.send(send)?, self.0.streams.recv(recv)?))
+    }
+
+    async fn next_bi(&self) -> io::Result<Bidi> {
+        match &self.0.incoming {
+            SessionStreams::Dedicated { bi, .. } => self.next_dedicated_bi(bi).await,
+            SessionStreams::Host(incoming) => incoming.bi.recv().await,
+        }
+    }
+
+    async fn next_dedicated_bi(&self, bi: &Mutex<Incoming<Bidi>>) -> io::Result<Bidi> {
+        let mut incoming = bi.lock().await;
+        loop {
+            let (mut stream, id) = if let Some((stream, id)) = incoming.early.pop_front() {
+                (stream, Some(id))
+            } else {
+                let (stream, _, id) = incoming.next(&self.0.conn).await?;
+                (stream, id)
+            };
+            if id == Some(self.id()) {
+                return Ok(stream);
             }
-        })
-        .await
+            reject_bidi(
+                &mut stream,
+                if id.is_some() {
+                    WT_BUFFERED_STREAM_REJECTED
+                } else {
+                    H3_REQUEST_REJECTED
+                },
+            );
+        }
     }
 
     /// Accepts the next unidirectional stream associated with this session.
@@ -668,29 +944,37 @@ impl Session {
     ///
     /// Returns an error when the session or connection ends.
     pub async fn accept_uni(&self) -> io::Result<streams::RecvStream> {
-        self.while_open(async {
-            let mut incoming = self.0.uni.lock().await;
-            loop {
-                let (mut stream, id) =
-                    if let Some((stream, id)) = incoming.streams.early.pop_front() {
-                        (stream, Some(id))
-                    } else {
-                        let (stream, ty, id) = incoming.next(&self.0.conn).await?;
-                        if ty == h3::CONTROL {
-                            self.0
-                                .conn
-                                .close(H3_STREAM_CREATION_ERROR, b"duplicate control stream");
-                            return Err(h3::invalid("duplicate HTTP/3 control stream"));
-                        }
-                        (stream, id)
-                    };
-                if id == Some(self.id()) {
-                    return self.0.streams.recv(stream);
+        let recv = self.while_open(self.next_uni()).await?;
+        self.0.streams.recv(recv)
+    }
+
+    async fn next_uni(&self) -> io::Result<RecvStream> {
+        match &self.0.incoming {
+            SessionStreams::Dedicated { uni, .. } => self.next_dedicated_uni(uni).await,
+            SessionStreams::Host(incoming) => incoming.uni.recv().await,
+        }
+    }
+
+    async fn next_dedicated_uni(&self, uni: &Mutex<Uni>) -> io::Result<RecvStream> {
+        let mut incoming = uni.lock().await;
+        loop {
+            let (mut stream, id) = if let Some((stream, id)) = incoming.streams.early.pop_front() {
+                (stream, Some(id))
+            } else {
+                let (stream, ty, id) = incoming.next(&self.0.conn).await?;
+                if ty == h3::CONTROL {
+                    self.0
+                        .conn
+                        .close(H3_STREAM_CREATION_ERROR, b"duplicate control stream");
+                    return Err(h3::invalid("duplicate HTTP/3 control stream"));
                 }
-                let _ = stream.stop(WT_BUFFERED_STREAM_REJECTED);
+                (stream, id)
+            };
+            if id == Some(self.id()) {
+                return Ok(stream);
             }
-        })
-        .await
+            let _ = stream.stop(WT_BUFFERED_STREAM_REJECTED);
+        }
     }
 
     /// Maximum current datagram payload size, after the HTTP/3 prefix.
@@ -734,6 +1018,9 @@ impl Session {
     /// Returns an error when the session or connection ends.
     pub async fn read_datagram(&self) -> io::Result<Bytes> {
         self.while_open(async {
+            if let SessionStreams::Host(incoming) = &self.0.incoming {
+                return incoming.datagrams.recv().await;
+            }
             loop {
                 let mut data = self
                     .0
@@ -790,12 +1077,19 @@ impl Session {
         Ok(())
     }
 
-    async fn while_open<T>(&self, work: impl Future<Output = io::Result<T>>) -> io::Result<T> {
+    // Observe the session owner's terminal event before the close exchange drains.
+    pub(crate) fn ended(&self) -> impl Future<Output = ()> + use<> {
         let mut ended = self.0.end.clone();
+        async move {
+            let _ = ended.wait_for(Option::is_some).await;
+        }
+    }
+
+    async fn while_open<T>(&self, work: impl Future<Output = io::Result<T>>) -> io::Result<T> {
         let mut closing = self.0.close.subscribe();
         tokio::select! {
             biased;
-            _ = ended.wait_for(Option::is_some) => Err(io::ErrorKind::NotConnected.into()),
+            () = self.ended() => Err(io::ErrorKind::NotConnected.into()),
             _ = closing.wait_for(Option::is_some) => Err(io::ErrorKind::NotConnected.into()),
             result = work => result,
         }
@@ -826,32 +1120,46 @@ struct Lifecycle {
     drained: watch::Sender<bool>,
     peer_draining: watch::Sender<bool>,
     streams: Arc<Streams>,
+    state: Weak<State>,
 }
 
 async fn drive_session(
-    conn: Dedicated,
-    mut h3: H3,
+    mut dedicated: Option<(Dedicated, H3)>,
     (mut send, mut recv): Bidi,
     mut close: watch::Receiver<Option<(u32, String)>>,
     life: Lifecycle,
 ) {
     let mut capsules = Capsules::default();
+    let control = async {
+        match &mut dedicated {
+            Some((conn, h3)) => h3.drive(&conn.0, &life.peer_draining).await,
+            None => std::future::pending().await,
+        }
+    };
     let outcome = tokio::select! {
         biased;
         remote = capsules.receive(&mut recv, &life.peer_draining) => remote,
+        error = response_stopped(&send) => Err(error),
         requested = close.wait_for(Option::is_some) => {
             let Ok(requested) = requested else {
                 life.streams.abort();
+                let _ = send.reset(WT_SESSION_GONE);
+                let _ = recv.stop(WT_SESSION_GONE);
                 return;
             };
             let (code, reason) = requested.clone().expect("requested close");
             Ok(SessionEnd::Closed { code, reason, remote: false })
         }
-        failed = h3.drive(&conn.0, &life.peer_draining) => failed.map(|()| SessionEnd::Finished),
+        failed = control => failed.map(|()| SessionEnd::Finished),
     };
     life.streams.abort();
     let end = outcome.unwrap_or_else(|error| SessionEnd::Failed(error.to_string()));
     life.end.send_replace(Some(end.clone()));
+    if let Some(state) = life.state.upgrade()
+        && let SessionStreams::Host(incoming) = &state.incoming
+    {
+        incoming.close();
+    }
 
     let code = if let SessionEnd::Closed {
         code,
@@ -896,7 +1204,9 @@ async fn drive_session(
     } else {
         WT_SESSION_GONE
     });
-    if conn.0.close_reason().is_none() {
+    if let Some((conn, _)) = dedicated
+        && conn.0.close_reason().is_none()
+    {
         conn.0.close(code, b"");
     }
     life.drained.send_replace(true);

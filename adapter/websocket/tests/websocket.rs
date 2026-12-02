@@ -378,9 +378,7 @@ async fn connect_over_tls() {
     let server = listener.accept().await.unwrap();
     assert_eq!(client.protocol().as_deref(), Some("qmux-02"));
     round_trip(&client, &server).await;
-    let tcp = tokio::net::TcpStream::connect(("127.0.0.1", port))
-        .await
-        .unwrap();
+    let tcp = TcpStream::connect(("127.0.0.1", port)).await.unwrap();
     let name = rustls::pki_types::ServerName::try_from("localhost").unwrap();
     let tls = zmux_rustls::TlsConnection::client(
         connector.connect(name, tcp).await.unwrap(),

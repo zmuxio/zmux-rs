@@ -150,6 +150,8 @@ pub(crate) struct JoinAccept<D: Driver> {
     failure: Option<crate::JoinError>,
     peer: Option<PeerCarrier>,
     plan: Option<crate::shaping::UnitPlan>,
+    /// Owed once the host authorizes the Join.
+    report: Option<super::activation::InboundReport>,
 }
 
 impl<D: Driver> JoinAccept<D> {
@@ -191,6 +193,7 @@ impl<D: Driver> JoinAccept<D> {
             failure: None,
             peer: None,
             plan: None,
+            report: None,
         }
     }
 
@@ -307,7 +310,11 @@ impl<D: Driver> JoinAccept<D> {
     }
 
     fn authorize(&mut self) -> AcceptStep {
-        let (Some(session), Some(join)) = (&self.session, &self.join) else {
+        let Some(session) = self.session.clone() else {
+            return AcceptStep::End(HandleError::Rejected);
+        };
+        self.prepare_report();
+        let Some(join) = &self.join else {
             return AcceptStep::End(HandleError::Rejected);
         };
         match session.begin_join_authorization(
@@ -317,9 +324,15 @@ impl<D: Driver> JoinAccept<D> {
             &self.carrier.sources,
             &self.carrier.attachment,
             self.deadline,
+            self.report.clone(),
         ) {
             Ok(Some(work)) => AcceptStep::Ask(Check::Authorization, work),
-            Ok(None) => self.allowed(Check::Authorization, true),
+            Ok(None) => {
+                if let Some(report) = &self.report {
+                    report.arm();
+                }
+                self.allowed(Check::Authorization, true)
+            }
             Err(error) => AcceptStep::End(self.failed(error)),
         }
     }
@@ -339,6 +352,7 @@ impl<D: Driver> JoinAccept<D> {
         let Some(session) = &self.session else {
             return AcceptStep::End(HandleError::Rejected);
         };
+
         let c = &self.carrier;
         self.peer = Some(PeerCarrier {
             setup: Some(self.setup),
@@ -481,6 +495,46 @@ impl<D: Driver> JoinAccept<D> {
         }
     }
 
+    /// The pipe was released after its activation: the Join succeeded.
+    pub(crate) fn report_success(&mut self) {
+        if let Some(report) = self.report.take() {
+            report.finish(Ok(()));
+        }
+    }
+
+    /// The inbound report of this Join, once its pipe is known.
+    fn prepare_report(&mut self) {
+        let (Some(session), Some(join)) = (&self.session, &self.join) else {
+            return;
+        };
+        let hook = session.lock().core.config().inbound_join.clone();
+        self.report = hook.map(|hook| {
+            super::activation::InboundReport::new(
+                hook,
+                PipeId(join.pipe().id),
+                self.carrier.admitted.clone(),
+            )
+        });
+    }
+
+    /// Why a Join that did not succeed ended, for its report.
+    fn end_reason(&self) -> crate::JoinError {
+        if let Some(failure) = &self.failure {
+            return failure.clone();
+        }
+        if let Some(error) = self
+            .session
+            .as_ref()
+            .and_then(|s| s.lock().core.error().cloned())
+        {
+            return crate::JoinError::SessionLost(error);
+        }
+        if self.deadline_elapsed() {
+            return crate::JoinError::Timeout;
+        }
+        crate::JoinError::Refused
+    }
+
     pub(super) fn sends_on_pipe(&self) -> bool {
         self.join.as_ref().is_some_and(|join| join.halves().1)
     }
@@ -526,6 +580,11 @@ impl<D: Driver> JoinAccept<D> {
 
 impl<D: Driver> Drop for JoinAccept<D> {
     fn drop(&mut self) {
+        if let Some(report) = self.report.take()
+            && report.is_armed()
+        {
+            report.finish(Err(self.end_reason()));
+        }
         if let (Some(session), Some(join)) = (&self.session, self.join.take()) {
             session.lock().core.cancel_peer_join(&join);
         }
@@ -643,6 +702,8 @@ pub(crate) struct JoinDial<D: Driver> {
     kind: Option<crate::CarrierKind>,
     overhead: u16,
     state: Dialing,
+    outcome: Arc<super::attachment::PipeOutcome>,
+    reply: Option<crate::proto::session::ReplyVerifier>,
     // The driver's input and in-flight writes can survive a core cancellation.
     _work: Option<crate::proto::session::JoinWork>,
 }
@@ -655,7 +716,10 @@ impl<D: Driver> JoinDial<D> {
         kind: Option<crate::CarrierKind>,
         overhead: u16,
     ) -> Self {
-        let work = shared.lock().core.local_join_work(id);
+        let (work, outcome) = {
+            let mut st = shared.lock();
+            (st.core.local_join_work(id), st.pipe_end(id))
+        };
         Self {
             shared,
             id,
@@ -663,6 +727,8 @@ impl<D: Driver> JoinDial<D> {
             kind,
             overhead,
             state: Dialing::Prepare,
+            outcome,
+            reply: None,
             _work: work,
         }
     }
@@ -716,6 +782,9 @@ impl<D: Driver> JoinDial<D> {
             let r = st
                 .core
                 .join_hello(self.id, (self.framing, self.overhead), plan, now);
+            if r.is_ok() {
+                self.reply = st.core.take_reply_verifier(self.id);
+            }
             st.after_command();
             r
         };
@@ -799,15 +868,21 @@ impl<D: Driver> JoinDial<D> {
     /// After [`DialStep::Read`]: the bytes read so far, which it trims.
     pub(crate) fn input(&mut self, input: &mut Vec<u8>) -> DialStep {
         use crate::proto::session::JoinStep;
+        let Some(reply) = &mut self.reply else {
+            return self.end();
+        };
+        let checked = reply.read(input);
         let verdict = {
             let mut st = self.shared.lock();
             let now = st.now();
-            let v = st.core.verify_reply(self.id, input, now);
-            if matches!(v, JoinStep::Verified { .. }) {
-                st.verified_reply(self.id, now);
+            // An authenticated Reply is an observation of the original
+            // carrier, even if cancellation already removed its attachment.
+            if checked.accepted() {
+                self.outcome.verified_reply(now);
             }
+            let verdict = st.core.commit_reply(self.id, checked, now);
             st.after_command();
-            v
+            verdict
         };
         match verdict {
             JoinStep::More { consumed, need } => {

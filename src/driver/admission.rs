@@ -1179,7 +1179,7 @@ mod tests {
             .with_unsent(|| Some(1))
             .with_establish_receipts([
                 Some(crate::shaping::EstablishReceipt {
-                    at: std::time::Instant::now(),
+                    at: Instant::now(),
                     baseline: 20,
                     allowance: 3,
                     extra: 3,

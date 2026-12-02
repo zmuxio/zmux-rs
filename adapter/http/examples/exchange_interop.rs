@@ -2,7 +2,8 @@
 //! another implementation, configured by environment variables:
 //!
 //! - `ZMUX_EXCHANGE`: `server` or `client`.
-//! - `ZMUX_EXCHANGE_PSK`: the pre-shared key in hex (empty by default).
+//! - `ZMUX_EXCHANGE_PSK`: the pre-shared key in hex, required: every
+//!   exchange request and response is authenticated with it.
 //! - `ZMUX_EXCHANGE_BASE64=1`: base64 bodies.
 //! - server: `ZMUX_EXCHANGE_ADDR` (default `127.0.0.1:8080`), the address
 //!   to serve on (port 0 picks a free port; the bound address is printed
@@ -17,9 +18,11 @@
 //!   1 MiB), sent on one stream and checked by the hash of the echo.
 //!
 //! ```text
-//! ZMUX_EXCHANGE=server ZMUX_EXCHANGE_ADDR=127.0.0.1:8080 \
+//! ZMUX_EXCHANGE=server ZMUX_EXCHANGE_PSK=00112233445566778899aabbccddeeff \
+//!     ZMUX_EXCHANGE_ADDR=127.0.0.1:8080 \
 //!     cargo run -p zmux-http --example exchange_interop
-//! ZMUX_EXCHANGE=client ZMUX_EXCHANGE_URL='http://127.0.0.1:8080/x/{nonce}' \
+//! ZMUX_EXCHANGE=client ZMUX_EXCHANGE_PSK=00112233445566778899aabbccddeeff \
+//!     ZMUX_EXCHANGE_URL='http://127.0.0.1:8080/x/{nonce}' \
 //!     cargo run -p zmux-http --example exchange_interop
 //! ```
 
@@ -44,12 +47,10 @@ fn options() -> Result<ExchangeOptions, Error> {
         .step_by(2)
         .map(|i| u8::from_str_radix(&psk[i..i + 2], 16))
         .collect::<Result<Vec<u8>, _>>()?;
-    // No PSK: the interop runs unauthenticated, explicitly.
-    let mut o = if psk.is_empty() {
-        ExchangeOptions::default().with_unauthenticated()
-    } else {
-        ExchangeOptions::default().with_psk(psk)
-    };
+    if psk.is_empty() {
+        return Err("ZMUX_EXCHANGE_PSK: required".into());
+    }
+    let mut o = ExchangeOptions::default().with_psk(psk);
     if env("ZMUX_EXCHANGE_BASE64").as_deref() == Some("1") {
         o = o.with_encoding(BodyEncoding::Base64);
     }

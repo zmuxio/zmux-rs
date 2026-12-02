@@ -14,6 +14,7 @@ mod datagram_ack;
 mod entries;
 mod ext;
 mod pipe;
+mod pipe_quality;
 mod qmux;
 mod quic;
 
@@ -25,8 +26,9 @@ pub use datagram_ack::{
 pub use ext::{GoAwayFrame, Priority, PriorityUpdate};
 pub use pipe::{
     EpochPhase, JoinDirection, LANE_KEY_LEN, MAX_LOCATOR_LEN, PipeAbandon, PipeAck, PipeAckEntry,
-    PipeLane, PipeStatus, PipeStatusValue, SessionEpoch,
+    PipeHold, PipeLane, PipeStatus, PipeStatusValue, SessionEpoch,
 };
+pub use pipe_quality::{MAX_PIPE_QUALITY_SIZE, PipeQuality, PipeQualityEntry};
 pub use qmux::{QxPing, QxTransportParameters};
 use quic::parse_stream_header;
 pub use quic::{
@@ -100,6 +102,8 @@ impl FrameType {
     pub const PRIORITY_UPDATE: Self = Self(0x073d_08cf);
     /// `PIPE_ACK`.
     pub const PIPE_ACK: Self = Self(0x0b2b_3eeb);
+    /// `PIPE_QUALITY`.
+    pub const PIPE_QUALITY: Self = Self(0x0d86_9ed8);
     /// `PIPE_LANE`.
     pub const PIPE_LANE: Self = Self(0x3a05_a1c9);
     /// `PIPE_PING`.
@@ -143,6 +147,7 @@ impl FrameType {
             0x1911_f43e => "GOAWAY",
             0x073d_08cf => "PRIORITY_UPDATE",
             0x0b2b_3eeb => "PIPE_ACK",
+            0x0d86_9ed8 => "PIPE_QUALITY",
             0x3a05_a1c9 => "PIPE_LANE",
             0x269b_43e6 => "PIPE_PING",
             0x23b3_5b74 => "PIPE_ABANDON",
@@ -213,8 +218,16 @@ pub struct Gates {
     pub multipath: bool,
     /// Pipe acknowledgement without multipath is in use (`PIPE_ACK` only).
     pub pipe_ack: bool,
+    /// `PIPE_ACK` carries ACK Time (`zmux_ack_time` in use): the layout of
+    /// the frame.
+    pub ack_time: bool,
+    /// Peer quality was advertised by both endpoints.
+    pub peer_quality: bool,
     /// Lanes are available toward the receiver (`PIPE_LANE`).
     pub lanes: bool,
+    /// A `PIPE_QUALITY` decodes wherever the sender may not send one (early
+    /// data, the first record of a lane), so that the receiver can ignore it.
+    pub misplaced_quality: bool,
 }
 
 impl Gates {
@@ -227,10 +240,14 @@ impl Gates {
         priority: false,
         multipath: false,
         pipe_ack: false,
+        ack_time: false,
+        peer_quality: false,
         lanes: false,
+        misplaced_quality: false,
     };
 
-    /// Every gate open, with no DATAGRAM size limit.
+    /// Every gate open, with no DATAGRAM size limit, and `PIPE_ACK` with
+    /// ACK Time: what two zmux endpoints of this library negotiate.
     pub const ALL: Self = Self {
         reset_stream_at: true,
         max_datagram_frame_size: u64::MAX,
@@ -239,7 +256,10 @@ impl Gates {
         priority: true,
         multipath: true,
         pipe_ack: true,
+        ack_time: true,
+        peer_quality: true,
         lanes: true,
+        misplaced_quality: false,
     };
 }
 
@@ -285,6 +305,8 @@ pub enum Frame<'a> {
     PriorityUpdate(PriorityUpdate),
     /// `PIPE_ACK`.
     PipeAck(PipeAck<'a>),
+    /// `PIPE_QUALITY`.
+    PipeQuality(PipeQuality<'a>),
     /// `PIPE_LANE`.
     PipeLane(PipeLane),
     /// `PIPE_PING`.
@@ -293,6 +315,8 @@ pub enum Frame<'a> {
     PipeAbandon(PipeAbandon),
     /// `PIPE_STATUS`.
     PipeStatus(PipeStatus),
+    /// `PIPE_STATUS` with Status 2 (held).
+    PipeHold(PipeHold),
     /// `SESSION_EPOCH`.
     SessionEpoch(SessionEpoch<'a>),
 }
@@ -334,6 +358,24 @@ impl<'a> Frame<'a> {
         }
     }
 
+    /// The negotiation check of a `PIPE_STATUS` with Status 2
+    /// ([`Frame::PipeHold`]): valid only when `zmux_pipe_hold` is negotiated
+    /// (`negotiated`), a `FRAME_ENCODING_ERROR` otherwise. Every other frame
+    /// passes. A receiver applies it to each decoded frame.
+    ///
+    /// # Errors
+    ///
+    /// `FRAME_ENCODING_ERROR` for a held status without the negotiation.
+    pub fn check_hold(&self, negotiated: bool) -> Result<(), Error> {
+        match self {
+            Self::PipeHold(_) if !negotiated => Err(Error::frame_encoding(
+                FrameType::PIPE_STATUS.0,
+                "PIPE_STATUS held without zmux_pipe_hold",
+            )),
+            _ => Ok(()),
+        }
+    }
+
     /// The frame type value this frame encodes with.
     #[must_use]
     pub fn frame_type(&self) -> FrameType {
@@ -366,21 +408,26 @@ impl<'a> Frame<'a> {
             Self::GoAway(_) => FrameType::GOAWAY.0,
             Self::PriorityUpdate(_) => FrameType::PRIORITY_UPDATE.0,
             Self::PipeAck(_) => FrameType::PIPE_ACK.0,
+            Self::PipeQuality(_) => FrameType::PIPE_QUALITY.0,
             Self::PipeLane(_) => FrameType::PIPE_LANE.0,
             Self::PipePing => FrameType::PIPE_PING.0,
             Self::PipeAbandon(_) => FrameType::PIPE_ABANDON.0,
-            Self::PipeStatus(_) => FrameType::PIPE_STATUS.0,
+            Self::PipeStatus(_) | Self::PipeHold(_) => FrameType::PIPE_STATUS.0,
             Self::SessionEpoch(_) => FrameType::SESSION_EPOCH.0,
         })
     }
 
-    /// Whether the frame is ack-eliciting: anything but PADDING,
-    /// `PIPE_ACK` and `CONNECTION_CLOSE`.
+    /// Whether the frame is ack-eliciting. Padding, close and ACK feedback
+    /// frames, including `PIPE_QUALITY`, are neutral.
     #[must_use]
     pub const fn is_ack_eliciting(&self) -> bool {
         !matches!(
             self,
-            Self::Padding(_) | Self::PipeAck(_) | Self::DatagramAck(_) | Self::ConnectionClose(_)
+            Self::Padding(_)
+                | Self::PipeAck(_)
+                | Self::PipeQuality(_)
+                | Self::DatagramAck(_)
+                | Self::ConnectionClose(_)
         )
     }
 
@@ -407,10 +454,12 @@ impl<'a> Frame<'a> {
             Self::GoAway(f) => f.encoded_len(),
             Self::PriorityUpdate(f) => f.encoded_len(),
             Self::PipeAck(f) => f.encoded_len(),
+            Self::PipeQuality(f) => f.encoded_len(),
             Self::PipeLane(f) => f.encoded_len(),
             Self::PipePing => PIPE_PING_LEN,
             Self::PipeAbandon(f) => f.encoded_len(),
             Self::PipeStatus(f) => f.encoded_len(),
+            Self::PipeHold(f) => f.encoded_len(),
             Self::SessionEpoch(f) => f.encoded_len(),
         }
     }
@@ -445,10 +494,12 @@ impl<'a> Frame<'a> {
             Self::GoAway(f) => f.write(w),
             Self::PriorityUpdate(f) => f.write(w),
             Self::PipeAck(f) => f.write(w),
+            Self::PipeQuality(f) => f.write(w),
             Self::PipeLane(f) => f.write(w),
             Self::PipePing => w.varint(FrameType::PIPE_PING.0),
             Self::PipeAbandon(f) => f.write(w),
             Self::PipeStatus(f) => f.write(w),
+            Self::PipeHold(f) => f.write(w),
             Self::SessionEpoch(f) => f.write(w),
         }
     }
@@ -489,9 +540,11 @@ encode_methods!(
     GoAwayFrame,
     PriorityUpdate,
     PipeAck<'a>,
+    PipeQuality<'a>,
     PipeLane,
     PipeAbandon,
     PipeStatus,
+    PipeHold,
     SessionEpoch<'a>,
 );
 
@@ -553,11 +606,12 @@ fn decode<'a>(buf: &'a [u8], gates: &Gates) -> Result<(Frame<'a>, usize), Fail> 
         QX_PING_REQ | QX_PING_RESP => Frame::QxPing(QxPing::read(&mut c, ty)?),
         0x1911_f43e => Frame::GoAway(GoAwayFrame::read(&mut c, ty)?),
         0x073d_08cf => Frame::PriorityUpdate(PriorityUpdate::read(&mut c, ty)?),
-        0x0b2b_3eeb => Frame::PipeAck(PipeAck::read(&mut c, ty)?),
+        0x0b2b_3eeb => Frame::PipeAck(PipeAck::read(&mut c, ty, gates.ack_time)?),
+        0x0d86_9ed8 => Frame::PipeQuality(PipeQuality::read(&mut c)?),
         0x3a05_a1c9 => Frame::PipeLane(PipeLane::read(&mut c)?),
         0x269b_43e6 => Frame::PipePing,
         0x23b3_5b74 => Frame::PipeAbandon(PipeAbandon::read(&mut c)?),
-        0x227b_2811 => Frame::PipeStatus(PipeStatus::read(&mut c, ty)?),
+        0x227b_2811 => PipeStatus::read(&mut c, ty)?,
         0x024e_93eb => {
             let start = c.pos();
             let mut f = SessionEpoch::read(&mut c, ty)?;
@@ -600,10 +654,16 @@ fn check_gate(frame: &Frame<'_>, ty: u64, len: usize, gates: &Gates) -> Result<(
             gates.multipath || gates.pipe_ack,
             "pipe acknowledgement not in use",
         ),
+        Frame::PipeQuality(_) => (
+            gates.misplaced_quality || gates.peer_quality && (gates.multipath || gates.pipe_ack),
+            "peer quality not in use",
+        ),
         Frame::PipeLane(_) => (gates.lanes, "lanes not available"),
-        Frame::PipePing | Frame::PipeAbandon(_) | Frame::PipeStatus(_) | Frame::SessionEpoch(_) => {
-            (gates.multipath, "multipath not in use")
-        }
+        Frame::PipePing
+        | Frame::PipeAbandon(_)
+        | Frame::PipeStatus(_)
+        | Frame::PipeHold(_)
+        | Frame::SessionEpoch(_) => (gates.multipath, "multipath not in use"),
         _ => return Ok(()),
     };
     if open {
@@ -672,6 +732,52 @@ mod tests {
     }
 
     #[test]
+    fn session_epoch_round_trip_preserves_value_and_received_body() {
+        use super::{EpochPhase, Frame, SessionEpoch};
+
+        let mut share = [0; 32];
+        share[0] = 9; // X25519 public share for Group 1.
+        for phase in [EpochPhase::Offer, EpochPhase::Answer] {
+            let gates = Gates {
+                multipath: true,
+                ..Gates::NONE
+            };
+            let epoch = SessionEpoch {
+                phase,
+                epoch: 1,
+                share: &share,
+                locator: b"local",
+                raw: &[],
+            };
+            let frame = Frame::SessionEpoch(epoch);
+            let mut canonical = vec![0; frame.encoded_len()];
+            assert_eq!(frame.encode(&mut canonical), Ok(canonical.len()));
+
+            // The Phase is one byte. Encode the same Epoch value in two bytes.
+            let mut received = canonical.clone();
+            received.splice(5..6, [0x40, 0x01]);
+            let (decoded, n) = Frame::decode(&received, &gates).unwrap();
+            assert_eq!(n, received.len());
+            let Frame::SessionEpoch(decoded_epoch) = decoded else {
+                panic!("expected SESSION_EPOCH");
+            };
+            assert_eq!(decoded_epoch.body(), received[4..]);
+            assert_eq!(decoded, frame);
+            assert_ne!(decoded_epoch, SessionEpoch { epoch: 2, ..epoch });
+
+            let mut encoded = vec![0; decoded.encoded_len()];
+            assert_eq!(decoded.encode(&mut encoded), Ok(canonical.len()));
+            assert_eq!(encoded, canonical);
+            let (again, n) = Frame::decode(&encoded, &gates).unwrap();
+            assert_eq!(n, encoded.len());
+            assert_eq!(again, decoded);
+            let mut reencoded = vec![0; again.encoded_len()];
+            assert_eq!(again.encode(&mut reencoded), Ok(n));
+            assert_eq!(reencoded, encoded);
+        }
+    }
+
+    #[test]
     fn decode_errors_precede_semantic_errors() {
         let none = Gates::default();
         // A non-minimal frame type: PROTOCOL_VIOLATION only once the frame decoded.
@@ -704,5 +810,59 @@ mod tests {
             code(&[0x40, 0x0a, 0x04, 0x01, b'x'], none),
             T::PROTOCOL_VIOLATION
         );
+    }
+
+    #[test]
+    fn pipe_ack_time_is_read_only_when_in_use() {
+        use super::{Frame, PipeAck, PipeAckEntry};
+        let entry = [PipeAckEntry {
+            pipe_id: 0,
+            lane: 0,
+            position: 4096,
+            ack_delay: 250,
+        }];
+        let encode = |f: PipeAck<'_>| {
+            let f = Frame::PipeAck(f);
+            let mut b = vec![0; f.encoded_len()];
+            assert_eq!(f.encode(&mut b).unwrap(), b.len());
+            b
+        };
+        let decode = |b: &[u8], ack_time| {
+            let gates = Gates {
+                pipe_ack: true,
+                ack_time,
+                ..Gates::default()
+            };
+            match Frames::new(b, gates).next().unwrap() {
+                Ok(Frame::PipeAck(f)) => Ok((f.ack_time(), f.entries().collect::<Vec<_>>())),
+                Ok(other) => panic!("{other:?}"),
+                Err(e) => Err(e.code()),
+            }
+        };
+        // Not in use: Type, Entry Count, entries, as before ACK Time.
+        let old = encode(PipeAck::new(&entry));
+        assert_eq!(
+            old,
+            [
+                0x8b, 0x2b, 0x3e, 0xeb, 0x01, 0x00, 0x00, 0x50, 0x00, 0x40, 0xfa
+            ]
+        );
+        assert_eq!(decode(&old, false), Ok((None, entry.to_vec())));
+        // In use: ACK Time right after Type.
+        let timed = encode(PipeAck::new(&entry).with_ack_time(1_099_511_640_121));
+        assert_eq!(
+            timed,
+            [
+                0x8b, 0x2b, 0x3e, 0xeb, 0xc0, 0x00, 0x01, 0x00, 0x00, 0x00, 0x30, 0x39, 0x01, 0x00,
+                0x00, 0x50, 0x00, 0x40, 0xfa
+            ]
+        );
+        assert_eq!(
+            decode(&timed, true),
+            Ok((Some(1_099_511_640_121), entry.to_vec()))
+        );
+        // Each read with the other layout fails.
+        assert_eq!(decode(&old, true), Err(T::FRAME_ENCODING_ERROR));
+        assert_eq!(decode(&timed[..13], false), Err(T::FRAME_ENCODING_ERROR));
     }
 }

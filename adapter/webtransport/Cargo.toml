@@ -1,6 +1,6 @@
 [package]
 name = "zmux-webtransport"
-version = "1.4.0"
+version = "1.4.1"
 edition = "2024"
 rust-version = "1.95"
 license = "Apache-2.0"
@@ -17,22 +17,22 @@ rustls-ring = ["zmux-quinn/rustls-ring"]
 rustls-aws-lc-rs = ["zmux-quinn/rustls-aws-lc-rs"]
 
 [dependencies]
-bytes = "1"
-futures-util = { version = "0.3", default-features = false, features = ["std"] }
-http = "1"
+bytes = "1.12.2"
+futures-util = { version = "0.3.34", default-features = false, features = ["std"] }
+http = "1.6.0"
 qpack = { version = "0.1", default-features = false }
 quinn = { version = "0.11.12", default-features = false, features = ["runtime-tokio"] }
-url = "2"
-tokio = { version = "1.54", default-features = false, features = ["io-util", "macros", "net", "rt", "sync", "time"] }
-zmux = { version = "1.4.0", path = "../.." }
-zmux-quinn = { version = "1.4.0", path = "../quinn", default-features = false }
+url = "2.5.9"
+tokio = { version = "1.54.1", default-features = false, features = ["io-util", "macros", "net", "rt", "sync", "time"] }
+zmux = { version = "1.4.1", path = "../.." }
+zmux-quinn = { version = "1.4.1", path = "../quinn", default-features = false }
 
 [dev-dependencies]
 zmux = { path = "../..", features = ["test-hooks"] }
-bytes = "1"
+bytes = "1.12.2"
 zmux-testcert = { path = "../../testcert" }
-rustls = { version = "0.23", default-features = false, features = ["ring", "std"] }
-tokio = { version = "1.54", features = ["full"] }
+rustls = { version = "0.23.47", default-features = false, features = ["ring", "std"] }
+tokio = { version = "1.54.1", features = ["full"] }
 
 [lints]
 workspace = true

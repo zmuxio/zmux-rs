@@ -5,7 +5,7 @@ use crate::MonotonicClock as _;
 use crate::driver::capacity_change::OpenerLifetime;
 
 #[path = "../../../tests/common/cache_vectors.rs"]
-mod cache_vectors;
+pub(super) mod cache_vectors;
 
 #[test]
 fn validates_durations_on_the_configured_clock() {
@@ -87,9 +87,9 @@ fn exposure_is_independent_of_observation_intervals() {
                     duration: Duration::from_secs(span),
                     ..CarrierObservation::default()
                 },
-                super::Write {
+                Write {
                     clock: Some(clock),
-                    ..super::Write::new(true)
+                    ..Write::new(true)
                 },
             )
             .unwrap();
@@ -194,6 +194,117 @@ fn recovery_cadence_uses_one_sample_per_failure_and_waits_for_the_host() {
     cache.recovery_demand(&candidate_key("route", &candidate), false);
 }
 
+/// Score cooling never moves the recovery cadence, and a snapshot does not
+/// carry the cadence: an imported cache starts recovery from nothing.
+#[test]
+fn recovery_cadence_is_independent_of_cooling_and_not_exported() {
+    let (mut config, clock, candidate) = retry_cache();
+    config.recovery_sample = || 1.0;
+    let cache = CarrierCache::new(config.clone()).unwrap();
+    let key = candidate_key("route", &candidate);
+    cache.recovery_demand(&key, true);
+    for _ in 0..3 {
+        let permit = cache.begin("route", &candidate, true, None).unwrap();
+        let start = permit.start_handle();
+        let host = OpenerLifetime(&start);
+        start.start().unwrap();
+        let at = cache.clock_domain().now();
+        assert!(
+            permit
+                .commit_cadence(crate::AttemptReason::DialFailed, true, at, Some(1.0), None)
+                .is_ok()
+        );
+        drop(permit);
+        drop(host);
+        clock.advance(
+            cache
+                .retry_metrics("route", candidate.kind(), "")
+                .recovery_sampled,
+        );
+    }
+    let cadence = |cache: &CarrierCache| {
+        let m = cache.retry_metrics("route", candidate.kind(), "");
+        (m.recovery_nominal, m.recovery_sampled, m.recovery_retry_at)
+    };
+    let before = cadence(&cache);
+    assert_eq!(before.0, Duration::from_secs(4));
+    let level = cache.score("route", candidate.kind(), "").cooldown_level;
+    cache.record("route", &candidate, CacheOutcome::Failed, true);
+    cache.record("route", &candidate, CacheOutcome::ShortDrop, true);
+    assert!(cache.score("route", candidate.kind(), "").cooldown_level > level);
+    assert_eq!(cadence(&cache), before, "score cooling moved recovery");
+    clock.advance(Duration::from_mins(2));
+    assert_eq!(cadence(&cache), before, "cooling expiry moved recovery");
+
+    let loaded = CarrierCache::new(config).unwrap();
+    loaded.import(&cache.export().unwrap()).unwrap();
+    assert!(loaded.score("route", candidate.kind(), "").cooldown_level > 0);
+    assert_eq!(cadence(&loaded), (Duration::ZERO, Duration::ZERO, None));
+    cache.recovery_demand(&key, false);
+    assert_eq!(cadence(&cache), (Duration::ZERO, Duration::ZERO, None));
+}
+
+/// A protocol RTT sample keeps its sample time and expiry: without an
+/// estimator expiry it lasts the performance window, an estimator expiry
+/// (shorter or longer) replaces the window, and it is reported and ranks
+/// the carrier until exactly then; at its expiry it is absent.
+#[test]
+fn an_rtt_sample_carries_its_time_and_expiry() {
+    let (config, clock, candidate) = retry_cache();
+    let window = config.performance_window;
+    let cache = CarrierCache::new(config).unwrap();
+    let kind = candidate.kind();
+    let report = |at, valid_for| {
+        let observation = CarrierObservation {
+            at: Some(at),
+            rtt: Duration::from_millis(50),
+            valid_for,
+            ..CarrierObservation::default()
+        };
+        cache
+            .report("rtt", kind, "", CacheOutcome::Performance, observation)
+            .unwrap();
+    };
+    let expiry = |sampled: Instant, valid_for: Duration| {
+        let rtt = cache.score("rtt", kind, "").rtt.unwrap();
+        assert_eq!(rtt.value, 0.05);
+        let now = cache.clock_domain().now();
+        assert_eq!(rtt.age, now - sampled);
+        assert_eq!(rtt.valid_for, valid_for);
+        let last = (sampled + valid_for)
+            .checked_sub(Duration::from_nanos(1))
+            .unwrap();
+        clock.advance(last.duration_since(now));
+        let fresh = cache.score("rtt", kind, "");
+        assert_eq!(
+            fresh.rtt.unwrap().age,
+            valid_for.checked_sub(Duration::from_nanos(1)).unwrap()
+        );
+        clock.advance(Duration::from_nanos(1));
+        let stale = cache.score("rtt", kind, "");
+        assert!(
+            fresh.score > stale.score * 1.4,
+            "{} vs {}",
+            fresh.score,
+            stale.score
+        );
+        assert!(
+            stale.rtt.is_none(),
+            "an expired sample is reported: {stale:?}"
+        );
+    };
+    let sampled = cache.clock_domain().now();
+    clock.advance(Duration::from_secs(1));
+    report(sampled, Duration::ZERO);
+    expiry(sampled, window);
+    let sampled = cache.clock_domain().now();
+    report(sampled, Duration::from_secs(10));
+    expiry(sampled, Duration::from_secs(10));
+    let sampled = cache.clock_domain().now();
+    report(sampled, Duration::from_secs(300));
+    expiry(sampled, Duration::from_secs(300));
+}
+
 #[test]
 fn snapshot_keeps_the_level_without_delaying_recovery() {
     let (config, clock, candidate) = retry_cache();
@@ -214,16 +325,20 @@ fn snapshot_keeps_the_level_without_delaying_recovery() {
         Err(RetryAdmission::Cooling)
     ));
 
-    let mut legacy: serde_json::Value = serde_json::from_slice(&snapshot).unwrap();
-    let cooling = legacy["entries"][0]["cooling"].as_object_mut().unwrap();
+    let mut without_level: serde_json::Value = serde_json::from_slice(&snapshot).unwrap();
+    let cooling = without_level["entries"][0]["cooling"]
+        .as_object_mut()
+        .unwrap();
     cooling.remove("level");
-    let older = CarrierCache::new(config).unwrap();
-    older.import(&serde_json::to_vec(&legacy).unwrap()).unwrap();
-    let saved_wait = older.score("route", kind, "").cooldown.unwrap();
+    let defaulted = CarrierCache::new(config).unwrap();
+    defaulted
+        .import(&serde_json::to_vec(&without_level).unwrap())
+        .unwrap();
+    let saved_wait = defaulted.score("route", kind, "").cooldown.unwrap();
     assert_eq!(saved_wait.remaining, Duration::from_secs(55));
-    assert_eq!(older.score("route", kind, "").cooldown_level, 0);
-    fault(&older);
-    assert_eq!(older.score("route", kind, "").cooldown_level, 1);
+    assert_eq!(defaulted.score("route", kind, "").cooldown_level, 0);
+    fault(&defaulted);
+    assert_eq!(defaulted.score("route", kind, "").cooldown_level, 1);
 
     clock.advance(Duration::from_secs(55));
     let score = loaded.score("route", kind, "");
@@ -433,6 +548,27 @@ fn cooldown_events_publish_committed_waits_and_one_reset_per_sequence() {
     report(reset);
     assert!(events.try_recv().is_err());
     assert_eq!(cache.score(key, kind, "").cooldown_level, 0);
+}
+
+#[test]
+fn a_snapshot_with_an_extra_version_field_imports() {
+    let (config, _, candidate) = retry_cache();
+    let original = CarrierCache::new(config.clone()).unwrap();
+    original.record("route", &candidate, CacheOutcome::Failed, true);
+    let mut snapshot: serde_json::Value =
+        serde_json::from_slice(&original.export().unwrap()).unwrap();
+    assert!(snapshot.get("version").is_none());
+    snapshot["version"] = 2.into();
+
+    let imported = CarrierCache::new(config).unwrap();
+    imported
+        .import(&serde_json::to_vec(&snapshot).unwrap())
+        .unwrap();
+    assert_eq!(
+        imported.score("route", candidate.kind(), "").cooldown_level,
+        original.score("route", candidate.kind(), "").cooldown_level
+    );
+    assert_eq!(imported.export().unwrap(), original.export().unwrap());
 }
 
 #[test]
@@ -797,7 +933,7 @@ fn recovery_gate_ignores_a_cutoff_that_had_passed() {
         (at.checked_sub(Duration::from_secs(1)), retry),
         (Some(at + Duration::from_mins(2)), retry),
     ] {
-        assert_eq!(super::recovery_gate(&recovery, cutoff), want, "{cutoff:?}");
+        assert_eq!(recovery_gate(&recovery, cutoff), want, "{cutoff:?}");
     }
 }
 
@@ -849,4 +985,29 @@ fn a_pipe_gain_outside_an_outage_makes_earlier_drops_final() {
     let score = cache.score("a", candidate.kind(), "");
     assert_eq!(score.cooldown_level, 1);
     assert!(score.short_drops > 0.0);
+}
+
+#[test]
+fn last_fault_survives_a_health_reset() {
+    let (config, clock, candidate) = retry_cache();
+    let reset = config.health_reset;
+    let cache = CarrierCache::new(config).unwrap();
+    let at = cache.clock_domain().now();
+    cache.record("route", &candidate, CacheOutcome::Failed, true);
+    clock.advance(reset + Duration::from_mins(2));
+    let healthy = CarrierObservation {
+        duration: reset,
+        ..CarrierObservation::default()
+    };
+    cache
+        .update(
+            &candidate_key("route", &candidate),
+            CacheOutcome::Recovered,
+            healthy,
+            Write::new(false),
+        )
+        .unwrap();
+    assert_eq!(cache.score("route", candidate.kind(), "").cooldown_level, 0);
+    // The quota affinity return hold still counts from the fault.
+    assert_eq!(cache.fault_since("route", &candidate), Some(at));
 }

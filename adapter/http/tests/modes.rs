@@ -151,7 +151,7 @@ async fn open_controller(
     let controller = SessionController::new(ControllerOptions::new(domain, candidates))?;
     let (session, control) = controller.open(config(), SessionTarget::default()).await?;
     if let Some(control) = control {
-        control.release().unwrap();
+        control.release()?;
         control.done().await;
     }
     Ok(session)

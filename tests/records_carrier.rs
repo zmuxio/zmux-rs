@@ -131,10 +131,16 @@ struct BatchWriter {
 impl zmux::adapter::ChunkWrite for BatchWriter {
     fn poll_write_chunks(
         self: Pin<&mut Self>,
-        _: &mut Context<'_>,
-        _: &mut [zmux::Chunk],
+        cx: &mut Context<'_>,
+        chunks: &mut [zmux::Chunk],
     ) -> Poll<io::Result<usize>> {
-        panic!("a batch carrier gets batches");
+        // A committed cover gets its own identified message receipt.
+        let mut bytes = Vec::new();
+        for chunk in chunks {
+            bytes.extend_from_slice(chunk);
+            chunk.clear();
+        }
+        self.poll_write_message_batch(cx, &mut [zmux::Chunk::from(bytes)])
     }
 
     fn takes_message_batches(&self) -> bool {
@@ -209,4 +215,171 @@ async fn a_batch_of_messages_is_one_write_call() {
     })
     .await
     .unwrap();
+}
+
+#[tokio::test]
+async fn split_stream_messages_settle_from_the_carrier_batch_receipt() {
+    use zmux::shaping::{Caps, RecordPlan, RecordView, ShapedPipe, Shaper};
+    struct Cut;
+    impl Shaper for Cut {
+        fn capabilities(&self) -> Caps {
+            Caps::PLAN
+        }
+        fn sample_record(&mut self, v: &RecordView) -> RecordPlan {
+            let mut p = RecordPlan::default();
+            if v.seq == 0 {
+                p.max_len = 100;
+                p.flush = true;
+            }
+            p
+        }
+    }
+    let (a, b) = pair();
+    let calls = Arc::new(Mutex::new(Vec::new()));
+    let writer = BatchWriter {
+        tx: a.tx.clone(),
+        calls: calls.clone(),
+    };
+    let io = PipeIo::from_chunk_halves(a, writer)
+        .records()
+        .with_write_overhead(7);
+    let (client, server) = tokio::join!(
+        Session::connect(io, Config::default()),
+        Session::accept(PipeIo::new(b).records(), Config::default())
+    );
+    let (client, server) = (client.unwrap(), server.unwrap());
+    let (mut send, _recv) = client.open_bi().await.unwrap();
+    send.write_all(b"x").await.unwrap();
+    let (_send, mut recv) = server.accept_bi().await.unwrap();
+    assert_eq!(recv.read(&mut [0; 1]).await.unwrap(), Some(1));
+    calls.lock().unwrap().clear();
+    client
+        .set_shaper(
+            Some(Arc::new(|_: &ShapedPipe| {
+                Some(Box::new(Cut) as Box<dyn Shaper>)
+            })),
+            None,
+        )
+        .unwrap();
+    let data = vec![9; 6000];
+    send.write_all(&data).await.unwrap();
+    let mut got = vec![0; 6000];
+    recv.read_exact(&mut got).await.unwrap();
+    assert_eq!(got, data);
+    let stats = client.shaping_stats();
+    let messages = calls.lock().unwrap().clone();
+    assert_eq!(messages, [2]);
+    assert_eq!(stats.record_splits, 1);
+    assert_eq!(stats.ledger.measured_bytes, 6 + 7); // continuation header and message envelope
+}
+
+#[tokio::test]
+async fn frozen_message_cover_after_the_carrier_takes_the_prefix() {
+    use std::time::Duration;
+    use zmux::shaping::{
+        Account, Budget, Caps, Injection, InjectionAmount, Placement, ProfileLimits, RecordPlan,
+        RecordView, ShapedPipe, Shaper, ShapingBudget,
+    };
+    struct Delayed;
+    impl Shaper for Delayed {
+        fn capabilities(&self) -> Caps {
+            Caps::PLAN
+        }
+        fn sample_record(&mut self, view: &RecordView) -> RecordPlan {
+            let mut p = RecordPlan::default();
+            match view.seq {
+                0 => p.max_len = 100,
+                1 => {
+                    p.delay = Duration::from_secs(3600);
+                    p.effects.inject = Some(Some(Injection::new(
+                        1,
+                        view.now,
+                        InjectionAmount::Len(10),
+                        Placement::Standalone,
+                    )));
+                }
+                _ => {}
+            }
+            p
+        }
+    }
+    for (replace, sealed) in [(true, false), (false, false), (true, true), (false, true)] {
+        let (a, b) = pair();
+        let calls = Arc::new(Mutex::new(Vec::new()));
+        let writer = BatchWriter {
+            tx: a.tx.clone(),
+            calls: calls.clone(),
+        };
+        let mut client_io = PipeIo::from_chunk_halves(a, writer).records();
+        let mut server_io = PipeIo::new(b).records();
+        if sealed {
+            use zmux::proto::seal::{Opener, Sealer, aes_256_gcm};
+            let protect = |io: PipeIo, send: u8, recv: u8| {
+                io.seal_records(
+                    Sealer::new(aes_256_gcm(), vec![send; 32]),
+                    Opener::new(aes_256_gcm(), vec![recv; 32]),
+                )
+            };
+            client_io = protect(client_io, 1, 2);
+            server_io = protect(server_io, 2, 1);
+        }
+        let (client, server) = tokio::join!(
+            Session::connect(client_io, Config::default()),
+            Session::accept(server_io, Config::default())
+        );
+        let (client, server) = (client.unwrap(), server.unwrap());
+        let (mut send, _r) = client.open_bi().await.unwrap();
+        send.write_all(b"x").await.unwrap();
+        let (_s, mut recv) = server.accept_bi().await.unwrap();
+        recv.read_exact(&mut [0; 1]).await.unwrap();
+        calls.lock().unwrap().clear();
+        let account = Account::new(100, 100, 0, 0);
+        let profile = ProfileLimits::new(10, 0, 100, Duration::from_secs(3600));
+        client
+            .set_shaper(
+                Some(Arc::new(|_: &ShapedPipe| {
+                    Some(Box::new(Delayed) as Box<dyn Shaper>)
+                })),
+                Some(ShapingBudget::new(move || {
+                    Budget::new(Some(account), Some(profile), false)
+                })),
+            )
+            .unwrap();
+        send.write_all(&[9; 200]).await.unwrap();
+        let mut got = [0; 200];
+        let n = recv.read(&mut got).await.unwrap().unwrap();
+        assert!(n > 0 && n < got.len());
+        assert_eq!(*calls.lock().unwrap(), [1]);
+        let frozen = client.shaping_stats();
+        assert_eq!((frozen.wire_spent, frozen.injection_accepted_bytes), (0, 0));
+        assert!(frozen.ledger.policy.unwrap().reserved_bytes >= 10);
+        if replace {
+            client.set_shaper(None, None).unwrap();
+        } else {
+            let mut limits = client.shaping_limits();
+            limits.profile = Some(ProfileLimits::new(10, 0, 100, Duration::ZERO));
+            client.set_shaping_limits(limits).unwrap();
+        }
+        recv.read_exact(&mut got[n..]).await.unwrap();
+        assert_eq!(got, [9; 200]);
+        assert_eq!(
+            &*calls.lock().unwrap(),
+            if replace { &[1, 1][..] } else { &[1, 1, 1][..] }
+        );
+        let final_stats = client.shaping_stats();
+        assert_eq!(
+            (final_stats.wire_spent, final_stats.injection_sent_bytes),
+            if replace {
+                (0, 0)
+            } else {
+                (10 + u64::from(sealed) * 16, 10)
+            }
+        );
+        if sealed {
+            send.write_all(b"next").await.unwrap();
+            let mut next = [0; 4];
+            recv.read_exact(&mut next).await.unwrap();
+            assert_eq!(&next, b"next");
+        }
+    }
 }

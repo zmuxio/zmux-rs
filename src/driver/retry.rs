@@ -77,8 +77,7 @@ pub(super) struct Cooling<P> {
     pub(super) local: Option<LocalCooldown>,
 }
 
-/// Ephemeral exact details that the v2 interchange format omits.
-
+/// Process-local details of an active cooldown.
 #[derive(Debug, Clone, Copy)]
 pub(super) struct LocalCooldown {
     pub(super) episode: u64,

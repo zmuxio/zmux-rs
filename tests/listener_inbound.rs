@@ -198,7 +198,18 @@ async fn an_unknown_join_gets_no_answer() {
         assert!(!matches!(joined, Ok(Ok(()))));
         let _ = handled.await;
         assert_eq!(lb.stats().rejected, 1);
-        assert!(wrote.lock().unwrap().is_empty());
+        // Only the parameters a listener writes on every new carrier before
+        // classifying it (SPEC.md Section 13.2 rule 7): no answer to the join.
+        let wrote = wrote.lock().unwrap().clone();
+        let magic = [0xff, 0x51, 0x53, 0x30, 0x0d, 0x0a, 0x0d, 0x0a];
+        assert!(
+            wrote.is_empty()
+                || wrote
+                    .windows(magic.len())
+                    .position(|w| w == magic)
+                    .is_some_and(|at| at <= 8),
+            "{wrote:02x?}"
+        );
         assert!(client.close_reason().is_none());
     })
     .await

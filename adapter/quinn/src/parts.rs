@@ -139,10 +139,12 @@ impl<S: SendPart> ChunkWrite for QuicSend<S> {
         chunks: &mut [zmux::Chunk],
     ) -> Poll<io::Result<usize>> {
         let this = self.as_mut().get_mut();
-        if this.staged.is_empty() {
-            this.staged
-                .extend(chunks.iter().cloned().map(zmux::Chunk::into_bytes));
-        }
+        // Staged from this call's chunks every time: a call that returned
+        // `Pending` took nothing, and the next one may offer other chunks
+        // (a different limit, say), of which the stream must take only these.
+        this.staged.clear();
+        this.staged
+            .extend(chunks.iter().cloned().map(zmux::Chunk::into_bytes));
         let result = std::task::ready!(this.stream.poll_send_bytes(cx, &mut this.staged));
         this.staged.clear();
         let taken = result?;
@@ -588,6 +590,9 @@ impl Delivery {
         I: CarrierState<C::Send, C::Recv>,
     {
         state.close().claim();
+        // Once admission stopped, the transferred pipes own the lane
+        // receiver: it stops with the last of them.
+        let released = state.close().released();
         let weak = Arc::downgrade(&state);
         let default_hint = conn.hints(Some(&listener));
         let hint = || match &admitted {
@@ -607,13 +612,12 @@ impl Delivery {
         };
         tokio::join!(
             pipes,
-            accept_lanes(
-                &conn,
-                &weak,
-                Some(&listener),
-                &hint,
-                stopping(self.stopped.clone(), Stop::All)
-            ),
+            accept_lanes(&conn, &weak, Some(&listener), &hint, async {
+                tokio::select! {
+                    () = stopping(self.stopped.clone(), Stop::All) => {},
+                    () = released => {},
+                }
+            }),
         );
     }
 }
@@ -622,9 +626,9 @@ impl Delivery {
 async fn accept_pipes<C, I>(
     conn: &C,
     state: &std::sync::Weak<I>,
-    listener: Option<&zmux::Listener>,
-    hint: &(impl Fn() -> zmux::PipeHint + Sync),
-    first: Option<(PipeIo, zmux::PipeHint)>,
+    listener: Option<&Listener>,
+    hint: &(impl Fn() -> PipeHint + Sync),
+    first: Option<(PipeIo, PipeHint)>,
     stop: impl Future<Output = ()>,
 ) where
     C: StreamConn,
@@ -665,8 +669,8 @@ async fn accept_pipes<C, I>(
 pub(crate) async fn accept_lanes<C, I>(
     conn: &C,
     state: &std::sync::Weak<I>,
-    listener: Option<&zmux::Listener>,
-    hint: &(impl Fn() -> zmux::PipeHint + Sync),
+    listener: Option<&Listener>,
+    hint: &(impl Fn() -> PipeHint + Sync),
     stop: impl Future<Output = ()>,
 ) where
     C: StreamConn,
@@ -701,13 +705,35 @@ pub(crate) async fn accept_lanes<C, I>(
 #[derive(Default)]
 pub struct ConnectionClose {
     owned: std::sync::atomic::AtomicBool,
+    host: std::sync::atomic::AtomicBool,
     code: std::sync::atomic::AtomicU64,
+    /// Dropped with the carrier state, which its pipes and lanes keep:
+    /// its receivers learn that the last of them is gone.
+    released: watch::Sender<()>,
 }
 
 impl ConnectionClose {
+    /// Resolves once the carrier state that holds this is gone.
+    fn released(&self) -> impl Future<Output = ()> + Send + 'static + use<> {
+        let mut released = self.released.subscribe();
+        async move {
+            let _ = released.changed().await;
+        }
+    }
+
     /// Claims the connection once admission transferred it to zmux.
     fn claim(&self) {
-        self.owned.store(true, std::sync::atomic::Ordering::Relaxed);
+        if !self.host.load(std::sync::atomic::Ordering::Relaxed) {
+            self.owned.store(true, std::sync::atomic::Ordering::Relaxed);
+        }
+    }
+
+    /// Leaves the connection to the host that handed it over: zmux never
+    /// closes it, whatever claims it afterwards.
+    pub fn leave_to_host(&self) {
+        self.host.store(true, std::sync::atomic::Ordering::Relaxed);
+        self.owned
+            .store(false, std::sync::atomic::Ordering::Relaxed);
     }
 
     /// Remembers the application code of the last pipe to finish.
@@ -738,8 +764,7 @@ pub trait DatagramConn: Send + Sync + 'static {
 
 /// The datagrams of a connection as the datagram channels of its stream
 /// pipes: each starts with a varint that names the pipe, its QUIC stream
-/// ID (or the Quarter Stream ID of an HTTP/3 request, which makes it an
-/// HTTP Datagram). One receive loop routes the connection's datagrams to
+/// ID. One receive loop routes the connection's datagrams to
 /// its pipes, which may belong to several sessions; it starts with the
 /// first pipe that receives and stops when this state is gone. Its
 /// datagrams belong to zmux.
@@ -787,28 +812,9 @@ impl<C: DatagramConn> Datagrams<C> {
     /// (its QUIC stream ID): a [`DatagramChannel`] for
     /// [`PipeIo::with_datagram_channel`].
     pub fn channel(self: &Arc<Self>, id: u64) -> Arc<QuicChannel<C>> {
-        self.channel_with_routing(id, None)
-    }
-
-    /// The HTTP Datagrams of a request. The Quarter Stream ID is carrier
-    /// framing. The channel is available when the peer negotiated HTTP Datagrams.
-    pub fn http_datagram_channel(
-        self: &Arc<Self>,
-        quarter_stream_id: u64,
-        enabled: Box<dyn Fn() -> bool + Send + Sync>,
-    ) -> Arc<QuicChannel<C>> {
-        self.channel_with_routing(quarter_stream_id, Some(enabled))
-    }
-
-    fn channel_with_routing(
-        self: &Arc<Self>,
-        id: u64,
-        http_enabled: Option<Box<dyn Fn() -> bool + Send + Sync>>,
-    ) -> Arc<QuicChannel<C>> {
         Arc::new(QuicChannel {
             datagrams: self.clone(),
             id: std::sync::atomic::AtomicU64::new(id),
-            http_enabled,
         })
     }
 
@@ -830,7 +836,6 @@ impl<C: DatagramConn> Datagrams<C> {
 pub struct QuicChannel<C: DatagramConn> {
     datagrams: Arc<Datagrams<C>>,
     id: std::sync::atomic::AtomicU64,
-    http_enabled: Option<Box<dyn Fn() -> bool + Send + Sync>>,
 }
 
 impl<C: DatagramConn> std::fmt::Debug for QuicChannel<C> {
@@ -856,17 +861,10 @@ impl<C: DatagramConn> QuicChannel<C> {
 
 impl<C: DatagramConn> DatagramChannel for QuicChannel<C> {
     fn channel_prefix(&self) -> DatagramChannelPrefix {
-        if self.http_enabled.is_some() {
-            DatagramChannelPrefix::Carrier(self.id())
-        } else {
-            DatagramChannelPrefix::Pipe(self.id())
-        }
+        DatagramChannelPrefix::Pipe(self.id())
     }
 
     fn datagram_capacity(&self) -> (usize, usize) {
-        if self.http_enabled.as_ref().is_some_and(|u| !u()) {
-            return (0, 0);
-        }
         let room = self.datagrams.conn.max_datagram_size();
         // The carrier exposes the minimum of its MTU and the peer's limit.
         // Declare the first usable size as this connection's service capacity.

@@ -211,6 +211,21 @@ mod tests {
         }
     }
 
+    #[cfg(all(feature = "test-hooks", feature = "tokio", not(loom)))]
+    #[test]
+    fn ordinary_backoff_default_and_full_jitter() {
+        let mut options = Backoff::default();
+        assert_eq!(
+            with_fixture_sample(0.0, || options.delay(1)),
+            (Duration::from_millis(800), 1)
+        );
+        options.jitter = 1.0;
+        assert_eq!(
+            with_fixture_sample(0.25, || options.delay(1)),
+            (Duration::from_millis(250), 1)
+        );
+    }
+
     #[test]
     fn jitter_includes_both_endpoints() {
         let nominal = Duration::from_secs(1);

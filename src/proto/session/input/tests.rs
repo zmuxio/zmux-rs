@@ -212,12 +212,15 @@ fn a_shared_receive_root_is_charged_once_and_released_when_sparse() {
     );
     assert_eq!(recv.receive_root_capacity(), capacity);
 
+    // At its budget the receive memory gives up a sparse root.
+    recv.set_memory_pressure(true);
     let mut sink = [0; LEN];
     assert_eq!(
         recv.read(key(&recv, UNI), &mut sink).unwrap().unwrap().0,
         LEN
     );
-    assert_eq!(recv.receive_root_capacity(), 5000);
+    // The rest is copied into a pooled block of its size class.
+    assert_eq!(recv.receive_root_capacity(), LEN.next_power_of_two());
     assert_eq!(
         recv.read(key(&recv, next), &mut sink).unwrap().unwrap().0,
         LEN
@@ -423,8 +426,12 @@ fn retired_read_buffers_stay_within_twice_the_referenced_bytes() {
         a.receive(PipeId(0), &back, now);
     };
     // Small pieces, one per buffer, unread.
-    for _ in 0..20 {
+    for round in 0..20 {
         deliver(&mut a, &mut b, &[1; 5000]);
+        if round == 0 {
+            // The stream exists; the receive memory is at its budget from now.
+            b.set_memory_pressure(true);
+        }
         let (retired, referenced) = b.recv_bound();
         assert!(
             retired <= 2 * referenced,
@@ -546,6 +553,49 @@ fn fin_only_frames_go_without_session_credit() {
     assert_eq!(r.final_size, Some(r.received), "s1's FIN arrived");
 }
 
+/// Without memory pressure, and below the receive window, sparse retired
+/// read buffers stay as they arrived: nothing is copied out of them.
+#[test]
+fn sparse_retired_buffers_are_not_compacted_without_pressure() {
+    let (mut a, mut b, now) = pair();
+    let s = a.open(Dir::Uni).unwrap();
+    let mut out = TransmitBuf::default();
+    let mut now = now;
+    for next in 0..20 {
+        now += Duration::from_millis(10);
+        a.handle_timeout(now);
+        a.write(s, &[1; 500]).unwrap();
+        let mut wire = Vec::new();
+        while a.wants_write(PipeId(0)) {
+            a.poll_transmit(PipeId(0), now, &mut out);
+            if out.is_empty() {
+                break;
+            }
+            out.copy_to_vec(&mut wire);
+        }
+        let backing = Backing {
+            id: 5000 + next,
+            size: 128 * 1024,
+        };
+        assert!(b.receive_buffer(PipeId(0), &Bytes::from(wire), backing, now) > 0);
+        while b.poll_event().is_some() {}
+    }
+    let (retired, referenced) = b.recv_bound();
+    assert!(
+        retired > 2 * referenced,
+        "{retired} bytes of retired buffers for {referenced} referenced stay put"
+    );
+    b.set_memory_pressure(true);
+    let k = key(&b, UNI);
+    let mut sink = [0u8; 1];
+    b.read(k, &mut sink).unwrap();
+    let (retired, referenced) = b.recv_bound();
+    assert!(
+        retired <= 2 * referenced,
+        "pressure compacts: {retired} for {referenced}"
+    );
+}
+
 /// The bound on retired read buffers is checked again when data is
 /// consumed, not only when the reads move on: buffers shared by two streams,
 /// one of which is read to its end
@@ -588,6 +638,9 @@ fn consumption_rechecks_the_read_buffer_bound() {
             out.copy_to_vec(&mut back);
         }
         a.receive(PipeId(0), &back, now);
+        if next == 0 {
+            b.set_memory_pressure(true);
+        }
     }
     // The first stream is read to its end; nothing more arrives.
     let k1 = key(&b, UNI);
@@ -629,7 +682,11 @@ fn pipe_snapshot_keeps_epoch_and_distinguishes_missing_lane_positions() {
     let initial = a.pipe_info(PipeId(0)).unwrap();
     assert_eq!(initial.epoch, Some(0));
     assert_eq!(initial.replace_by, now.checked_add(period * 2));
-    assert_eq!(initial.lanes, [] as [crate::LaneStats; 0]);
+    assert!(
+        initial.lanes.is_empty(),
+        "unexpected lanes: {:?}",
+        initial.lanes
+    );
     assert!(a.pipe_info(PipeId(99)).is_none());
 
     let outbound = a.out_mut(0).unwrap();

@@ -13,8 +13,10 @@
 use std::time::{Duration, Instant};
 
 use crate::proto::Error;
-use crate::proto::frame::{Frame, PipeStatus, PipeStatusValue};
+use crate::proto::frame::{Frame, PipeHold, PipeStatus, PipeStatusValue};
+use crate::proto::session::hold;
 use crate::proto::session::output::Records;
+use crate::proto::session::pipes::RequestStatus;
 use crate::proto::session::pipes::{Attachment, History, OutPipe, OutState, SentFrame, TierState};
 use crate::proto::session::sched::NOTSENT_LOWAT;
 use crate::proto::session::{
@@ -44,7 +46,8 @@ pub(in crate::proto::session) struct Class {
 impl Class {
     /// Whether the attachment's outbound pipe is usable in this class.
     pub(in crate::proto::session) fn usable(self, a: &Attachment) -> bool {
-        a.standby() == self.standby
+        hold::may_send(a.held(), hold::SendClass::Data)
+            && a.standby() == self.standby
             && a.health().is_none_or(|health| {
                 !health.exclusion.send && (self.probation_ok || !health.outbound_held())
             })
@@ -374,6 +377,11 @@ impl SessionCore {
         let generation = tiers.view_generation;
         if tiers.views.borrow().generation != Some(generation) {
             let mut v = tiers.views.borrow_mut();
+            #[cfg(all(feature = "test-hooks", feature = "tokio", not(loom)))]
+            self.driver_work.update(|mut work| {
+                work.empty_path_scans += 1;
+                work
+            });
             self.build_views(&mut v);
             v.generation = Some(generation);
         }
@@ -453,12 +461,11 @@ impl SessionCore {
         // (non-standby, then the lowest priority), then the lowest one-way
         // delay.
         v.control.clear();
+        // A held pipe carries no session control frame (rule S1a).
         v.control.extend((0..self.atts.len()).filter(|&i| {
-            self.atts
-                .at(i)
-                .out()
-                .and_then(OutPipe::control_rank)
-                .is_some()
+            let a = self.atts.at(i);
+            hold::may_send(a.held(), hold::SendClass::Control)
+                && a.out().and_then(OutPipe::control_rank).is_some()
         }));
         let key = |i: usize| {
             let a = self.atts.at(i);
@@ -603,12 +610,14 @@ impl SessionCore {
         }
         let gate = match inputs.class {
             Some(class) => {
+                #[cfg(all(feature = "test-hooks", feature = "tokio", not(loom)))]
+                self.count_gate_build();
                 let mut c = self.cascade(backlog);
                 Gate::of(class, inputs.loads.iter().map(|t| c.next(t)))
             }
             None => None,
         };
-        debug_assert_eq!(gate, self.gate(), "gate inputs out of date");
+        debug_assert_eq!(gate, self.build_gate(), "gate inputs out of date");
         gate
     }
 
@@ -642,6 +651,23 @@ impl SessionCore {
 
     /// The tier gate now; `None` when no pipe is usable.
     pub(in crate::proto::session) fn gate(&self) -> Option<Gate> {
+        let gate = self.build_gate();
+        #[cfg(all(feature = "test-hooks", feature = "tokio", not(loom)))]
+        if gate.is_some() {
+            self.count_gate_build();
+        }
+        gate
+    }
+
+    #[cfg(all(feature = "test-hooks", feature = "tokio", not(loom)))]
+    fn count_gate_build(&self) {
+        self.driver_work.update(|mut work| {
+            work.gate_builds += 1;
+            work
+        });
+    }
+
+    fn build_gate(&self) -> Option<Gate> {
         let class = self.class()?;
         let views = self.views();
         let mut c = self.cascade(self.waiting_data());
@@ -1055,6 +1081,7 @@ impl SessionCore {
         o.report_tier(a.tier().settings());
         o.report_quality_band(self.pipe_band_setting(pipe));
         o.fate_group = a.fate_group();
+        o.hold = a.tier().hold_sources().0;
         if let Some(mode) = self.pipe_record_mode(pipe) {
             o.record_mode = Inherit::Set(mode);
         }
@@ -1145,7 +1172,11 @@ impl SessionCore {
     /// of the effective values.
     fn change_tier(&mut self, i: usize, f: impl FnOnce(&mut TierState)) {
         let before = effective(self.atts.at(i));
+        let hold = self.atts.at(i).tier().hold_sources();
         f(self.atts.at_mut(i).tier_mut());
+        if self.atts.at(i).tier().hold_sources() != hold {
+            self.views_changed();
+        }
         self.report_tier(i, before);
         self.check_standby_takeover();
     }
@@ -1191,6 +1222,8 @@ impl SessionCore {
             opts.weight_value(),
             opts.own_probation(),
         );
+        // A held join: Status 2 in the Hello, an empty first batch.
+        self.atts.at_mut(i).tier_mut().set_hold_local(opts.hold);
     }
 
     // ---- PIPE_STATUS -----------------------------------------------------------------
@@ -1201,7 +1234,7 @@ impl SessionCore {
         &mut self,
         id: u64,
         seq: u64,
-        standby: bool,
+        status: RequestStatus,
         priority: u64,
     ) -> Result<(), Error> {
         const TYPE: u64 = 0x227b_2811;
@@ -1221,7 +1254,9 @@ impl SessionCore {
         if a.out().is_none() || a.unattached() || !a.tier().newer(seq) {
             return Ok(());
         }
-        self.change_tier(i, |t| t.peer_status(seq, standby, priority));
+        let before = a.tier().hold_sources();
+        self.change_tier(i, |t| t.peer_status(seq, status, priority));
+        self.hold_changed(i, before);
         Ok(())
     }
 
@@ -1232,18 +1267,23 @@ impl SessionCore {
         i: usize,
         w: &mut Records<'_>,
     ) -> bool {
-        while let Some((seq, standby, priority)) = self.atts.at(i).tier().owed() {
+        while let Some((seq, status, priority)) = self.atts.at(i).tier().owed() {
             let pipe = self.atts.at(i).id();
-            let frame = Frame::PipeStatus(PipeStatus {
-                pipe_id: pipe,
-                sequence: seq,
-                status: if standby {
-                    PipeStatusValue::Standby
-                } else {
-                    PipeStatusValue::Available
-                },
-                priority,
-            });
+            let frame = match status {
+                RequestStatus::Held => Frame::PipeHold(PipeHold::new(pipe, seq, priority)),
+                RequestStatus::Available | RequestStatus::Standby => {
+                    Frame::PipeStatus(PipeStatus {
+                        pipe_id: pipe,
+                        sequence: seq,
+                        status: if status == RequestStatus::Standby {
+                            PipeStatusValue::Standby
+                        } else {
+                            PipeStatusValue::Available
+                        },
+                        priority,
+                    })
+                }
+            };
             if !w.try_frame(&frame) {
                 return false;
             }
@@ -1265,7 +1305,9 @@ impl SessionCore {
         let class = self.class();
         for i in 0..self.atts.len() {
             let a = self.atts.at(i);
+            // A held pipe never takes over (MULTIPATH Section 9).
             let want = a.tier().receive_standby()
+                && !a.held()
                 && a.standby()
                 && class.is_some_and(|c| c.standby() && c.usable(a));
             if want != a.tier().takeover() {

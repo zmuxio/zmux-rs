@@ -411,6 +411,16 @@ impl SessionCore {
         )
     }
 
+    /// Whether `SESSION_EPOCH` goes on pipe `id`: an epoch pipe that is not
+    /// held (MULTIPATH Section 10.7, rule S1a).
+    fn epoch_send_pipe(&self, id: u64) -> bool {
+        self.epoch_pipe(id)
+            && crate::proto::session::hold::may_send(
+                self.att(id).is_some_and(Attachment::held),
+                crate::proto::session::hold::SendClass::Control,
+            )
+    }
+
     /// Moves the exchange on by time: the old epoch's deletion, a wanted offer, the
     /// policy's own advances.
     pub(in crate::proto::session) fn epoch_progress(&mut self, now: Instant) {
@@ -435,7 +445,7 @@ impl SessionCore {
                         .period
                         .is_some_and(|p| now.saturating_duration_since(ep.stable_at) >= p)
                     || policy.joins.is_some_and(|n| ep.joins >= n);
-                if due && self.atts.iter().any(|a| self.epoch_pipe(a.id())) {
+                if due && self.atts.iter().any(|a| self.epoch_send_pipe(a.id())) {
                     self.send_offer();
                 }
             }
@@ -771,7 +781,7 @@ impl SessionCore {
         let Some(ep) = self.epochs() else {
             return false;
         };
-        if ep.own.is_none() || !self.epoch_pipe(id) {
+        if ep.own.is_none() || !self.epoch_send_pipe(id) {
             return false;
         }
         match ep.sent.iter().find(|(p, _)| *p == id) {

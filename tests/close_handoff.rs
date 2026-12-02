@@ -413,7 +413,7 @@ async fn shutdown_waits_for_connection_close_on_each_joined_carrier() {
     let (client, server, listener, first) = setup(untimed_close(config())).await;
     let second = Arc::new(Stall::default());
     let joined = client
-        .test_join(carrier(&listener, &second, false), PipeOptions::new())
+        .add_pipe(carrier(&listener, &second, false), PipeOptions::new())
         .await
         .unwrap();
     joined.attached().await.unwrap();
@@ -461,7 +461,7 @@ async fn a_graceful_pipe_keeps_its_writer_until_the_carrier_accepts_shutdown() {
         let (client, server, listener, _) = setup(config()).await;
         let stalled = Arc::new(Stall::default());
         let local = client
-            .test_join(carrier(&listener, &stalled, false), PipeOptions::new())
+            .add_pipe(carrier(&listener, &stalled, false), PipeOptions::new())
             .await
             .unwrap();
         let remote = server.pipe(local.id()).expect("attached on the peer");
@@ -517,7 +517,7 @@ async fn write_is_blocked(stall: &Stall) {
 async fn add_pipe_waits_for_the_attachment() {
     let (client, _server, listener, _) = setup(config()).await;
     let stall = Arc::new(Stall::default());
-    let mut joining = pin!(client.test_join(carrier(&listener, &stall, true), PipeOptions::new(),));
+    let mut joining = pin!(client.add_pipe(carrier(&listener, &stall, true), PipeOptions::new(),));
     assert!(is_pending(joining.as_mut()).await);
     write_is_blocked(&stall).await;
     assert!(is_pending(joining.as_mut()).await);
@@ -554,7 +554,7 @@ async fn add_pipe_times_out_and_leaves_no_pipe() {
     let limit = c.join_timeout;
     let (client, server, listener, _) = setup(c).await;
     let stall = Arc::new(Stall::default());
-    let mut joining = pin!(client.test_join(carrier(&listener, &stall, true), PipeOptions::new()));
+    let mut joining = pin!(client.add_pipe(carrier(&listener, &stall, true), PipeOptions::new()));
     assert!(is_pending(joining.as_mut()).await);
     write_is_blocked(&stall).await;
     tokio::time::advance(limit.checked_sub(Duration::from_millis(1)).unwrap()).await;
@@ -583,7 +583,7 @@ async fn a_cancelled_add_pipe_aborts_the_pipe() {
     let stall = Arc::new(Stall::default());
     {
         let mut joining =
-            pin!(client.test_join(carrier(&listener, &stall, true), PipeOptions::new()));
+            pin!(client.add_pipe(carrier(&listener, &stall, true), PipeOptions::new()));
         assert!(is_pending(joining.as_mut()).await);
         write_is_blocked(&stall).await;
         assert!(is_pending(joining.as_mut()).await);
@@ -599,7 +599,7 @@ async fn a_cancelled_add_pipe_aborts_the_pipe() {
 async fn add_pipe_fails_when_the_pipe_or_the_session_goes() {
     let (client, _server, listener, _) = setup(config()).await;
     let stall = Arc::new(Stall::default());
-    let mut joining = pin!(client.test_join(carrier(&listener, &stall, true), PipeOptions::new()));
+    let mut joining = pin!(client.add_pipe(carrier(&listener, &stall, true), PipeOptions::new()));
     assert!(is_pending(joining.as_mut()).await);
     write_is_blocked(&stall).await;
     let pipe = client
@@ -618,7 +618,7 @@ async fn add_pipe_fails_when_the_pipe_or_the_session_goes() {
     );
 
     let stall = Arc::new(Stall::default());
-    let mut joining = pin!(client.test_join(carrier(&listener, &stall, true), PipeOptions::new()));
+    let mut joining = pin!(client.add_pipe(carrier(&listener, &stall, true), PipeOptions::new()));
     assert!(is_pending(joining.as_mut()).await);
     write_is_blocked(&stall).await;
     client.abort(VarInt::from_u32(1), b"");
@@ -873,7 +873,7 @@ async fn the_close_code_hook_hears_every_end() {
     let l = listener.clone();
     tokio::spawn(async move { l.handle_pipe(PipeIo::new(b), hint()).await });
     let pipe = client
-        .test_join(
+        .add_pipe(
             PipeIo::new(a).with_close_code(told(&removed)),
             PipeOptions::default(),
         )
@@ -963,7 +963,7 @@ async fn the_close_code_hook_follows_the_carriers_release() {
         Arc::new(Mutex::new(Vec::new())),
     );
     let pipe = client
-        .test_join(
+        .add_pipe(
             PipeIo::new(Dropped(a, gone.clone())).with_close_code(hooked(&gone, &removed)),
             PipeOptions::default(),
         )

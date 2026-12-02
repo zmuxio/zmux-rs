@@ -1,7 +1,6 @@
 //! Application commands: opening and accepting streams, reading and
 //! writing, termination, priorities, datagrams and pings.
 
-#[cfg(all(any(feature = "tokio", feature = "blocking"), not(loom)))]
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
@@ -17,8 +16,8 @@ use super::stream::{
 use super::streams::Stopped;
 use super::tp::TpValues;
 use super::{
-    CoreEvent, DatagramError, DatagramSendOptions, OpenError, OutDatagram, PacketAdmission,
-    PacketRepresentation, SendPolicy, SessionCore, SessionError, StreamError, di, dir_of_index,
+    CoreEvent, DatagramError, DatagramSendOptions, OpenError, OutDatagram, PacketRepresentation,
+    SendPolicy, SessionCore, SessionError, StreamError, di, dir_of_index,
 };
 use crate::proto::frame::{Dir, Priority};
 use crate::proto::meter::Count;
@@ -115,6 +114,11 @@ impl SessionCore {
         }
         if dir == Dir::Bidi && !self.reserve_local_receive() {
             self.streams.unreserve_local(d);
+            // A waiting opener retries after the budget's next release.
+            if self.memory_blocked_at.is_none() {
+                self.memory_blocked_at = self.current_budget_epoch();
+            }
+            self.memory_opener = true;
             return Err(OpenError::MemoryBudget);
         }
         let peer = self.send_tp();
@@ -285,7 +289,7 @@ impl SessionCore {
     }
 
     /// The sending part, while the application may still write to it.
-    fn writable_part(&self, key: StreamKey) -> Result<&SendPart, StreamError> {
+    pub(super) fn writable_part(&self, key: StreamKey) -> Result<&SendPart, StreamError> {
         let s = self.streams.get(key).ok_or(StreamError::ClosedLocally)?;
         if let Some(f) = s.goaway {
             return Err(f.error());
@@ -374,7 +378,9 @@ impl SessionCore {
     /// Writes as much of `data` as the send buffers take and returns the
     /// count; 0 means wait for [`CoreEvent::StreamWritable`].
     pub fn write(&mut self, key: StreamKey, data: &[u8]) -> Result<usize, StreamError> {
-        let room = self.write_room(key)?;
+        self.writable_part(key)?;
+        let buffer = self.send_buffer();
+        let room = self.streams.send_room(key, buffer);
         let n = usize_sat(room.min(data.len() as u64));
         if n == 0 {
             if !data.is_empty() {
@@ -385,7 +391,7 @@ impl SessionCore {
         let epoch = self.current_budget_epoch();
         let written = self
             .streams
-            .write_slice(key, &data[..n])
+            .write_slice(key, &data[..n], buffer.total)
             .expect("checked by write_room");
         if written < n {
             self.wait_for_write_memory(key, epoch);
@@ -499,7 +505,7 @@ impl SessionCore {
 
     /// Bookkeeping after `n` bytes were written: the application bytes,
     /// the write marks, the fair share and the scheduler.
-    fn wrote(&mut self, key: StreamKey, n: usize, waiting: bool) {
+    pub(super) fn wrote(&mut self, key: StreamKey, n: usize, waiting: bool) {
         self.meter.add(Count::Written, n as u64);
         if let Some(s) = self.streams.get(key) {
             s.count(Count::Written, n as u64);
@@ -517,15 +523,15 @@ impl SessionCore {
 
     /// Registers a writer that waits for room; it is woken once
     /// [`SessionCore::send_room`] is positive again.
-    fn wait_writable(&mut self, key: StreamKey) {
+    pub(super) fn wait_writable(&mut self, key: StreamKey) {
         self.mark_write(key, 0, true);
         self.streams.add_send_waiter(key);
         self.sync_holder(key);
     }
 
-    fn wait_for_write_memory(&mut self, key: StreamKey, epoch: Option<u64>) {
-        if self.write_blocked_at.is_none() {
-            self.write_blocked_at = epoch;
+    pub(super) fn wait_for_write_memory(&mut self, key: StreamKey, epoch: Option<u64>) {
+        if self.memory_blocked_at.is_none() {
+            self.memory_blocked_at = epoch;
         }
         if !self.memory_writers.contains(&key) {
             self.memory_writers.push(key);
@@ -725,6 +731,7 @@ impl SessionCore {
         let Some(s) = self.streams.get_mut(key) else {
             return;
         };
+        let id = s.id;
         let local = s.local;
         let unopened = local && s.id.is_none();
         let Some(send) = s.send.as_mut() else {
@@ -794,11 +801,15 @@ impl SessionCore {
         self.streams.queue_ctrl(key);
         self.wake_send_waiters();
         self.notify_writable(key);
+        if let Some(id) = id {
+            self.end_stream_cover(id);
+        }
     }
 
     /// Answers the peer's `STOP_SENDING` with a reset carrying its code; the
     /// reset keeps nothing reliable.
     pub(super) fn respond_to_stop(&mut self, key: StreamKey, code: u64) {
+        let id = self.peek_stream_id(key);
         let Some(send) = self.streams.send_mut(key) else {
             return;
         };
@@ -827,6 +838,9 @@ impl SessionCore {
         self.unschedule(key);
         self.streams.queue_ctrl(key);
         self.wake_send_waiters();
+        if let Some(id) = id {
+            self.end_stream_cover(id);
+        }
     }
 
     // ---- reading -------------------------------------------------------------
@@ -910,14 +924,36 @@ impl SessionCore {
 
     /// Reads up to `max` bytes as one chunk without copying: a piece of the
     /// received data (the data may be held in several pieces; a chunk ends
-    /// with its piece). Same results as [`SessionCore::read`].
+    /// with its piece). Same results as [`SessionCore::read`], and
+    /// [`StreamError::BorrowLimit`], consuming nothing, when the session's
+    /// read leases cannot take one more: a chunk is a lease of its backing
+    /// until dropped.
     pub fn read_chunk(
         &mut self,
         key: StreamKey,
         max: usize,
     ) -> Result<Option<(super::Chunk, bool)>, StreamError> {
+        #[cfg(all(any(feature = "tokio", feature = "blocking"), not(loom)))]
+        let loan = match self.readable(key) {
+            Ok(Readable::Data(_)) if max != 0 => {
+                let recv = self.streams.recv(key).expect("checked by readable");
+                let (backing, _) = recv.buf.front(&self.receive).expect("readable range");
+                let loans = self.read_loans.get_or_init(Arc::default);
+                Some(loans.acquire(backing).ok_or(StreamError::BorrowLimit)?)
+            }
+            _ => None,
+        };
         self.read_segment(key, max).map(|read| {
-            read.map(|(segment, fin)| (super::Chunk::backed(segment.bytes, segment.backing), fin))
+            read.map(|(segment, fin)| {
+                #[cfg(all(any(feature = "tokio", feature = "blocking"), not(loom)))]
+                let bytes = match loan {
+                    Some(loan) if !segment.bytes.is_empty() => loan.attach(segment.bytes),
+                    _ => segment.bytes,
+                };
+                #[cfg(not(all(any(feature = "tokio", feature = "blocking"), not(loom))))]
+                let bytes = segment.bytes;
+                (super::Chunk::backed(bytes, segment.backing), fin)
+            })
         })
     }
 
@@ -1058,6 +1094,31 @@ impl SessionCore {
         self.read_loans
             .set(Arc::new(super::recv_buf::ReadLoans::with_slots(slots)))
             .is_ok()
+    }
+
+    #[cfg(all(
+        feature = "test-hooks",
+        any(feature = "tokio", feature = "blocking"),
+        not(loom)
+    ))]
+    pub(crate) fn test_read_loan_limits(&self, bytes: usize, slots: usize) -> bool {
+        self.read_loans
+            .set(Arc::new(super::recv_buf::ReadLoans::with_limits(
+                bytes, slots,
+            )))
+            .is_ok()
+    }
+
+    /// The read leases' limits and what the live leases hold: root bytes
+    /// and slots each.
+    #[cfg(all(
+        feature = "test-hooks",
+        any(feature = "tokio", feature = "blocking"),
+        not(loom)
+    ))]
+    pub(crate) fn read_loan_state(&self) -> ((usize, usize), (usize, usize)) {
+        let loans = self.read_loans.get_or_init(Arc::default);
+        (loans.limits(), loans.held())
     }
 
     fn read_with<T: Default>(
@@ -1292,7 +1353,7 @@ impl SessionCore {
 
     /// Sets the session's default scheduling policy.
     pub fn set_scheduler(&mut self, policy: super::Scheduler) {
-        std::sync::Arc::make_mut(&mut self.config).scheduler = policy;
+        Arc::make_mut(&mut self.config).scheduler = policy;
         // The previous policy's state is discarded; the new one starts
         // from its initial state at the next chunk.
         self.reset_round_robin();
@@ -1316,7 +1377,7 @@ impl SessionCore {
     /// Sets the host preference for receive scheduling. Peer path requests
     /// use the per-pipe priority and standby settings.
     pub fn set_receive_scheduler(&mut self, policy: super::Scheduler) {
-        std::sync::Arc::make_mut(&mut self.config).receive_scheduler = policy;
+        Arc::make_mut(&mut self.config).receive_scheduler = policy;
     }
 
     /// Returns the local receive scheduling preference.
@@ -1687,14 +1748,14 @@ impl SessionCore {
         allowed: bool,
         now: Instant,
     ) -> Result<(), DatagramError> {
-        self.send_datagram_with(data, super::DatagramSendOptions::default(), allowed, now)
+        self.send_datagram_with(data, DatagramSendOptions::default(), allowed, now)
     }
 
     /// Queues a session datagram with per-packet settings.
     pub fn send_datagram_with(
         &mut self,
         data: Bytes,
-        options: super::DatagramSendOptions,
+        options: DatagramSendOptions,
         allowed: bool,
         now: Instant,
     ) -> Result<(), DatagramError> {
@@ -1716,6 +1777,14 @@ impl SessionCore {
         }
         self.check_datagram_admission(options, allowed)?;
         self.queue_datagram(self.outgoing_datagram(None, data, options))
+    }
+
+    /// The largest DATAGRAM frame the peer negotiated: its frame and record
+    /// size parameters, whatever the current carriers' records.
+    fn peer_datagram_frame_limit(&self) -> Option<usize> {
+        let peer = self.peer_tp.as_ref()?;
+        let bytes = peer.max_datagram_frame_size().min(peer.max_record_size());
+        (bytes > 0).then(|| usize_sat(bytes))
     }
 
     pub(super) fn structural_datagram_frame_limit(&self) -> Option<usize> {
@@ -1777,7 +1846,7 @@ impl SessionCore {
             key,
             context,
             data,
-            super::DatagramSendOptions::default(),
+            DatagramSendOptions::default(),
             allowed,
             now,
         )
@@ -1787,7 +1856,7 @@ impl SessionCore {
     pub fn set_stream_datagram_options(
         &mut self,
         key: StreamKey,
-        options: super::DatagramSendOptions,
+        options: DatagramSendOptions,
     ) -> Result<(), DatagramError> {
         options
             .deadline_at(self.now)
@@ -1804,14 +1873,14 @@ impl SessionCore {
     pub(crate) fn stream_datagram_options(
         &self,
         key: StreamKey,
-        options: super::DatagramSendOptions,
-    ) -> super::DatagramSendOptions {
+        options: DatagramSendOptions,
+    ) -> DatagramSendOptions {
         options
             .inherit(
                 self.streams
                     .get(key)
                     .and_then(|s| s.datagrams.as_deref())
-                    .map_or_else(super::DatagramSendOptions::default, |d| d.options),
+                    .map_or_else(DatagramSendOptions::default, |d| d.options),
             )
             .inherit(self.config.datagram_config().defaults)
     }
@@ -1822,50 +1891,21 @@ impl SessionCore {
         key: StreamKey,
         context: u64,
         data: Bytes,
-        options: super::DatagramSendOptions,
+        options: DatagramSendOptions,
         allowed: bool,
         now: Instant,
     ) -> Result<(), DatagramError> {
-        match self.admit_stream_packet(
+        let (options, representation) = self.prepare_stream_packet(
             (key, context),
-            data,
+            data.len(),
             options,
             SendPolicy::DatagramOnly,
-            allowed,
             now,
-        )? {
-            PacketAdmission::Datagram => Ok(()),
-            PacketAdmission::Capsule { data, deadline } => {
-                unreachable!(
-                    "datagram-only policy for {} bytes at {deadline:?}",
-                    data.len()
-                )
-            }
-        }
-    }
-
-    /// Selects the packet's representation and admits a datagram in the same owner turn.
-    pub(crate) fn admit_stream_packet(
-        &mut self,
-        flow: (StreamKey, u64),
-        data: Bytes,
-        options: DatagramSendOptions,
-        policy: SendPolicy,
-        allowed: bool,
-        now: Instant,
-    ) -> Result<PacketAdmission, DatagramError> {
-        let (options, representation) =
-            self.prepare_stream_packet(flow, data.len(), options, policy, now)?;
-        match representation {
-            PacketRepresentation::Capsule => Ok(PacketAdmission::Capsule {
-                data,
-                deadline: options.deadline,
-            }),
-            PacketRepresentation::Datagram { stream_id, context } => {
-                self.queue_stream_packet(flow.0, (stream_id, context), data, options, allowed)?;
-                Ok(PacketAdmission::Datagram)
-            }
-        }
+        )?;
+        let PacketRepresentation::Datagram { stream_id, context } = representation else {
+            unreachable!("datagram-only policy selected a capsule")
+        };
+        self.queue_stream_packet(key, (stream_id, context), data, options, allowed)
     }
 
     pub(crate) fn prepare_stream_packet(
@@ -1919,8 +1959,12 @@ impl SessionCore {
             return Ok(PacketRepresentation::Capsule);
         }
         let fallback = policy == SendPolicy::PreferDatagram && !options.require_native;
+        // Capsule fallback follows the structural limit only: the peer's
+        // negotiated DATAGRAM frame and record sizes. A carrier's record
+        // limit (TLS) is a property of the current paths, which Join,
+        // replacement and Resume change: above it the packet is too large.
         let frame = self
-            .structural_datagram_frame_limit()
+            .peer_datagram_frame_limit()
             .filter(|_| self.features.same_family);
         let Some(frame) = frame else {
             return if fallback && self.peer_tp.is_some() {
@@ -1940,6 +1984,14 @@ impl SessionCore {
                     max: max.unwrap_or(0),
                 })
             };
+        }
+        let path = self
+            .structural_datagram_frame_limit()
+            .and_then(|frame| self.datagram_payload_limit(frame, Some(candidate)));
+        if path.is_none_or(|max| largest > max) {
+            return Err(DatagramError::TooLarge {
+                max: path.unwrap_or(0),
+            });
         }
         if options.require_native && !self.features.carrier_datagrams {
             return Err(self.drop_datagram_admission(DatagramDrop::NoNativePath));
@@ -1970,7 +2022,7 @@ impl SessionCore {
         self.queue_stream_packet(key, (stream_id, context), data, options, allowed)
     }
 
-    fn queue_stream_packet(
+    pub(super) fn queue_stream_packet(
         &mut self,
         key: StreamKey,
         candidate: (u64, u64),
@@ -2029,7 +2081,12 @@ impl SessionCore {
         })
     }
 
-    fn queue_datagram(&mut self, packet: super::OutDatagram) -> Result<(), DatagramError> {
+    fn queue_datagram(&mut self, packet: OutDatagram) -> Result<(), DatagramError> {
+        if let Some((id, _)) = packet.flow
+            && let Some(key) = self.streams.key_of(id)
+        {
+            self.make_stream_room(key, packet.data.len());
+        }
         let turn = self.streams.next_send_turn();
         let dgram = self.dgram.get_or_insert_with(Box::default);
         let (accepted, dropped) = dgram.send.queue(packet, &self.config, turn);

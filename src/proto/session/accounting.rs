@@ -11,9 +11,9 @@ use super::{CarrierConnId, CarrierKind, PipeId};
 pub struct AccountingPolicy {
     /// Enable tickets and in-service totals, including bootstrap.
     pub enabled: bool,
-    /// Maximum distinct known sources per attachment. Zero selects 16.
+    /// Maximum distinct known sources per attachment. Zero leaves it unlimited.
     pub source_limit: usize,
-    /// Reject an attachment that cannot retain every known source.
+    /// Rejects any active half without a source when accounting is enabled.
     pub strict: bool,
 }
 
@@ -52,14 +52,17 @@ pub struct CarrierHalfSources {
 
 impl CarrierHalfSources {
     #[cfg(all(any(feature = "tokio", feature = "blocking"), not(loom)))]
-    pub(crate) fn over_budget(&self, send: bool, receive: bool, policy: AccountingPolicy) -> bool {
-        policy.enabled
-            && send
-            && receive
-            && policy.source_limit == 1
-            && self.send != self.receive
-            && self.send != CarrierHalfSource::default()
-            && self.receive != CarrierHalfSource::default()
+    pub(crate) fn check(
+        &self,
+        send: bool,
+        receive: bool,
+        policy: AccountingPolicy,
+    ) -> Result<(), crate::InvalidConfig> {
+        check_sources(
+            [send.then_some(&self.send), receive.then_some(&self.receive)],
+            std::iter::empty(),
+            policy,
+        )
     }
 
     /// A carrier that explicitly identifies the same connection for both halves.
@@ -80,6 +83,44 @@ impl CarrierHalfSources {
     }
 }
 
+#[cfg(all(any(feature = "tokio", feature = "blocking"), not(loom)))]
+fn check_sources<'a>(
+    sources: [Option<&'a CarrierHalfSource>; 2],
+    previous: impl Iterator<Item = &'a CarrierHalfSource>,
+    policy: AccountingPolicy,
+) -> Result<(), crate::InvalidConfig> {
+    if !policy.enabled {
+        return Ok(());
+    }
+    let unknown = CarrierHalfSource::default();
+    if policy.strict
+        && sources
+            .into_iter()
+            .flatten()
+            .any(|source| *source == unknown)
+    {
+        return Err(crate::InvalidConfig::new(
+            "accounting",
+            "carrier source missing",
+        ));
+    }
+    if policy.source_limit != 0 {
+        let mut known = Vec::new();
+        for source in previous.chain(sources.into_iter().flatten()) {
+            if *source != unknown && !known.contains(&source) {
+                if known.len() == policy.source_limit {
+                    return Err(crate::InvalidConfig::new(
+                        "accounting",
+                        "carrier source limit",
+                    ));
+                }
+                known.push(source);
+            }
+        }
+    }
+    Ok(())
+}
+
 /// Completed records and known incomplete bytes from a single source.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct HalfTotals {
@@ -89,6 +130,8 @@ pub struct HalfTotals {
     pub bytes: u64,
     /// Complete records.
     pub records: u64,
+    /// Complete Sealed records rejected by authentication.
+    pub authentication_failed: u64,
     /// Complete record bytes still held by active lanes in this source segment.
     pub active_complete_record_bytes: u64,
     /// Complete record bytes folded from retired lanes and source segments.
@@ -97,8 +140,6 @@ pub struct HalfTotals {
     pub partial_bytes: u64,
     /// A carrier I/O error could not report its exact partial bytes.
     pub imprecise: bool,
-    /// The source exceeded the configured attribution budget.
-    pub source_overflow: bool,
 }
 
 /// Directional record accounting for an attachment, including retired lanes.
@@ -123,6 +164,7 @@ struct HalfAccounting {
 struct LaneTotals {
     bytes: u64,
     records: u64,
+    authentication_failed: u64,
     partial: u64,
 }
 
@@ -136,6 +178,9 @@ impl HalfTotals {
         *bytes = bytes.saturating_add(lane.bytes);
         self.bytes = self.bytes.saturating_add(lane.bytes);
         self.records = self.records.saturating_add(lane.records);
+        self.authentication_failed = self
+            .authentication_failed
+            .saturating_add(lane.authentication_failed);
         self.partial_bytes = self.partial_bytes.saturating_add(lane.partial);
     }
 }
@@ -176,10 +221,10 @@ impl HalfAccounting {
     }
 
     #[cfg(all(any(feature = "tokio", feature = "blocking"), not(loom)))]
-    fn select(&mut self, source: CarrierHalfSource, overflow: bool) {
+    fn select(&mut self, source: CarrierHalfSource) {
         if let Some(active) = self.active {
             let total = &self.totals[active];
-            if total.source == source && total.source_overflow == overflow {
+            if total.source == source {
                 return;
             }
             self.close_all_lanes();
@@ -187,11 +232,10 @@ impl HalfAccounting {
         let index = self
             .totals
             .iter()
-            .position(|total| total.source == source && total.source_overflow == overflow)
+            .position(|total| total.source == source)
             .unwrap_or_else(|| {
                 self.totals.push(HalfTotals {
                     source,
-                    source_overflow: overflow,
                     ..HalfTotals::default()
                 });
                 self.totals.len() - 1
@@ -229,7 +273,7 @@ impl Ledger {
         sources: CarrierHalfSources,
         send: bool,
         receive: bool,
-        policy: AccountingPolicy,
+        #[cfg(feature = "tokio")] policy: AccountingPolicy,
     ) -> Self {
         let mut c = Counters {
             pipe,
@@ -238,17 +282,11 @@ impl Ledger {
             #[cfg(all(feature = "tokio", not(loom)))]
             policy,
         };
-        let overflow = sources.over_budget(send, receive, policy);
         if receive {
-            c.receive.select(sources.receive, false);
+            c.receive.select(sources.receive);
         }
         if send {
-            let source = if overflow {
-                CarrierHalfSource::default()
-            } else {
-                sources.send
-            };
-            c.send.select(source, overflow);
+            c.send.select(sources.send);
         }
         Self(Mutex::new(c))
     }
@@ -259,47 +297,26 @@ impl Ledger {
 
     /// Switches to confirmed new source metadata, preserving all prior buckets.
     #[cfg(all(feature = "tokio", not(loom)))]
-    pub(crate) fn switch(&self, sources: CarrierHalfSources) -> bool {
+    pub(crate) fn switch(&self, sources: CarrierHalfSources) -> Result<(), crate::InvalidConfig> {
         let mut c = self.lock();
-        let mut known = Vec::new();
-        for total in c.send.totals.iter().chain(&c.receive.totals) {
-            if total.source != CarrierHalfSource::default() && !known.contains(&total.source) {
-                known.push(total.source.clone());
-            }
+        let send = c.send.active.map(|_| sources.send);
+        let receive = c.receive.active.map(|_| sources.receive);
+        check_sources(
+            [send.as_ref(), receive.as_ref()],
+            c.send
+                .totals
+                .iter()
+                .chain(&c.receive.totals)
+                .map(|total| &total.source),
+            c.policy,
+        )?;
+        if let Some(source) = receive {
+            c.receive.select(source);
         }
-        let limit = if c.policy.source_limit == 0 {
-            16
-        } else {
-            c.policy.source_limit
-        };
-        let mut admit = |source: CarrierHalfSource| {
-            if source == CarrierHalfSource::default() || known.contains(&source) {
-                return (source, false);
-            }
-            if known.len() < limit {
-                known.push(source.clone());
-                (source, false)
-            } else {
-                (CarrierHalfSource::default(), true)
-            }
-        };
-        let receive = c.receive.active.map(|_| admit(sources.receive));
-        let send = c.send.active.map(|_| admit(sources.send));
-        if c.policy.strict
-            && [send.as_ref(), receive.as_ref()]
-                .into_iter()
-                .flatten()
-                .any(|(_, overflow)| *overflow)
-        {
-            return false;
+        if let Some(source) = send {
+            c.send.select(source);
         }
-        if let Some((source, overflow)) = receive {
-            c.receive.select(source, overflow);
-        }
-        if let Some((source, overflow)) = send {
-            c.send.select(source, overflow);
-        }
-        true
+        Ok(())
     }
 
     #[cfg(all(any(feature = "tokio", feature = "blocking"), not(loom)))]
@@ -329,6 +346,15 @@ impl Ledger {
             message_len(len)
         };
         self.lock().receive.charge(lane, bytes, 1, 0);
+    }
+
+    pub(crate) fn sealed_receive_complete(&self, bytes: u64, authentication_failed: bool) {
+        let mut counters = self.lock();
+        let receive = &mut counters.receive;
+        receive.charge(0, bytes, 1, 0);
+        if authentication_failed && let Some(lane) = receive.lanes.get_mut(&0) {
+            lane.authentication_failed = lane.authentication_failed.saturating_add(1);
+        }
     }
 
     pub(crate) fn pending_read(&self, lane: u64, bytes: u64) {
@@ -388,8 +414,7 @@ mod tests {
             true,
             AccountingPolicy {
                 enabled: true,
-                source_limit: 2,
-                strict: false,
+                ..AccountingPolicy::default()
             },
         );
 
@@ -430,10 +455,13 @@ mod tests {
             }
         );
 
-        assert!(ledger.switch(CarrierHalfSources {
-            send: source("new-outbound"),
-            receive
-        }));
+        let new_send = source("new-outbound");
+        ledger
+            .switch(CarrierHalfSources {
+                send: new_send.clone(),
+                receive,
+            })
+            .unwrap();
         ledger.write_progress(0, 17, 1, 3);
         ledger.finish_write(0);
         let final_totals = ledger.snapshot();
@@ -451,7 +479,7 @@ mod tests {
                 retired_complete_record_bytes: 17,
                 records: 1,
                 partial_bytes: 3,
-                source_overflow: true,
+                source: new_send,
                 ..HalfTotals::default()
             }
         );
@@ -459,7 +487,7 @@ mod tests {
     }
 
     #[test]
-    fn a_strict_source_change_is_atomic() {
+    fn a_source_change_over_budget_is_rejected_atomically() {
         let sources = CarrierHalfSources {
             send: source("outbound"),
             receive: source("inbound"),
@@ -472,20 +500,86 @@ mod tests {
             AccountingPolicy {
                 enabled: true,
                 source_limit: 2,
-                strict: true,
+                strict: false,
             },
         );
         ledger.pending_read(0, 6);
         let before = ledger.snapshot();
-        assert!(!ledger.switch(CarrierHalfSources {
-            send: source("other"),
-            receive: sources.send
-        }));
+        let error = ledger
+            .switch(CarrierHalfSources {
+                send: source("other"),
+                receive: sources.send,
+            })
+            .unwrap_err();
+        assert!(error.to_string().contains("carrier source limit"));
         assert_eq!(ledger.snapshot(), before);
         ledger.receive_complete(0, 13, Framing::ByteStream);
         let after = ledger.snapshot();
         assert_eq!(after.receive[0].source, sources.receive);
         assert_eq!(after.receive[0].bytes, 13);
         assert_eq!(after.receive[0].partial_bytes, 0);
+    }
+
+    #[test]
+    fn the_default_budget_keeps_every_source() {
+        let receive = source("inbound");
+        let ledger = Ledger::new(
+            PipeId(6),
+            CarrierHalfSources {
+                send: source("initial"),
+                receive: receive.clone(),
+            },
+            true,
+            true,
+            AccountingPolicy {
+                enabled: true,
+                ..AccountingPolicy::default()
+            },
+        );
+        for i in 0..20 {
+            ledger
+                .switch(CarrierHalfSources {
+                    send: source(&format!("outbound-{i}")),
+                    receive: receive.clone(),
+                })
+                .unwrap();
+            ledger.write_progress(0, 13, 1, 0);
+        }
+        let stats = ledger.final_snapshot();
+        assert_eq!(stats.send.len(), 21);
+        assert_eq!(stats.send[20].source, source("outbound-19"));
+        assert_eq!(stats.send.iter().map(|part| part.records).sum::<u64>(), 20);
+        assert_eq!(stats.receive.len(), 1);
+    }
+
+    #[test]
+    fn strict_source_changes_reject_unattributed_active_halves() {
+        let sources = CarrierHalfSources {
+            send: source("outbound"),
+            receive: CarrierHalfSource::default(),
+        };
+        let policy = AccountingPolicy {
+            enabled: true,
+            strict: true,
+            ..AccountingPolicy::default()
+        };
+        assert!(sources.check(true, false, policy).is_ok());
+        assert!(
+            sources
+                .check(true, true, policy)
+                .unwrap_err()
+                .to_string()
+                .contains("carrier source missing")
+        );
+        let ledger = Ledger::new(PipeId(6), sources, true, false, policy);
+        let before = ledger.snapshot();
+        assert!(ledger.switch(CarrierHalfSources::default()).is_err());
+        assert_eq!(ledger.snapshot(), before);
+        ledger
+            .switch(CarrierHalfSources {
+                send: source("replacement"),
+                ..CarrierHalfSources::default()
+            })
+            .unwrap();
     }
 }

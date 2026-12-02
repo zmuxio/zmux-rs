@@ -45,12 +45,9 @@ impl UnsentQuery {
         true
     }
 
-    /// Step 2, under the core lock: a count goes to the core in a
-    /// multipath session (outside one nothing reads it).
+    /// Step 2, under the core lock: a count goes to the core.
     pub(crate) fn feed(&mut self, core: &mut Core, at: LaneId, now: Instant) {
-        if let Some(n) = self.count.take()
-            && core.is_multipath()
-        {
+        if let Some(n) = self.count.take() {
             core.set_pipe_unsent(at, n, now);
         }
     }

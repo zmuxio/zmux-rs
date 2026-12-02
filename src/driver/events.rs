@@ -51,6 +51,7 @@ enum Key {
     Failed(u64),
     Closed(u64, PipeHalf),
     Priority(u64),
+    Hold(u64),
     Quality(u64),
     Health(u64, PipeHalf),
     Tier(u64),
@@ -72,7 +73,7 @@ enum Key {
 
 impl Key {
     /// The keys of one pipe, which leave the queue at its retirement.
-    fn of_pipe(pipe: u64) -> [Self; 9] {
+    fn of_pipe(pipe: u64) -> [Self; 10] {
         [
             Self::Added(pipe),
             Self::Joined(pipe),
@@ -82,6 +83,7 @@ impl Key {
             Self::Closed(pipe, PipeHalf::Inbound),
             Self::Closed(pipe, PipeHalf::Outbound),
             Self::Priority(pipe),
+            Self::Hold(pipe),
             Self::Quality(pipe),
         ]
     }
@@ -95,7 +97,8 @@ impl Key {
             | SessionEvent::BatchRolledBack { .. }
             | SessionEvent::DrainCommitted { .. }
             | SessionEvent::AttemptStarted { .. }
-            | SessionEvent::AttemptFinished { .. } => Self::Controller(0),
+            | SessionEvent::AttemptFinished { .. }
+            | SessionEvent::QuotaCarrierChanged { .. } => Self::Controller(0),
             SessionEvent::PipeHealthChanged(change) => Self::Health(change.pipe.0, change.half),
             SessionEvent::PipeAdded { pipe, .. } => Self::Added(pipe.0),
             SessionEvent::PipeJoined { pipe, .. } => Self::Joined(pipe.0),
@@ -105,6 +108,7 @@ impl Key {
             SessionEvent::PipeFailed { pipe, .. } => Self::Failed(pipe.0),
             SessionEvent::PipeClosed { pipe, half, .. } => Self::Closed(pipe.0, *half),
             SessionEvent::PipePriorityChanged { pipe, .. } => Self::Priority(pipe.0),
+            SessionEvent::PipeHold { pipe, .. } => Self::Hold(pipe.0),
             SessionEvent::PipeQualityChanged { pipe, .. } => Self::Quality(pipe.0),
             SessionEvent::TierSaturation { priority, .. } => Self::Tier(*priority),
             SessionEvent::JoinAuthFailed { reason, .. } => Self::JoinAuth(reason),
@@ -167,7 +171,9 @@ const NIL: usize = usize::MAX;
 /// A node of the list: a queued event, or a free slot.
 #[derive(Debug)]
 struct Node {
-    entry: Option<(Key, SessionEvent)>,
+    entry: Option<SessionEvent>,
+    // All other keys are derivable from the event itself.
+    controller_slot: u8,
     prev: usize,
     next: usize,
 }
@@ -179,7 +185,7 @@ pub(crate) struct EventQueue {
     index: HashMap<Key, usize>,
     nodes: Vec<Node>,
     /// Free slots of `nodes`.
-    free: Vec<usize>,
+    free: usize,
     head: usize,
     tail: usize,
     /// The session is closed: nothing more is queued.
@@ -196,7 +202,7 @@ impl EventQueue {
         Self {
             index: HashMap::new(),
             nodes: Vec::new(),
-            free: Vec::new(),
+            free: NIL,
             head: NIL,
             tail: NIL,
             frozen: false,
@@ -243,7 +249,7 @@ impl EventQueue {
             self.remove(&Key::Unattended);
         }
         if let Some(&i) = self.index.get(&key) {
-            if let Some((_, old)) = self.nodes[i].entry.as_mut() {
+            if let Some(old) = self.nodes[i].entry.as_mut() {
                 merge(old, event);
             }
             self.unlink(i);
@@ -279,15 +285,12 @@ impl EventQueue {
         let read = self.read_terminal.remove(&pipe);
         let (f, c) = (u64::from(failed && !read), u64::from(!failed && !read));
         if let Some(&i) = self.index.get(&Key::Retired) {
-            if let Some((
-                _,
-                SessionEvent::PipesRetired {
-                    retired,
-                    failed,
-                    closed,
-                    last,
-                },
-            )) = self.nodes[i].entry.as_mut()
+            if let Some(SessionEvent::PipesRetired {
+                retired,
+                failed,
+                closed,
+                last,
+            }) = self.nodes[i].entry.as_mut()
             {
                 *retired = retired.saturating_add(1);
                 *failed += f;
@@ -318,7 +321,12 @@ impl EventQueue {
         if i == NIL {
             return None;
         }
-        let key = self.nodes[i].entry.as_ref()?.0.clone();
+        let node = &self.nodes[i];
+        let key = match Key::of(node.entry.as_ref()?) {
+            None => Key::Retired,
+            Some(Key::Controller(_)) => Key::Controller(node.controller_slot),
+            Some(key) => key,
+        };
         self.index.remove(&key);
         if let Key::Failed(pipe) | Key::Closed(pipe, _) = key {
             self.read_terminal.insert(pipe);
@@ -336,24 +344,33 @@ impl EventQueue {
         self.unlink(i);
         let node = &mut self.nodes[i];
         node.prev = NIL;
-        node.next = NIL;
-        let entry = node.entry.take();
-        self.free.push(i);
-        entry.map(|(_, e)| e)
+        node.next = self.free;
+        self.free = i;
+        node.entry.take()
     }
 
     fn insert(&mut self, key: Key, event: SessionEvent) {
         let node = Node {
-            entry: Some((key.clone(), event)),
+            controller_slot: match key {
+                Key::Controller(slot) => slot,
+                _ => 0,
+            },
+            entry: Some(event),
             prev: NIL,
             next: NIL,
         };
-        let i = if let Some(i) = self.free.pop() {
-            self.nodes[i] = node;
-            i
-        } else {
+        let i = if self.free == NIL {
+            // Grow a quiet attachment's first few unread events individually.
+            if self.nodes.len() < 4 {
+                self.nodes.reserve_exact(1);
+            }
             self.nodes.push(node);
             self.nodes.len() - 1
+        } else {
+            let i = self.free;
+            self.free = self.nodes[i].next;
+            self.nodes[i] = node;
+            i
         };
         self.index.insert(key, i);
         self.link_tail(i);
@@ -800,5 +817,45 @@ mod tests {
         assert_eq!(q.len(), 1);
         assert!(q.nodes.capacity() < 64, "{}", q.nodes.capacity());
         assert!(q.index.capacity() < 64, "{}", q.index.capacity());
+    }
+}
+
+/// The production health notification queue, fed by a deterministic carrier.
+#[cfg(all(feature = "test-hooks", feature = "tokio"))]
+#[derive(Debug)]
+pub struct HealthObserver(EventQueue);
+
+#[cfg(all(feature = "test-hooks", feature = "tokio"))]
+impl Default for HealthObserver {
+    fn default() -> Self {
+        let mut queue = EventQueue::new();
+        queue.observe_health();
+        Self(queue)
+    }
+}
+
+#[cfg(all(feature = "test-hooks", feature = "tokio"))]
+impl HealthObserver {
+    /// Offers a committed core event using the driver's coalescing queue.
+    pub fn observe(&mut self, event: &crate::proto::session::CoreEvent) {
+        match event {
+            crate::proto::session::CoreEvent::PipeHealthChanged(change) => {
+                self.0.push(SessionEvent::PipeHealthChanged(change.clone()));
+            }
+            crate::proto::session::CoreEvent::PipeRetired { pipe, failed, .. } => {
+                self.0.retire(pipe.get(), *failed);
+            }
+            _ => {}
+        }
+    }
+
+    /// Takes the pending directional health notifications.
+    pub fn read(&mut self) -> Vec<crate::PipeHealthChange> {
+        std::iter::from_fn(|| self.0.pop())
+            .filter_map(|event| match event {
+                SessionEvent::PipeHealthChanged(change) => Some(*change),
+                _ => None,
+            })
+            .collect()
     }
 }

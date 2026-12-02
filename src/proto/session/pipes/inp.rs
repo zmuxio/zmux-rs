@@ -458,13 +458,16 @@ impl InPipe {
         Some(at + 1)
     }
 
-    /// Whether lane `li` (not 0) is still in its first record.
+    /// Whether lane `li` is still in its first record: lane 0 until a
+    /// record of the attachment completed, another lane until its first
+    /// record decided it.
     pub(crate) fn in_first_record(&self, li: usize) -> bool {
-        li > 0
-            && self
-                .lanes
-                .as_deref()
-                .is_some_and(|l| l[li - 1].state == LaneIn::First)
+        if li == 0 {
+            return self.zero.position == 0;
+        }
+        self.lanes
+            .as_deref()
+            .is_some_and(|l| l[li - 1].state == LaneIn::First)
     }
 
     #[inline]
@@ -748,8 +751,9 @@ impl InPipe {
     /// a complete snapshot: none went out in the last second.
     pub(crate) fn complete_due(&self, now: Instant) -> bool {
         self.lanes.as_deref().is_none_or(|l| {
-            l.complete_at
-                .is_none_or(|t| now.saturating_duration_since(t) >= Duration::from_secs(1))
+            l.complete_at.is_none_or(|t| {
+                now.saturating_duration_since(t) >= super::super::ack::COMPLETE_SNAPSHOT
+            })
         })
     }
 

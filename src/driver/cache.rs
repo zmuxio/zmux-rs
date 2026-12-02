@@ -1,7 +1,9 @@
-//! Shared scoring, retry admission and versioned carrier history.
+//! Shared scoring, retry admission and carrier history.
 
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::fmt;
+use std::num::NonZeroUsize;
+use std::ops::{Deref, DerefMut};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::{Duration, Instant, SystemTime};
@@ -19,7 +21,12 @@ use super::retry::{
     CooldownReason, Cooling, DROP_WINDOW, HEALTH_RESET, LocalCooldown, RecoveryCadence, millis,
 };
 
-const VERSION: i64 = 2;
+/// Default resident entry bound of [`CarrierCacheConfig::max_entries`].
+pub const DEFAULT_CARRIER_CACHE_ENTRIES: NonZeroUsize = NonZeroUsize::new(4096).unwrap();
+/// Default byte bound of [`CarrierCacheConfig::import_byte_limit`] (16 MiB).
+pub const DEFAULT_CARRIER_CACHE_IMPORT_BYTES: usize = 16 << 20;
+/// Default row bound of [`CarrierCacheConfig::import_limit`].
+pub const DEFAULT_CARRIER_CACHE_IMPORT_ENTRIES: usize = 65_536;
 
 pub(super) type Key = (String, CarrierKind, String);
 
@@ -55,7 +62,7 @@ pub struct CarrierCacheConfig {
     pub half_life: Duration,
     /// A failure before this age counts as an early drop.
     pub drop_window: Duration,
-    /// Maximum age of performance evidence.
+    /// Lifetime of performance evidence that carries no estimator expiry.
     pub performance_window: Duration,
     /// Required continuous healthy time to reset backoff.
     pub health_reset: Duration,
@@ -64,8 +71,16 @@ pub struct CarrierCacheConfig {
     short_drop_resilient: bool,
     /// Optional positive multiplicative priors by carrier kind.
     pub kind_priors: HashMap<CarrierKind, f64>,
-    /// Maximum number of rows accepted per imported snapshot.
+    /// Maximum number of rows accepted per imported snapshot; `None` is
+    /// unlimited. Default [`DEFAULT_CARRIER_CACHE_IMPORT_ENTRIES`].
     pub import_limit: Option<usize>,
+    /// Maximum imported snapshot size in bytes, checked before parsing;
+    /// `None` is unlimited. Default [`DEFAULT_CARRIER_CACHE_IMPORT_BYTES`].
+    pub import_byte_limit: Option<usize>,
+    /// Maximum resident entries; least recently used entries without an
+    /// in-flight attempt, recovery demand or healthy member are evicted.
+    /// `None` is unlimited. Default [`DEFAULT_CARRIER_CACHE_ENTRIES`].
+    pub max_entries: Option<NonZeroUsize>,
     /// Maximum age of history kept without fresh evidence or active cooling.
     pub max_age: Option<Duration>,
     /// Evict history below this effective weight when no other evidence remains.
@@ -164,7 +179,9 @@ impl Default for CarrierCacheConfig {
             backoff: Backoff::new(Duration::from_mins(1), Duration::from_hours(6)),
             short_drop_resilient: false,
             kind_priors: HashMap::new(),
-            import_limit: None,
+            import_limit: Some(DEFAULT_CARRIER_CACHE_IMPORT_ENTRIES),
+            import_byte_limit: Some(DEFAULT_CARRIER_CACHE_IMPORT_BYTES),
+            max_entries: Some(DEFAULT_CARRIER_CACHE_ENTRIES),
             max_age: None,
             min_weight: 0.0,
         }
@@ -194,9 +211,9 @@ pub struct CarrierScore {
     pub age: Option<Duration>,
     /// Effective observed post-window exposure, in seconds.
     pub post_window_seconds: f64,
-    /// Latest protocol RTT measurement, in seconds.
+    /// Latest protocol RTT measurement, in seconds; `None` once expired.
     pub rtt: Option<CarrierMeasurement>,
-    /// Latest ACK delivery rate measurement, in bytes per second.
+    /// Latest ACK delivery rate measurement, in bytes per second; `None` once expired.
     pub rate: Option<CarrierMeasurement>,
     /// Committed cooldown rounds since the last health reset, including after expiry.
     pub cooldown_level: u64,
@@ -204,14 +221,14 @@ pub struct CarrierScore {
     pub cooldown: Option<Cooldown>,
 }
 
-/// The latest measurement for one cache field, including an expired measurement.
+/// The latest measurement for one cache field while it is valid; an expired one is absent.
 #[derive(Debug, Clone, Copy)]
 pub struct CarrierMeasurement {
     /// The measured value, in the units of its score field.
     pub value: f64,
     /// Elapsed time since the original sample.
     pub age: Duration,
-    /// Effective lifetime including the cache's maximum age.
+    /// Effective lifetime: the estimator's expiry, else the performance window.
     pub valid_for: Duration,
     /// How this sample reached the cache, if known.
     pub source: Option<CarrierMeasurementSource>,
@@ -311,6 +328,19 @@ pub enum CooldownEvent {
         /// Monotonic retraction commit time.
         retracted_at: Instant,
     },
+    /// A cooling entry left the resident bound or age/weight pruning. The key
+    /// now reads as never seen. Entries that were not cooling leave silently
+    /// and are counted in [`CarrierCacheStats::evictions`].
+    Evicted {
+        /// Shared candidate key.
+        key: CarrierCacheKey,
+        /// Monotonic removal time.
+        evicted_at: Instant,
+        /// Cooldown level before removal.
+        level: u64,
+        /// Retry deadline before removal, if not yet reached.
+        retry_at: Option<Instant>,
+    },
     /// Continuous health cleared the cooldown sequence.
     Reset {
         /// Shared candidate key.
@@ -387,7 +417,7 @@ pub struct CarrierObservation {
     pub rtt: Duration,
     /// ACK delivery rate in bytes per second, zero when absent.
     pub rate: u64,
-    /// Optional stricter expiry from the estimator, zero when absent.
+    /// Expiry from the estimator, replacing the performance window; zero when absent.
     pub valid_for: Duration,
     pub(crate) physical_failure: Option<Arc<crate::CarrierFailureEvent>>,
     pub(crate) source: CarrierMeasurementSource,
@@ -410,8 +440,6 @@ impl CarrierObservation {
 #[derive(Debug, Clone, Copy, Eq, PartialEq)]
 #[non_exhaustive]
 pub enum CarrierCacheError {
-    /// Unsupported snapshot version.
-    Version,
     /// Malformed JSON or a value of the wrong JSON type.
     Format,
     /// Invalid sample or snapshot value.
@@ -420,16 +448,32 @@ pub enum CarrierCacheError {
     UnknownSource,
     /// The sequence predates the source's replay window.
     StaleReport,
+    /// The imported snapshot exceeds a configured byte or row bound.
+    Limit,
+}
+
+/// Resident bound counters of one cache.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+#[non_exhaustive]
+pub struct CarrierCacheStats {
+    /// Resident entries.
+    pub entries: usize,
+    /// Resident entries that cannot be evicted now.
+    pub pinned: usize,
+    /// Entries removed by the resident bound or age/weight pruning.
+    pub evictions: u64,
+    /// Imported rows skipped because they would be evicted at once.
+    pub import_truncated: u64,
 }
 
 impl fmt::Display for CarrierCacheError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.write_str(match self {
-            Self::Version => "unsupported carrier cache version",
             Self::Format => "malformed carrier cache",
             Self::Value => "invalid carrier cache value",
             Self::UnknownSource => "unknown carrier report source",
             Self::StaleReport => "carrier report fell outside the replay window",
+            Self::Limit => "carrier cache import exceeds a configured limit",
         })
     }
 }
@@ -449,7 +493,7 @@ impl Clock {
             wall: config
                 .wall_clock
                 .as_ref()
-                .map_or_else(SystemTime::now, |clock| (clock.0)())
+                .map_or_else(SystemTime::now, |WallClock(now)| now())
                 .into(),
         }
     }
@@ -565,9 +609,7 @@ impl Performance {
     fn valid_for(&self, window: Duration) -> Duration {
         self.valid_for_ns
             .filter(|&v| v > 0)
-            .map_or(window, |valid| {
-                window.min(Duration::from_nanos(valid.unsigned_abs()))
-            })
+            .map_or(window, |valid| Duration::from_nanos(valid.unsigned_abs()))
     }
 
     fn fresh(&self, now: Instant, window: Duration) -> bool {
@@ -575,7 +617,7 @@ impl Performance {
     }
 
     fn measurement(&self, now: Instant, window: Duration) -> Option<CarrierMeasurement> {
-        (self.value > 0.0).then_some(())?;
+        self.fresh(now, window).then_some(())?;
         Some(CarrierMeasurement {
             value: self.value,
             age: self.point.known_age(now)?,
@@ -613,9 +655,10 @@ struct Entry {
     #[serde(skip)]
     url: Option<String>,
     #[serde(skip)]
-    in_flight: Option<Arc<AttemptTicket>>,
+    pins: Pins,
+    /// Resident identity, assigned on insertion and never reused.
     #[serde(skip)]
-    demand: usize,
+    id: u64,
     #[serde(skip)]
     recovery: RecoveryCadence,
     #[serde(skip)]
@@ -624,6 +667,12 @@ struct Entry {
     hard_retry: Option<Instant>,
     #[serde(skip)]
     metrics: RetryMetrics,
+    /// Most recent committed local fault, kept across health resets and
+    /// restored when its round is retracted; process-local.
+    #[serde(skip)]
+    last_fault: Option<Instant>,
+    #[serde(skip)]
+    prior_fault: Option<Instant>,
 }
 
 impl Entry {
@@ -767,8 +816,23 @@ impl Entry {
         }
     }
 
+    /// The newest raw evidence time, which orders imported rows.
+    fn newest(&self) -> OffsetDateTime {
+        [
+            self.history.point.at,
+            self.cooling.point.at,
+            self.rtt.point.at,
+            self.rate.point.at,
+        ]
+        .into_iter()
+        .max()
+        .unwrap_or_else(zero_time)
+    }
+
+    /// Optional age/weight pruning. Besides pinned entries it also keeps
+    /// cooling and hard-retry entries.
     fn keep(&self, config: &CarrierCacheConfig, now: Instant) -> bool {
-        if self.demand != 0 || self.in_flight.is_some() || self.retry_at(now).is_some() {
+        if self.pins.pinned() || self.retry_at(now).is_some() {
             return true;
         }
         let age = [
@@ -831,7 +895,6 @@ fn decay(age: Duration, half_life: Duration) -> f64 {
 
 #[derive(Debug, Serialize, Deserialize)]
 struct Snapshot {
-    version: i64,
     #[serde(default = "zero_time", with = "time::serde::rfc3339")]
     exported_at: OffsetDateTime,
     #[serde(default)]
@@ -852,10 +915,114 @@ struct Row {
 struct Inner {
     anchor: Clock,
     config: CarrierCacheConfig,
-    entries: Mutex<HashMap<Key, Entry>>,
+    entries: Mutex<Table>,
     episodes: AtomicU64,
     changed: tokio::sync::watch::Sender<u64>,
     cooldown_events: tokio::sync::broadcast::Sender<CooldownEvent>,
+}
+
+impl Inner {
+    /// Bound eviction, run at the end of every locked operation.
+    fn evict(&self, table: &mut Table) {
+        let Some(max) = self.config.max_entries else {
+            return;
+        };
+        let mut now = None;
+        while table.len() > max.get() {
+            let Some(key) = table.coldest().cloned() else {
+                break;
+            };
+            let now = *now.get_or_insert_with(|| self.config.clock_domain.now());
+            self.remove(table, &key, Removal::Evict, now);
+        }
+    }
+
+    /// Optional age/weight pruning through the same removal path.
+    fn prune(&self, table: &mut Table, now: Instant) {
+        let config = &self.config;
+        if config.max_age.is_none() && config.min_weight == 0.0 {
+            return;
+        }
+        let doomed: Vec<Key> = table
+            .iter()
+            .filter(|(_, entry)| !entry.keep(config, now))
+            .map(|(key, _)| key.clone())
+            .collect();
+        for key in doomed {
+            self.remove(table, &key, Removal::Evict, now);
+        }
+    }
+
+    fn remove(&self, table: &mut Table, key: &Key, why: Removal, now: Instant) {
+        let Some(entry) = table.remove(key, why) else {
+            return;
+        };
+        let retry_at = entry.retry_at(now);
+        if why == Removal::Evict
+            && (entry.cooling.level > 0 || retry_at.is_some())
+            && self.cooldown_events.receiver_count() != 0
+        {
+            let _ = self.cooldown_events.send(CooldownEvent::Evicted {
+                key: key.into(),
+                evicted_at: now,
+                level: entry.cooling.level.unsigned_abs(),
+                retry_at,
+            });
+        }
+    }
+}
+
+/// The locked entry table. Dropping it applies the resident bound, so every
+/// operation evicts within the same critical section.
+struct Entries<'a> {
+    inner: &'a Inner,
+    table: MutexGuard<'a, Table>,
+}
+
+impl Deref for Entries<'_> {
+    type Target = Table;
+
+    fn deref(&self) -> &Table {
+        &self.table
+    }
+}
+
+impl DerefMut for Entries<'_> {
+    fn deref_mut(&mut self) -> &mut Table {
+        &mut self.table
+    }
+}
+
+impl Drop for Entries<'_> {
+    fn drop(&mut self) {
+        self.inner.evict(&mut self.table);
+    }
+}
+
+/// A healthy member's hold on its key, released on drop.
+pub(super) struct HealthPin {
+    cache: CarrierCache,
+    key: Key,
+}
+
+impl HealthPin {
+    pub(super) fn new(cache: &CarrierCache, key: &Key) -> Self {
+        cache.entries().add_healthy(key);
+        Self {
+            cache: cache.clone(),
+            key: key.clone(),
+        }
+    }
+
+    pub(super) fn holds(&self, cache: &CarrierCache, key: &Key) -> bool {
+        self.cache.shares_history(cache) && &self.key == key
+    }
+}
+
+impl Drop for HealthPin {
+    fn drop(&mut self) {
+        self.cache.entries().drop_healthy(&self.key);
+    }
 }
 
 /// Shared carrier scores, cooldowns and in-process redirect hints.
@@ -926,7 +1093,7 @@ impl CarrierCache {
         Self(Arc::new(Inner {
             anchor: Clock::now(&config),
             config,
-            entries: Mutex::default(),
+            entries: Mutex::new(Table::default()),
             episodes: AtomicU64::new(0),
             changed: tokio::sync::watch::Sender::new(0),
             cooldown_events: tokio::sync::broadcast::channel(256).0,
@@ -944,11 +1111,35 @@ impl CarrierCache {
         }
     }
 
-    fn entries(&self) -> MutexGuard<'_, HashMap<Key, Entry>> {
-        self.0
-            .entries
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
+    fn entries(&self) -> Entries<'_> {
+        Entries {
+            inner: &self.0,
+            table: self
+                .0
+                .entries
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner),
+        }
+    }
+
+    /// Checks the pin invariant and returns the pinned keys.
+    #[cfg(test)]
+    pub(in crate::driver) fn checked_pins(&self) -> Vec<Key> {
+        let table = self.entries();
+        table.check_invariant();
+        table.pinned_keys()
+    }
+
+    /// Resident bound counters.
+    #[must_use]
+    pub fn stats(&self) -> CarrierCacheStats {
+        let table = self.entries();
+        CarrierCacheStats {
+            entries: table.len(),
+            pinned: table.len() - table.evictable(),
+            evictions: table.evictions,
+            import_truncated: table.import_truncated,
+        }
     }
 
     pub(super) fn health_deadline(
@@ -1004,6 +1195,7 @@ impl CarrierCache {
             kind,
             variant,
             self.clock_domain().now(),
+            false,
             |entry, _, now, _| {
                 let mut metrics = entry.metrics.clone();
                 metrics.recovery_nominal = entry.recovery.nominal;
@@ -1021,6 +1213,30 @@ impl CarrierCache {
         )
     }
 
+    /// Seeds an existing recovery cadence at the current fixture cut.
+    #[cfg(all(feature = "test-hooks", feature = "tokio"))]
+    pub(crate) fn fixture_advance_recovery(&self, key: &str, kind: CarrierKind) {
+        let now = self.clock_domain().now();
+        self.entries()
+            .use_entry(&(key.into(), kind, String::new()))
+            .recovery
+            .advance(now, 0.5);
+        self.notify();
+    }
+
+    /// Recovery demands currently pinning one key (feature `test-hooks`).
+    #[cfg(all(feature = "test-hooks", feature = "tokio"))]
+    pub(crate) fn fixture_recovery_demands(
+        &self,
+        key: &str,
+        kind: CarrierKind,
+        variant: &str,
+    ) -> usize {
+        self.entries()
+            .get(&(key.to_owned(), kind, variant.to_owned()))
+            .map_or(0, |entry| entry.pins.demand())
+    }
+
     pub(super) fn suppress<D: Driver>(
         &self,
         key: &str,
@@ -1028,8 +1244,7 @@ impl CarrierCache {
         reason: RetryAdmission,
     ) {
         self.entries()
-            .entry(candidate_key(key, candidate))
-            .or_default()
+            .use_entry(&candidate_key(key, candidate))
             .metrics
             .suppress(reason);
     }
@@ -1037,7 +1252,14 @@ impl CarrierCache {
     /// Returns the current score and backing evidence.
     #[must_use]
     pub fn score(&self, key: &str, kind: CarrierKind, variant: &str) -> CarrierScore {
-        self.query_at(key, kind, variant, self.clock_domain().now(), Entry::score)
+        self.query_at(
+            key,
+            kind,
+            variant,
+            self.clock_domain().now(),
+            true,
+            Entry::score,
+        )
     }
 
     pub(super) fn rank_at(
@@ -1047,7 +1269,7 @@ impl CarrierCache {
         variant: &str,
         now: Instant,
     ) -> CarrierRank {
-        self.query_at(key, kind, variant, now, Entry::rank)
+        self.query_at(key, kind, variant, now, true, Entry::rank)
     }
 
     fn query_at<T>(
@@ -1056,14 +1278,18 @@ impl CarrierCache {
         kind: CarrierKind,
         variant: &str,
         now: Instant,
+        uses: bool,
         query: impl FnOnce(&Entry, &CarrierCacheConfig, Instant, f64) -> T,
     ) -> T {
         let config = &self.0.config;
         let prior = config.kind_priors.get(&kind).copied().unwrap_or(1.0);
-        let entries = self.entries();
-        let entry = entries
-            .get(&(key.to_owned(), kind, variant.to_owned()))
-            .filter(|entry| entry.keep(config, now));
+        let mut entries = self.entries();
+        let key = (key.to_owned(), kind, variant.to_owned());
+        // Scoring is a use of an existing entry but never creates one.
+        if uses {
+            entries.touch(&key);
+        }
+        let entry = entries.get(&key).filter(|entry| entry.keep(config, now));
         match entry {
             Some(entry) => query(entry, config, now, prior),
             None => query(&Entry::default(), config, now, prior),
@@ -1107,10 +1333,7 @@ impl CarrierCache {
         if observation.at.is_some_and(|at| at > now.mono) {
             return Err(CarrierCacheError::Value);
         }
-        let mut replay = source
-            .replay
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let mut replay = source.replay.lock().unwrap_or_else(PoisonError::into_inner);
         if !replay.claim(sequence)? {
             return Ok(false);
         }
@@ -1196,7 +1419,7 @@ impl CarrierCache {
     ) {
         match journal {
             Some(journal) => {
-                if !journal.defers(key, reason) {
+                if !journal.defers(key, entry.id, reason) {
                     journal.before_cool(key, entry);
                     self.cool(key, entry, reason, now, at);
                     journal.after_cool(key, entry, reason);
@@ -1232,6 +1455,7 @@ impl CarrierCache {
             at,
             sampled_wait,
         });
+        entry.prior_fault = entry.last_fault.replace(at);
         entry.metrics.faults = entry.metrics.faults.saturating_add(1);
         if self.0.cooldown_events.receiver_count() != 0 {
             let _ = self.0.cooldown_events.send(CooldownEvent::Started {
@@ -1278,8 +1502,8 @@ impl CarrierCache {
         if at > now.mono {
             return Err(CarrierCacheError::Value);
         }
-        entries.retain(|_, entry| entry.keep(config, now.mono));
-        let entry = entries.entry(key.clone()).or_default();
+        self.0.prune(&mut entries, now.mono);
+        let entry = entries.use_entry(key);
         let start_cooling = start_cooling
             && observation
                 .physical_failure
@@ -1295,7 +1519,7 @@ impl CarrierCache {
                     | CacheOutcome::LateDrop
             )
         {
-            journal.history(key, outcome, weight, now.mono, config.half_life);
+            journal.history(key, entry.id, outcome, weight, now.mono, config.half_life);
         }
         let h = &mut entry.history;
         if !matches!(outcome, CacheOutcome::Performance | CacheOutcome::Recovered) {
@@ -1421,6 +1645,18 @@ impl CarrierCache {
             .is_none_or(|at| now >= at)
     }
 
+    /// The later of the candidate's most recent committed local fault and
+    /// its ordinary retry time. The fault time survives a health reset.
+    pub(super) fn fault_since<D: Driver>(
+        &self,
+        key: &str,
+        candidate: &Candidate<D>,
+    ) -> Option<Instant> {
+        let entries = self.entries();
+        let entry = entries.get(&candidate_key(key, candidate))?;
+        entry.last_fault.max(entry.cooling.until)
+    }
+
     pub(super) fn next_candidate_retry<D: Driver>(
         &self,
         key: &str,
@@ -1531,7 +1767,7 @@ impl CarrierCache {
         recover_direction: bool,
         cutoff: Option<Instant>,
     ) -> Result<bool, RetryAdmission> {
-        if entry.in_flight.is_some() {
+        if entry.pins.in_flight().is_some() {
             return Err(RetryAdmission::AlreadyInFlight);
         }
         if entry.hard_retry.is_some_and(|retry_at| retry_at > now) {
@@ -1558,12 +1794,13 @@ impl CarrierCache {
 
     pub(super) fn recovery_demand(&self, key: &Key, add: bool) {
         let mut entries = self.entries();
-        let entry = entries.entry(key.clone()).or_default();
         if add {
-            entry.demand += 1;
+            entries.add_demand(key);
         } else {
-            entry.demand -= 1;
-            if entry.demand == 0 {
+            entries.touch(key);
+            if entries.drop_demand(key)
+                && let Some(entry) = entries.get_mut(key)
+            {
                 entry.recovery = RecoveryCadence::default();
             }
         }
@@ -1579,7 +1816,7 @@ impl CarrierCache {
         let key = candidate_key(key, candidate);
         let mut entries = self.entries();
         let now = self.clock_domain().now();
-        let entry = entries.entry(key.clone()).or_default();
+        let entry = entries.use_entry(&key);
         let admission = if dial
             .as_ref()
             .is_some_and(|gate| gate.blocked(now).is_some())
@@ -1596,7 +1833,7 @@ impl CarrierCache {
         };
         admission?;
         let ticket = Arc::new(AttemptTicket {
-            key,
+            key: key.clone(),
             started: AtomicBool::new(false),
             logical_done: AtomicBool::new(false),
             host_returned: AtomicBool::new(false),
@@ -1604,7 +1841,8 @@ impl CarrierCache {
             replies: Mutex::new((candidate.layout.len(), None)),
             recovery: recover_direction,
         });
-        entry.in_flight = Some(ticket.clone());
+        entries.set_in_flight(&key, Some(ticket.clone()));
+        drop(entries);
         Ok(AttemptPermit(AttemptStart {
             cache: self.clone(),
             ticket,
@@ -1614,7 +1852,7 @@ impl CarrierCache {
         }))
     }
 
-    /// Exports the Go-compatible version 2 snapshot. Redirect hints are process-local.
+    /// Exports the carrier cache snapshot. Redirect hints are process-local.
     ///
     /// # Errors
     ///
@@ -1636,32 +1874,42 @@ impl CarrierCache {
             (&a.key, &a.kind, &a.variant).cmp(&(&b.key, &b.kind, &b.variant))
         });
         serde_json::to_vec(&Snapshot {
-            version: VERSION,
             exported_at: now.wall,
             entries,
         })
         .map_err(|_| CarrierCacheError::Format)
     }
 
-    /// Atomically validates and merges a version 2 snapshot. Replay of an equal
+    /// Atomically validates and merges a carrier cache snapshot. Replay of an equal
     /// timestamp preserves the local observation and cooling deadline.
+    ///
+    /// Merging into a resident entry keeps its recency. New rows join the
+    /// least recently used end ordered by their newest evidence, so an import
+    /// never evicts a resident entry; rows beyond the resident bound are
+    /// skipped and counted in [`CarrierCacheStats::import_truncated`].
     ///
     /// # Errors
     ///
-    /// Returns a distinct error for an unsupported version, malformed format,
-    /// or an invalid value. All entries are validated before any are merged.
+    /// Returns an error for malformed format, an invalid value, or a document
+    /// beyond the byte or row bound. All entries are validated before any
+    /// are merged.
     pub fn import(&self, bytes: &[u8]) -> Result<(), CarrierCacheError> {
         let config = &self.0.config;
+        if config
+            .import_byte_limit
+            .is_some_and(|limit| bytes.len() > limit)
+        {
+            return Err(CarrierCacheError::Limit);
+        }
         let snapshot: Snapshot =
             serde_json::from_slice(bytes).map_err(|_| CarrierCacheError::Format)?;
-        if snapshot.version != VERSION {
-            return Err(CarrierCacheError::Version);
-        }
-        if snapshot.exported_at == zero_time()
-            || config
-                .import_limit
-                .is_some_and(|limit| snapshot.entries.len() > limit)
+        if config
+            .import_limit
+            .is_some_and(|limit| snapshot.entries.len() > limit)
         {
+            return Err(CarrierCacheError::Limit);
+        }
+        if snapshot.exported_at == zero_time() {
             return Err(CarrierCacheError::Value);
         }
         let mut keys = HashSet::new();
@@ -1678,14 +1926,41 @@ impl CarrierCache {
         let now = Clock::now(config);
         let elapsed = now.age(snapshot.exported_at);
         let mut entries = self.entries();
+        let mut fresh = Vec::new();
         for (key, entry) in validated {
-            entries.entry(key).or_default().merge(entry, now, elapsed);
+            match entries.get_mut(&key) {
+                Some(local) => local.merge(entry, now, elapsed),
+                None => fresh.push((key, entry)),
+            }
         }
-        entries.retain(|_, entry| entry.keep(config, now.mono));
+        fresh.sort_by(|(a_key, a), (b_key, b)| {
+            a.newest()
+                .cmp(&b.newest())
+                .then_with(|| export_order(a_key).cmp(&export_order(b_key)))
+        });
+        let room = config
+            .max_entries
+            .map_or(usize::MAX, |max| max.get().saturating_sub(entries.len()));
+        let skip = fresh.len().saturating_sub(room);
+        entries.import_truncated = entries
+            .import_truncated
+            .saturating_add(u64::try_from(skip).unwrap_or(u64::MAX));
+        // Insert from the newest down, each at the cold end.
+        for (key, row) in fresh.into_iter().skip(skip).rev() {
+            let mut entry = Entry::default();
+            entry.merge(row, now, elapsed);
+            entries.insert_cold(key, entry);
+        }
+        self.0.prune(&mut entries, now.mono);
         drop(entries);
         self.notify();
         Ok(())
     }
+}
+
+/// Export key order: UTF-8 bytes of key, kind name and variant.
+fn export_order((key, kind, variant): &Key) -> (&str, &str, &str) {
+    (key, kind.name(), variant)
 }
 
 /// The recovery time gate capped at the session's cutoff.
@@ -1821,7 +2096,9 @@ impl AttemptStart {
     pub(super) fn start(&self) -> Result<(), RetryAdmission> {
         let mut entries = self.cache.entries();
         let now = self.cache.clock_domain().now();
-        let entry = entries.entry(self.ticket.key.clone()).or_default();
+        let Some(entry) = entries.touch(&self.ticket.key) else {
+            return Err(RetryAdmission::Stale);
+        };
         let result = self.check_start(entry, now);
         if let Err(reason) = result {
             if self.count_suppression() {
@@ -1840,8 +2117,8 @@ impl AttemptStart {
     fn check_start(&self, entry: &mut Entry, now: Instant) -> Result<(), RetryAdmission> {
         if self.ticket.started.load(Ordering::Relaxed)
             || entry
-                .in_flight
-                .as_ref()
+                .pins
+                .in_flight()
                 .is_none_or(|held| !Arc::ptr_eq(held, &self.ticket))
         {
             return Err(RetryAdmission::Stale);
@@ -1879,8 +2156,7 @@ impl AttemptStart {
         }
         self.cache
             .entries()
-            .entry(self.ticket.key.clone())
-            .or_default()
+            .use_entry(&self.ticket.key)
             .metrics
             .suppress(reason);
     }
@@ -1900,8 +2176,8 @@ impl AttemptStart {
         let mut entries = self.cache.entries();
         if let Some(entry) = entries.get_mut(&self.ticket.key)
             && entry
-                .in_flight
-                .as_ref()
+                .pins
+                .in_flight()
                 .is_some_and(|held| Arc::ptr_eq(held, &self.ticket))
         {
             entry.defer_until(retry_deadline(at, delay));
@@ -1912,6 +2188,15 @@ impl AttemptStart {
 }
 
 impl OpenerAdmission for AttemptStart {
+    fn start(&self) -> Result<(), RetryAdmission> {
+        self.start()
+    }
+    fn suppress(&self, reason: RetryAdmission) {
+        self.suppress(reason);
+    }
+    fn host_returned(&self) {
+        self.finish(false);
+    }
     fn replied(&self, at: Instant) {
         let mut replies = self
             .ticket
@@ -1926,15 +2211,6 @@ impl OpenerAdmission for AttemptStart {
         if replies.0 == 0 {
             self.handshake(CacheOutcome::Usable, replies.1);
         }
-    }
-    fn start(&self) -> Result<(), RetryAdmission> {
-        self.start()
-    }
-    fn suppress(&self, reason: RetryAdmission) {
-        self.suppress(reason);
-    }
-    fn host_returned(&self) {
-        self.finish(false);
     }
 }
 
@@ -1955,7 +2231,7 @@ impl AttemptPermit {
 
     pub(super) fn confirm(&self) {
         let start = &self.0;
-        if let Some(entry) = start.cache.entries().get_mut(&start.ticket.key) {
+        if let Some(entry) = start.cache.entries().touch(&start.ticket.key) {
             entry.recovery = RecoveryCadence::default();
         }
     }
@@ -1977,19 +2253,19 @@ impl AttemptPermit {
         // Lock order: the outage journal before the cache entries.
         let commit = |journal: Option<&mut OutageJournal>| {
             let mut entries = start.cache.entries();
-            let Some(entry) = entries.get_mut(&start.ticket.key) else {
+            let Some(entry) = entries.touch(&start.ticket.key) else {
                 return Ok(());
             };
             if reason == crate::AttemptReason::Confirmed {
                 entry.recovery = RecoveryCadence::default();
-            } else if failed && start.ticket.recovery && entry.demand != 0 {
+            } else if failed && start.ticket.recovery && entry.pins.demand() != 0 {
                 let Some(sample) = sample else {
                     return Err(start.clone());
                 };
                 let before = entry.recovery;
                 entry.recovery.advance(at, sample);
                 if let Some(journal) = journal {
-                    journal.recovery(&start.ticket.key, before, entry.recovery);
+                    journal.recovery(&start.ticket.key, entry.id, before, entry.recovery);
                 }
             }
             Ok(())
@@ -2036,7 +2312,7 @@ impl AttemptPermit {
             let now = start.cache.owner_clock();
             if start.ticket.handshake_recorded.load(Ordering::Relaxed) {
                 let mut entries = start.cache.entries();
-                if let Some(entry) = entries.get_mut(&start.ticket.key) {
+                if let Some(entry) = entries.touch(&start.ticket.key) {
                     start.cache.cool_journaled(
                         &start.ticket.key,
                         entry,
@@ -2064,12 +2340,12 @@ impl AttemptStart {
     fn finish(&self, logical: bool) {
         let mut entries = self.cache.entries();
         let ticket = &self.ticket;
-        let Some(entry) = entries.get_mut(&ticket.key) else {
+        let Some(entry) = entries.touch(&ticket.key) else {
             return;
         };
         if entry
-            .in_flight
-            .as_ref()
+            .pins
+            .in_flight()
             .is_none_or(|held| !Arc::ptr_eq(held, ticket))
         {
             return;
@@ -2085,13 +2361,14 @@ impl AttemptStart {
         {
             return;
         }
-        entry.in_flight = None;
-        if entry.demand == 0
+        entries.set_in_flight(&ticket.key, None);
+        let entry = &entries[&ticket.key];
+        if !entry.pins.pinned()
             && !entry.has_snapshot_data()
             && entry.hard_retry.is_none()
             && entry.metrics == RetryMetrics::default()
         {
-            entries.remove(&ticket.key);
+            entries.remove(&ticket.key, Removal::Empty);
         }
         drop(entries);
         self.cache.notify();
@@ -2099,7 +2376,11 @@ impl AttemptStart {
 }
 
 mod outage;
+mod table;
 pub(super) use outage::{OutageJournal, OutageLog};
+use table::{Pins, Removal, Table};
 
+#[cfg(test)]
+mod eviction;
 #[cfg(test)]
 mod vectors;

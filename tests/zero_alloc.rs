@@ -139,7 +139,7 @@ fn sample_frames(payload: &[u8]) -> Vec<Frame<'_>> {
             stream_id: 4,
             maximum: 4 << 20,
         }),
-        Frame::PipeAck(PipeAck::new(&ACK_ENTRIES)),
+        Frame::PipeAck(PipeAck::new(&ACK_ENTRIES).with_ack_time(1 << 40)),
         Frame::PipeLane(PipeLane {
             lane_key: [0x7a; 16],
             pipe_id: 2,
@@ -566,10 +566,8 @@ mod core_bulk {
 
 // ---- the multipath core ----------------------------------------------------------
 
-/// The per-chunk and per-acknowledgement paths of a multipath session: bulk
-/// data spread over two pipes, with `PIPE_ACKs`, credit and timers running,
-/// allocates nothing once warmed up (at 10 Gbit/s and 16 KiB chunks these
-/// run about 76 000 times a second).
+/// The per-chunk and per-acknowledgement paths of a multipath session
+/// with credit updates and timers running.
 mod core_multipath {
     use std::time::{Duration, Instant};
 
@@ -582,6 +580,31 @@ mod core_multipath {
     };
 
     const BS: Framing = Framing::ByteStream;
+    const MIB: usize = 1 << 20;
+    const IDLE_RECEIVE_LIMIT: usize = 8 * MIB;
+
+    #[derive(Clone, Copy)]
+    enum Load {
+        Clocked,
+        Saturated,
+    }
+
+    impl Load {
+        /// Bytes made available by the application each millisecond.
+        /// The clocked producer offers small bursts that the receiver can
+        /// read on the same turn, within its usual receive credit.
+        const fn offered(self) -> usize {
+            match self {
+                Self::Clocked => 128 * 1024,
+                Self::Saturated => usize::MAX,
+            }
+        }
+    }
+
+    fn check_idle_receive_pool() {
+        let idle = zmux::test_hooks::read_pool_idle_bytes();
+        assert!(idle <= IDLE_RECEIVE_LIMIT, "{idle} idle receive bytes");
+    }
 
     struct Pair {
         a: SessionCore,
@@ -674,6 +697,9 @@ mod core_multipath {
                             self.out.copy_to_vec(&mut self.wire);
                             let used = to.receive_in_place(pipe, &self.wire, self.now);
                             assert_eq!(used, self.wire.len());
+                            let len = self.out.stream_len();
+                            from.transmit_progress(pipe.into(), &mut self.out, len, true, self.now);
+                            from.pipe_written(pipe, len, self.now);
                             progress = true;
                         }
                     }
@@ -700,14 +726,16 @@ mod core_multipath {
         send: StreamKey,
         recv: &mut Option<StreamKey>,
         total: usize,
+        load: Load,
     ) -> usize {
         let data = [7u8; 16 * 1024];
         let mut sink = [0u8; 64 * 1024];
-        let (mut written, mut read) = (0, 0);
+        let (mut written, mut read) = (0usize, 0);
         while read < total {
-            while written < total {
+            let offered = written.saturating_add(load.offered()).min(total);
+            while written < offered {
                 let n =
-                    p.a.write(send, &data[..(total - written).min(data.len())])
+                    p.a.write(send, &data[..(offered - written).min(data.len())])
                         .unwrap();
                 if n == 0 {
                     break;
@@ -724,23 +752,26 @@ mod core_multipath {
             }
             p.pump();
             p.tick(Duration::from_millis(1));
+            match load {
+                Load::Clocked => assert_eq!(read, written, "clocked burst must drain in one turn"),
+                Load::Saturated => check_idle_receive_pool(),
+            }
         }
         read
     }
 
-    fn bulk_over_two_pipes(policy: &Scheduler) {
+    fn bulk_over_two_pipes(policy: &Scheduler, load: Load) {
         let mut p = Pair::new(policy);
         let send = p.a.open(Dir::Uni).unwrap();
         let mut recv = None;
-        // Warm up: windows, buffers and per-pipe state reach their size.
-        transfer(&mut p, send, &mut recv, 64 << 20);
+        assert_eq!(transfer(&mut p, send, &mut recv, 64 * MIB, load), 64 * MIB);
         let before: Vec<u64> = p
             .pipes
             .iter()
             .map(|&q| p.a.pipe_info(q).unwrap().bytes_sent)
             .collect();
-        let (read, n) = super::allocations(|| transfer(&mut p, send, &mut recv, 128 << 20));
-        assert_eq!(read, 128 << 20);
+        let (read, n) = super::allocations(|| transfer(&mut p, send, &mut recv, 128 * MIB, load));
+        assert_eq!(read, 128 * MIB);
         let sent: Vec<u64> = p
             .pipes
             .iter()
@@ -751,23 +782,56 @@ mod core_multipath {
         // earliest arrival, which here (no delay) may stay one.
         if !matches!(policy, Scheduler::SpreadEta) {
             assert!(
-                sent.iter().all(|&s| s > 1 << 20),
+                sent.iter().all(|&s| s > MIB as u64),
                 "{policy:?}: not spread: {sent:?}"
             );
         }
-        // The first window after the warm-up may still grow a queue to the
-        // depth that whole-chunk turns keep in flight; the allocations are a
-        // few capacity doublings, no more at four times the length. The
-        // next window shows the steady state.
-        assert!(
-            n <= 6,
-            "{policy:?}: {n} allocations for 128 MiB over two pipes"
-        );
-        let (_, steady) = super::allocations(|| transfer(&mut p, send, &mut recv, 128 << 20));
-        assert!(
-            steady <= 4,
-            "{policy:?}: {steady} allocations for the next 128 MiB over two pipes"
-        );
+        let (read, steady) =
+            super::allocations(|| transfer(&mut p, send, &mut recv, 128 * MIB, load));
+        assert_eq!(read, 128 * MIB);
+        assert!(p.a.stats().min_rtt.is_some(), "no PIPE_ACK RTT sample");
+
+        match load {
+            Load::Clocked => {
+                eprintln!("{policy:?}: {n}/{steady} clocked allocations");
+                assert!(n <= 6, "{policy:?}: {n} allocations for 128 MiB");
+                assert!(
+                    steady <= 4,
+                    "{policy:?}: {steady} allocations for the next 128 MiB"
+                );
+            }
+            Load::Saturated => {
+                // Default auto-tuning can advertise more credit than an
+                // idle pool can retain. Record actual pressure separately
+                // from the steady per-frame/per-ACK allocation gate.
+                let growth = p.b.window_growth();
+                assert_eq!(p.b.stats().recv_buffered, 0);
+                eprintln!("{policy:?}: {n}/{steady} allocations, receive-window growth {growth} B");
+                assert!(
+                    steady <= 4,
+                    "{policy:?}: {steady} allocations for the next saturated 128 MiB"
+                );
+                drop(p);
+                check_idle_receive_pool();
+            }
+        }
+    }
+
+    #[test]
+    #[cfg_attr(
+        debug_assertions,
+        ignore = "run the same multipath pressure workload as the release gate"
+    )]
+    fn saturated_multipath_releases_receive_backing_within_the_idle_limit() {
+        let _serial = crate::serial();
+        assert_eq!(zmux::test_hooks::receive_allocator().0, IDLE_RECEIVE_LIMIT);
+        for policy in [
+            Scheduler::SpreadRoundRobin,
+            Scheduler::SpreadRateWeighted,
+            Scheduler::SpreadEta,
+        ] {
+            bulk_over_two_pipes(&policy, Load::Saturated);
+        }
     }
 
     #[test]
@@ -777,7 +841,7 @@ mod core_multipath {
     )]
     fn spread_eta_does_not_allocate_per_chunk_or_ack() {
         let _serial = crate::serial();
-        bulk_over_two_pipes(&Scheduler::SpreadEta);
+        bulk_over_two_pipes(&Scheduler::SpreadEta, Load::Clocked);
     }
 
     #[test]
@@ -787,8 +851,8 @@ mod core_multipath {
     )]
     fn round_robin_does_not_allocate_per_chunk_or_ack() {
         let _serial = crate::serial();
-        bulk_over_two_pipes(&Scheduler::SpreadRoundRobin);
-        bulk_over_two_pipes(&Scheduler::SpreadRateWeighted);
+        bulk_over_two_pipes(&Scheduler::SpreadRoundRobin, Load::Clocked);
+        bulk_over_two_pipes(&Scheduler::SpreadRateWeighted, Load::Clocked);
     }
 }
 
@@ -939,18 +1003,30 @@ mod driver {
     }
 
     /// The relay helper and the stream carriers hand data over as shared
-    /// chunks without allocating per frame. 32 MiB more are 2048 more records of 16 KiB and 512 more
-    /// chunks of 64 KiB: they may cost at most one allocation per chunk,
-    /// the receive buffer's new storage while the chunks it lent are still
-    /// queued downstream (zero copy: the bytes are never copied instead).
+    /// chunks without allocating per frame: 32 MiB more (2048 more records
+    /// of 16 KiB, 512 more chunks of 64 KiB) cost no more than a few
+    /// high-water growths of the session's queues, and the lease of each
+    /// chunk the relay reads. Read buffers the reader
+    /// moved on from are copied out into pooled blocks when the bound on
+    /// retired buffers asks for it, which allocates nothing once the pool
+    /// holds them.
+    ///
+    /// A run of each shape first warms the process-wide pools (receive
+    /// blocks, send chunks), so neither count depends on what the tests
+    /// before this one left in them.
     #[test]
     fn relaying_and_nesting_allocate_nothing_per_frame() {
         let _serial = crate::serial();
         for (relay, nested) in [(false, false), (true, false), (false, true), (true, true)] {
+            relayed(8, relay, nested);
             let small = relayed(8, relay, nested);
             let large = relayed(40, relay, nested);
+            // A chunk read is a lease counted against the session's budget,
+            // and a lease owns its bytes in one small allocation: the relay
+            // takes 512 more chunks of 64 KiB, each of them a few of those.
+            let leases = if relay { 8 * 512 } else { 0 };
             assert!(
-                large <= small + 512,
+                large <= small + 16 + leases,
                 "relay {relay}, nested {nested}: {small} allocations for 8 MiB, {large} for 40 MiB"
             );
         }

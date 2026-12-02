@@ -95,7 +95,10 @@ fn control_frames(c: &mut Criterion) {
                 maximum: 5 << 20,
             }),
         ),
-        ("pipe_ack", Frame::PipeAck(PipeAck::new(&ACK_ENTRIES))),
+        (
+            "pipe_ack",
+            Frame::PipeAck(PipeAck::new(&ACK_ENTRIES).with_ack_time(1 << 40)),
+        ),
         (
             "priority_update",
             Frame::PriorityUpdate(PriorityUpdate {

@@ -7,6 +7,7 @@ use std::collections::BTreeMap;
 use std::time::{Duration, Instant};
 
 use crate::proto::frame::{Frame, PipeAck, PipeAckEntry};
+use crate::proto::session::estimator::AckSample;
 use crate::proto::session::output::Records;
 use crate::proto::session::pipes::{Attachment, Batch, InPipe, OutPipe, OutState, SentFrame};
 use crate::proto::session::stream::{RecvState, SendState};
@@ -16,9 +17,9 @@ use crate::proto::{DetailKey, Error};
 /// Snapshots listing at most this many pipes are always complete; larger
 /// ones omit the unchanged entries.
 const PARTIAL_SNAPSHOT: usize = 8;
-/// A complete snapshot goes out at least this often while snapshots are
-/// sent.
-const COMPLETE_SNAPSHOT: Duration = Duration::from_secs(1);
+/// A snapshot sent this long after the last complete one, or before any,
+/// is complete. Only a snapshot that is due anyway: none is sent for it.
+pub(in crate::proto::session) const COMPLETE_SNAPSHOT: Duration = Duration::from_secs(1);
 
 /// The acknowledgement state of a multipath session: what `PIPE_ACK` owes,
 /// the primary pipe and its redundant copy, and the scratch of snapshots
@@ -189,7 +190,7 @@ impl SessionCore {
         if !attached {
             self.note_attached(id, now);
         }
-        self.health_proof(id, PipeHalf::Inbound, None);
+        self.record_health_proof(id, PipeHalf::Inbound, [None; 2], false);
         // The answer to a PIPE_PING in the first record of a newly attached
         // pipe is a complete snapshot.
         let first_ping = rec.first_ping && id != 0;
@@ -200,11 +201,12 @@ impl SessionCore {
         if rec.ping {
             // The answer goes on the probed pair when its outbound
             // direction is neither suspect nor failed; else on the primary
-            // pipe whatever the session's activity.
-            match self
-                .out_mut(id)
-                .filter(|o| o.is_live() && !o.shutdown_pending() && o.state() != OutState::Suspect)
-            {
+            // pipe whatever the session's activity. A held pair, which no
+            // primary pipe serves, answers its own probes while suspect too.
+            let held = self.att(id).is_some_and(Attachment::held);
+            match self.out_mut(id).filter(|o| {
+                o.is_live() && !o.shutdown_pending() && (held || o.state() != OutState::Suspect)
+            }) {
                 Some(o) => o.answer_ping(),
                 None => self.mp_mut().acks_mut().primary_owed = true,
             }
@@ -382,8 +384,9 @@ impl SessionCore {
 
     /// Builds the current snapshot into `entries`; returns whether it is
     /// complete. A large snapshot may omit the pipes and lanes whose
-    /// position has not changed since the last complete one, which goes
-    /// out at least once per second; `complete` forces a complete one.
+    /// position has not changed since the last complete one, unless none
+    /// was sent or [`COMPLETE_SNAPSHOT`] passed since; `complete` forces a
+    /// complete one.
     fn snapshot(&self, entries: &mut Vec<PipeAckEntry>, complete: bool, now: Instant) -> bool {
         let complete = complete
             || self
@@ -435,8 +438,9 @@ impl SessionCore {
         let force = first || ((primary || pair_only) && self.mp().acks().complete_owed);
         let mut entries = std::mem::take(&mut self.mp_mut().acks_mut().scratch);
         let complete = self.snapshot(&mut entries, force, now);
-        let written =
-            entries.is_empty() || Self::write_snapshot(&entries, w, first || pair_only || primary);
+        let at = self.ack_time(now);
+        let written = entries.is_empty()
+            || Self::write_snapshot(&entries, at, w, first || pair_only || primary);
         self.mp_mut().acks_mut().scratch = entries;
         if !written {
             // The complete snapshot is still owed, at the start of the next
@@ -517,15 +521,50 @@ impl SessionCore {
         self.write_pipe_ping(pipe, w, now);
     }
 
+    /// The ACK Time of a snapshot written at `now`, when `zmux_ack_time` is
+    /// in use: the session's clock in microseconds.
+    pub(in crate::proto::session) fn ack_time(&self, now: Instant) -> Option<u64> {
+        self.features.ack_time.then(|| {
+            u64::try_from(now.saturating_duration_since(self.clock_epoch).as_micros())
+                .unwrap_or(u64::MAX)
+                .min(crate::proto::varint::MAX)
+        })
+    }
+
+    /// Adds the forward delay sample to the RTT sample of an acknowledgement
+    /// whose `PIPE_ACK` carried `ack_time`, with its entry's ACK Delay
+    /// `delay`: ACK Time - ACK Delay - the sampled byte's send time, the
+    /// byte's one-way delay plus the offset of the peer's clock from ours.
+    pub(in crate::proto::session) fn forward_sample(
+        &self,
+        sample: &mut AckSample,
+        ack_time: Option<u64>,
+        delay: Duration,
+    ) {
+        let (Some(t), Some(rtt)) = (ack_time, &mut sample.rtt) else {
+            return;
+        };
+        let nanos = |d: Duration| i64::try_from(d.as_nanos()).unwrap_or(i64::MAX);
+        let sent = nanos(rtt.sent_at.saturating_duration_since(self.clock_epoch));
+        let peer = i64::try_from(t).map_or(i64::MAX, |t| t.saturating_mul(1000));
+        rtt.fwd = Some(peer.saturating_sub(nanos(delay)).saturating_sub(sent));
+    }
+
     /// Writes a snapshot: one `PIPE_ACK`, or several with strictly increasing
-    /// subsets when one does not fit in a record. `false` when the batch
-    /// could not take all of it.
+    /// subsets when one does not fit in a record, all with ACK Time
+    /// `ack_time` when it is in use. `false` when the batch could not take
+    /// all of it.
     pub(in crate::proto::session) fn write_snapshot(
         entries: &[PipeAckEntry],
+        ack_time: Option<u64>,
         w: &mut Records<'_>,
         own: bool,
     ) -> bool {
-        if w.try_frame_with_origin(&Frame::PipeAck(PipeAck::new(entries)), own) {
+        let frame = |e| {
+            let f = PipeAck::new(e);
+            Frame::PipeAck(ack_time.map_or(f, |t| f.with_ack_time(t)))
+        };
+        if w.try_frame_with_origin(&frame(entries), own) {
             return true;
         }
         // An entry takes at most 32 bytes; the frame header at most 16.
@@ -535,7 +574,7 @@ impl SessionCore {
         }
         entries
             .chunks(per)
-            .all(|c| w.try_frame_with_origin(&Frame::PipeAck(PipeAck::new(c)), own))
+            .all(|c| w.try_frame_with_origin(&frame(c), own))
     }
 
     // ---- receiving PIPE_ACK --------------------------------------------------------
@@ -583,7 +622,7 @@ impl SessionCore {
             }
             let delay = Duration::from_micros(e.ack_delay.min(u64::MAX >> 2));
             let attached = self.att(e.pipe_id).is_none_or(Attachment::peer_attached);
-            self.process_ack(e.pipe_id, e.lane, e.position, delay, now);
+            self.process_ack(e.pipe_id, e.lane, e.position, delay, f.ack_time(), now);
             if !attached {
                 self.note_attached(e.pipe_id, now);
             }
@@ -600,13 +639,15 @@ impl SessionCore {
     /// The peer's position on lane `lane` of an outbound pipe advanced to
     /// `pos`; `delay` is the entry's ACK Delay. The frames the lane carried
     /// up to it are acknowledged, and the pipe's samples and progress come
-    /// from its cumulative acknowledgement point.
+    /// from its cumulative acknowledgement point; `ack_time` is the frame's
+    /// ACK Time, when `zmux_ack_time` is in use.
     pub(in crate::proto::session) fn process_ack(
         &mut self,
         id: u64,
         lane: u64,
         pos: u64,
         delay: Duration,
+        ack_time: Option<u64>,
         now: Instant,
     ) {
         let peer_mad = self.mp().peer_mad();
@@ -616,22 +657,31 @@ impl SessionCore {
         // Bytes sent while no inbound pipe was live give no samples.
         let heard =
             |t: Instant| deaf.is_none_or(|(from, to)| t < from || to.is_some_and(|to| t >= to));
+        let matched_return = self.rx == id;
+        let receive_floor = self.receive_probe_floor(id);
         let Some(o) = self.out_mut(id) else {
             return;
         };
         let (moved, cum) = o.ack_lane(lane, pos, now);
-        if !moved {
+        if !(moved || matched_return && receive_floor.is_some()) {
             return;
         }
-        let acked_ping = o.pings_acked(lane, pos);
+        let (acked_ping, returned_ping) = o.pings_acked(lane, pos, matched_return, receive_floor);
+        if !moved {
+            self.record_health_proof(id, PipeHalf::Outbound, [None, returned_ping], false);
+            return;
+        }
         if let Some(l) = o.lanes_mut() {
             l.clear_released();
         }
         // Bytes sent before the session last suspended give no samples.
         let heard = |b: &Batch| suspended_at.is_none_or(|s| b.time >= s) && heard(b.time);
-        let ack = cum.map(|cum| o.mp_acked(cum, delay, peer_mad, quiet, heard, now));
+        let mut ack = cum.map(|cum| o.mp_acked(cum, delay, peer_mad, quiet, heard, now));
+        if let Some(a) = &mut ack {
+            self.forward_sample(&mut a.sample, ack_time, delay);
+        }
         if lane != 0 {
-            self.cancel_lane_open(super::super::PipeId(id).lane(lane));
+            self.cancel_lane_open(PipeId(id).lane(lane));
         }
         if let Some(ack) = &ack {
             // The ACK may change eligibility and the one-way delays. Invalidate
@@ -669,6 +719,7 @@ impl SessionCore {
             self.frame_acked(f, now);
         }
         self.mp_mut().acks_mut().frames = acked;
+        let revalidated = ack.as_ref().is_some_and(|ack| ack.revalidated);
         if let Some(ack) = ack {
             if ack.activity {
                 // A record with an activity frame was acknowledged: the
@@ -677,7 +728,13 @@ impl SessionCore {
             }
             self.ack_progress(id, now);
         }
-        self.health_proof(id, PipeHalf::Outbound, acked_ping);
+        let returned_ping = returned_ping.or(acked_ping.filter(|_| matched_return && revalidated));
+        self.record_health_proof(
+            id,
+            PipeHalf::Outbound,
+            [acked_ping, returned_ping],
+            revalidated,
+        );
         // The close may stop waiting for acknowledgements.
         self.recheck_close_wait();
         self.check_drained(id, now);
@@ -692,13 +749,43 @@ impl SessionCore {
     pub(crate) fn watch_capacity(
         &mut self,
         id: PipeId,
-        observer: std::sync::Weak<dyn super::super::CapacityObserver>,
+        observer: std::sync::Weak<dyn super::CapacityObserver>,
         now: Instant,
     ) {
         if let Some(out) = self.out_mut(id.0) {
             out.capacity_observer = Some(observer);
             self.publish_capacity(id.0, now);
         }
+    }
+
+    /// Records one ACK-delivery interval from `start` to now, as an ACK
+    /// advance would, then classifies and publishes it.
+    #[cfg(all(feature = "test-hooks", feature = "tokio", not(loom)))]
+    pub(crate) fn fixture_ack_delivery(
+        &mut self,
+        id: PipeId,
+        start: Instant,
+        delivered: u64,
+        now: Instant,
+    ) {
+        use crate::util::{f64_of, u64_sat};
+        self.tick(now);
+        let interval = now.saturating_duration_since(start);
+        let Some(out) = self.out_mut(id.0).filter(|_| !interval.is_zero()) else {
+            return;
+        };
+        out.capacity_credited = false;
+        out.est_mut().ack_delivery = Some(crate::proto::session::AckDelivery {
+            start,
+            end: now,
+            delivered,
+            bytes_per_second: u64_sat(f64_of(delivered) / interval.as_secs_f64()),
+            load: crate::proto::session::DeliveryLoad::Unknown,
+            valid_for: crate::proto::session::estimator::RATE_WINDOW,
+        });
+        self.qualify_delivery(id.0, now);
+        self.publish_capacity(id.0, now);
+        self.views_changed();
     }
 
     fn publish_capacity(&mut self, id: u64, now: Instant) {
@@ -761,6 +848,8 @@ impl SessionCore {
         });
         let proven = prev.is_some_and(|w| w.at <= sample.start)
             && out.delivery_unrestricted(sample.delivered);
+        // Exhausted peer credit with data still waiting names its limiter.
+        let credit_limited = !proven && flow.used >= flow.max && flow.buffered > 0;
         let witness = prev.or_else(|| {
             if !available || flow.used >= flow.max {
                 return None;
@@ -789,8 +878,15 @@ impl SessionCore {
         } else {
             witnesses.remove(&id);
         }
-        if proven && let Some(out) = self.out_mut(id) {
-            out.confirm_delivery_load();
+        let load = if proven {
+            Some(crate::DeliveryLoad::Backlogged)
+        } else {
+            credit_limited.then_some(crate::DeliveryLoad::CreditLimited)
+        };
+        if let Some(load) = load
+            && let Some(out) = self.out_mut(id)
+        {
+            out.qualify_delivery_load(load);
         }
     }
 
@@ -982,7 +1078,7 @@ impl SessionCore {
         self.mp_mut().acks_mut().frames = frames;
     }
 
-    pub(super) fn reinject_frame(&mut self, f: SentFrame, now: Instant) {
+    pub(in crate::proto::session) fn reinject_frame(&mut self, f: SentFrame, now: Instant) {
         match f {
             SentFrame::Stream { key, off, len, fin } => {
                 let repairs = self.mp.as_deref().expect("multipath").blocked().copies(key);
@@ -1141,6 +1237,42 @@ mod capacity_tests {
     }
 
     #[test]
+    fn same_pair_ack_proves_receive_after_a_cross_pipe_ack() {
+        use crate::{DirectionExclusion, PipeProofKind};
+
+        let (mut session, _) = two_pipes(Scheduler::Affinity, None, 0);
+        let now = session.now;
+        let pipe = PipeId(2);
+        // Start a new receive generation with no evidence from setup.
+        session.set_pipe_topology_exclusion(
+            pipe,
+            DirectionExclusion {
+                send: false,
+                receive: true,
+            },
+            now,
+        );
+        session.set_pipe_topology_exclusion(pipe, DirectionExclusion::default(), now);
+        assert_eq!(session.pipe_health(pipe).unwrap().receive.proof_kind, None);
+
+        let out = session.out_mut(pipe.get()).unwrap();
+        out.ping_written();
+        out.batch_sent(0, 10, 1, Some(10));
+        out.mp_batch_sent(0, true, None, now);
+        let end = out.sent_on(0);
+        session.rx = 0;
+        session.process_ack(pipe.get(), 0, end, Duration::ZERO, None, now);
+        assert_eq!(session.pipe_health(pipe).unwrap().receive.proof_kind, None);
+
+        session.rx = pipe.get();
+        session.process_ack(pipe.get(), 0, end, Duration::ZERO, None, now);
+        assert_eq!(
+            session.pipe_health(pipe).unwrap().receive.proof_kind,
+            Some(PipeProofKind::ProbeRoundTrip)
+        );
+    }
+
+    #[test]
     fn delivery_proves_fixed_backlog_on_each_unrestricted_path() {
         let (mut session, first) = two_pipes(Scheduler::Affinity, Some(12_500_000), 4_096);
         Arc::make_mut(&mut session.config).hooks.unpaced = true;
@@ -1223,5 +1355,48 @@ mod capacity_tests {
         out.capacity_credited = false;
         session.publish_capacity(0, end + sample.valid_for);
         assert!(second.0.lock().unwrap().is_empty());
+    }
+}
+
+#[cfg(all(test, any(feature = "blocking", feature = "tokio"), not(loom)))]
+mod snapshot_tests {
+    use std::time::Duration;
+
+    use super::{COMPLETE_SNAPSHOT, PARTIAL_SNAPSHOT};
+    use crate::proto::record::Framing;
+    use crate::proto::session::pipes::{Attachment, InPipe, InState};
+    use crate::proto::session::{Scheduler, sched::tests::two_pipes};
+
+    /// MULTIPATH.md Section 6.2: the first snapshot is complete; a later
+    /// one may list only what changed since the last complete one, until
+    /// a second has passed since it.
+    #[test]
+    fn a_due_snapshot_is_complete_first_and_after_a_second() {
+        let (mut s, _) = two_pipes(Scheduler::SpreadEta, None, 0);
+        let now = s.now;
+        for id in (11..).step_by(2).take(PARTIAL_SNAPSHOT) {
+            let mut inp = InPipe::new(Framing::ByteStream, 65_535, InState::Open, now);
+            inp.single_record(0, 100);
+            s.atts.insert(Attachment::accepted(id, 0, id).with_inp(inp));
+        }
+        s.mp_mut().acks_mut().complete_ack_at = None;
+        let mut entries = Vec::new();
+        assert!(s.snapshot(&mut entries, false, now));
+        let all = entries.len();
+        assert!(all > PARTIAL_SNAPSHOT);
+
+        s.mp_mut().acks_mut().complete_ack_at = Some(now);
+        for p in s.atts.inps_mut() {
+            p.complete_sent();
+        }
+        s.inp_mut(11).unwrap().single_record(0, 10);
+        let before = now
+            + COMPLETE_SNAPSHOT
+                .checked_sub(Duration::from_micros(1))
+                .unwrap();
+        assert!(!s.snapshot(&mut entries, false, before));
+        assert_eq!(entries.iter().map(|e| e.pipe_id).collect::<Vec<_>>(), [11]);
+        assert!(s.snapshot(&mut entries, false, now + COMPLETE_SNAPSHOT));
+        assert_eq!(entries.len(), all);
     }
 }
