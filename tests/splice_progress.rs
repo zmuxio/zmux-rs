@@ -28,8 +28,8 @@ use zmux::helpers::{
     splice_packets,
 };
 use zmux::{
-    Config, Listener, ListenerConfig, PipeAuth, PipeHint, PipeOptions, RecvStream, SendStream,
-    Session, VarInt,
+    Config, Listener, ListenerConfig, PipeAuth, PipeHint, PipeId, PipeOptions, RecvStream,
+    SendStream, Session, VarInt,
 };
 
 type Leg = (SendStream, RecvStream);
@@ -472,22 +472,27 @@ fn p_order_and_event_detach_in_the_controlled_relay() {
 #[test]
 fn a_reinjected_copy_counts_once() {
     const LEN: usize = 4 << 20;
-    multi_thread(async {
+    const PREFIX: [u8; 1024] = [7; 1024];
+    paused(async {
         let mut mp = Config::default();
         mp.session_policy.limits.steady_attachments = 4;
         mp.pipe_auth = PipeAuth::psk(*b"progress-psk----0123456789abcdef").with_end_to_end();
-        mp.scheduler = zmux::sched::Scheduler::SpreadRoundRobin;
         let listener = Listener::new(mp.clone(), ListenerConfig::default()).unwrap();
-        let ((x, cut), (y, _)) = duplex(1 << 16);
+        let ((x, cut), (y, primary_acks)) = duplex(1 << 16);
         let l = listener.clone();
         tokio::spawn(async move { l.handle_pipe(y, PipeHint::default()).await });
         let rb = Session::connect(x, mp).await.unwrap();
+        let primary = rb.pipe(PipeId::new(0)).unwrap();
         let b = watchdog(10, "accept", listener.accept()).await.unwrap();
-        let ((x, _), (y, _)) = duplex(1 << 16);
+        let ((x, _), (y, backup_acks)) = duplex(1 << 16);
         let l = listener.clone();
         tokio::spawn(async move { l.handle_pipe(y, PipeHint::default()).await });
-        let pipe = rb.test_begin_join(x, PipeOptions::default()).unwrap();
-        watchdog(10, "join", pipe.joined()).await.unwrap();
+        let backup = rb
+            .test_begin_join(x, PipeOptions::default().with_send_standby(true))
+            .unwrap();
+        watchdog(10, "backup attached", backup.attached())
+            .await
+            .unwrap();
 
         let ((x, _), (y, _)) = duplex(1 << 20);
         let (a, ra) = connect(x, y, config(false), config(false)).await;
@@ -505,32 +510,53 @@ fn a_reinjected_copy_counts_once() {
                 o.progress = Some(log.sink());
             }),
         );
+
+        // Send the prefix on pipe 0 and withhold its ACK on both pipes so
+        // the sender still has the delivered DATA to reinject after the cut.
+        primary_acks.stall(true);
+        backup_acks.stall(true);
+        aw.write_all(&PREFIX).await.unwrap();
+        assert_eq!(read_exact(&mut br, PREFIX.len()).await, PREFIX);
+        let before_cut = rb.stats();
+        assert!(before_cut.retained >= PREFIX.len() as u64);
+        assert_eq!(before_cut.bytes_reinjected, 0);
+        cut.fail();
+        assert!(
+            watchdog(10, "primary failed", primary.closed())
+                .await
+                .is_err()
+        );
+
+        // The backup sends the retained prefix before new DATA. Keep its
+        // return path stalled until B has observed the replay.
+        aw.write_all(&[5]).await.unwrap();
+        assert_eq!(read_exact(&mut br, 1).await, [5]);
+        assert_eq!(b.stats().bytes_duplicate_received, PREFIX.len() as u64);
+        assert!(
+            rb.stats().bytes_reinjected >= PREFIX.len() as u64,
+            "the outbound session reinjected the prefix"
+        );
+        backup_acks.stall(false);
+
         let writer = tokio::spawn(async move {
-            aw.write_all(&vec![5; LEN]).await.unwrap();
+            aw.write_all(&vec![5; LEN - PREFIX.len() - 1])
+                .await
+                .unwrap();
             aw.finish().unwrap();
             aw
         });
-        let mut got = read_exact(&mut br, 256 << 10).await.len();
-        // Pipe 0 stalls while the round robin keeps handing it data, which
-        // the other pipe outruns; then it fails with that data in flight,
-        // and the session sends it again.
-        cut.stall(true);
-        got += read_exact(&mut br, 256 << 10).await.len();
-        cut.fail();
+        let mut got = PREFIX.len() + 1;
         while let Some(c) = watchdog(30, "B reads", br.read_chunk(1 << 16))
             .await
             .unwrap()
         {
+            assert!(c.iter().all(|&byte| byte == 5));
             got += c.len();
         }
         assert_eq!(got, LEN);
         let _aw = watchdog(10, "writer", writer).await.unwrap();
         bw.finish().unwrap();
         let r = watchdog(10, "relay", relay).await.unwrap();
-        assert!(
-            rb.stats().bytes_reinjected > 0,
-            "the outbound session reinjected"
-        );
         assert_eq!(r.a_to_b.bytes, LEN as u64);
         log.check(SpliceRoute::AtoB, &r.a_to_b);
     });
