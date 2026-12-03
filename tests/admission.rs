@@ -605,6 +605,7 @@ async fn the_global_bound_evicts_the_oldest_stall() {
             .await
     }
     let none = || None::<&mut tokio::io::Empty>;
+    assert_eq!(listener.stats().peak_pending, 0);
     let mut a = enter(1).unwrap();
     let mut b = enter(2).unwrap();
     assert!(matches!(admit(&mut a).await, Admit::Stall));
@@ -618,6 +619,7 @@ async fn the_global_bound_evicts_the_oldest_stall() {
     let sb = tokio::spawn(async move { b.stall(none()).await });
     tokio::task::yield_now().await;
     let d = enter(4).unwrap();
+    assert_eq!(listener.stats().peak_pending, 4);
     // Every slot taken: the oldest stall ends, and the new carrier holds its slot.
     let e = enter(5).unwrap();
     tokio::time::timeout(LIMIT, sa).await.unwrap().unwrap();
@@ -627,8 +629,10 @@ async fn the_global_bound_evicts_the_oldest_stall() {
     let before = listener.stats();
     assert!(enter(7).is_none());
     assert_eq!(listener.stats().rejected, before.rejected + 1);
+    assert_eq!(listener.stats().peak_pending, 4);
     // Released, a slot is free again, and nothing is counted.
     c.release();
+    assert_eq!(listener.stats().peak_pending, 4);
     let g = enter(8).unwrap();
     let after = listener.stats();
     assert_eq!(
@@ -637,6 +641,7 @@ async fn the_global_bound_evicts_the_oldest_stall() {
     );
     drop((d, e, f, g));
     listener.close();
+    assert_eq!(listener.stats().peak_pending, 4);
 }
 
 #[tokio::test]

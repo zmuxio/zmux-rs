@@ -4,7 +4,7 @@ use std::sync::{Arc, Weak};
 
 use super::attachment::Attachment;
 use crate::proto::listener::{
-    AdmissionStats, CarrierId, ListenerCore, ListenerLimits, ListenerStats, Slot,
+    AdmissionStats, CarrierId, Entered, ListenerCore, ListenerLimits, ListenerStats, Slot,
 };
 use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
 
@@ -17,9 +17,23 @@ pub(super) struct ListenerCounts {
     pub(super) rejected: AtomicU64,
     pub(super) refused: AtomicU64,
     pub(super) timed_out: AtomicU64,
+    peak_pending: AtomicU64,
 }
 
 impl ListenerCounts {
+    /// Takes a slot and records the resulting occupancy under the listener lock.
+    pub(super) fn enter(&self, core: &mut ListenerCore, source: u64) -> Entered {
+        let entered = core.enter(source);
+        if matches!(entered, Entered::Taken { .. }) {
+            let held = core.slot_count() as u64;
+            // All writes are serialized by the listener lock; stats only reads.
+            if held > self.peak_pending.load(Relaxed) {
+                self.peak_pending.store(held, Relaxed);
+            }
+        }
+        entered
+    }
+
     pub(super) fn snapshot(&self, admission: AdmissionStats) -> ListenerStats {
         ListenerStats {
             sessions: self.sessions.load(Relaxed),
@@ -28,6 +42,7 @@ impl ListenerCounts {
             rejected: self.rejected.load(Relaxed),
             refused: self.refused.load(Relaxed),
             timed_out: self.timed_out.load(Relaxed),
+            peak_pending: self.peak_pending.load(Relaxed),
             admission,
         }
     }

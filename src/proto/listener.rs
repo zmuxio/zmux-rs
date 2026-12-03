@@ -1070,7 +1070,7 @@ impl ListenerCore {
             .config
             .limits
             .max_pending
-            .is_some_and(|max| self.slots.len() >= max)
+            .is_some_and(|max| self.slot_count() >= max)
         {
             let Some((_, &oldest)) = self.stalls.first_key_value() else {
                 return Entered::Full;
@@ -1184,10 +1184,14 @@ impl ListenerCore {
         true
     }
 
+    pub(crate) fn slot_count(&self) -> usize {
+        self.slots.len()
+    }
+
     /// The slots held now: the listener's, and `source`'s.
     #[must_use]
     pub fn held(&self, source: u64) -> (usize, usize) {
-        (self.slots.len(), self.held_by(source))
+        (self.slot_count(), self.held_by(source))
     }
 
     /// The carriers stalled now: the listener's, and `source`'s.
@@ -1663,6 +1667,9 @@ pub struct ListenerStats {
     /// Inputs without a first record, or join, in time, and split halves
     /// whose other half did not arrive in time ([`HandleError::TimedOut`]).
     pub timed_out: u64,
+    /// The most slots of [`ListenerLimits::max_pending`] held simultaneously
+    /// over this listener's lifetime, including slots held by stalled carriers.
+    pub peak_pending: u64,
     /// What the listener's admission decided.
     pub admission: AdmissionStats,
 }

@@ -2435,7 +2435,7 @@ impl Listener {
             if st.closed {
                 return Err(HandleError::Refused);
             }
-            match st.core.enter(key) {
+            match self.shared.counts.common.enter(&mut st.core, key) {
                 Entered::Taken { slot, evicted } => {
                     st.evict_slot(evicted, &mut wakes);
                     Ok((slot, key))

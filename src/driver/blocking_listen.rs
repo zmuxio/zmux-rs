@@ -478,7 +478,7 @@ impl Listener {
             if st.closed {
                 return Err(HandleError::Refused);
             }
-            let slot = match st.core.enter(key) {
+            let slot = match inner.counts.common.enter(&mut st.core, key) {
                 Entered::Taken { slot, evicted } => {
                     if let Some(e) = evicted {
                         // Woken below, after the lock. Out of setup now, as
@@ -2230,6 +2230,7 @@ mod tests {
         closed_silently(c);
         assert!(reasons.lock().unwrap().is_empty());
         assert_eq!(l.stats().refused, 1);
+        assert_eq!(l.stats().peak_pending, 3);
         l.close();
         for (c, t) in held {
             drop(c);
@@ -2359,6 +2360,7 @@ mod tests {
         };
         let c1 = garbage(1);
         assert_eq!(stalls(&l), 1);
+        assert_eq!(l.stats().peak_pending, 1);
         // A wait of the stalled carrier ends with its eviction.
         let first = *l.inner.lock().carriers.keys().next().unwrap();
         let (woken, wake) = mpsc::channel();
@@ -2390,12 +2392,14 @@ mod tests {
         );
         closed_silently(c5);
         assert_eq!(l.stats().rejected, rejected + 1);
+        assert_eq!(l.stats().peak_pending, 2);
         l.close();
         for (c, t) in [(c3, t3), (c4, t4)] {
             drop(c);
             let _ = t.join().unwrap();
         }
         assert_eq!(total(&l), 0);
+        assert_eq!(l.stats().peak_pending, 2);
     }
 
     /// A draining listener refuses a new session with `CONNECTION_REFUSED` after its own
@@ -2435,5 +2439,6 @@ mod tests {
         l.adapter().count_setup_failure();
         l.adapter().count_setup_failure();
         assert_eq!(l.stats().setup_failures, 2);
+        assert_eq!(l.stats().peak_pending, 0);
     }
 }
