@@ -86,6 +86,7 @@
 //! zmux (quinn exposes none): the carrier queue limiter paces them.
 //!
 //! ```no_run
+//! # #[cfg(any(feature = "rustls-ring", feature = "rustls-aws-lc-rs"))]
 //! # async fn example(tls: rustls::ClientConfig) -> Result<(), Box<dyn std::error::Error>> {
 //! use zmux::{Config, PipeAuth};
 //! use zmux_quinn::Options;

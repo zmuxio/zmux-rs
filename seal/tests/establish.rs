@@ -31,8 +31,8 @@ impl Gate for TestGate {
         &'a self,
         _: &'a [u8],
         _: Option<SocketAddr>,
-    ) -> BoxFuture<'a, Result<Vec<u8>, VerifyError>> {
-        Box::pin(async { Ok(self.psk.clone()) })
+    ) -> BoxFuture<'a, Result<Resolution, VerifyError>> {
+        Box::pin(async { Ok(self.psk.clone().into()) })
     }
     fn credential<'a>(
         &'a self,
@@ -40,6 +40,7 @@ impl Gate for TestGate {
         _profile: Profile,
         _: &'a [u8],
         _: Option<SocketAddr>,
+        _: KeyId,
     ) -> BoxFuture<'a, Result<Option<Credential>, VerifyError>> {
         Box::pin(async { Ok(self.cred.clone()) })
     }
@@ -936,8 +937,8 @@ async fn application_data_in_messages_1_2_and_3() {
             &'a self,
             _: &'a [u8],
             _: Option<SocketAddr>,
-        ) -> BoxFuture<'a, Result<Vec<u8>, VerifyError>> {
-            Box::pin(async { Ok(keys().psk.to_vec()) })
+        ) -> BoxFuture<'a, Result<Resolution, VerifyError>> {
+            Box::pin(async { Ok(keys().psk.to_vec().into()) })
         }
         fn credential<'a>(
             &'a self,
@@ -945,6 +946,7 @@ async fn application_data_in_messages_1_2_and_3() {
             _: Profile,
             _: &'a [u8],
             _: Option<SocketAddr>,
+            _: KeyId,
         ) -> BoxFuture<'a, Result<Option<Credential>, VerifyError>> {
             Box::pin(async { Ok(None) })
         }

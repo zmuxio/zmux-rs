@@ -2,6 +2,10 @@
 //! HTTP/2, both bodies of one exchange carrying the two directions, two
 //! pipes on one HTTP/2 connection with lanes only when turned on, and a
 //! cut connection seen as a failure, never a clean end.
+#![allow(
+    deprecated,
+    reason = "rustls deprecates its ring provider for lacking post-quantum groups; zmux tests use ring to avoid a C toolchain"
+)]
 
 mod support;
 

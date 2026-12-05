@@ -25,7 +25,10 @@
 //! rate, 0.6), `QN_SEND_WINDOW` (quinn's send window, bytes),
 //! `QN_WORKERS` (4), `QN_SEED0` (the first seed, 1); `QN_TRACE=1` prints the pipe's and the connection's
 //! estimates during `bulk`.
-
+#![allow(
+    deprecated,
+    reason = "rustls deprecates its ring provider for lacking post-quantum groups; zmux tests use ring to avoid a C toolchain"
+)]
 #![allow(
     clippy::cast_precision_loss,
     reason = "throughput and timing arithmetic in f64"

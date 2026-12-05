@@ -108,6 +108,7 @@ impl SessionCore {
         }
         self.restart_idle(now);
         self.push_event(CoreEvent::Resumed);
+        self.hold_resumed();
         self.epoch_after_resume(now);
     }
 

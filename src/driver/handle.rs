@@ -155,6 +155,14 @@ pub trait Driver: std::fmt::Debug + Clone + sealed::Sealed + Sized + Send + Sync
     #[doc(hidden)]
     fn wake_driver(state: &mut State<Self>);
 
+    /// A host deadline verdict ([`after_input`]) is due: whether it waits
+    /// for input the driver already read to be applied, the driver then
+    /// calling [`State::release_verdicts`]. The tokio driver releases it in
+    /// its next round, after it polled and applied its pipes' input; the
+    /// std driver holds it for the readers that announced input.
+    #[doc(hidden)]
+    fn hold_verdict(state: &mut State<Self>) -> bool;
+
     /// After a command's events were dispatched: wake whoever writes when
     /// the core has output, and whoever runs timers when they changed.
     #[doc(hidden)]
@@ -663,6 +671,8 @@ pub struct State<D: Driver> {
     pub(super) waiters: Waiters<StreamKey>,
     /// Wake-ups decided under the lock, delivered after it.
     pub(super) wakes: WakeList,
+    /// Host deadline verdicts waiting for input already read ([`after_input`]).
+    verdicts: Verdicts,
     #[cfg(all(feature = "test-hooks", feature = "tokio"))]
     revision: tokio::sync::watch::Sender<()>,
     /// The driver's work for after the lock.
@@ -968,6 +978,7 @@ impl<D: Driver> State<D> {
             boot_exporter,
             waiters: Waiters::default(),
             wakes: WakeList::default(),
+            verdicts: Verdicts::default(),
             #[cfg(all(feature = "test-hooks", feature = "tokio"))]
             revision: tokio::sync::watch::Sender::new(()),
             deferred: D::Deferred::default(),
@@ -1330,11 +1341,19 @@ impl<D: Driver> State<D> {
                     pipe,
                     held,
                     held_by,
-                } => self.app_event(AppEvent::PipeHold {
-                    pipe,
-                    held,
-                    held_by,
-                }),
+                } => {
+                    // A wait for the hold to settle ends with its release.
+                    self.waiters.wake_list(List::Pipes, &mut self.wakes);
+                    self.app_event(AppEvent::PipeHold {
+                        pipe,
+                        held,
+                        held_by,
+                    });
+                }
+                CoreEvent::PipeHoldSettled { pipe, held_by } => {
+                    self.waiters.wake_list(List::Pipes, &mut self.wakes);
+                    self.app_event(AppEvent::PipeHoldSettled { pipe, held_by });
+                }
                 CoreEvent::TierSaturation {
                     priority,
                     saturated,
@@ -1835,6 +1854,56 @@ impl<D: Driver> Shared<D> {
             Ok(Session { conn })
         }
     }
+}
+
+/// Host deadline verdicts waiting for the driver ([`after_input`]): a
+/// release ends every wait registered before it.
+#[derive(Default)]
+struct Verdicts {
+    released: u64,
+    waiting: Vec<Waker>,
+}
+
+impl<D: Driver> State<D> {
+    /// Ends the verdict waits registered so far: the input the driver had
+    /// read when they were registered is applied (after the lock).
+    pub(super) fn release_verdicts(&mut self) {
+        if self.verdicts.waiting.is_empty() {
+            return;
+        }
+        self.verdicts.released += 1;
+        for w in self.verdicts.waiting.drain(..) {
+            self.wakes.push(w);
+        }
+    }
+}
+
+/// Waits before a host deadline verdict (an attempt's or a batch's
+/// deadline, an establishment deadline) until input the driver already
+/// read is applied, as the core's own timers do: the verdict then sees a
+/// confirmation that arrived before it (the tokio driver polls its pipes
+/// before its timers in a round; the std driver holds the timer for
+/// readers with input). Bounded: input read after the wait began does not
+/// extend it. A session that ended waits for nothing.
+pub(super) async fn after_input<D: Driver>(shared: &Shared<D>) {
+    let mut ticket = None;
+    std::future::poll_fn(|cx| {
+        let mut st = shared.lock();
+        if st.core.error().is_some() {
+            return Poll::Ready(());
+        }
+        match ticket {
+            None if !D::hold_verdict(&mut st) => return Poll::Ready(()),
+            None => ticket = Some(st.verdicts.released + 1),
+            Some(t) if st.verdicts.released >= t => return Poll::Ready(()),
+            Some(_) => {}
+        }
+        if !st.verdicts.waiting.iter().any(|w| w.will_wake(cx.waker())) {
+            st.verdicts.waiting.push(cx.waker().clone());
+        }
+        Poll::Pending
+    })
+    .await;
 }
 
 /// Work for the hook context.
@@ -3479,6 +3548,25 @@ impl<D: Driver> Pipe<D> {
         Wait::new(&self.conn.inner, List::Pipes, move |st: &mut State<D>| {
             attachment_result(&st.core, id, end)
         })
+    }
+
+    /// Waits until this end's hold of the pipe settled (see the core's
+    /// `hold_settled`). It remembers the hold it first saw: a release, even
+    /// followed by a new hold, ends the wait with [`PipeError::NotHeld`].
+    pub(crate) fn wait_held_op(&self) -> impl Future<Output = Result<(), PipeError>> + '_ {
+        let id = self.id;
+        let mut generation = 0;
+        Wait::new(
+            &self.conn.inner,
+            List::Pipes,
+            move |st: &mut State<D>| match st.core.hold_settled(id, generation) {
+                Ok((current, settled)) => {
+                    generation = current;
+                    settled.then_some(Ok(()))
+                }
+                Err(error) => Some(Err(error)),
+            },
+        )
     }
 
     /// Waits until the pipe ended (see the core's `pipe_closed`). Once the

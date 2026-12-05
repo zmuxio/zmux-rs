@@ -1,5 +1,9 @@
 //! The carrier contract (`zmux::test_hooks::carrier_conformance`) on pipes
 //! of a WebTransport session over loopback.
+#![allow(
+    deprecated,
+    reason = "rustls deprecates its ring provider for lacking post-quantum groups; zmux tests use ring to avoid a C toolchain"
+)]
 
 use std::sync::Arc;
 

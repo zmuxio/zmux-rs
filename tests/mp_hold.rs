@@ -426,3 +426,148 @@ fn hold_needs_multipath_and_both_ends() {
         Err(PipeError::NotNegotiated)
     ));
 }
+
+impl Net {
+    fn settled(&self, side: usize, pipe: u64) -> Result<bool, PipeError> {
+        self.ends[side]
+            .hold_settled(PipeId::new(pipe), 0)
+            .map(|(_, settled)| settled)
+    }
+
+    fn settled_events(&self, side: usize, pipe: u64) -> usize {
+        self.events[side]
+            .iter()
+            .filter(|e| {
+                matches!(
+                    e,
+                    CoreEvent::PipeHoldSettled { pipe: p, held_by }
+                        if *p == PipeId::new(pipe) && held_by.local
+                )
+            })
+            .count()
+    }
+}
+
+#[test]
+fn a_hold_settles_once_the_peer_applied_it() {
+    let mut n = two_pipes(|_| {});
+    assert!(matches!(n.settled(A, 2), Err(PipeError::NotHeld)));
+    n.hold(A, 2, true).unwrap();
+    n.run_for(300);
+    assert!(n.settled(A, 2).unwrap());
+    assert_eq!(n.settled_events(A, 2), 1);
+    assert!(n.ends[A].pipe_info(PipeId::new(2)).unwrap().hold_settled);
+    // Only the local hold settles: B holds nothing of its own.
+    assert!(matches!(n.settled(B, 2), Err(PipeError::NotHeld)));
+    assert!(!n.ends[B].pipe_info(PipeId::new(2)).unwrap().hold_settled);
+}
+
+#[test]
+fn a_pipe_reports_its_latest_rtt_sample_and_its_age() {
+    let mut n = two_pipes(|_| {});
+    let info = n.ends[A].pipe_info(PipeId::new(2)).unwrap();
+    assert!(
+        info.latest_rtt.is_some(),
+        "pipe 2 carried acknowledged data"
+    );
+    let age = info.since_last_rtt.expect("an age with the sample");
+    assert_eq!(info.member, n.ends[A].member_for_pipe(PipeId::new(2)));
+    // The age is on the session clock: a quiet second later it is older.
+    n.hold(A, 2, true).unwrap();
+    n.run_for(50);
+    let later = n.ends[A].pipe_info(PipeId::new(2)).unwrap();
+    assert!(later.latest_rtt.is_some());
+    assert!(
+        later
+            .since_last_rtt
+            .is_some_and(|d| d <= age + Duration::from_secs(1))
+    );
+}
+
+#[test]
+fn a_hold_waits_for_the_data_in_flight_to_be_acknowledged() {
+    let mut n = two_pipes(|_| {});
+    // A's batches on pipe 2 take 200 ms to arrive, so that what it sent
+    // there before the hold is unacknowledged when the hold is set.
+    n.links.get_mut(&2).unwrap().flows[A].delay = Duration::from_millis(200);
+    let k = n.ends[A].open(Dir::Bidi).unwrap();
+    n.ends[A].write(k, &vec![3u8; 128 * 1024]).unwrap();
+    n.step(usize::MAX);
+    assert!(n.links[&2].a.stream > 0, "A put data on pipe 2");
+    n.hold(A, 2, true).unwrap();
+    n.run_for(5);
+    assert!(!n.settled(A, 2).unwrap(), "data in flight");
+    assert_eq!(n.settled_events(A, 2), 0);
+    n.run_for(2_000);
+    assert!(n.settled(A, 2).unwrap());
+    assert_eq!(n.settled_events(A, 2), 1);
+}
+
+#[test]
+fn a_held_join_settles_when_it_is_confirmed() {
+    let mut n = net(|_| {});
+    let id = n.add_pipe(&PipeOptions::default().with_hold(true)).unwrap();
+    n.run_for(300);
+    assert!(n.settled(A, id).unwrap());
+    assert_eq!(n.settled_events(A, id), 1);
+}
+
+#[test]
+fn a_release_ends_the_wait_even_if_the_pipe_is_held_again() {
+    let mut n = two_pipes(|_| {});
+    n.hold(A, 2, true).unwrap();
+    n.run_for(300);
+    let (generation, settled) = n.ends[A].hold_settled(PipeId::new(2), 0).unwrap();
+    assert!(settled);
+    n.hold(A, 2, false).unwrap();
+    assert!(matches!(n.settled(A, 2), Err(PipeError::NotHeld)));
+    n.hold(A, 2, true).unwrap();
+    // A wait that began with the first hold ends; a new one sees the new
+    // hold, which is not settled before the peer applied it.
+    assert!(matches!(
+        n.ends[A].hold_settled(PipeId::new(2), generation),
+        Err(PipeError::NotHeld)
+    ));
+    assert!(!n.settled(A, 2).unwrap());
+    n.run_for(300);
+    assert!(n.settled(A, 2).unwrap());
+    assert!(n.settled_events(A, 2) >= 2);
+}
+
+#[test]
+fn a_hold_does_not_settle_on_a_pipe_that_goes_away() {
+    let mut n = two_pipes(|_| {});
+    n.links.get_mut(&2).unwrap().flows[A].delay = Duration::from_millis(500);
+    let k = n.ends[A].open(Dir::Bidi).unwrap();
+    n.ends[A].write(k, &vec![3u8; 128 * 1024]).unwrap();
+    n.step(usize::MAX);
+    n.hold(A, 2, true).unwrap();
+    n.run_for(5);
+    assert!(!n.settled(A, 2).unwrap());
+    n.fail(2);
+    n.run_for(100);
+    assert!(matches!(
+        n.settled(A, 2),
+        Err(PipeError::Failed(_) | PipeError::UnknownPipe)
+    ));
+    assert_eq!(n.settled_events(A, 2), 0);
+}
+
+#[test]
+fn a_hold_is_confirmed_again_after_a_suspension() {
+    let mut n = two_pipes(|c| c.resume_timeout = Some(Duration::from_secs(30)));
+    n.hold(A, 2, true).unwrap();
+    n.run_for(300);
+    assert!(n.settled(A, 2).unwrap());
+    assert_eq!(n.settled_events(A, 2), 1);
+    // Holding the last serving pipe suspends the session; the hold of pipe 2
+    // survives, but what settled before the suspension is not carried over.
+    n.hold(A, 0, true).unwrap();
+    n.run_for(50);
+    assert_eq!(n.ends[A].state(), State::Suspended);
+    n.hold(A, 0, false).unwrap();
+    n.run_for(300);
+    assert_eq!(n.ends[A].state(), State::Active);
+    assert!(n.settled(A, 2).unwrap());
+    assert_eq!(n.settled_events(A, 2), 2, "settled again after resuming");
+}

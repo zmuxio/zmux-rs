@@ -228,7 +228,7 @@ impl std::fmt::Debug for ServerOptions {
 #[derive(Clone)]
 pub struct ServerConfig {
     gate: Arc<dyn Gate>,
-    static_key: StaticKey,
+    static_key: Option<StaticKey>,
     accepted: Vec<u64>,
     options: ServerOptions,
 }
@@ -242,19 +242,27 @@ impl std::fmt::Debug for ServerConfig {
 }
 
 impl ServerConfig {
-    /// A server with `gate`, its static key and `options`.
+    /// A server with `gate`, its default static key and `options`. The default is the key
+    /// of a Handle whose [`Resolution`](crate::Resolution) names none, and of the Profiles
+    /// without a pre-shared key (4, 5), which require it; `None` leaves every Handle's
+    /// resolution to name its key.
     ///
     /// # Errors
     ///
-    /// [`ConfigError`] for an all-zero static key, an unknown or reserved Profile
-    /// among the accepted ones, and `require_pq_auth` without a client verifier or with a
-    /// pin of a static key alone.
+    /// [`ConfigError`] for an all-zero static key, no static key with a Profile without a
+    /// pre-shared key accepted, an unknown or reserved Profile among the accepted ones,
+    /// and `require_pq_auth` without a client verifier or with a pin of a static key
+    /// alone.
     pub fn new(
         gate: Arc<dyn Gate>,
-        static_key: StaticKey,
+        static_key: impl Into<Option<StaticKey>>,
         options: ServerOptions,
     ) -> Result<Self, ConfigError> {
-        if *static_key.scalar() == [0; 32] {
+        let static_key = static_key.into();
+        if static_key
+            .as_ref()
+            .is_some_and(|key| *key.scalar() == [0; 32])
+        {
             return Err(ConfigError("ServerConfig without a static key"));
         }
         let listed = &options.accepted_profiles;
@@ -264,6 +272,15 @@ impl ServerConfig {
         if listed.iter().any(|&v| Profile::from_value(v).is_none()) {
             return Err(ConfigError(
                 "accepted_profiles holds an unknown or reserved Profile",
+            ));
+        }
+        if static_key.is_none()
+            && listed
+                .iter()
+                .any(|&v| Profile::from_value(v).is_some_and(|p| !has_psk(p)))
+        {
+            return Err(ConfigError(
+                "ServerConfig without a static key accepts a Profile that has no Handle to resolve a key by",
             ));
         }
         check_pq_auth(options.require_pq_auth, options.client_verifier.as_ref())?;
@@ -443,16 +460,29 @@ impl ServerConfig {
             return Err(refuse("record_mode"));
         }
         let handle = parsed.handle().to_vec();
-        let psk = if with_psk {
+        let (psk, chosen) = if with_psk {
+            let resolution = guarded(|| self.gate.resolve(&handle, source), host_panicked)
+                .await
+                .map_err(|e| gate_error("unknown_handle", e))?;
+            if resolution
+                .static_key
+                .as_ref()
+                .is_some_and(|key| *key.scalar() == [0; 32])
+            {
+                return Err(refuse("gate_error"));
+            }
             // Held as a Secret from here: cleared when the handshake ends.
-            Secret::from(
-                guarded(|| self.gate.resolve(&handle, source), host_panicked)
-                    .await
-                    .map_err(|e| gate_error("unknown_handle", e))?,
-            )
+            (Secret::from(resolution.psk), resolution.static_key)
         } else {
-            Secret::default()
+            (Secret::default(), None)
         };
+        // Only a Handle can lack a key: `ServerConfig::new` requires the
+        // default for the Profiles without a pre-shared key.
+        let static_key = chosen
+            .as_ref()
+            .or(self.static_key.as_ref())
+            .ok_or_else(|| refuse("no_static_key"))?;
+        let server_key_id = crate::static_key_id(&static_key.public_key());
         // A Hello in Bound is never carrier early data. A carrier without the Bound contract
         // has no Binding to check it with.
         if mode == RecordMode::Bound && p.early_data_possible() {
@@ -464,7 +494,7 @@ impl ServerConfig {
             &parsed,
             ResponderKeys {
                 psk: &psk,
-                static_key: self.static_key.scalar(),
+                static_key: static_key.scalar(),
                 binding: &binding,
                 max_app_data: self.options.max_app_data,
             },
@@ -499,8 +529,13 @@ impl ServerConfig {
         .map_err(|e| gate_error("app_data", e))?;
         let credential = guarded(
             || {
-                self.gate
-                    .credential(&handle, profile, &self.options.local_context, source)
+                self.gate.credential(
+                    &handle,
+                    profile,
+                    &self.options.local_context,
+                    source,
+                    server_key_id,
+                )
             },
             host_panicked,
         )
@@ -572,6 +607,7 @@ impl ServerConfig {
                 with_psk.then_some(&handle),
                 (profile, mode),
                 app_data,
+                server_key_id,
             )
             .await?;
         let value = if let Some(allow) = &self.options.allow_record_mode
@@ -634,6 +670,7 @@ impl ServerConfig {
         handle: Option<&[u8]>,
         (profile, mode): (Profile, RecordMode),
         mut app_data: Vec<AppData>,
+        server_key_id: zmux_seal_proto::KeyId,
     ) -> io::Result<Peer> {
         let client = complete.peer_static().unwrap_or_default().to_vec();
         app_data.extend(AppData::of(3, payload.app_data()));
@@ -677,6 +714,7 @@ impl ServerConfig {
         .map_err(refuse_credentials)?;
         Ok(Peer {
             static_key: client,
+            server_key_id: Some(server_key_id),
             credential: payload
                 .credential()
                 .map(|e| (e.kind, e.credential.to_vec())),
@@ -845,7 +883,9 @@ mod tests {
     use super::*;
     use crate::establish::run_client;
     use crate::key_id;
-    use crate::trust::{Admission, BoxFuture, Credential, PinVerifier, Verifier, VerifyVerdict};
+    use crate::trust::{
+        Admission, BoxFuture, Credential, PinVerifier, Resolution, Verifier, VerifyVerdict,
+    };
     use crate::{ClientConfig, ServerOptions, derive_handle_psk};
 
     /// A message carrier over channels whose second write, the client's Finish, can be
@@ -940,8 +980,8 @@ mod tests {
             &'a self,
             _: &'a [u8],
             _: Option<SocketAddr>,
-        ) -> BoxFuture<'a, Result<Vec<u8>, VerifyError>> {
-            Box::pin(async { Ok(self.0.clone()) })
+        ) -> BoxFuture<'a, Result<Resolution, VerifyError>> {
+            Box::pin(async { Ok(Resolution::new(self.0.clone())) })
         }
         fn credential<'a>(
             &'a self,
@@ -949,6 +989,7 @@ mod tests {
             _: Profile,
             _: &'a [u8],
             _: Option<SocketAddr>,
+            _: zmux_seal_proto::KeyId,
         ) -> BoxFuture<'a, Result<Option<Credential>, VerifyError>> {
             Box::pin(async { Ok(None) })
         }

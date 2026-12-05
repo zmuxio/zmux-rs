@@ -27,8 +27,8 @@ impl Gate for TestGate {
         &'a self,
         _: &'a [u8],
         _: Option<SocketAddr>,
-    ) -> BoxFuture<'a, Result<Vec<u8>, VerifyError>> {
-        Box::pin(async { Ok(self.0.clone()) })
+    ) -> BoxFuture<'a, Result<zmux_seal::Resolution, VerifyError>> {
+        Box::pin(async { Ok(self.0.clone().into()) })
     }
     fn credential<'a>(
         &'a self,
@@ -36,6 +36,7 @@ impl Gate for TestGate {
         _: zmux_seal::Profile,
         _: &'a [u8],
         _: Option<SocketAddr>,
+        _: zmux_seal::KeyId,
     ) -> BoxFuture<'a, Result<Option<Credential>, VerifyError>> {
         Box::pin(async { Ok(None) })
     }
@@ -479,8 +480,8 @@ impl Gate for StuckGate {
         &'a self,
         _: &'a [u8],
         _: Option<SocketAddr>,
-    ) -> BoxFuture<'a, Result<Vec<u8>, VerifyError>> {
-        Box::pin(async { Ok(self.0.clone()) })
+    ) -> BoxFuture<'a, Result<zmux_seal::Resolution, VerifyError>> {
+        Box::pin(async { Ok(self.0.clone().into()) })
     }
     fn credential<'a>(
         &'a self,
@@ -488,6 +489,7 @@ impl Gate for StuckGate {
         _: zmux_seal::Profile,
         _: &'a [u8],
         _: Option<SocketAddr>,
+        _: zmux_seal::KeyId,
     ) -> BoxFuture<'a, Result<Option<Credential>, VerifyError>> {
         Box::pin(async { Ok(None) })
     }

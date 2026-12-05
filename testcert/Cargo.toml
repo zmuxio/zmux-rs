@@ -8,7 +8,7 @@ license = "Apache-2.0"
 description = "Self-signed certificates for the tests, benchmarks and scripted peers of the workspace"
 
 [dependencies]
-rcgen = { version = "0.14.10", default-features = false, features = ["ring"] }
+rcgen = { version = "0.14.11", default-features = false, features = ["ring"] }
 time = { version = "0.3.55", default-features = false }
 
 [features]

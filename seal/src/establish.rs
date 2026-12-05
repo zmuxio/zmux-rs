@@ -9,7 +9,7 @@ use zmux::shaping::{
     ask_handshake, establish_hello_len, fit_item, item_size, message_len,
 };
 use zmux::{CarrierKind, PipeIo};
-use zmux_seal_proto::{Error, Initiator, InitiatorConfig, Profile};
+use zmux_seal_proto::{Error, Initiator, InitiatorConfig, KeyId, Profile};
 
 use crate::carrier::Carrier;
 use crate::profiles::{client_default, has_psk};
@@ -103,6 +103,10 @@ pub(crate) fn shaped_payload(
 pub struct Peer {
     /// The peer's static key.
     pub static_key: Vec<u8>,
+    /// The `KeyId` of the static public key this server used in the handshake: the one
+    /// [`Gate::resolve`](crate::Gate::resolve) chose, or the configured default (server
+    /// side); `None` on a client.
+    pub server_key_id: Option<KeyId>,
     /// The peer's credential, when its message carried one: (type, bytes).
     pub credential: Option<Credential>,
     /// The verifier's verdict on the peer, when it was verified.
@@ -129,6 +133,7 @@ impl Peer {
     pub fn new(static_key: Vec<u8>, profile: u64, record_mode: RecordMode) -> Self {
         Self {
             static_key,
+            server_key_id: None,
             credential: None,
             verdict: None,
             profile,
@@ -637,6 +642,7 @@ pub(crate) async fn run_client<C: Carrier>(
     p.write(&finish).await?;
     let peer = Peer {
         static_key: peer_key,
+        server_key_id: None,
         credential,
         verdict,
         profile: profile.value(),

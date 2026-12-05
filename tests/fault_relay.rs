@@ -1035,7 +1035,7 @@ async fn controller_plain_open_returns_no_binding() {
 }
 
 #[tokio::test(start_paused = true)]
-async fn controller_bootstrap_attribution_checks_layout_and_original_key() {
+async fn controller_bootstrap_attribution_checks_layout_not_key() {
     tokio::time::timeout(Duration::from_secs(2), async {
         let cfg = config(|_| {});
         let listener = Listener::new(cfg.clone(), ListenerConfig::default()).unwrap();
@@ -1070,11 +1070,10 @@ async fn controller_bootstrap_attribution_checks_layout_and_original_key() {
             .unwrap();
         let middle = opts("bootstrap-unknown", Vec::new());
         let old = middle.take_over(&old, SessionTarget::default()).unwrap();
+        // A new key only steers future decisions: the bootstrap member keeps
+        // the key it was bound with, so a takeover under another key is valid.
         let changed = opts("bootstrap-changed", vec![candidate("different")]);
-        assert!(matches!(
-            changed.take_over(&old, SessionTarget::default()),
-            Err(zmux::ControllerError::Invalid(_))
-        ));
+        let old = changed.take_over(&old, SessionTarget::default()).unwrap();
         let matching = opts("bootstrap-matching", vec![candidate("original")]);
         assert!(matching.take_over(&old, SessionTarget::default()).is_ok());
     })

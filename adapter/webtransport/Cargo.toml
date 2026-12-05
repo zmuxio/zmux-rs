@@ -1,6 +1,6 @@
 [package]
 name = "zmux-webtransport"
-version = "1.4.2"
+version = "1.4.3"
 edition = "2024"
 rust-version = "1.95"
 license = "Apache-2.0"
@@ -24,14 +24,14 @@ qpack = { version = "0.1", default-features = false }
 quinn = { version = "0.11.12", default-features = false, features = ["runtime-tokio"] }
 url = "2.5.9"
 tokio = { version = "1.54.1", default-features = false, features = ["io-util", "macros", "net", "rt", "sync", "time"] }
-zmux = { version = "1.4.2", path = "../.." }
-zmux-quinn = { version = "1.4.2", path = "../quinn", default-features = false }
+zmux = { version = "1.4.3", path = "../.." }
+zmux-quinn = { version = "1.4.3", path = "../quinn", default-features = false }
 
 [dev-dependencies]
 zmux = { path = "../..", features = ["test-hooks"] }
 bytes = "1.12.2"
 zmux-testcert = { path = "../../testcert" }
-rustls = { version = "0.23.47", default-features = false, features = ["ring", "std"] }
+rustls = { version = "0.23.48", default-features = false, features = ["ring", "std"] }
 tokio = { version = "1.54.1", features = ["full"] }
 
 [lints]

@@ -1,6 +1,6 @@
 [package]
 name = "zmux"
-version = "1.4.2"
+version = "1.4.3"
 edition = "2024"
 rust-version = "1.95"
 license = "Apache-2.0"
@@ -83,7 +83,7 @@ tokio = { version = "1.54.1", features = ["full", "test-util"] }
 zmux = { path = ".", features = ["test-hooks", "blocking", "seal-chacha"] }
 # TLS-over-TCP carrier of the benches only; the library has no TLS dependency.
 zmux-testcert = { path = "testcert" }
-rustls = { version = "0.23.47", default-features = false, features = ["ring", "std"] }
+rustls = { version = "0.23.48", default-features = false, features = ["ring", "std"] }
 tokio-rustls = { version = "0.26.6", default-features = false, features = ["ring"] }
 
 [target.'cfg(windows)'.dev-dependencies]

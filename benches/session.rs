@@ -8,7 +8,10 @@
 //! `ZMUX_BENCH_SPLIT=1` splits `rr-under-bulk` into the forward and back
 //! delays. `latency` and `rr-under-bulk` first report the host's
 //! cross-thread wake-up round trip (`wake`).
-
+#![allow(
+    deprecated,
+    reason = "rustls deprecates its ring provider for lacking post-quantum groups; zmux tests use ring to avoid a C toolchain"
+)]
 #![allow(missing_docs, unsafe_code)]
 #![allow(
     clippy::cast_lossless,

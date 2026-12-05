@@ -52,6 +52,7 @@ enum Key {
     Closed(u64, PipeHalf),
     Priority(u64),
     Hold(u64),
+    HoldSettled(u64),
     Quality(u64),
     Health(u64, PipeHalf),
     Tier(u64),
@@ -73,7 +74,7 @@ enum Key {
 
 impl Key {
     /// The keys of one pipe, which leave the queue at its retirement.
-    fn of_pipe(pipe: u64) -> [Self; 10] {
+    fn of_pipe(pipe: u64) -> [Self; 11] {
         [
             Self::Added(pipe),
             Self::Joined(pipe),
@@ -84,6 +85,7 @@ impl Key {
             Self::Closed(pipe, PipeHalf::Outbound),
             Self::Priority(pipe),
             Self::Hold(pipe),
+            Self::HoldSettled(pipe),
             Self::Quality(pipe),
         ]
     }
@@ -109,6 +111,7 @@ impl Key {
             SessionEvent::PipeClosed { pipe, half, .. } => Self::Closed(pipe.0, *half),
             SessionEvent::PipePriorityChanged { pipe, .. } => Self::Priority(pipe.0),
             SessionEvent::PipeHold { pipe, .. } => Self::Hold(pipe.0),
+            SessionEvent::PipeHoldSettled { pipe, .. } => Self::HoldSettled(pipe.0),
             SessionEvent::PipeQualityChanged { pipe, .. } => Self::Quality(pipe.0),
             SessionEvent::TierSaturation { priority, .. } => Self::Tier(*priority),
             SessionEvent::JoinAuthFailed { reason, .. } => Self::JoinAuth(reason),

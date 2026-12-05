@@ -85,6 +85,17 @@ pub struct CarrierCacheConfig {
     pub max_age: Option<Duration>,
     /// Evict history below this effective weight when no other evidence remains.
     pub min_weight: f64,
+    quantize_rtt: Option<RttQuantizer>,
+}
+
+/// Maps a measured RTT before it enters the score.
+#[derive(Clone)]
+struct RttQuantizer(Arc<dyn Fn(Duration) -> Duration + Send + Sync>);
+
+impl fmt::Debug for RttQuantizer {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("RttQuantizer(..)")
+    }
 }
 
 #[derive(Clone)]
@@ -97,6 +108,29 @@ impl fmt::Debug for WallClock {
 }
 
 impl CarrierCacheConfig {
+    /// Maps a carrier's RTT before it enters the score, for example into
+    /// buckets so jitter does not flip the preferred carrier. Stored and
+    /// exported evidence stays as measured. `map` must be pure; a result of
+    /// zero keeps the measured RTT.
+    #[must_use]
+    pub fn with_rtt_quantizer(
+        mut self,
+        map: impl Fn(Duration) -> Duration + Send + Sync + 'static,
+    ) -> Self {
+        self.quantize_rtt = Some(RttQuantizer(Arc::new(map)));
+        self
+    }
+
+    /// The RTT in seconds the score uses: the measured value, mapped by the
+    /// quantizer when set. A zero mapping keeps the measure.
+    fn score_rtt(&self, seconds: f64) -> f64 {
+        let Some(RttQuantizer(map)) = &self.quantize_rtt else {
+            return seconds;
+        };
+        let mapped = map(Duration::from_secs_f64(seconds.max(0.0))).as_secs_f64();
+        if mapped > 0.0 { mapped } else { seconds }
+    }
+
     /// Selects the deployment profile for repeated short drops.
     ///
     /// Its backoff and ten-minute floor are resolved together.
@@ -184,6 +218,7 @@ impl Default for CarrierCacheConfig {
             max_entries: Some(DEFAULT_CARRIER_CACHE_ENTRIES),
             max_age: None,
             min_weight: 0.0,
+            quantize_rtt: None,
         }
     }
 }
@@ -765,7 +800,7 @@ impl Entry {
         let window = config.drop_window.as_secs_f64();
         let stability = survival / (1.0 + h.late_drop * window / (window + h.late_seconds));
         let rtt = if self.rtt.fresh(now, config.performance_window) {
-            (0.1 / self.rtt.value).clamp(0.5, 2.0)
+            (0.1 / config.score_rtt(self.rtt.value)).clamp(0.5, 2.0)
         } else {
             1.0
         };
@@ -2384,3 +2419,54 @@ use table::{Pins, Removal, Table};
 mod eviction;
 #[cfg(test)]
 mod vectors;
+
+#[cfg(test)]
+mod quantize_tests {
+    use super::*;
+
+    fn score(map: Option<fn(Duration) -> Duration>, rtt: Duration) -> CarrierScore {
+        let mut config = CarrierCacheConfig::default();
+        if let Some(map) = map {
+            config = config.with_rtt_quantizer(map);
+        }
+        let cache = CarrierCache::new(config).unwrap();
+        let source = cache.register_report_source("key", CarrierKind::Streaming, "");
+        let observation = CarrierObservation {
+            rtt,
+            valid_for: Duration::from_mins(1),
+            ..CarrierObservation::default()
+        };
+        assert!(
+            cache
+                .report_from(&source, 1, CacheOutcome::Performance, observation)
+                .unwrap()
+        );
+        cache.score("key", CarrierKind::Streaming, "")
+    }
+
+    fn bucket(rtt: Duration) -> Duration {
+        Duration::from_millis(u64::try_from((rtt.as_millis() + 5) / 10 * 10).unwrap())
+    }
+
+    /// The score sees the bucketed RTT; the evidence stays as measured, and
+    /// a mapping to zero keeps the measure.
+    #[test]
+    fn the_score_quantizes_rtt_and_the_evidence_does_not() {
+        let (a, b) = (Duration::from_millis(61), Duration::from_millis(59));
+        assert_eq!(
+            score(Some(bucket), a).score.to_bits(),
+            score(Some(bucket), b).score.to_bits()
+        );
+        assert_ne!(
+            score(None, a).score.to_bits(),
+            score(None, b).score.to_bits()
+        );
+        let kept = score(Some(bucket), a).rtt.unwrap().value;
+        assert!((kept - a.as_secs_f64()).abs() < 1e-9, "{kept}");
+        let zero = |_| Duration::ZERO;
+        assert_eq!(
+            score(Some(zero), a).score.to_bits(),
+            score(None, a).score.to_bits()
+        );
+    }
+}

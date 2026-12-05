@@ -1862,6 +1862,22 @@ impl OutPipe {
                 .is_some_and(|l| l.logs().any(|(n, log)| unacked(n, log)))
     }
 
+    /// Stream data that is neither acknowledged nor reinjected: what the
+    /// pipe may still deliver to the peer on its own.
+    pub(crate) fn stream_pending(&self) -> bool {
+        let upto = self.mp().reinjected_upto;
+        let pending = |lane: u64, log: &VecDeque<(u64, SentFrame)>| {
+            let floor = self.lane_floor(lane).max(upto);
+            log.iter()
+                .any(|(end, f)| *end > floor && matches!(f, SentFrame::Stream { .. }))
+        };
+        pending(0, &self.mp().log)
+            || self
+                .lanes
+                .as_deref()
+                .is_some_and(|l| l.logs().any(|(n, log)| pending(n, log)))
+    }
+
     /// Adds to `frames` every retained frame beyond the acknowledged
     /// position of its lane not reinjected yet (once per pipe), and counts
     /// their stream bytes as reinjected.

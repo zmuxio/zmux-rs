@@ -14,7 +14,7 @@ description = "Heap per idle connection of zmux's carriers (TCP, TLS 1.3, QUIC) 
 [dependencies]
 quinn = { version = "0.11.12", default-features = false, features = ["runtime-tokio", "rustls-ring"] }
 zmux-testcert = { path = "../../testcert" }
-rustls = { version = "0.23.47", default-features = false, features = ["ring", "std"] }
+rustls = { version = "0.23.48", default-features = false, features = ["ring", "std"] }
 tokio = { version = "1.54.1", features = ["full"] }
 tokio-rustls = { version = "0.26.6", default-features = false, features = ["ring"] }
 zmux = { path = "../.." }

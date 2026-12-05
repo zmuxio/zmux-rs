@@ -28,8 +28,8 @@ impl Gate for OneKey {
         &'a self,
         _: &'a [u8],
         _: Option<SocketAddr>,
-    ) -> BoxFuture<'a, Result<Vec<u8>, VerifyError>> {
-        Box::pin(async { Ok(self.0.clone()) })
+    ) -> BoxFuture<'a, Result<zmux_seal::Resolution, VerifyError>> {
+        Box::pin(async { Ok(self.0.clone().into()) })
     }
     fn credential<'a>(
         &'a self,
@@ -37,6 +37,7 @@ impl Gate for OneKey {
         _: zmux_seal::Profile,
         _: &'a [u8],
         _: Option<SocketAddr>,
+        _: zmux_seal::KeyId,
     ) -> BoxFuture<'a, Result<Option<zmux_seal::Credential>, VerifyError>> {
         Box::pin(async { Ok(None) })
     }

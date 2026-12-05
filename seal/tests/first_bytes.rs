@@ -36,8 +36,8 @@ impl Gate for TestGate {
         &'a self,
         _: &'a [u8],
         _: Option<SocketAddr>,
-    ) -> BoxFuture<'a, Result<Vec<u8>, VerifyError>> {
-        Box::pin(async { Ok(self.psk.clone()) })
+    ) -> BoxFuture<'a, Result<Resolution, VerifyError>> {
+        Box::pin(async { Ok(self.psk.clone().into()) })
     }
     fn credential<'a>(
         &'a self,
@@ -45,6 +45,7 @@ impl Gate for TestGate {
         _profile: Profile,
         _: &'a [u8],
         _: Option<SocketAddr>,
+        _: KeyId,
     ) -> BoxFuture<'a, Result<Option<Credential>, VerifyError>> {
         Box::pin(async { Ok(None) })
     }
@@ -430,14 +431,14 @@ impl Gate for TwoGate {
         &'a self,
         handle: &'a [u8],
         _: Option<SocketAddr>,
-    ) -> BoxFuture<'a, Result<Vec<u8>, VerifyError>> {
+    ) -> BoxFuture<'a, Result<Resolution, VerifyError>> {
         let psk = self
             .keys
             .iter()
             .find(|k| k.handle == handle)
             .map(|k| k.psk.to_vec())
             .unwrap_or_default();
-        Box::pin(async move { Ok(psk) })
+        Box::pin(async move { Ok(psk.into()) })
     }
     fn credential<'a>(
         &'a self,
@@ -445,6 +446,7 @@ impl Gate for TwoGate {
         _profile: Profile,
         _: &'a [u8],
         _: Option<SocketAddr>,
+        _: KeyId,
     ) -> BoxFuture<'a, Result<Option<Credential>, VerifyError>> {
         Box::pin(async { Ok(None) })
     }

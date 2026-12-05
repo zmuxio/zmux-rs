@@ -2,6 +2,10 @@
 //! `serve` with the subprotocol negotiated, one record per binary message
 //! on the wire, a connection lost without a Close frame is a failure,
 //! never a clean end, and the source trusted intermediaries report.
+#![allow(
+    deprecated,
+    reason = "rustls deprecates its ring provider for lacking post-quantum groups; zmux tests use ring to avoid a C toolchain"
+)]
 
 #[path = "../../test-support/ticket.rs"]
 mod ticket;

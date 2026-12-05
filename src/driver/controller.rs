@@ -311,6 +311,8 @@ pub enum ControllerError {
     },
     /// The controller or session has closed.
     Closed,
+    /// A rekey names a candidate this controller does not have.
+    NoEligibleCandidate,
 }
 
 impl fmt::Display for ControllerError {
@@ -570,8 +572,10 @@ impl DialGate {
 pub struct SessionController<D: Driver>(Arc<Controller<D>>);
 
 struct Controller<D: Driver> {
+    /// Candidate identities by registration index; the cache keys, the only
+    /// mutable part of a registration, live in `source`'s registry.
     by_id: BTreeMap<CandidateId, usize>,
-    candidates: Vec<Candidate<D>>,
+    ids: Vec<CandidateId>,
     source: Arc<ChoiceSource<D>>,
     dial_after: DialSchedule,
     domain: Arc<Domain>,
@@ -583,6 +587,8 @@ struct Controller<D: Driver> {
     closed: watch::Sender<bool>,
     bindings: watch::Sender<usize>,
     registration: Mutex<()>,
+    /// The live bindings, for a rekey to reach their recovery demand.
+    bound: Mutex<Vec<Weak<Binding<D>>>>,
     /// A fixture's hold of the next takeover after its provisional domain
     /// admission, before its commit (feature `test-hooks`).
     #[cfg(all(feature = "test-hooks", feature = "tokio"))]
@@ -654,6 +660,7 @@ impl<D: Driver> SessionController<D> {
             return Err(ControllerError::Invalid("invalid domain or limits"));
         }
         let mut by_id = BTreeMap::new();
+        let mut ids = Vec::new();
         for (index, candidate) in options.candidates.iter().enumerate() {
             let id = candidate
                 .id
@@ -675,6 +682,7 @@ impl<D: Driver> SessionController<D> {
             {
                 return Err(ControllerError::Invalid("invalid candidate registration"));
             }
+            ids.push(id.clone());
         }
         if options.dial_after.keys().any(|id| !by_id.contains_key(id)) {
             return Err(ControllerError::Invalid("unknown DialAfter candidate"));
@@ -713,7 +721,7 @@ impl<D: Driver> SessionController<D> {
         ));
         let controller = Arc::new(Controller {
             by_id,
-            candidates: options.candidates,
+            ids,
             source,
             dial_after,
             domain,
@@ -725,6 +733,7 @@ impl<D: Driver> SessionController<D> {
             closed: watch::Sender::new(false),
             bindings: watch::Sender::new(0),
             registration: Mutex::new(()),
+            bound: Mutex::new(Vec::new()),
             #[cfg(all(feature = "test-hooks", feature = "tokio"))]
             takeover_hold: Mutex::new(None),
         });
@@ -769,7 +778,7 @@ impl<D: Driver> SessionController<D> {
                 results: trials,
             }));
         };
-        let candidate = &self.0.candidates[index];
+        let candidate = self.0.candidate(index);
         session.assign_bootstrap(self.0.id(index).clone(), sequence);
         session.report_carrier(
             &trials,
@@ -893,6 +902,8 @@ impl<D: Driver> SessionController<D> {
         };
 
         let (generation, capacity, members, paths) = session.command(|state| {
+            // One table for the whole binding decision.
+            let table = self.0.source.registry();
             if state.core.error().is_some() {
                 return Err(ControllerError::Closed);
             }
@@ -925,7 +936,7 @@ impl<D: Driver> SessionController<D> {
                     && pool
                         .origins
                         .get(&member.id)
-                        .is_some_and(|old| old != &self.0.origin(*index))
+                        .is_some_and(|old| !old.same_candidate(&MemberOrigin::of(&table[*index])))
                 {
                     return Err(ControllerError::Invalid("live candidate identity changed"));
                 }
@@ -937,11 +948,11 @@ impl<D: Driver> SessionController<D> {
                 .checked_add(1)
                 .ok_or(ControllerError::Invalid("binding generation exhausted"))?;
             if let Some(id) = bootstrap {
-                let (index, candidate) = self
+                let candidate = self
                     .0
                     .by_id
                     .get(id)
-                    .map(|&index| (index, &self.0.candidates[index]))
+                    .map(|&index| table[index].clone())
                     .ok_or(ControllerError::Invalid(
                         "bootstrap candidate is unregistered",
                     ))?;
@@ -975,12 +986,12 @@ impl<D: Driver> SessionController<D> {
                     .as_mut()
                     .unwrap()
                     .origins
-                    .insert(member.id, self.0.origin(index));
+                    .insert(member.id, MemberOrigin::of(&candidate));
             }
             let changes = &mut state.control.as_mut().expect("prepared control").changes;
             changes.generation = generation;
             changes.controller = Some((generation, target.revision));
-            let mut demand = self.0.recovery_demand(owner.starts.clone());
+            let mut demand = RecoveryDemand::new(&self.0, &table, owner.starts.clone());
             demand.refresh(capacity, state.core.session_policy());
             if let Some(old) = previous
                 && old.controller.cache.shares_history(&self.0.cache)
@@ -1001,7 +1012,7 @@ impl<D: Driver> SessionController<D> {
                     .map(|(id, &index)| {
                         (
                             id.clone(),
-                            self.0.source.feedback(index).with_outage(&outage),
+                            self.0.source.feedback(&table[index]).with_outage(&outage),
                         )
                     })
                     .collect(),
@@ -1076,8 +1087,64 @@ impl<D: Driver> SessionController<D> {
             #[cfg(test)]
             passes: std::sync::atomic::AtomicU64::new(0),
         });
+        {
+            let mut bound = lock(&self.0.bound);
+            bound.retain(|binding| binding.strong_count() != 0);
+            bound.push(Arc::downgrade(&state));
+        }
         D::spawn_join(session.shared(), reconcile(state.clone()));
         Ok(SessionControl(state))
+    }
+
+    /// Moves registered candidates to new cache keys, for example after a
+    /// network change. A key names the experience namespace (score,
+    /// cooldown, retry cadence, history) used for the future decisions of
+    /// every session this controller serves; it is not the candidate's
+    /// identity. Members and attempts keep the key they were started or
+    /// bound with, and their feedback is charged to it; the recovery demand
+    /// of each bound session moves to the new keys. The update is atomic.
+    ///
+    /// # Errors
+    ///
+    /// [`ControllerError::NoEligibleCandidate`] names an unregistered
+    /// candidate, [`ControllerError::Invalid`] an empty key, and
+    /// [`ControllerError::Closed`] a closed controller; nothing changes.
+    pub fn rekey_candidates(
+        &self,
+        keys: BTreeMap<CandidateId, String>,
+    ) -> Result<(), ControllerError> {
+        let mut changes = Vec::with_capacity(keys.len());
+        for (id, key) in keys {
+            let &index = self
+                .0
+                .by_id
+                .get(&id)
+                .ok_or(ControllerError::NoEligibleCandidate)?;
+            if key.is_empty() {
+                return Err(ControllerError::Invalid("empty cache key"));
+            }
+            changes.push((index, Arc::<str>::from(key)));
+        }
+        let _registration = lock(&self.0.registration);
+        if *self.0.closed.borrow() {
+            return Err(ControllerError::Closed);
+        }
+        self.0.source.rekey(&changes);
+        let table = self.0.source.registry();
+        let bound: Vec<_> = {
+            let mut bound = lock(&self.0.bound);
+            bound.retain(|binding| binding.strong_count() != 0);
+            bound.iter().filter_map(Weak::upgrade).collect()
+        };
+        for binding in bound {
+            let Some(session) = binding.session.upgrade() else {
+                continue;
+            };
+            session.command(|state| state.rekey_controller_demand(&binding, &table));
+            // The planner reads the new keys on its next pass.
+            binding.target.send_modify(|_| {});
+        }
+        Ok(())
     }
 
     /// Stops this controller and all of its bindings.
@@ -1347,6 +1414,45 @@ pub(super) struct RecoveryDemand {
 }
 
 impl RecoveryDemand {
+    fn new<D: Driver>(
+        controller: &Controller<D>,
+        table: &[Arc<Candidate<D>>],
+        starts: domain::StartOpportunities,
+    ) -> Self {
+        Self {
+            cache: controller.cache.clone(),
+            keys: Self::keys(controller, table),
+            held: BTreeSet::new(),
+            stamp: None,
+            starts,
+        }
+    }
+
+    fn keys<D: Driver>(
+        controller: &Controller<D>,
+        table: &[Arc<Candidate<D>>],
+    ) -> Vec<(CandidateId, Directions, super::cache::Key)> {
+        table
+            .iter()
+            .enumerate()
+            .map(|(i, candidate)| {
+                (
+                    controller.id(i).clone(),
+                    candidate.expected(),
+                    super::cache::candidate_key(candidate.key(), candidate),
+                )
+            })
+            .collect()
+    }
+
+    /// Moves the demand to the keys of `table`: the next refresh withdraws
+    /// what the old keys held and registers the new ones, and keys the two
+    /// tables share keep their registration and start opportunities.
+    fn rekey<D: Driver>(&mut self, controller: &Controller<D>, table: &[Arc<Candidate<D>>]) {
+        self.keys = Self::keys(controller, table);
+        self.stamp = None;
+    }
+
     pub(super) fn refresh(&mut self, capacity: CapacitySnapshot, policy: &crate::SessionPolicy) {
         let need = capacity.required.difference(capacity.covered);
         let stamp = (need, policy.revision);
@@ -1401,7 +1507,7 @@ impl<D: Driver> Controller<D> {
             let slots = quota
                 .candidates
                 .iter()
-                .map(|p| self.candidates[self.by_id[&p.id]].layout.len())
+                .map(|p| self.candidate(self.by_id[&p.id]).layout.len())
                 .min()
                 .unwrap_or(0);
             remaining = quota
@@ -1413,47 +1519,25 @@ impl<D: Driver> Controller<D> {
         Ok(())
     }
 
-    fn recovery_demand(&self, starts: domain::StartOpportunities) -> RecoveryDemand {
-        RecoveryDemand {
-            cache: self.cache.clone(),
-            keys: self
-                .candidates
-                .iter()
-                .enumerate()
-                .map(|(i, candidate)| {
-                    (
-                        self.id(i).clone(),
-                        self.member_spec(i).expected(),
-                        super::cache::candidate_key(self.key(i), candidate),
-                    )
-                })
-                .collect(),
-            held: BTreeSet::new(),
-            stamp: None,
-            starts,
-        }
-    }
-
     fn id(&self, index: usize) -> &CandidateId {
-        self.candidates[index].id.as_ref().expect("registered id")
+        &self.ids[index]
     }
 
-    fn key(&self, index: usize) -> &str {
-        self.candidates[index]
-            .cache_key
-            .as_deref()
-            .expect("registered key")
+    /// The candidate registered at `index` now, with the cache key later
+    /// decisions use.
+    fn candidate(&self, index: usize) -> Arc<Candidate<D>> {
+        self.source.candidate(index)
     }
 
     fn member_spec(&self, index: usize) -> MemberSpec {
         MemberSpec {
             candidate: Some(self.id(index).clone()),
-            attachments: self.candidates[index].layout.clone(),
+            attachments: self.candidate(index).layout.clone(),
         }
     }
 
     fn priority(&self, index: usize, preferred: Option<PathPreference>) -> PathPreference {
-        let candidate = &self.candidates[index];
+        let candidate = self.candidate(index);
         preferred.unwrap_or(PathPreference {
             tier: candidate.tier,
             standby: candidate.standby,
@@ -1462,9 +1546,12 @@ impl<D: Driver> Controller<D> {
     }
 
     fn score(&self, index: usize, at: Instant) -> super::cache::CarrierRank {
-        let candidate = &self.candidates[index];
+        self.score_of(&self.candidate(index), at)
+    }
+
+    fn score_of(&self, candidate: &Candidate<D>, at: Instant) -> super::cache::CarrierRank {
         self.cache.rank_at(
-            self.key(index),
+            candidate.key(),
             candidate.kind(),
             candidate.variant().map_or("", |v| v.as_ref()),
             at,
@@ -1488,7 +1575,7 @@ impl<D: Driver> Controller<D> {
             .flatten();
         for path in eligible {
             let index = self.by_id[&path.id];
-            let candidate = &self.candidates[index];
+            let candidate = &*self.candidate(index);
             let expected = self.member_spec(index).expected();
             let covers_need = if recovery {
                 expected.difference(need) != expected
@@ -1501,11 +1588,11 @@ impl<D: Driver> Controller<D> {
             let gate = schedule.blocked(self.id(index), at);
             let key_retry =
                 self.cache
-                    .next_candidate_retry(self.key(index), candidate, recovery, cutoff);
+                    .next_candidate_retry(candidate.key(), candidate, recovery, cutoff);
             let recovery_due = !recovery
                 || self
                     .cache
-                    .recovery_due(self.key(index), candidate, at, cutoff);
+                    .recovery_due(candidate.key(), candidate, at, cutoff);
             if !policy.allows_candidate(self.id(index), expected) {
                 if recovery_due {
                     selection.suppressed.push(BlockedStart {
@@ -1539,7 +1626,7 @@ impl<D: Driver> Controller<D> {
             );
             let admission =
                 self.cache
-                    .candidate_admission(self.key(index), candidate, recovery, cutoff);
+                    .candidate_admission(candidate.key(), candidate, recovery, cutoff);
             let cooling = match admission {
                 Ok(cooling) => cooling,
                 Err(reason) => {
@@ -1557,7 +1644,7 @@ impl<D: Driver> Controller<D> {
             } else {
                 u8::from(cooling)
             };
-            let score = self.score(index, at);
+            let score = self.score_of(candidate, at);
             let bucket = if recovery || self.choice == ChoicePolicy::D160 {
                 score_order(score.score)
             } else {
@@ -1830,9 +1917,8 @@ impl<D: Driver> Controller<D> {
                     continue;
                 }
             }
-            let since = self
-                .cache
-                .fault_since(self.key(index), &self.candidates[index]);
+            let candidate = self.candidate(index);
+            let since = self.cache.fault_since(candidate.key(), &candidate);
             let eligible = affinity::return_eligible_at(since, hold);
             if out.candidate.is_none() {
                 out.candidate = Some(index);
@@ -2316,9 +2402,10 @@ impl Plan {
         session.command(|state| {
             if state.controller_current((binding.generation, revision)) {
                 for _ in dial.held..waiting {
+                    let candidate = controller.candidate(dial.index);
                     controller.cache.suppress(
-                        controller.key(dial.index),
-                        &controller.candidates[dial.index],
+                        candidate.key(),
+                        &candidate,
                         RetryAdmission::AlreadyInFlight,
                     );
                 }
@@ -2346,7 +2433,7 @@ impl Plan {
                 for start in due() {
                     binding.controller.source.suppress_due(
                         &binding.owner,
-                        start.index,
+                        &binding.controller.candidate(start.index),
                         self.needed != Directions::NONE,
                         start.reason,
                     );
@@ -2861,7 +2948,7 @@ impl<D: Driver> Binding<D> {
             {
                 self.controller.source.suppress_due(
                     &self.owner,
-                    *index,
+                    &self.controller.candidate(*index),
                     false,
                     RetryAdmission::Stale,
                 );
@@ -3293,6 +3380,7 @@ async fn reconcile<D: Driver>(binding: Arc<Binding<D>>) {
                             if plan.pool.is_some() {
                                 last_pool = plan.pool.take();
                             }
+                            commit_at_deadline(&binding, &target, job.as_ref().map(|j| &j.change));
                             in_progress = job;
                             continue;
                         }
@@ -3490,6 +3578,9 @@ fn apply_plan<D: Driver>(
             count: 0,
         }));
     };
+    // The key this attempt starts under, for admission, its feedback and
+    // the release of its token alike.
+    let candidate = controller.candidate(index);
     let count_block = |error: ChangeError| {
         let reason = match error {
             ChangeError::Coverage => RetryAdmission::Coverage,
@@ -3500,7 +3591,7 @@ fn apply_plan<D: Driver>(
         };
         controller
             .source
-            .suppress_due(owner, index, cause == AttemptCause::Recovery, reason);
+            .suppress_due(owner, &candidate, cause == AttemptCause::Recovery, reason);
         blocked(&error)
     };
     let cutoff = (cause == AttemptCause::Recovery)
@@ -3511,16 +3602,25 @@ fn apply_plan<D: Driver>(
         .gate(controller.id(index))
         .with_recovery_cutoff(cutoff);
     let spec = controller.member_spec(index);
-    let candidate = &controller.candidates[index];
     let count = if request.drain.is_empty() {
         1
     } else {
-        let envelope =
-            capacity.limits.steady_attachments as usize + capacity.limits.join_headroom as usize;
-        let room = envelope
-            .saturating_sub(capacity.local_attachments + capacity.reserved_attachments)
-            .min(capacity.limits.join_headroom as usize);
-        let count = (room / candidate.layout.len()).min(request.drain.len());
+        // The room depends on the drained prefix: only the local attachments
+        // of drained members return a steady slot. The core's rule is the one
+        // admission applies to the batch.
+        let count = {
+            let state = session.shared().lock();
+            let (now, reserved) = (state.now(), state.reserved_joins());
+            (1..=request.drain.len())
+                .rev()
+                .find(|&size| {
+                    state
+                        .core
+                        .replacement_join_room(now, &request.drain[..size], reserved)
+                        >= size * candidate.layout.len()
+                })
+                .unwrap_or(0)
+        };
         if count == 0 {
             *admission = None;
             return Err(ControllerBlock::NoJoinCapacity);
@@ -3555,7 +3655,7 @@ fn apply_plan<D: Driver>(
         .try_admit_with(mode, || {
             match controller.source.grant_attempt(
                 owner,
-                index,
+                &candidate,
                 candidate.layout.len(),
                 cause == AttemptCause::Recovery,
                 false,
@@ -3592,7 +3692,7 @@ fn apply_plan<D: Driver>(
         .or_else(|| recovery.as_ref().and_then(|race| race.change.as_ref()))
         .expect("admitted batch");
     let (grant, permit) = granted.expect("admitted controller change");
-    controller.cache.prime(controller.key(index), candidate);
+    controller.cache.prime(candidate.key(), &candidate);
     let attempt = batch
         .start_member_with(
             slot,
@@ -3602,7 +3702,7 @@ fn apply_plan<D: Driver>(
             Some(super::capacity_change::ManagedAttempt::new(
                 permit,
                 grant,
-                controller.origin(index),
+                MemberOrigin::of(&candidate),
             )),
         )
         .map_err(|error| {
@@ -3641,7 +3741,7 @@ fn start_replacement<D: Driver>(
         return Err(ControllerBlock::Capacity);
     }
     let controller = &binding.controller;
-    let candidate = &controller.candidates[index];
+    let candidate = controller.candidate(index);
     let gate = binding.dial_after.gate(controller.id(index));
     binding
         .owner
@@ -3649,7 +3749,7 @@ fn start_replacement<D: Driver>(
         .map_err(|error| ControllerBlock::from_owner(&error))?;
     let (grant, permit) = controller.source.grant_attempt(
         &binding.owner,
-        index,
+        &candidate,
         candidate.layout.len(),
         false,
         false,
@@ -3664,7 +3764,7 @@ fn start_replacement<D: Driver>(
             Some(super::capacity_change::ManagedAttempt::new(
                 permit,
                 grant,
-                controller.origin(index),
+                MemberOrigin::of(&candidate),
             )),
         )
         .map_err(|error| blocked(&error))?;
@@ -3674,6 +3774,25 @@ fn start_replacement<D: Driver>(
         slot,
         held: 0,
     })
+}
+
+/// The started batch's deadline verdict commits it through
+/// [`commit_change`], with the retirement reservation, as this loop would.
+fn commit_at_deadline<D: Driver>(
+    binding: &Arc<Binding<D>>,
+    target: &SessionTarget,
+    change: Option<&CapacityChangeFor<D>>,
+) {
+    let Some(change) = change else {
+        return;
+    };
+    let binding = Arc::downgrade(binding);
+    let target = target.clone();
+    change.set_verdict_commit(Box::new(move |change| {
+        binding
+            .upgrade()
+            .is_some_and(|binding| commit_change(&binding, &target, change).is_ok())
+    }));
 }
 
 fn commit_change<D: Driver>(
@@ -3749,22 +3868,16 @@ fn blocked(error: &ChangeError) -> ControllerBlock {
 
 #[derive(Clone, PartialEq, Eq)]
 pub(super) struct MemberOrigin {
-    key: super::cache::Key,
+    /// The key the member's feedback is charged to: the one it started under.
+    pub(super) key: super::cache::Key,
     target: Option<String>,
     layout: Vec<Directions>,
 }
 
-pub(super) struct ControllerFeedback {
-    pub(super) sources: BTreeMap<CandidateId, FeedbackSource>,
-    pub(super) members: BTreeMap<MemberId, Arc<MemberFaults>>,
-    pub(super) outage: super::cache::OutageLog,
-}
-
-impl<D: Driver> Controller<D> {
-    fn origin(&self, index: usize) -> MemberOrigin {
-        let candidate = &self.candidates[index];
-        MemberOrigin {
-            key: super::cache::candidate_key(self.key(index), candidate),
+impl MemberOrigin {
+    fn of<D: Driver>(candidate: &Candidate<D>) -> Self {
+        Self {
+            key: super::cache::candidate_key(candidate.key(), candidate),
             target: candidate.target().map(|target| target.base().to_owned()),
             layout: candidate
                 .layout
@@ -3773,6 +3886,22 @@ impl<D: Driver> Controller<D> {
                 .collect(),
         }
     }
+
+    /// Whether `other` describes the same candidate: carrier kind, variant,
+    /// target and layout. The cache key is the attribution of feedback, not
+    /// identity, and may differ after a rekey or between controllers.
+    fn same_candidate(&self, other: &Self) -> bool {
+        self.key.1 == other.key.1
+            && self.key.2 == other.key.2
+            && self.target == other.target
+            && self.layout == other.layout
+    }
+}
+
+pub(super) struct ControllerFeedback {
+    pub(super) sources: BTreeMap<CandidateId, FeedbackSource>,
+    pub(super) members: BTreeMap<MemberId, Arc<MemberFaults>>,
+    pub(super) outage: super::cache::OutageLog,
 }
 
 impl<D: Driver> State<D> {
@@ -3798,6 +3927,21 @@ impl<D: Driver> State<D> {
         {
             feedback.outage.observe(self.connected());
         }
+    }
+
+    /// Moves this controller's binding's recovery demand to the keys of
+    /// `table`. A binding that was replaced or released has none.
+    fn rekey_controller_demand(&mut self, binding: &Binding<D>, table: &[Arc<Candidate<D>>]) {
+        let current = self.control.as_ref().is_some_and(|pool| {
+            pool.changes.controller.map(|stamp| stamp.0) == Some(binding.generation)
+        });
+        if !current {
+            return;
+        }
+        if let Some(demand) = self.control.as_mut().and_then(|pool| pool.demand.as_mut()) {
+            demand.rekey(&binding.controller, table);
+        }
+        self.refresh_controller_demand();
     }
 
     pub(super) fn transfer_controller_feedback(&mut self, mut next: Option<ControllerFeedback>) {
@@ -3856,6 +4000,16 @@ impl<D: Driver> State<D> {
             else {
                 continue;
             };
+            // The member's feedback goes to the key it started under, not
+            // the candidate's current one.
+            let source = match self
+                .control
+                .as_ref()
+                .and_then(|pool| pool.origins.get(&member.id))
+            {
+                Some(origin) => source.clone().attributed(origin.key.clone()),
+                None => source.clone(),
+            };
             let metrics: Vec<_> = member
                 .pipes
                 .iter()
@@ -3866,7 +4020,7 @@ impl<D: Driver> State<D> {
                 .filter_map(|s| s.health.attached_at)
                 .max()
                 .unwrap_or(at);
-            let observer = MemberFaults::new(source.clone(), attached, &metrics);
+            let observer = MemberFaults::new(source, attached, &metrics);
             let capacity: Arc<dyn crate::proto::session::CapacityObserver> = observer.clone();
             for &pipe in &member.pipes {
                 self.pipe_end(pipe).watch_faults(&observer);
@@ -4196,9 +4350,207 @@ pub(super) mod owner_tests {
         .unwrap();
     }
 
+    fn rekey_candidate(identity: &str, key: &str) -> Candidate<crate::driver::tokio::Tokio> {
+        crate::Candidate::new(crate::CarrierKind::Streaming, || async {
+            unreachable!("the test never opens a carrier")
+        })
+        .with_identity(identity, key)
+    }
+
+    fn new_keys(keys: &[(&str, &str)]) -> BTreeMap<CandidateId, String> {
+        keys.iter()
+            .map(|&(id, key)| (id.into(), key.to_owned()))
+            .collect()
+    }
+
+    /// A rejected rekey changes nothing; an accepted one swaps the table
+    /// and leaves a table already read as it was.
+    #[tokio::test(start_paused = true)]
+    async fn rekeying_candidates_is_atomic() {
+        let ctl = SessionController::new(ControllerOptions::new(
+            "rekey-atomic",
+            vec![rekey_candidate("a", "a"), rekey_candidate("b", "b")],
+        ))
+        .unwrap();
+        let before = ctl.0.source.registry();
+        assert!(matches!(
+            ctl.rekey_candidates(new_keys(&[("a", "a2"), ("missing", "x")])),
+            Err(ControllerError::NoEligibleCandidate)
+        ));
+        assert!(matches!(
+            ctl.rekey_candidates(new_keys(&[("a", "a2"), ("b", "")])),
+            Err(ControllerError::Invalid(_))
+        ));
+        assert!(Arc::ptr_eq(&before, &ctl.0.source.registry()));
+        ctl.rekey_candidates(new_keys(&[("a", "a2")])).unwrap();
+        let after = ctl.0.source.registry();
+        assert_eq!((after[0].key(), after[1].key()), ("a2", "b"));
+        assert_eq!((before[0].key(), before[1].key()), ("a", "b"));
+        assert_eq!(ctl.0.by_id[&CandidateId::from("a")], 0);
+    }
+
+    /// Later decisions read the experience of the new key.
+    #[tokio::test(start_paused = true)]
+    async fn rekeyed_candidates_are_ranked_under_the_new_key() {
+        let cache = CarrierCache::default();
+        let candidate = rekey_candidate("a", "old");
+        let mut options = ControllerOptions::new("rekey-score", vec![candidate.clone()]);
+        options.cache = Some(cache.clone());
+        let ctl = SessionController::new(options).unwrap();
+        let at = cache.clock_domain().now();
+        cache.record(
+            "old",
+            &candidate,
+            crate::driver::cache::CacheOutcome::Failed,
+            true,
+        );
+        assert_eq!(ctl.0.score(0, at).attempts, 1);
+        ctl.rekey_candidates(new_keys(&[("a", "new")])).unwrap();
+        assert_eq!(ctl.0.score(0, at).attempts, 0);
+        assert_eq!(
+            cache
+                .score("old", crate::CarrierKind::Streaming, "")
+                .attempts,
+            1
+        );
+    }
+
+    /// The recovery demand of a bound session moves to the new keys; the
+    /// keys that stay keep theirs.
+    #[tokio::test(start_paused = true)]
+    async fn rekeying_moves_the_recovery_demand() {
+        let (session, _peer, _listener) = session().await;
+        let cache = CarrierCache::default();
+        let mut options = ControllerOptions::new(
+            "rekey-demand",
+            vec![rekey_candidate("a", "a1"), rekey_candidate("b", "b1")],
+        );
+        options.cache = Some(cache.clone());
+        let ctl = SessionController::new(options).unwrap();
+        session.pipe(PipeId(0)).unwrap().abort().unwrap();
+        let handle = ctl.manage(&session, SessionTarget::default()).unwrap();
+        let pinned = |cache: &CarrierCache| -> BTreeSet<String> {
+            cache.checked_pins().into_iter().map(|key| key.0).collect()
+        };
+        let set = |keys: &[&str]| keys.iter().map(|&k| k.to_owned()).collect::<BTreeSet<_>>();
+        assert_eq!(pinned(&cache), set(&["a1", "b1"]));
+        ctl.rekey_candidates(new_keys(&[("a", "a2")])).unwrap();
+        assert_eq!(pinned(&cache), set(&["a2", "b1"]));
+        ctl.rekey_candidates(new_keys(&[("a", "a2"), ("b", "b2")]))
+            .unwrap();
+        assert_eq!(pinned(&cache), set(&["a2", "b2"]));
+        handle.release().unwrap();
+        assert!(pinned(&cache).is_empty());
+    }
+
+    /// An attempt admitted before a rekey releases its token on the key it
+    /// started under; the next start is admitted under the new key.
+    #[tokio::test(start_paused = true)]
+    async fn an_attempt_in_flight_keeps_its_key_across_a_rekey() {
+        let cache = CarrierCache::default();
+        let mut options =
+            ControllerOptions::new("rekey-attempt", vec![rekey_candidate("a", "old")]);
+        options.cache = Some(cache.clone());
+        let ctl = SessionController::new(options).unwrap();
+        let owner = ctl.0.domain.owner();
+        owner.enqueue().unwrap();
+        let candidate = ctl.0.candidate(0);
+        let gate = ctl.0.dial_after.independent().gate(ctl.0.id(0));
+        let (_grant, permit) = ctl
+            .0
+            .source
+            .grant_attempt(&owner, &candidate, 1, false, false, &gate)
+            .unwrap();
+        ctl.rekey_candidates(new_keys(&[("a", "new")])).unwrap();
+        let now = ctl.0.candidate(0);
+        assert_eq!(now.key(), "new");
+        // The old key is still in flight; the new one is free.
+        assert!(cache.begin("old", &candidate, false, None).is_err());
+        drop(cache.begin(now.key(), &now, false, None).unwrap());
+        drop(permit);
+        drop(cache.begin("old", &candidate, false, None).unwrap());
+    }
+
+    fn fault_pipe_zero(session: &crate::Session) {
+        session.command(|state| {
+            let pipe = PipeId(0);
+            let before = state.core.pipe_health(pipe).unwrap().send;
+            let reason = crate::PipeHealthReason::CarrierError;
+            state
+                .pipe_end(pipe)
+                .report_health(&crate::PipeHealthChange {
+                    seq: 1,
+                    pipe,
+                    half: crate::PipeHalf::Outbound,
+                    before,
+                    after: crate::DirectionHealth {
+                        reason,
+                        state: crate::PipeHealthState::Ended,
+                        ..before
+                    },
+                    reason,
+                    at: state.now(),
+                    since_join: Duration::ZERO,
+                    failure: None,
+                    physical_failure: None,
+                });
+        });
+    }
+
+    /// A member joined before a rekey is not retired, and its fault is
+    /// charged to the key it joined under.
+    #[tokio::test(start_paused = true)]
+    async fn a_member_keeps_its_key_across_a_rekey() {
+        let (session, _peer, _listener) = session().await;
+        let cache = CarrierCache::default();
+        let mut options = ControllerOptions::new("rekey-member", vec![rekey_candidate("m", "old")]);
+        options.cache = Some(cache.clone());
+        let ctl = SessionController::new(options).unwrap();
+        let handle = ctl
+            .manage_with_bootstrap(&session, SessionTarget::default(), Some(&"m".into()))
+            .unwrap();
+        ctl.rekey_candidates(new_keys(&[("m", "new")])).unwrap();
+        fault_pipe_zero(&session);
+        let faults = |key: &str| {
+            cache
+                .retry_metrics(key, crate::CarrierKind::Streaming, "")
+                .faults
+        };
+        assert_eq!((faults("old"), faults("new")), (1, 0));
+        handle.release().unwrap();
+    }
+
+    /// A controller whose candidate has another cache key takes the binding
+    /// over; the member's feedback stays on the key it joined under.
+    #[tokio::test(start_paused = true)]
+    async fn takeover_across_cache_keys_keeps_the_members_key() {
+        let (session, _peer, _listener) = session().await;
+        let cache = CarrierCache::default();
+        let controller = |domain: &str, key: &str| {
+            let mut options = ControllerOptions::new(domain, vec![rekey_candidate("m", key)]);
+            options.cache = Some(cache.clone());
+            SessionController::new(options).unwrap()
+        };
+        let first = controller("rekey-takeover-first", "old");
+        let old = first
+            .manage_with_bootstrap(&session, SessionTarget::default(), Some(&"m".into()))
+            .unwrap();
+        let second = controller("rekey-takeover-second", "new");
+        let next = second.take_over(&old, SessionTarget::default()).unwrap();
+        fault_pipe_zero(&session);
+        let faults = |key: &str| {
+            cache
+                .retry_metrics(key, crate::CarrierKind::Streaming, "")
+                .faults
+        };
+        assert_eq!((faults("old"), faults("new")), (1, 0));
+        next.release().unwrap();
+    }
+
     /// Every refused takeover leaves the old binding in charge: same
     /// generation and revision, and its handle still sets targets. (The
-    /// full pending-owner queue is the test above.)
+    /// full pending-owner queue is the test above; a different cache key is
+    /// no refusal, see `takeover_across_cache_keys_keeps_the_members_key`.)
     #[tokio::test(start_paused = true)]
     async fn takeover_failure_leaves_the_binding_untouched() {
         tokio::time::timeout(Duration::from_secs(2), async {
@@ -4228,7 +4580,6 @@ pub(super) mod owner_tests {
             );
             let missing: CandidateId = "missing".into();
             let rows: Vec<(&str, crate::Candidate, Option<&CandidateId>)> = vec![
-                ("key", candidate("different", streaming), Some(&boot)),
                 (
                     "kind",
                     candidate("key", crate::CarrierKind::Quic),
@@ -4385,6 +4736,80 @@ pub(super) mod owner_tests {
         .unwrap();
     }
 
+    /// A clock the test moves.
+    struct Manual(watch::Sender<Instant>);
+
+    impl crate::MonotonicClock for Manual {
+        fn now(&self) -> Instant {
+            *self.0.borrow()
+        }
+
+        fn sleep_until(
+            &self,
+            deadline: Instant,
+        ) -> std::pin::Pin<Box<dyn Future<Output = ()> + Send + '_>> {
+            let mut time = self.0.subscribe();
+            Box::pin(async move {
+                let _ = time.wait_for(|&now| now >= deadline).await;
+            })
+        }
+    }
+
+    /// A bootstrap session established before its deadline is kept by an
+    /// owner that gets to it only after the deadline passed: the
+    /// establishment, not the late clock read, is the verdict.
+    #[tokio::test]
+    async fn bootstrap_established_in_time_survives_a_late_owner() {
+        tokio::time::timeout(Duration::from_secs(10), async {
+            let time = watch::Sender::new(Instant::now());
+            let clock = ClockDomain::with_source(Manual(time.clone()));
+            let cfg = Config {
+                clock_domain: clock.clone(),
+                pipe_auth: crate::PipeAuth::psk([42; 32]).with_end_to_end(),
+                max_idle_timeout: None,
+                ..Config::default()
+            };
+            let listener = crate::Listener::new(
+                Config {
+                    clock_domain: ClockDomain::default(),
+                    ..cfg.clone()
+                },
+                crate::ListenerConfig::default(),
+            )
+            .unwrap();
+            let joins = listener.clone();
+            let candidate = crate::Candidate::new(crate::CarrierKind::Streaming, move || {
+                let (near, far) = tokio::io::duplex(64 * 1024);
+                let joins = joins.clone();
+                tokio::spawn(async move {
+                    let _ = joins
+                        .handle_pipe(crate::PipeIo::new(far), crate::PipeHint::default())
+                        .await;
+                });
+                async move { Ok(crate::PipeIo::new(near)) }
+            })
+            .with_identity("boot", "boot");
+            super::super::choice::bootstrap_hook::set(clock.clone(), move |established| {
+                Box::pin(async move {
+                    established.await;
+                    // The owner runs late: far past every bootstrap deadline.
+                    time.send_modify(|now| *now += Duration::from_secs(3600));
+                })
+            });
+            let mut opts = ControllerOptions::new("late-bootstrap-owner", vec![candidate]);
+            opts.clock_domain = clock;
+            let ctl = SessionController::new(opts).unwrap();
+            let (session, _) = ctl
+                .open(cfg, SessionTarget::default())
+                .await
+                .expect("the established bootstrap is kept");
+            drop(listener.accept().await.unwrap());
+            drop(session);
+        })
+        .await
+        .unwrap();
+    }
+
     struct PausedTokioClock;
 
     impl crate::MonotonicClock for PausedTokioClock {
@@ -4400,14 +4825,103 @@ pub(super) mod owner_tests {
         }
     }
 
+    /// A joining candidate to `listener`.
+    fn joining(listener: &crate::Listener) -> crate::Candidate {
+        let listener = listener.clone();
+        crate::Candidate::new(crate::CarrierKind::Streaming, move || {
+            let (near, far) = tokio::io::duplex(64 * 1024);
+            let joins = listener.clone();
+            tokio::spawn(async move {
+                let _ = joins
+                    .handle_pipe(crate::PipeIo::new(far), crate::PipeHint::default())
+                    .await;
+            });
+            async move { Ok(crate::PipeIo::new(near)) }
+        })
+        .with_identity("next", "next")
+    }
+
+    fn one_member(session: &crate::Session, candidate: &crate::Candidate) -> ChangeRequest {
+        let mut req = ChangeRequest::new(session.capacity(), Duration::from_secs(10));
+        req.add.push(MemberSpec {
+            candidate: Some("next".into()),
+            attachments: candidate.layout.clone(),
+        });
+        req
+    }
+
+    /// Nobody commits a batch that is complete before its deadline: the
+    /// deadline verdict does, and a later commit returns its result.
+    #[tokio::test(start_paused = true)]
+    async fn batch_ready_before_deadline_commits_at_verdict() {
+        tokio::time::timeout(Duration::from_secs(60), async {
+            let clock = ClockDomain::with_source(PausedTokioClock);
+            let (session, _peer, listener) =
+                session_with_policy(crate::SessionPolicy::with_steady_attachments(4), clock).await;
+            let candidate = joining(&listener);
+            let change = session
+                .begin_change(one_member(&session, &candidate))
+                .unwrap();
+            let result = change
+                .start_member(0, candidate.opener())
+                .unwrap()
+                .wait()
+                .await;
+            assert_eq!(result.reason, AttemptReason::Confirmed);
+            tokio::time::sleep(Duration::from_secs(11)).await;
+            let committed = change
+                .commit()
+                .expect("a batch committable before its deadline is committed");
+            assert_eq!(committed.draining.len(), 0);
+            let member = result.member.unwrap();
+            assert!(session.members().iter().any(|m| m.id == member));
+        })
+        .await
+        .unwrap();
+    }
+
+    /// A batch not committable by its deadline is rolled back by the
+    /// verdict itself: its attempt ends with Deadline, its reservation is
+    /// released, and commit reports the deadline.
+    #[tokio::test(start_paused = true)]
+    async fn batch_not_ready_by_deadline_rolls_back() {
+        tokio::time::timeout(Duration::from_secs(60), async {
+            let clock = ClockDomain::with_source(PausedTokioClock);
+            let (session, _peer, listener) =
+                session_with_policy(crate::SessionPolicy::with_steady_attachments(4), clock).await;
+            let candidate = joining(&listener);
+            let change = session
+                .begin_change(one_member(&session, &candidate))
+                .unwrap();
+            let attempt = change
+                .start_member(
+                    0,
+                    crate::CarrierOpener::new(|_| {
+                        std::future::pending::<std::io::Result<Vec<crate::PipeIo>>>()
+                    }),
+                )
+                .unwrap();
+            assert_eq!(attempt.wait().await.reason, AttemptReason::Deadline);
+            assert_eq!(session.capacity().reserved_attachments, 0);
+            assert!(matches!(change.commit(), Err(ChangeError::Deadline)));
+        })
+        .await
+        .unwrap();
+    }
+
     #[tokio::test(start_paused = true)]
     async fn replacement_batch_obeys_headroom() {
-        for (requested, headroom, expected) in [
-            (None, 2, 1),
-            (Some(2), 2, 2),
-            (Some(2), 1, 1),
-            (Some(2), 0, 0),
-            (Some(3), 3, 2),
+        // The replacement room is the free steady slots plus the slots the
+        // drained local attachments return, within the unretired cap:
+        // `join_headroom` bounds only what coexists beyond the steady target.
+        for (old_members, requested, headroom, expected) in [
+            (3, None, 2, 1),
+            (3, Some(2), 2, 2),
+            (3, Some(2), 1, 1),
+            (3, Some(2), 0, 0),
+            (3, Some(3), 3, 2),
+            // A free steady slot takes a replacement without any headroom.
+            (2, None, 0, 1),
         ] {
             tokio::time::timeout(Duration::from_secs(5), async {
                 let clock = ClockDomain::with_source(PausedTokioClock);
@@ -4427,7 +4941,7 @@ pub(super) mod owner_tests {
                 .with_identity("next", "next");
                 let initial = session.capacity().local_attachments;
                 let mut old = Vec::new();
-                for _ in 0..3 {
+                for _ in 0..old_members {
                     let mut req = ChangeRequest::new(session.capacity(), Duration::from_secs(10));
                     req.add.push(MemberSpec {
                         candidate: Some("next".into()),
@@ -4483,11 +4997,16 @@ pub(super) mod owner_tests {
                     .wait_for(|s| s.revision == 1 && s.blocked == Some(wanted))
                     .await
                     .unwrap();
-                assert_eq!(current.capacity.local_attachments, initial + 3 + expected);
+                assert_eq!(
+                    current.capacity.local_attachments,
+                    initial + old_members + expected
+                );
             })
             .await
             .unwrap_or_else(|_| {
-                panic!("replacement cap {requested:?}, Join headroom {headroom}: timed out")
+                panic!(
+                    "{old_members} members, replacement cap {requested:?}, Join headroom {headroom}: timed out"
+                )
             });
         }
     }
@@ -4590,6 +5109,60 @@ pub(super) mod owner_tests {
             assert_eq!(second.wait().await.reason, AttemptReason::NoLongerNeeded);
             assert!(matches!(batch.commit(), Err(ChangeError::UnknownMember(id)) if id == member));
             assert_eq!(session.capacity().reserved_attachments, 0);
+        })
+        .await
+        .unwrap();
+    }
+
+    /// A replacement batch whose drained member left the session before the
+    /// commit still commits: the old member is already retired, and failing
+    /// the batch would roll back the confirmed replacement that fills its
+    /// slot.
+    #[tokio::test(start_paused = true)]
+    async fn replacement_commits_when_the_drained_member_already_left() {
+        tokio::time::timeout(Duration::from_secs(30), async {
+            let (session, _peer, listener) = session().await;
+            let candidate = crate::Candidate::new(crate::CarrierKind::Streaming, move || {
+                let (near, far) = tokio::io::duplex(65536);
+                let listener = listener.clone();
+                tokio::spawn(async move {
+                    let _ = listener
+                        .handle_pipe(crate::PipeIo::new(far), crate::PipeHint::default())
+                        .await;
+                });
+                async move { Ok(crate::PipeIo::new(near)) }
+            })
+            .with_identity("next", "next");
+            let old = session.members()[0].clone();
+            let mut request = ChangeRequest::new(session.capacity(), Duration::from_secs(60));
+            request.add.push(MemberSpec {
+                candidate: Some("next".into()),
+                attachments: candidate.layout.clone(),
+            });
+            request.drain.push(old.id);
+            let batch = session.begin_change(request).unwrap();
+            let added = batch
+                .start_member(0, candidate.opener())
+                .unwrap()
+                .wait()
+                .await;
+            assert_eq!(added.reason, AttemptReason::Confirmed);
+            let replacement = added.member.unwrap();
+            for pipe in &old.pipes {
+                session.pipe(*pipe).unwrap().abort().unwrap();
+            }
+            tokio::time::sleep(Duration::from_secs(10)).await;
+            assert!(session.members().iter().all(|m| m.id != old.id));
+            let result = batch
+                .commit()
+                .expect("the drained member is retired already");
+            assert_eq!(result.draining.len(), 0);
+            assert!(
+                session
+                    .members()
+                    .iter()
+                    .any(|m| m.id == replacement && !m.draining)
+            );
         })
         .await
         .unwrap();

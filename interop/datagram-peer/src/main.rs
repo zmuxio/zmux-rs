@@ -13,6 +13,10 @@
 //! datagrams sent and received, and those that used the QUIC datagram
 //! channel) when the session ends: a peer that supports the channel has
 //! `sentch` and `recvch` above zero. A 60-second deadline ends the process.
+#![allow(
+    deprecated,
+    reason = "rustls deprecates its ring provider for lacking post-quantum groups; zmux tests use ring to avoid a C toolchain"
+)]
 use std::net::SocketAddr;
 use std::sync::Arc;
 use std::time::Duration;

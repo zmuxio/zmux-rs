@@ -614,23 +614,49 @@ impl Queued {
             <= join_room(
                 state,
                 capacity,
-                self.repairs(capacity.required.difference(capacity.covered))
-                    || !self.request.drain.is_empty(),
+                Room::of(
+                    &self.request,
+                    self.repairs(capacity.required.difference(capacity.covered)),
+                ),
                 at,
             )
+    }
+}
+
+/// The capacity a batch is admitted against.
+#[derive(Clone, Copy)]
+enum Room<'a> {
+    /// New members within the steady target.
+    Ordinary,
+    /// A batch supplying a missing direction: the unretired cap alone.
+    Repair,
+    /// A batch draining these members: the core's replacement rule.
+    Replacement(&'a [MemberId]),
+}
+
+impl<'a> Room<'a> {
+    fn of(request: &'a ChangeRequest, repairs: bool) -> Self {
+        if repairs {
+            Self::Repair
+        } else if request.drain.is_empty() {
+            Self::Ordinary
+        } else {
+            Self::Replacement(&request.drain)
+        }
     }
 }
 
 fn join_room<D: Driver>(
     state: &State<D>,
     snapshot: crate::CapacitySnapshot,
-    replacement: bool,
+    room: Room<'_>,
     at: Instant,
 ) -> usize {
-    let protocol = if replacement {
-        state.core.replacement_join_room(at)
-    } else {
-        state.core.join_room(at)
+    let reserved = state.reserved_joins();
+    let protocol = match room {
+        Room::Ordinary => state.core.join_room(at).saturating_sub(reserved),
+        Room::Repair => state.core.repair_join_room(at).saturating_sub(reserved),
+        Room::Replacement(drain) => state.core.replacement_join_room(at, drain, reserved),
     };
     let unopened = state
         .control
@@ -639,9 +665,7 @@ fn join_room<D: Driver>(
     let carriers = snapshot
         .local_carrier_limit
         .saturating_sub(snapshot.local_carriers);
-    protocol
-        .saturating_sub(state.reserved_joins())
-        .min(carriers.saturating_sub(unopened))
+    protocol.min(carriers.saturating_sub(unopened))
 }
 
 fn layout_size(request: &ChangeRequest) -> Result<usize, ChangeError> {
@@ -756,7 +780,18 @@ impl Batch {
     }
 
     fn check<D: Driver>(&self, state: &State<D>, at: Instant) -> Result<(), ChangeError> {
-        check_request(state, &self.request, self.revision, self.deadline(), at)
+        check_request(
+            state,
+            &self.request,
+            self.revision,
+            Some((self.deadline(), at)),
+        )
+    }
+
+    /// What [`check`](Self::check) asks of a batch, but the deadline: a
+    /// commit does not read the clock (the deadline verdict ends the batch).
+    fn check_committable<D: Driver>(&self, state: &State<D>) -> Result<(), ChangeError> {
+        check_request(state, &self.request, self.revision, None)
     }
 
     fn lost_member<D: Driver>(&self, state: &State<D>, pipe: Option<PipeId>) -> Option<MemberId> {
@@ -789,14 +824,14 @@ fn check_request<D: Driver>(
     state: &State<D>,
     request: &ChangeRequest,
     revision: Option<(u64, u64)>,
-    deadline: Instant,
-    at: Instant,
+    // The deadline and the time of a check before work starts.
+    start: Option<(Instant, Instant)>,
 ) -> Result<(), ChangeError> {
     let core = &state.core;
     if let Some(error) = core.error() {
         return Err(ChangeError::Closed(error.clone()));
     }
-    if at >= deadline {
+    if start.is_some_and(|(deadline, at)| at >= deadline) {
         return Err(ChangeError::Deadline);
     }
     if core.session_policy().revision != request.policy_revision
@@ -1084,7 +1119,6 @@ impl Submission {
         let changes = &mut state.control.as_mut()?.changes;
         let stamp = changes.controller;
         let batch = changes.batches.get_mut(&self.batch)?;
-        let deadline = batch.deadline();
         let replacement = !batch.request.drain.is_empty();
         let binding_changed = batch.revision.is_some() && batch.revision != stamp
             || batch.request.policy_revision != state.core.session_policy().revision;
@@ -1098,9 +1132,11 @@ impl Submission {
             error = None;
             open_error = None;
             AttemptReason::SessionClosed
-        } else if at >= deadline && proposed == AttemptReason::Confirmed {
-            AttemptReason::Deadline
         } else {
+            // A confirmation is the event: the core judged the join deadline
+            // when it applied the input, and the attempt's deadline timer
+            // ends an unconfirmed attempt. A late settle does not read the
+            // clock against it.
             proposed
         };
         if let Some(feedback) = &attempt.feedback
@@ -1249,6 +1285,37 @@ pub struct CapacityChangeFor<D: Driver> {
     session: WeakSession<D>,
     id: u64,
     lost: Arc<OnceLock<MemberId>>,
+    verdict: Arc<Verdict<D>>,
+    /// The application's handle (not the deadline verdict's view of it):
+    /// dropping it cancels uncommitted work.
+    owned: bool,
+}
+
+/// How a batch ended by commit or by its deadline verdict, and how that
+/// verdict commits it (its owner's commit path).
+pub(super) struct Verdict<D: Driver> {
+    result: OnceLock<Result<ChangeResult, ChangeError>>,
+    commit: std::sync::Mutex<Option<VerdictCommit<D>>>,
+}
+
+/// Commits a batch at its deadline as its owner would; whether it did.
+pub(super) type VerdictCommit<D> = Box<dyn FnOnce(&CapacityChangeFor<D>) -> bool + Send>;
+
+impl<D: Driver> Default for Verdict<D> {
+    fn default() -> Self {
+        Self {
+            result: OnceLock::new(),
+            commit: std::sync::Mutex::new(None),
+        }
+    }
+}
+
+impl<D: Driver> fmt::Debug for Verdict<D> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("Verdict")
+            .field("result", &self.result.get())
+            .finish_non_exhaustive()
+    }
 }
 
 #[derive(Clone, Copy)]
@@ -1463,7 +1530,6 @@ impl<D: Driver> Session<D> {
                 let directions = member.expected();
                 directions.difference(missing) != directions
             });
-            let replacement = !request.drain.is_empty() || repairs;
             let batches = state.control.as_ref().map(|p| &p.changes.batches);
             let present: BTreeSet<_> = state.core.members().into_iter().map(|m| m.id).collect();
             for member in &request.drain {
@@ -1508,8 +1574,8 @@ impl<D: Driver> Session<D> {
                 deadline.or_else(|| start.checked_add(request.timeout))
             }
             .ok_or(ChangeError::Deadline)?;
-            check_request(state, &request, revision, cutoff, start)?;
-            if total > join_room(state, snapshot, replacement, start) {
+            check_request(state, &request, revision, Some((cutoff, start)))?;
+            if total > join_room(state, snapshot, Room::of(&request, repairs), start) {
                 return Err(ChangeError::Capacity);
             }
             let mut ordinary_ready = false;
@@ -1589,20 +1655,40 @@ impl<D: Driver> Session<D> {
         let Some((id, expires, mut ended, lost)) = new_batch else {
             return Ok((None, slot));
         };
-        let session = self.downgrade();
-        let weak = self.downgrade();
+        let verdict = Arc::new(Verdict::default());
+        let view = CapacityChangeFor {
+            session: self.downgrade(),
+            id,
+            lost: lost.clone(),
+            verdict: verdict.clone(),
+            owned: false,
+        };
         let clock = self.clock_domain();
+        let shared = Arc::downgrade(self.shared());
         D::spawn_join(self.shared(), async move {
+            // The batch's deadline verdict: its own timer, after input
+            // already read (and the events it produced) is applied.
+            let due = async {
+                wait_for_deadline::<D>(&clock, expires).await;
+                if let Some(shared) = shared.upgrade() {
+                    super::handle::after_input(&shared).await;
+                }
+            };
             tokio::select! {
                 _ = ended.wait_for(|done| *done) => {}
-                () = wait_for_deadline::<D>(&clock, expires) => {
-                    if let Some(session) = weak.upgrade() {
-                        cancel_batch(&session, id);
-                    }
-                }
+                () = due => view.deadline_verdict(),
             }
         });
-        Ok((Some(CapacityChangeFor { session, id, lost }), 0))
+        Ok((
+            Some(CapacityChangeFor {
+                session: self.downgrade(),
+                id,
+                lost,
+                verdict,
+                owned: true,
+            }),
+            0,
+        ))
     }
 }
 
@@ -1834,6 +1920,11 @@ impl<D: Driver> CapacityChangeFor<D> {
     /// # Errors
     ///
     /// The batch remains pending after a stability or coverage error.
+    ///
+    /// A batch is committable until its deadline verdict, whatever the
+    /// clock reads: at its deadline a batch this would commit is committed,
+    /// any other is rolled back ([`ChangeError::Deadline`]). After the
+    /// verdict this returns its result.
     pub fn commit(&self) -> Result<ChangeResult, ChangeError> {
         self.commit_inner(
             |_, _| Ok(()),
@@ -1855,8 +1946,14 @@ impl<D: Driver> CapacityChangeFor<D> {
         validate: impl FnOnce(&State<D>, &[MemberId]) -> Result<(), ChangeError>,
         reserve: Option<impl FnOnce(&[PipeId]) -> Result<(), ChangeError>>,
     ) -> Result<(ChangeResult, Vec<Arc<PipeOutcome>>), ChangeError> {
+        if let Some(result) = self.verdict.result.get() {
+            return result.clone().map(|result| (result, Vec::new()));
+        }
         let session = self.session.upgrade().ok_or(ChangeError::Cancelled)?;
         session.command(|state| {
+            if let Some(result) = self.verdict.result.get() {
+                return result.clone().map(|result| (result, Vec::new()));
+            }
             let now = state.now();
             state.core.tick(now);
             if let Some(member) = self.lost_member() {
@@ -1876,30 +1973,33 @@ impl<D: Driver> CapacityChangeFor<D> {
                 rollback_batch(state, self.id, AttemptReason::NoLongerNeeded, now);
                 return Err(ChangeError::UnknownMember(id));
             }
-            batch.check(state, now)?;
+            // No clock read: the deadline is the verdict's.
+            batch.check_committable(state)?;
             let members = state.core.members();
             if batch.recovery {
                 return Err(ChangeError::Invalid);
             }
+            // A drained member that left the session meanwhile (its
+            // attachments failed or were aborted) is already retired: the
+            // batch's goal for it is met. Failing the batch would roll back
+            // the replacement that covers its slot.
             let mut pipes = Vec::new();
+            let mut draining = Vec::with_capacity(batch.request.drain.len());
             for &id in &batch.request.drain {
-                let member = members
-                    .iter()
-                    .find(|m| m.id == id)
-                    .ok_or(ChangeError::UnknownMember(id))?;
-                pipes.extend_from_slice(&member.pipes);
+                if let Some(member) = members.iter().find(|m| m.id == id) {
+                    pipes.extend_from_slice(&member.pipes);
+                    draining.push(id);
+                }
             }
-            if !batch.request.drain.is_empty() {
-                validate(state, &batch.request.drain)?;
+            if !draining.is_empty() {
+                validate(state, &draining)?;
             }
             for work in batch.work.values() {
                 let member = members.iter().find(|m| Some(m.id) == work.id);
                 if !work.confirmed || member.is_none_or(|m| !m.complete) {
                     return Err(ChangeError::Unconfirmed);
                 }
-                if !batch.request.drain.is_empty()
-                    && member.is_some_and(|m| !m.stable.contains(m.expected))
-                {
+                if !draining.is_empty() && member.is_some_and(|m| !m.stable.contains(m.expected)) {
                     return Err(ChangeError::Unstable);
                 }
             }
@@ -1920,7 +2020,7 @@ impl<D: Driver> CapacityChangeFor<D> {
                 .and_then(|pool| pool.changes.remove(self.id))
                 .ok_or(ChangeError::Cancelled)?;
             if let Some((generation, _)) = batch.revision {
-                for &member in &batch.request.drain {
+                for &member in &draining {
                     state.app_event(crate::SessionEvent::DrainCommitted {
                         generation,
                         batch: self.id,
@@ -1929,14 +2029,57 @@ impl<D: Driver> CapacityChangeFor<D> {
                 }
             }
             state.notify_capacity_change();
-            Ok((
-                ChangeResult {
-                    draining: batch.request.drain,
-                    capacity: state.capacity(),
-                },
-                outcomes,
-            ))
+            let result = ChangeResult {
+                draining,
+                capacity: state.capacity(),
+            };
+            let _ = self.verdict.result.set(Ok(result.clone()));
+            Ok((result, outcomes))
         })
+    }
+
+    /// Sets how the deadline verdict commits the batch (the controller's
+    /// commit path, with its retirement reservation); without it the
+    /// verdict commits as [`commit`](Self::commit) does.
+    pub(super) fn set_verdict_commit(&self, commit: VerdictCommit<D>) {
+        *self
+            .verdict
+            .commit
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(commit);
+    }
+
+    /// The batch's deadline verdict: a batch committable now is committed
+    /// through its owner's commit path; any other is rolled back, its
+    /// unfinished attempts ending with [`AttemptReason::Deadline`].
+    fn deadline_verdict(&self) {
+        let Some(session) = self.session.upgrade() else {
+            return;
+        };
+        let commit = self
+            .verdict
+            .commit
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .take();
+        let committed = match commit {
+            Some(commit) => commit(self),
+            None => self.commit().is_ok(),
+        };
+        if committed {
+            return;
+        }
+        session.command(|state| {
+            let exists = state
+                .control
+                .as_ref()
+                .is_some_and(|control| control.changes.batches.contains_key(&self.id));
+            if exists && self.verdict.result.get().is_none() {
+                let _ = self.verdict.result.set(Err(ChangeError::Deadline));
+                let at = state.now();
+                rollback_batch(state, self.id, AttemptReason::Deadline, at);
+            }
+        });
     }
 
     pub(super) fn lost_member(&self) -> Option<MemberId> {
@@ -1989,7 +2132,8 @@ impl<D: Driver> CapacityChangeFor<D> {
                 return Directions::NONE;
             };
             let covered =
-                if work.confirmed && need != Directions::NONE && batch.check(state, now).is_ok() {
+                // A confirmation is not re-judged by the clock.
+                if work.confirmed && need != Directions::NONE && batch.check_committable(state).is_ok() {
                     state
                         .core
                         .members()
@@ -2041,7 +2185,9 @@ impl<D: Driver> CapacityChangeFor<D> {
 
 impl<D: Driver> Drop for CapacityChangeFor<D> {
     fn drop(&mut self) {
-        self.cancel();
+        if self.owned {
+            self.cancel();
+        }
     }
 }
 
@@ -2265,7 +2411,12 @@ async fn run_attempt<D: Driver>(
     };
     let clock = shared.lock().core.config().clock_domain.clone();
     let reason = 'attempt: {
-        let mut expires = std::pin::pin!(wait_for_deadline::<D>(&clock, deadline_at.clone()));
+        // The attempt's deadline verdict: its own timer, judged after input
+        // already read (a confirmation that arrived first wins).
+        let mut expires = std::pin::pin!(async {
+            wait_for_deadline::<D>(&clock, deadline_at.clone()).await;
+            super::handle::after_input(&shared).await;
+        });
         let host_deadline = deadline_at.clone();
         let layout = request.layout.clone();
         let owner = shared.clone();
@@ -2445,6 +2596,7 @@ async fn wait_for_attachments<D: Driver>(
     cancelled: &mut watch::Receiver<bool>,
     batch_finished: &mut watch::Receiver<bool>,
 ) -> Result<AttemptReason, PipeError> {
+    let mut timed_out = false;
     loop {
         let (observed, (replied, confirmed, failed)) = {
             let state = shared.lock();
@@ -2474,9 +2626,14 @@ async fn wait_for_attachments<D: Driver>(
         if progress.borrow().confirmed.len() == pipes.len() {
             return Ok(AttemptReason::Confirmed);
         }
+        if timed_out {
+            return Ok(AttemptReason::Deadline);
+        }
         tokio::select! {
             biased;
-            () = expires.as_mut() => return Ok(AttemptReason::Deadline),
+            // Looked at once more: the verdict waited for input already
+            // read, which may have confirmed the attempt.
+            () = expires.as_mut() => timed_out = true,
             _ = super::handle::capacity_changed(shared, observed) => {}
             () = session_ended_wait(shared) => return Ok(AttemptReason::SessionClosed),
             Ok(_) = cancelled.wait_for(|&stop| stop) => return Ok(AttemptReason::Cancelled),
@@ -2519,6 +2676,48 @@ pub type CarrierOpener = CarrierOpenerFor<super::tokio::PipeIo>;
 #[cfg(feature = "tokio")]
 /// Asynchronous carriers returned by an opener.
 pub type OpenedCarriers = OpenedCarriersFor<super::tokio::PipeIo>;
+
+/// A confirmation settled by an owner that runs past the deadline stays
+/// confirmed: the verdict is the event's, not the late clock read's.
+#[cfg(all(test, feature = "tokio"))]
+#[tokio::test(start_paused = true)]
+async fn a_confirmation_settled_late_stays_confirmed() {
+    use super::controller::owner_tests::session;
+
+    tokio::time::timeout(Duration::from_secs(2), async {
+        let (session, _peer, _listener) = session().await;
+        let mut request = ChangeRequest::new(session.capacity(), Duration::from_secs(1));
+        request.add.push(MemberSpec {
+            candidate: None,
+            attachments: vec![AttachmentSpec::new(
+                Directions::BOTH,
+                PipeOptions::default(),
+            )],
+        });
+        let change = session.begin_change(request).unwrap();
+        let attempt = change
+            .start_member(
+                0,
+                CarrierOpenerFor::new(|_| std::future::pending::<io::Result<Vec<crate::PipeIo>>>()),
+            )
+            .unwrap();
+        session.command(|state| {
+            let late = state.now() + Duration::from_secs(3600);
+            let submission = Submission {
+                batch: change.id,
+                index: 0,
+            };
+            assert!(
+                submission
+                    .settle(state, AttemptReason::Confirmed, None, None, None, late)
+                    .is_none()
+            );
+        });
+        assert_eq!(attempt.wait().await.reason, AttemptReason::Confirmed);
+    })
+    .await
+    .unwrap();
+}
 
 #[cfg(all(test, feature = "tokio"))]
 #[tokio::test(start_paused = true)]

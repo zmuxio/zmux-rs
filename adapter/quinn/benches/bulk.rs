@@ -1,7 +1,10 @@
 //! Bulk throughput of one stream over a QUIC carrier on loopback, and the
 //! allocations per record sent: `cargo bench -p zmux-quinn --bench bulk`.
 //! `BULK_MIB` sets the measured transfer (default 1024).
-
+#![allow(
+    deprecated,
+    reason = "rustls deprecates its ring provider for lacking post-quantum groups; zmux tests use ring to avoid a C toolchain"
+)]
 #![allow(missing_docs, unsafe_code)]
 #![allow(clippy::cast_precision_loss, reason = "throughput arithmetic in f64")]
 

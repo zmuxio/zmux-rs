@@ -354,11 +354,11 @@ impl zmux_seal::Gate for SealGate {
         &'a self,
         handle: &'a [u8],
         _: Option<SocketAddr>,
-    ) -> zmux_seal::BoxFuture<'a, Result<Vec<u8>, zmux_seal::VerifyError>> {
+    ) -> zmux_seal::BoxFuture<'a, Result<zmux_seal::Resolution, zmux_seal::VerifyError>> {
         Box::pin(async move {
             let k = seal_keys();
             if handle == k.handle {
-                Ok(k.psk.to_vec())
+                Ok(k.psk.to_vec().into())
             } else {
                 Err(zmux_seal::VerifyError::rejected("unknown handle"))
             }
@@ -370,6 +370,7 @@ impl zmux_seal::Gate for SealGate {
         _: zmux_seal::Profile,
         _: &'a [u8],
         _: Option<SocketAddr>,
+        _: zmux_seal::KeyId,
     ) -> zmux_seal::BoxFuture<'a, Result<Option<zmux_seal::Credential>, zmux_seal::VerifyError>>
     {
         Box::pin(async { Ok(None) })

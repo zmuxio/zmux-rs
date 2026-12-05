@@ -738,6 +738,7 @@ impl SessionCore {
         // The close may stop waiting for acknowledgements.
         self.recheck_close_wait();
         self.check_drained(id, now);
+        self.check_hold_settled(id);
         self.try_retire(now);
         if self.state == crate::proto::session::State::Suspended {
             self.check_resume(now);
@@ -938,6 +939,9 @@ impl SessionCore {
                 }
             }
             SentFrame::EpochAnswer { epoch } => self.epoch_answer_acked(epoch, now),
+            // The peer applied the request, a local hold included; the
+            // acknowledgement may come on another pipe's lane.
+            SentFrame::PipeStatus { pipe, seq } => self.hold_status_acked(pipe, seq),
             _ => {}
         }
     }
@@ -1076,6 +1080,7 @@ impl SessionCore {
             self.reinject_frame(f, now);
         }
         self.mp_mut().acks_mut().frames = frames;
+        self.check_hold_settled(id);
     }
 
     pub(in crate::proto::session) fn reinject_frame(&mut self, f: SentFrame, now: Instant) {

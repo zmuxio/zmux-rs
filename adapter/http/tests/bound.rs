@@ -2,6 +2,10 @@
 //! bidirectional carrier over HTTP/1.1 or HTTP/2 on a `TlsConnection` is
 //! secure with the connection's exporter, shared by the streams of one
 //! HTTP/2 connection; split halves, h2c and an http origin are not.
+#![allow(
+    deprecated,
+    reason = "rustls deprecates its ring provider for lacking post-quantum groups; zmux tests use ring to avoid a C toolchain"
+)]
 
 mod support;
 

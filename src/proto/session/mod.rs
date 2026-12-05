@@ -712,6 +712,8 @@ struct PingState {
     /// variation of the samples (RFC 6298 smoothing).
     answered: u64,
     latest: Option<Duration>,
+    /// When `latest` was measured.
+    latest_at: Option<Instant>,
     rttvar: Option<Duration>,
     /// The largest ticket a [`SessionCore::ping`] handed out: while it is not
     /// answered, a request that stops being outstanding without its
@@ -1338,6 +1340,8 @@ pub struct SessionCore {
     peer_close_processed: bool,
     /// `Established` was emitted (it stays true through the close).
     established: bool,
+    /// When the input that established the session was applied.
+    established_at: Option<Instant>,
     /// After the peer's close: the streams the application holds (opened or
     /// accepted) whose received data is not read yet; CLOSED waits for 0 or
     /// the linger deadline.
@@ -1615,6 +1619,7 @@ impl SessionCore {
             linger_extended: false,
             peer_close_processed: false,
             established: false,
+            established_at: None,
             peer_close_unread: 0,
             linger_from_delivery: false,
             meter: Arc::new(Meter::new()),
@@ -1751,6 +1756,12 @@ impl SessionCore {
         self.established
     }
 
+    /// When the input that established the session was applied: the
+    /// session time an establishment deadline is judged against.
+    pub fn established_at(&self) -> Option<Instant> {
+        self.established_at
+    }
+
     /// Whether the session is established and not closing (SUSPENDED
     /// included).
     pub fn is_established(&self) -> bool {
@@ -1773,6 +1784,11 @@ impl SessionCore {
     /// The latest `QX_PING` sample.
     pub(super) fn ping_latest(&self) -> Option<Duration> {
         self.ping.latest
+    }
+
+    /// When the latest `QX_PING` sample was measured.
+    pub(super) fn ping_latest_at(&self) -> Option<Instant> {
+        self.ping.latest_at
     }
 
     /// The initial smoothed RTT of a pipe: a test hook, or 333 ms.
@@ -3054,6 +3070,7 @@ impl SessionCore {
         self.last_activity = now;
         self.keep_alive_deadline = self.keep_alive_wait().and_then(|p| now.checked_add(p));
         self.established = true;
+        self.established_at = Some(now);
         self.push_event(CoreEvent::Established {
             role,
             features: self.features,

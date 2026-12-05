@@ -1,4 +1,8 @@
 //! What the WebSocket and the HTTP peer share: the session script.
+#![allow(
+    deprecated,
+    reason = "rustls deprecates its ring provider for lacking post-quantum groups; zmux tests use ring to avoid a C toolchain"
+)]
 
 use std::sync::Arc;
 use std::time::Duration;

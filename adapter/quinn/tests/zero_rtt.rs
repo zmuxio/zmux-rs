@@ -4,7 +4,10 @@
 //! in it as replayable until the handshake completes; a server that
 //! rejects 0-RTT (here, a new server that cannot read the ticket) gets
 //! everything again on a new stream, and no stream fails.
-
+#![allow(
+    deprecated,
+    reason = "rustls deprecates its ring provider for lacking post-quantum groups; zmux tests use ring to avoid a C toolchain"
+)]
 #![cfg(any(feature = "rustls-ring", feature = "rustls-aws-lc-rs"))]
 
 use std::sync::Arc;

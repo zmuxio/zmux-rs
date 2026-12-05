@@ -629,6 +629,11 @@ fn single_pipe_sessions_report_pipe_zero() {
     p.a.receive(P0, &wire, p.now);
     assert_eq!(p.a.ping_rtt(ticket), Some(Duration::from_millis(20)));
     assert_eq!(p.a.stats().latest_rtt, Some(Duration::from_millis(20)));
+    // The pipe reports that sample and its age on the session clock.
+    let i = p.a.pipes().remove(0);
+    assert_eq!(i.latest_rtt, Some(Duration::from_millis(20)));
+    assert_eq!(i.since_last_rtt, Some(Duration::ZERO));
+    assert_eq!(i.member, p.a.member_for_pipe(P0));
 }
 
 /// The settings that are not values: no handshake timeout leaves an

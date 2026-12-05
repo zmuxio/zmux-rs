@@ -481,24 +481,79 @@ impl<'a> Admission<'a> {
     }
 }
 
+/// What a [`Gate`] knows of a Handle before any authentication.
+#[derive(Clone)]
+#[non_exhaustive]
+pub struct Resolution {
+    /// The Handle's pre-shared key.
+    pub psk: Vec<u8>,
+    /// The X25519 server key this Handle's clients pin; `None` uses the
+    /// [`ServerConfig`](crate::ServerConfig)'s default key.
+    ///
+    /// It is chosen before message 1 is authenticated, yet first used in
+    /// message 2, which follows only a message 1 that proves the pre-shared
+    /// key. Several deployments can share one listener this way, each with its
+    /// own key; a Profile without a pre-shared key has no Handle to choose by
+    /// and always uses the default.
+    pub static_key: Option<crate::StaticKey>,
+}
+
+impl Resolution {
+    /// The pre-shared key `psk`, with the server's default static key.
+    #[must_use]
+    pub const fn new(psk: Vec<u8>) -> Self {
+        Self {
+            psk,
+            static_key: None,
+        }
+    }
+
+    /// This Handle's clients pin `key` instead of the default.
+    #[must_use]
+    pub fn with_static_key(mut self, key: crate::StaticKey) -> Self {
+        self.static_key = Some(key);
+        self
+    }
+}
+
+impl From<Vec<u8>> for Resolution {
+    fn from(psk: Vec<u8>) -> Self {
+        Self::new(psk)
+    }
+}
+
+impl std::fmt::Debug for Resolution {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Resolution")
+            .field("static_key", &self.static_key.is_some())
+            .finish_non_exhaustive()
+    }
+}
+
 /// The server's host: who may establish.
 pub trait Gate: Send + Sync {
-    /// The pre-shared key of a Handle. It runs before any authentication and has no side
-    /// effect; a host negatively caches what it looks up.
+    /// What the host knows of a Handle: its pre-shared key and, optionally, the static
+    /// key its clients pin. It runs before any authentication, for whoever sends a
+    /// Handle, and has no side effect; a host negatively caches what it looks up,
+    /// unknown Handles included.
     fn resolve<'a>(
         &'a self,
         handle: &'a [u8],
         source: Option<SocketAddr>,
-    ) -> BoxFuture<'a, Result<Vec<u8>, VerifyError>>;
+    ) -> BoxFuture<'a, Result<Resolution, VerifyError>>;
 
     /// The server's credential for message 2, if any, chosen by the Handle, the Profile and
-    /// the local context.
+    /// the local context. `server_key_id` is the `KeyId` of the server's static public key
+    /// of the handshake (the one [`Gate::resolve`] chose or the configured default), which
+    /// the credential is to name; [`Peer::server_key_id`](crate::Peer::server_key_id)
+    /// carries it to [`Gate::commit`].
     fn credential<'a>(
         &'a self,
         handle: &'a [u8],
         profile: Profile,
         local_context: &'a [u8],
         source: Option<SocketAddr>,
+        server_key_id: KeyId,
     ) -> BoxFuture<'a, Result<Option<Credential>, VerifyError>>;
 
     /// Admits a client after message 3 verified: every server state that may land only

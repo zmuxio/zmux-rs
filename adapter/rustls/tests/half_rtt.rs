@@ -5,6 +5,10 @@
 //! application protocol; a carrier that joins discards them and the join
 //! succeeds; a carrier refused at its classification drops the session
 //! presented on it, and the listener goes on.
+#![allow(
+    deprecated,
+    reason = "rustls deprecates its ring provider for lacking post-quantum groups; zmux tests use ring to avoid a C toolchain"
+)]
 
 #[path = "../../test-support/tls.rs"]
 mod tls;

@@ -12,6 +12,21 @@ use crate::proto::session::health::HealthTracker;
 /// outlive it: its options and how it ended.
 pub(crate) type FinalPipe = std::sync::Arc<std::sync::OnceLock<crate::proto::session::PipeFinal>>;
 
+/// The settling of the local hold of an attachment
+/// ([`SessionCore::hold_settled`](crate::proto::session::SessionCore::hold_settled)).
+#[derive(Debug, Default, Clone, Copy)]
+pub(crate) struct HoldSettle {
+    /// How many times this end entered the hold.
+    pub(crate) generation: u64,
+    /// The `PIPE_STATUS` sequence number that carries the current hold; 0:
+    /// the join's Hello.
+    pub(crate) status_seq: u64,
+    /// The peer applied the hold.
+    pub(crate) peer_applied: bool,
+    /// The hold settled.
+    pub(crate) settled: bool,
+}
+
 /// An attachment: one pipe ID with up to one pipe in each direction.
 #[derive(Debug)]
 pub(crate) struct Attachment {
@@ -96,6 +111,8 @@ struct AttMp {
     retire_at: Option<Instant>,
     /// Priority, standby and weight.
     tier: TierState,
+    /// The settling of the local hold.
+    hold_settle: HoldSettle,
     /// Why it failed, once it did.
     failure: Option<crate::proto::session::PipeFailure>,
     /// The options of a pipe the application added (its fields that the
@@ -141,6 +158,12 @@ impl AttMp {
             abandon_received: None,
             retire_at: None,
             tier: TierState::new(),
+            hold_settle: HoldSettle {
+                generation: 0,
+                status_seq: 0,
+                peer_applied: false,
+                settled: false,
+            },
             failure: None,
             options: None,
             final_pipe: None,
@@ -469,6 +492,19 @@ impl Attachment {
     #[inline]
     pub(crate) fn failed(&self) -> bool {
         self.mp().failed
+    }
+
+    /// Whether this is a live local attachment counted against
+    /// `steady_attachments`: failed and unattached ones no longer are, even
+    /// while the peer still counts them toward the join cap.
+    pub(crate) fn holds_steady_slot(&self) -> bool {
+        self.joiner_local()
+            && !self.unattached()
+            && !self.failed()
+            && (self.out().is_some()
+                || self
+                    .inp()
+                    .is_some_and(|input| input.state() != InState::Ended))
     }
 
     /// Creation order.
@@ -805,6 +841,20 @@ impl Attachment {
     /// in the replay window remains.
     pub(crate) fn own_abandon_done(&self) -> bool {
         self.mp().abandon_code.is_some() && self.mp().abandon_acked
+    }
+
+    /// The abandon exchange of the attachment started, by either end.
+    pub(crate) fn abandoning(&self) -> bool {
+        self.mp().abandon_code.is_some() || self.mp().abandon_received.is_some()
+    }
+
+    /// The settling of the local hold.
+    pub(crate) fn hold_settle(&self) -> &HoldSettle {
+        &self.mp().hold_settle
+    }
+
+    pub(crate) fn hold_settle_mut(&mut self) -> &mut HoldSettle {
+        &mut self.mp_mut().hold_settle
     }
 
     // ---- tier settings --------------------------------------------------------------

@@ -1,6 +1,10 @@
 //! wss:// carriers have the TLS exporter and are declared secure at both
 //! ends, so a Bound join works over them; clients follow same-host
 //! redirects of the upgrade within their bound and refuse the others.
+#![allow(
+    deprecated,
+    reason = "rustls deprecates its ring provider for lacking post-quantum groups; zmux tests use ring to avoid a C toolchain"
+)]
 
 use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};

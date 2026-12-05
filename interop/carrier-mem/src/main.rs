@@ -12,6 +12,10 @@
 //! not heap and not counted.
 //!
 //!   cargo run --release --manifest-path interop/carrier-mem/Cargo.toml [-- <row>...]
+#![allow(
+    deprecated,
+    reason = "rustls deprecates its ring provider for lacking post-quantum groups; zmux tests use ring to avoid a C toolchain"
+)]
 
 use std::alloc::{GlobalAlloc, Layout, System};
 use std::net::{Ipv4Addr, SocketAddr};

@@ -484,6 +484,10 @@ pub async fn dial_tls(
 /// versions, which it does not.
 #[cfg(feature = "wss")]
 #[must_use]
+#[allow(
+    deprecated,
+    reason = "ring is the crate's TLS backend (no C toolchain); its provider lacks post-quantum groups, which rustls flags"
+)]
 pub fn tls_connector(roots: tokio_rustls::rustls::RootCertStore) -> tokio_rustls::TlsConnector {
     use tokio_rustls::rustls;
     let mut config = rustls::ClientConfig::builder_with_provider(Arc::new(
@@ -1561,6 +1565,10 @@ pub(crate) fn header_fields(parts: &http::request::Parts, each: &mut dyn FnMut(&
 }
 
 #[cfg(test)]
+#[allow(
+    deprecated,
+    reason = "rustls deprecates its ring provider for lacking post-quantum groups; zmux tests use ring to avoid a C toolchain"
+)]
 mod tests {
     use super::Options;
 

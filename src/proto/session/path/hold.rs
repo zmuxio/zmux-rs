@@ -13,7 +13,7 @@ use std::time::{Duration, Instant};
 
 use crate::proto::frame::Frame;
 use crate::proto::session::output::Records;
-use crate::proto::session::pipes::{Attachment, OutPipe};
+use crate::proto::session::pipes::{Attachment, OutPipe, OutState};
 use crate::proto::session::{CoreEvent, PipeError, PipeId, SessionCore};
 
 /// The class of an outbound frame for the send gate.
@@ -123,11 +123,179 @@ impl SessionCore {
         }
         // A join not sent yet carries the hold in its Hello; otherwise a
         // PIPE_STATUS does, when the peer has an outbound direction.
-        if !self.atts.at(i).deferred() && self.atts.at(i).inp().is_some() {
+        let requested = !self.atts.at(i).deferred() && self.atts.at(i).inp().is_some();
+        if requested {
             self.atts.at_mut(i).tier_mut().request();
+        }
+        if hold {
+            self.enter_hold(i, requested);
+        } else {
+            self.unsettle_hold(i);
         }
         self.hold_changed(i, before);
         Ok(())
+    }
+
+    // ---- settled holds -----------------------------------------------------
+    //
+    // The local hold of an attachment has settled once the peer applied it
+    // and every stream record sent on the pipe was acknowledged or
+    // reinjected: the peer then sends nothing new on it. The peer applied it
+    // when it acknowledged the `PIPE_STATUS` carrying the hold (or a later
+    // one), when a join held from its Hello was confirmed, or when the
+    // attachment has no inbound direction left (no peer outbound to stop).
+    // `check_hold_settled` is the one evaluation, run wherever an input
+    // changes. Nothing is reinjected for it: data in flight settles through
+    // the acknowledgements or the suspect and failure paths.
+
+    /// Starts a new local hold of attachment `i`: one more generation,
+    /// carried by the latest `PIPE_STATUS` (`requested`) or by the Hello of
+    /// a join.
+    pub(in crate::proto::session) fn enter_hold(&mut self, i: usize, requested: bool) {
+        let seq = if requested {
+            self.atts.at(i).tier().seq()
+        } else {
+            0
+        };
+        let settle = self.atts.at_mut(i).hold_settle_mut();
+        settle.generation += 1;
+        settle.status_seq = seq;
+        settle.peer_applied = false;
+        settle.settled = false;
+    }
+
+    /// The hold of attachment `i` was released: its settling ends.
+    fn unsettle_hold(&mut self, i: usize) {
+        let settle = self.atts.at_mut(i).hold_settle_mut();
+        settle.peer_applied = false;
+        settle.settled = false;
+    }
+
+    /// An attachment on its way out (failed, abandoned or retired): its hold
+    /// settles no more.
+    fn hold_ending(a: &Attachment) -> bool {
+        a.failed()
+            || a.unattached()
+            || a.abandoning()
+            || a.out().is_some_and(|o| {
+                matches!(
+                    o.state(),
+                    OutState::Draining | OutState::Failed | OutState::Closed
+                )
+            })
+    }
+
+    /// Settles the local hold of attachment `id` once its conditions hold.
+    pub(in crate::proto::session) fn check_hold_settled(&mut self, id: u64) {
+        let Some(a) = self.att(id) else {
+            return;
+        };
+        let settle = *a.hold_settle();
+        if !a.tier().hold_sources().0 || settle.settled || Self::hold_ending(a) {
+            return;
+        }
+        let applied = settle.peer_applied
+            || a.inp()
+                .is_none_or(|p| p.state() == crate::proto::session::InState::Ended);
+        if !applied || a.out().is_some_and(OutPipe::stream_pending) {
+            return;
+        }
+        let held_by = HoldSource::of(a.tier().hold_sources());
+        let settle = self.att_mut(id).expect("present").hold_settle_mut();
+        settle.peer_applied = true;
+        settle.settled = true;
+        self.push_event(CoreEvent::PipeHoldSettled {
+            pipe: PipeId(id),
+            held_by,
+        });
+    }
+
+    /// The peer acknowledged our `PIPE_STATUS` `seq` of attachment `id`: it
+    /// applied the hold that status or an earlier one carried.
+    pub(in crate::proto::session) fn hold_status_acked(&mut self, id: u64, seq: u64) {
+        let Some(a) = self.att_mut(id) else {
+            return;
+        };
+        if !a.tier().hold_sources().0 || seq < a.hold_settle().status_seq {
+            return;
+        }
+        a.hold_settle_mut().peer_applied = true;
+        self.check_hold_settled(id);
+    }
+
+    /// Our join `id` was confirmed: a hold its Hello carried is applied by
+    /// the peer.
+    pub(in crate::proto::session) fn hold_joined(&mut self, id: u64) {
+        let Some(a) = self.att_mut(id) else {
+            return;
+        };
+        if a.tier().hold_sources().0 && a.hold_settle().status_seq == 0 {
+            a.hold_settle_mut().peer_applied = true;
+        }
+        self.check_hold_settled(id);
+    }
+
+    /// Evaluates every local hold again after a suspension ended,
+    /// conclusions from before it not carried over: the peer applies the
+    /// hold anew through a new `PIPE_STATUS`.
+    pub(in crate::proto::session) fn hold_resumed(&mut self) {
+        let ids: Vec<usize> = (0..self.atts.len())
+            .filter(|&i| {
+                let a = self.atts.at(i);
+                a.tier().hold_sources().0 && !Self::hold_ending(a)
+            })
+            .collect();
+        for i in ids {
+            let id = self.atts.at(i).id();
+            let settle = self.atts.at_mut(i).hold_settle_mut();
+            settle.peer_applied = false;
+            settle.settled = false;
+            if self
+                .atts
+                .at(i)
+                .inp()
+                .is_some_and(|p| p.state() != crate::proto::session::InState::Ended)
+            {
+                self.atts.at_mut(i).tier_mut().request();
+                let seq = self.atts.at(i).tier().seq();
+                self.atts.at_mut(i).hold_settle_mut().status_seq = seq;
+            }
+            self.check_hold_settled(id);
+        }
+    }
+
+    /// Whether the local hold of attachment `pipe` settled. `generation` is
+    /// the hold the caller waits for, 0 on its first call; the result is the
+    /// current one.
+    ///
+    /// # Errors
+    ///
+    /// [`PipeError::NotHeld`] for a hold not in force or of another
+    /// generation, [`PipeError::Failed`] for an attachment that failed,
+    /// [`PipeError::UnknownPipe`] for one that is going away or unknown, and
+    /// [`PipeError::SessionLost`] once the session ended.
+    pub fn hold_settled(&self, pipe: PipeId, generation: u64) -> Result<(u64, bool), PipeError> {
+        if let Some(e) = self.lost() {
+            return Err(PipeError::SessionLost(e));
+        }
+        let a = self
+            .att(pipe.0)
+            .filter(|a| !a.unattached())
+            .ok_or(PipeError::UnknownPipe)?;
+        if a.failed() {
+            return Err(PipeError::Failed(
+                a.failure()
+                    .unwrap_or(crate::proto::session::PipeFailure::Aborted),
+            ));
+        }
+        if Self::hold_ending(a) {
+            return Err(PipeError::UnknownPipe);
+        }
+        let settle = a.hold_settle();
+        if !a.tier().hold_sources().0 || generation != 0 && generation != settle.generation {
+            return Err(PipeError::NotHeld);
+        }
+        Ok((settle.generation, settle.settled))
     }
 
     /// After the hold sources of attachment `i` changed from `before`:
@@ -153,6 +321,7 @@ impl SessionCore {
         self.check_standby_takeover();
         let now = self.now;
         self.after_pipe_change(now);
+        self.check_hold_settled(pipe.0);
     }
 
     /// Reports the hold a new attachment `pipe` came with (a Hello with

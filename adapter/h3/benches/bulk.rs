@@ -1,6 +1,9 @@
 //! Bulk throughput of one stream over an HTTP/3 carrier on loopback:
 //! `cargo bench -p zmux-h3 --bench bulk` (`BULK_MIB`, default 512).
-
+#![allow(
+    deprecated,
+    reason = "rustls deprecates its ring provider for lacking post-quantum groups; zmux tests use ring to avoid a C toolchain"
+)]
 #![allow(missing_docs)]
 #![allow(clippy::cast_precision_loss, reason = "throughput arithmetic in f64")]
 

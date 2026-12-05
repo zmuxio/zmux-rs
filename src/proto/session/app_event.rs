@@ -335,6 +335,15 @@ pub enum SessionEvent {
         /// Who holds it.
         held_by: crate::HoldSource,
     },
+    /// The local hold of an attachment settled: the peer applied it and
+    /// every stream record sent on the pipe was acknowledged or reinjected
+    /// (`Pipe::wait_held`). Releasing the hold is [`SessionEvent::PipeHold`].
+    PipeHoldSettled {
+        /// The pipe.
+        pipe: PipeId,
+        /// Who holds it.
+        held_by: crate::HoldSource,
+    },
     /// An outbound pipe's estimates left its quality band
     /// ([`crate::QualityBand`]): the band now centres
     /// on these values. At most one per pipe per `min_interval`.
@@ -550,6 +559,7 @@ impl SessionEvent {
             | Self::PipeClosed { pipe, .. }
             | Self::PipePriorityChanged { pipe, .. }
             | Self::PipeHold { pipe, .. }
+            | Self::PipeHoldSettled { pipe, .. }
             | Self::PipeQualityChanged { pipe, .. } => Some(*pipe),
             Self::Shaping(event) => Some(event.pipe),
             _ => None,

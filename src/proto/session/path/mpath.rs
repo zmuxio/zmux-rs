@@ -756,6 +756,8 @@ pub struct PipeStats {
     pub accounting: Option<crate::PipeAccounting>,
     /// The pipe ID.
     pub pipe: PipeId,
+    /// The member owning the pipe; `None` before the attachment is indexed.
+    pub member: Option<crate::MemberId>,
     /// Whether the local endpoint joined it.
     pub local: bool,
     /// Whether the peer attached it: pipe 0 and the peer's joins always; a
@@ -803,6 +805,9 @@ pub struct PipeStats {
     pub held: bool,
     /// Who holds it.
     pub held_by: crate::proto::session::HoldSource,
+    /// Whether this end's hold settled (`Pipe::wait_held`); `false` without
+    /// a local hold.
+    pub hold_settled: bool,
     /// The priority requested of the peer for its outbound direction.
     pub receive_priority: u64,
     /// Whether the peer is asked to use its direction only on failover.
@@ -839,6 +844,12 @@ pub struct PipeStats {
     /// Smoothed RTT of the outbound pipe (estimate); `None` before the
     /// first sample, not the 333 ms default.
     pub smoothed_rtt: Option<Duration>,
+    /// The most recent RTT sample of this pipe, from the source
+    /// `rtt_source` names; `None` before the first.
+    pub latest_rtt: Option<Duration>,
+    /// The age of `latest_rtt` on the session clock; `None` when
+    /// `latest_rtt` is.
+    pub since_last_rtt: Option<Duration>,
     /// Minimum RTT (estimate): the carrier's minimum when it reports one,
     /// otherwise the 300 s minimum of the samples; `None` before the
     /// first.
@@ -974,6 +985,8 @@ pub(in crate::proto::session) struct RttView {
     pub(in crate::proto::session) rttvar: Option<Duration>,
     pub(in crate::proto::session) min: Option<Duration>,
     pub(in crate::proto::session) latest: Option<Duration>,
+    /// When `latest` was taken, on the session clock.
+    pub(in crate::proto::session) latest_at: Option<Instant>,
 }
 
 /// A local join not sent yet ([`OutState::Deferred`]).
@@ -2057,20 +2070,8 @@ impl SessionCore {
         if !self.join_ready(now) {
             return 0;
         }
-        let live = self
-            .atts
-            .iter()
-            .filter(|a| {
-                a.joiner_local()
-                    && !a.unattached()
-                    && !a.failed()
-                    && (a.out().is_some()
-                        || a.inp().is_some_and(|input| input.state() != InState::Ended))
-            })
-            .count();
         let protocol_room = self.cap().saturating_sub(self.unretired(true));
-        let available =
-            (self.session_policy().limits.steady_attachments as usize).saturating_sub(live);
+        let available = self.steady_room();
         if self.state == State::Suspended && self.displaceable(true) {
             available.min(protocol_room.max(1))
         } else {
@@ -2078,8 +2079,18 @@ impl SessionCore {
         }
     }
 
+    /// Free steady slots: the steady attachments the policy keeps, less the
+    /// live local joins. A failed attachment frees its slot, though it still
+    /// counts against the cap until it retires.
+    fn steady_room(&self) -> usize {
+        let live = self.atts.iter().filter(|a| a.holds_steady_slot()).count();
+        (self.session_policy().limits.steady_attachments as usize).saturating_sub(live)
+    }
+
+    /// Local Join capacity of a repair, a batch that supplies a missing
+    /// direction: the unretired cap alone, whatever the steady target.
     #[cfg(all(any(feature = "tokio", feature = "blocking"), not(loom)))]
-    pub(crate) fn replacement_join_room(&self, now: Instant) -> usize {
+    pub(crate) fn repair_join_room(&self, now: Instant) -> usize {
         if !self.join_ready(now) {
             return 0;
         }
@@ -2089,6 +2100,46 @@ impl SessionCore {
         } else {
             room
         }
+    }
+
+    /// The local attachments a replacement batch draining `drain` may add
+    /// now: the one rule for replacement capacity, which admission and the
+    /// controller both ask. A replacement first takes the free steady slots,
+    /// then the slots its drained local attachments will return (a member the
+    /// peer joined returns none); `join_headroom` bounds only what coexists
+    /// beyond the steady target, through the unretired cap. `reserved` is
+    /// what the driver holds for batches in progress.
+    ///
+    /// The two counts differ on purpose: the steady room leaves out failed
+    /// attachments, while the cap still counts them until they retire, as
+    /// the peer's cap does.
+    #[cfg(all(any(feature = "tokio", feature = "blocking"), not(loom)))]
+    pub(crate) fn replacement_join_room(
+        &self,
+        now: Instant,
+        drain: &[crate::MemberId],
+        reserved: usize,
+    ) -> usize {
+        let steady = self.steady_room().saturating_sub(reserved) + self.drained_joins(drain);
+        self.repair_join_room(now)
+            .saturating_sub(reserved)
+            .min(steady)
+    }
+
+    /// The attachments of the `drain` members that still hold a steady slot:
+    /// only those return one when the members retire (a failed one already
+    /// left the steady count). Unknown members count nothing.
+    #[cfg(all(any(feature = "tokio", feature = "blocking"), not(loom)))]
+    fn drained_joins(&self, drain: &[crate::MemberId]) -> usize {
+        self.atts
+            .iter()
+            .filter(|a| {
+                a.holds_steady_slot()
+                    && self
+                        .member_for_pipe(PipeId(a.id()))
+                        .is_some_and(|member| drain.contains(&member))
+            })
+            .count()
     }
 
     pub fn join_wanted(&self, now: Instant) -> bool {
@@ -2502,6 +2553,7 @@ impl SessionCore {
         if let Some(a) = self.att_mut(id) {
             a.join_confirmed(before);
         }
+        self.hold_joined(id);
     }
 
     /// The Reply said decision 1: the attachment is retired at once without any
@@ -3155,6 +3207,8 @@ impl SessionCore {
                 self.maybe_closed(now);
             } else {
                 self.mp_mut().acks_mut().owe_now();
+                // The peer's outbound ended: nothing is left to stop.
+                self.check_hold_settled(id);
                 self.pipe_event(id, PipeHalf::Inbound);
                 self.try_retire(now);
                 self.after_pipe_change(now);
@@ -3519,6 +3573,7 @@ impl SessionCore {
                     rttvar: Some(est.rttvar),
                     min,
                     latest: est.latest,
+                    latest_at: est.last_sample,
                 }
             } else if let Some(r) = o.carrier_rtt() {
                 RttView {
@@ -3544,6 +3599,7 @@ impl SessionCore {
                 rttvar: Some(est.rttvar),
                 min,
                 latest: est.latest,
+                latest_at: est.last_sample,
             }
         } else if let Some(r) = self.carrier_rtt {
             RttView {
@@ -3559,6 +3615,7 @@ impl SessionCore {
                 rttvar: self.ping_rttvar(),
                 min,
                 latest: self.ping_latest(),
+                latest_at: self.ping_latest_at(),
             }
         } else {
             none
@@ -3607,6 +3664,7 @@ impl SessionCore {
             accounting: a.accounting().map(|ledger| ledger.snapshot()),
             record_mode: self.pipe_record_mode(PipeId(a.id())),
             pipe: PipeId(a.id()),
+            member: self.member_for_pipe(PipeId(a.id())),
             local: a.joiner_local(),
             peer_attached: a.peer_attached(),
             fate_group: a.fate_group(),
@@ -3627,6 +3685,7 @@ impl SessionCore {
             standby_source: tier.standby().1,
             held: tier.held(),
             held_by: crate::proto::session::HoldSource::of(tier.hold_sources()),
+            hold_settled: tier.hold_sources().0 && a.hold_settle().settled,
             receive_priority: tier.receive_priority(),
             receive_standby: tier.receive_standby(),
             request_seq: tier.seq(),
@@ -3690,6 +3749,8 @@ impl SessionCore {
                 .filter(|sample| sample.current(now, &health)),
             delivery_version: acked.map_or(0, |o| o.est().delivery_version),
             smoothed_rtt: rtt.srtt,
+            latest_rtt: rtt.latest,
+            since_last_rtt: rtt.latest.and(rtt.latest_at).map(since),
             min_rtt: rtt.min,
             rttvar: rtt.rttvar,
             one_way_delay: acked.filter(|o| o.est().sampled).map(|o| self.owd(o)),

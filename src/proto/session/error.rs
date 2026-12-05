@@ -760,6 +760,9 @@ pub enum PipeError {
     Deferred,
     /// No such pipe (it was retired).
     UnknownPipe,
+    /// This endpoint does not hold the pipe, or released its hold while a
+    /// wait for it settled was in progress.
+    NotHeld,
     /// The attachment has no sending direction.
     WrongDirection,
     /// A planned drain would leave the session without a required direction.
@@ -832,6 +835,7 @@ impl fmt::Display for PipeError {
             Self::NotEstablished => f.write_str("session not established"),
             Self::Deferred => f.write_str("joining is deferred"),
             Self::UnknownPipe => f.write_str("unknown pipe"),
+            Self::NotHeld => f.write_str("pipe not held"),
             Self::WrongDirection => f.write_str("pipe has no sending direction"),
             Self::NoDirectionCoverage => {
                 f.write_str("planned drain would leave a direction uncovered")
@@ -874,7 +878,7 @@ impl From<PipeError> for io::Error {
             }
             PipeError::JoinSecretSet => io::ErrorKind::AlreadyExists,
             PipeError::UnknownPipe => io::ErrorKind::NotFound,
-            PipeError::WrongDirection => io::ErrorKind::InvalidInput,
+            PipeError::WrongDirection | PipeError::NotHeld => io::ErrorKind::InvalidInput,
             PipeError::InvalidArgument | PipeError::InvalidOptions(_) | PipeError::CarrierLoop => {
                 io::ErrorKind::InvalidInput
             }

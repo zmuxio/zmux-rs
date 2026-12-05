@@ -2449,6 +2449,11 @@ impl Driver for Tokio {
         state.wake_task();
     }
 
+    fn hold_verdict(state: &mut State<Self>) -> bool {
+        state.repoll_task();
+        true
+    }
+
     fn kick(state: &mut State<Self>) {
         // A task that runs looks at all of this before it waits again, in
         // the critical section that registers its waker.
@@ -2630,6 +2635,18 @@ impl State<Tokio> {
         if let Some(w) = self.io.task.take() {
             self.wakes.push(w);
         }
+    }
+
+    /// After the input this round read was applied: the host deadline
+    /// verdicts waiting for it ([`handle::after_input`]), then the
+    /// core's timers; whether a timer fired.
+    fn fire_timers_after_input(&mut self, now: Instant) -> bool {
+        self.release_verdicts();
+        let fired = engine::fire_timers(&mut self.core, now);
+        if fired {
+            self.dispatch();
+        }
+        fired
     }
 
     /// Asks the session task to poll its pipes before it waits.
@@ -5170,7 +5187,9 @@ async fn activate_bootstrap(shared: Arc<Shared<Tokio>>) {
         Ok(()) => {
             st.core.release_active(PipeId(0), now);
         }
-        Err(_) => st.core.abort(VarInt::ZERO, b"activation hook failed", now),
+        Err(_) => st
+            .core
+            .fail_active(VarInt::ZERO, b"activation hook failed", now),
     }
     let kept = st.io.activation.take();
     st.after_command();
@@ -5330,10 +5349,7 @@ impl Future for Task {
                 }
             }
             take_activation(&this.shared, &mut st, &mut this.boot_reads_held);
-            if engine::fire_timers(&mut st.core, now) {
-                progress = true;
-                st.dispatch();
-            }
+            progress |= st.fire_timers_after_input(now);
             progress |= housekeeping(&mut this.pipes, &mut this.closes, &mut st);
             {
                 // The listener's account: the charge, allowance, pressure
@@ -5977,6 +5993,24 @@ impl Pipe {
     /// Cancel-safe; bound it with a timeout (`tokio::time::timeout`).
     pub async fn attached(&self) -> Result<(), PipeError> {
         self.attached_op().await
+    }
+
+    /// Waits until this end's hold of the pipe ([`Pipe::set_hold`]) settled:
+    /// the peer applied the hold (it acknowledged the status carrying it,
+    /// confirmed a held join, or has no outbound direction left on the
+    /// attachment) and every stream record already sent on the pipe was
+    /// acknowledged or reinjected. The peer then sends no new traffic on it;
+    /// frames it had in flight may still arrive.
+    ///
+    /// # Errors
+    ///
+    /// [`PipeError::NotHeld`] if this end's hold is not set, or is released
+    /// (even if set again) while waiting; [`PipeError::UnknownPipe`] or
+    /// [`PipeError::Failed`] if the pipe goes away or fails;
+    /// [`PipeError::SessionLost`] if the session ends. Cancel-safe: dropping
+    /// the future leaves the hold as it is.
+    pub async fn wait_held(&self) -> Result<(), PipeError> {
+        self.wait_held_op().await
     }
 
     /// Resolves when the pipe ended: `Ok` once every half of it closed

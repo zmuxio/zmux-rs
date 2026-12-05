@@ -1523,6 +1523,7 @@ impl SessionCore {
                 self.session_rtt_sampled(now);
                 self.ping.answered += 1;
                 self.ping.latest = Some(sample);
+                self.ping.latest_at = Some(now);
                 self.events
                     .push_back(CoreEvent::PingAnswered { rtt: sample });
             }

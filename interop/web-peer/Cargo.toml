@@ -19,7 +19,7 @@ zmux-rustls = { path = "../../adapter/rustls" }
 hyper = { version = "1.13", features = ["client", "http2"] }
 hyper-util = { version = "0.1.21", default-features = false, features = ["tokio"] }
 zmux-testcert = { path = "../../testcert" }
-rustls = { version = "0.23.47", default-features = false, features = ["ring", "std"] }
+rustls = { version = "0.23.48", default-features = false, features = ["ring", "std"] }
 tokio-rustls = { version = "0.26.6", default-features = false, features = ["ring"] }
 tokio-tungstenite = { version = "0.30", default-features = false, features = ["handshake"] }
 zmux-websocket = { path = "../../adapter/websocket" }

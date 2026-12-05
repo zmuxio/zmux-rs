@@ -1223,7 +1223,9 @@ impl SessionCore {
             opts.own_probation(),
         );
         // A held join: Status 2 in the Hello, an empty first batch.
-        self.atts.at_mut(i).tier_mut().set_hold_local(opts.hold);
+        if self.atts.at_mut(i).tier_mut().set_hold_local(opts.hold) {
+            self.enter_hold(i, false);
+        }
     }
 
     // ---- PIPE_STATUS -----------------------------------------------------------------

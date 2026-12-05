@@ -1807,6 +1807,10 @@ pub fn candidate(
 }
 
 #[cfg(all(test, any(feature = "rustls-ring", feature = "rustls-aws-lc-rs")))]
+#[allow(
+    deprecated,
+    reason = "rustls deprecates its ring provider for lacking post-quantum groups; zmux tests use ring to avoid a C toolchain"
+)]
 mod tests {
     use super::*;
     use std::time::Duration;

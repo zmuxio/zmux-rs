@@ -9,6 +9,7 @@ use std::io::{self, IoSlice, Read, Write};
 use std::net::{Shutdown, TcpStream};
 use std::pin::pin;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::task::{Context, Poll, Waker};
 use std::thread;
 use std::time::{Duration, Instant};
@@ -732,7 +733,7 @@ impl PipeIo {
         let wait = self.wait.clone();
         // The watchdog, listener and session threads may race to interrupt
         // the same carrier. Only the first full shutdown reaches the host.
-        let closed = std::sync::atomic::AtomicBool::new(false);
+        let closed = AtomicBool::new(false);
         let c: Arc<Closer> = Arc::new(Box::new(move |how| {
             use std::sync::atomic::Ordering::Relaxed;
             if how == Shutdown::Both {
@@ -1150,6 +1151,10 @@ pub struct Io {
     writers_alive: usize,
     /// The timer thread while it waits, and its deadline.
     timer: Option<(Waker, Option<Instant>)>,
+    /// The reader threads' input gates ([`InputGate`]).
+    inputs: Vec<Arc<InputGate>>,
+    /// Gates the timer waits on before it applies due timers.
+    input_holds: usize,
     /// The listener's account the session reports its charge to.
     pub(crate) account: Option<Box<super::account::AccountLink<Shared<Blocking>>>>,
 }
@@ -1169,6 +1174,95 @@ impl Io {
                 closer: closer.clone(),
                 threads,
             }),
+        }
+    }
+}
+
+/// A reader thread's input already read but not yet applied, so that the
+/// timer applies no timeout verdict (ACK stall, suspect, liveness) before
+/// the input that arrived ahead of it: the order the tokio driver keeps by
+/// polling the pipes before [`engine::fire_timers`] in one round. A reader
+/// sets `arrived` between its read and the lock; the timer, finding a timer
+/// due, holds for each gate set then (`held`) and runs once their readers
+/// applied their input, without waiting for input read after it looked.
+#[derive(Default)]
+struct InputGate {
+    arrived: AtomicBool,
+    /// Under the lock: the timer waits for this gate.
+    held: AtomicBool,
+    /// Test hook run between a read and the lock.
+    #[cfg(test)]
+    after_read: std::sync::Mutex<Option<Arc<dyn Fn() + Send + Sync>>>,
+}
+
+/// A reader's registered [`InputGate`]: unregistered, its hold released,
+/// on every exit of the reader, a panic included, so that the timer never
+/// waits for a reader that is gone.
+struct GateGuard<'a> {
+    shared: &'a Arc<Shared<Blocking>>,
+    gate: Arc<InputGate>,
+}
+
+impl<'a> GateGuard<'a> {
+    fn register(shared: &'a Arc<Shared<Blocking>>) -> Self {
+        let gate = Arc::new(InputGate::default());
+        shared.lock().io.inputs.push(gate.clone());
+        Self { shared, gate }
+    }
+}
+
+impl std::ops::Deref for GateGuard<'_> {
+    type Target = InputGate;
+    fn deref(&self) -> &InputGate {
+        &self.gate
+    }
+}
+
+impl Drop for GateGuard<'_> {
+    fn drop(&mut self) {
+        let mut st = self.shared.lock();
+        st.input_applied(&self.gate);
+        st.io.inputs.retain(|g| !Arc::ptr_eq(g, &self.gate));
+    }
+}
+
+#[cfg(test)]
+impl InputGate {
+    fn run_after_read(&self) {
+        let hook = self.after_read.lock().unwrap().clone();
+        if let Some(hook) = hook {
+            hook();
+        }
+    }
+}
+
+impl Io {
+    /// Under the lock, with a timer or a host deadline verdict due: holds
+    /// it for the input readers already read and not yet held for; whether
+    /// anything is held.
+    fn hold_for_input(&mut self) -> bool {
+        for gate in &self.inputs {
+            if gate.arrived.load(Ordering::Acquire) && !gate.held.load(Ordering::Relaxed) {
+                gate.held.store(true, Ordering::Relaxed);
+                self.input_holds += 1;
+            }
+        }
+        self.input_holds > 0
+    }
+}
+
+impl State<Blocking> {
+    /// Under the lock, after the reader of `gate` applied what it read:
+    /// releases the timer once no gate holds it.
+    fn input_applied(&mut self, gate: &InputGate) {
+        gate.arrived.store(false, Ordering::Relaxed);
+        if gate.held.load(Ordering::Relaxed) {
+            gate.held.store(false, Ordering::Relaxed);
+            self.io.input_holds -= 1;
+            if self.io.input_holds == 0 {
+                self.wake_timer();
+                self.release_verdicts();
+            }
         }
     }
 }
@@ -1375,6 +1469,10 @@ impl Driver for Blocking {
         state.wake_timer();
     }
 
+    fn hold_verdict(state: &mut State<Self>) -> bool {
+        state.io.hold_for_input()
+    }
+
     fn kick(state: &mut State<Self>) {
         if std::mem::take(&mut state.io.wake_writers)
             || state.core.wants_write_any()
@@ -1384,10 +1482,12 @@ impl Driver for Blocking {
             state.io.writers.wake_all(&mut state.wakes);
         }
         if let Some((_, until)) = &state.io.timer {
-            let earlier = state
-                .core
-                .poll_timeout()
-                .is_some_and(|t| until.is_none_or(|u| t < u));
+            // A timer held for input (`InputGate`) waits for that input.
+            let earlier = state.io.input_holds == 0
+                && state
+                    .core
+                    .poll_timeout()
+                    .is_some_and(|t| until.is_none_or(|u| t < u));
             if earlier || state.core.state() == CoreState::Closed {
                 state.wake_timer();
             }
@@ -2572,6 +2672,7 @@ fn reader_thread(
     mut late_exporter: Option<crate::proto::exporter::CarrierExporter>,
 ) {
     let _driver = DriverThread::enter();
+    let gate = GateGuard::register(shared);
     let clock = shared.lock().core.config().clock_domain.clone();
     let clock_now = || clock.now_with(Instant::now);
     let mut buf: Option<bytes::BytesMut> = None;
@@ -2590,6 +2691,10 @@ fn reader_thread(
         } else {
             (reader.read(&mut small), None)
         };
+        // Ahead of the timer from here (`InputGate`).
+        gate.arrived.store(true, Ordering::Release);
+        #[cfg(test)]
+        gate.run_after_read();
         // Pipe 0's exporter, with its first bytes: without the lock (it is
         // the host's code), for the core to have before the peer's
         // parameters.
@@ -2645,6 +2750,7 @@ fn reader_thread(
                 true
             }
         };
+        st.input_applied(&gate);
         st.after_command();
         if done {
             st.thread_done(id);
@@ -2848,10 +2954,11 @@ fn timer_task(shared: Arc<Shared<Blocking>>) -> impl FnMut(&Waker) -> Next + Sen
     // The end of the wait for the writers, once the session is closed.
     let mut draining: Option<Instant> = None;
     let mut injected = None;
+    let mut held = false;
     move |me| {
         let deadline = match draining {
             Some(d) => d,
-            None => match fire_timers(&shared, me, &mut injected) {
+            None => match fire_timers(&shared, me, &mut injected, &mut held) {
                 Some(next) => return next,
                 None => *draining.insert(Instant::now() + engine::FINAL_WRITE),
             },
@@ -2873,10 +2980,23 @@ fn fire_timers(
     shared: &Arc<Shared<Blocking>>,
     me: &Waker,
     injected: &mut Option<(Instant, crate::proto::session::ClockWait)>,
+    held: &mut bool,
 ) -> Option<Next> {
     loop {
         let mut st = shared.lock();
         let now = st.now();
+        // Input readers already read goes first (`InputGate`); once that is
+        // in, the timers run without looking again, so that new input does
+        // not hold them back.
+        if st.io.input_holds > 0
+            || (!std::mem::take(held)
+                && st.core.poll_timeout().is_some_and(|t| t <= now)
+                && st.io.hold_for_input())
+        {
+            *held = true;
+            st.io.timer = Some((me.clone(), None));
+            return Some(Next::Idle);
+        }
         if engine::fire_timers(&mut st.core, now) {
             st.after_command();
         }
@@ -3111,6 +3231,8 @@ impl Session {
             writers: WaitList::default(),
             writers_alive: 0,
             timer: None,
+            inputs: Vec::new(),
+            input_holds: 0,
             account: None,
         };
         let state = State::with_core(core, transport, carrier, io)?;
@@ -3552,6 +3674,18 @@ impl Pipe {
         call_timeout(Some(timeout), self.attached_op())
     }
 
+    /// Waits until this end's hold of the pipe settled (see
+    /// `zmux::Pipe::wait_held`).
+    pub fn wait_held(&self) -> Result<(), WaitError<PipeError>> {
+        call(self.wait_held_op())
+    }
+
+    /// [`wait_held`](blocking::Pipe#method.wait_held), waiting at most
+    /// `timeout`; the hold stays as it is when the wait times out.
+    pub fn wait_held_timeout(&self, timeout: Duration) -> Result<(), WaitError<PipeError>> {
+        call_timeout(Some(timeout), self.wait_held_op())
+    }
+
     /// Waits until the pipe ended (see `zmux::Pipe::closed`).
     pub fn closed(&self) -> Result<(), WaitError<PipeError>> {
         call(self.closed_op())
@@ -3835,6 +3969,131 @@ mod tests {
         );
         worker.join().unwrap();
         drop(peer);
+    }
+
+    /// A reply the reader already read when the clock jumps past every
+    /// timeout is applied before the timer judges: the timer holds for it,
+    /// and with it in no timeout fires (without the hold the idle timeout
+    /// and the suspect verdict close the session).
+    #[test]
+    fn timer_applies_input_already_read_before_its_verdicts() {
+        held_reply(false);
+    }
+
+    /// A reader that dies with the input the timer holds for releases the
+    /// hold: the timer then judges, and the idle timeout closes the session.
+    #[test]
+    fn timer_hold_ends_with_a_reader_that_panics() {
+        held_reply(true);
+    }
+
+    fn held_reply(reader_panics: bool) {
+        use std::net::{TcpListener, TcpStream};
+        use std::sync::atomic::{AtomicBool, Ordering};
+        use std::sync::{Arc, Mutex, mpsc};
+        use std::time::{Duration, Instant};
+
+        use tokio::sync::watch;
+
+        use super::{CoreState, Session};
+        use crate::{ClockDomain, Config, MonotonicClock};
+
+        struct Manual(watch::Sender<Instant>);
+        impl MonotonicClock for Manual {
+            fn now(&self) -> Instant {
+                *self.0.borrow()
+            }
+            fn sleep_until(
+                &self,
+                deadline: Instant,
+            ) -> std::pin::Pin<Box<dyn Future<Output = ()> + Send + '_>> {
+                let mut time = self.0.subscribe();
+                Box::pin(async move {
+                    let _ = time.wait_for(|&now| now >= deadline).await;
+                })
+            }
+        }
+
+        /// Polls `f` until it holds; a bound only against a hang.
+        fn until(what: &str, mut f: impl FnMut() -> bool) {
+            let give_up = Instant::now() + Duration::from_secs(20);
+            while !f() {
+                assert!(Instant::now() < give_up, "{what}");
+                std::thread::sleep(Duration::from_millis(1));
+            }
+        }
+
+        let time = watch::Sender::new(Instant::now());
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = std::thread::spawn(move || {
+            let (b, _) = listener.accept().unwrap();
+            Session::accept(PipeIo::from_tcp(b), Config::default()).unwrap()
+        });
+        let config = Config {
+            clock_domain: ClockDomain::with_source(Manual(time.clone())),
+            ..Config::default()
+        };
+        let client =
+            Session::connect(PipeIo::from_tcp(TcpStream::connect(addr).unwrap()), config).unwrap();
+        let server = server.join().unwrap();
+        client.ping_timeout(Duration::from_secs(10)).unwrap();
+
+        // The next input stops between the read and the lock.
+        let armed = Arc::new(AtomicBool::new(true));
+        let (read, was_read) = mpsc::channel();
+        let (release, released) = mpsc::channel::<()>();
+        let released = Mutex::new(released);
+        let hook = {
+            let armed = armed.clone();
+            move || {
+                if armed.swap(false, Ordering::SeqCst) {
+                    let _ = read.send(());
+                    let _ = released.lock().unwrap().recv();
+                    assert!(!reader_panics, "reader dies with its input");
+                }
+            }
+        };
+        let shared = client.shared().clone();
+        *shared.lock().io.inputs[0].after_read.lock().unwrap() = Some(Arc::new(hook));
+        let ping = {
+            let client = client.clone();
+            std::thread::spawn(move || client.ping_timeout(Duration::from_secs(20)))
+        };
+        was_read
+            .recv_timeout(Duration::from_secs(20))
+            .expect("the reply reached the reader");
+
+        // Past the idle timeout, the suspect and dead timeouts.
+        time.send_modify(|now| *now += Duration::from_secs(3600));
+        until("the timer held or judged", || {
+            let st = shared.lock();
+            st.io.input_holds > 0 || st.core.state() >= CoreState::Closing
+        });
+        assert!(
+            shared.lock().core.state() < CoreState::Closing,
+            "a timeout fired ahead of the input already read"
+        );
+
+        release.send(()).unwrap();
+        if reader_panics {
+            until("the timer judged without the reader", || {
+                shared.lock().core.state() >= CoreState::Closing
+            });
+            assert_eq!(shared.lock().io.input_holds, 0);
+            assert!(ping.join().unwrap().is_err());
+            server.close();
+            return;
+        }
+        ping.join().unwrap().unwrap();
+        until("the timer ran its timers again", || {
+            let st = shared.lock();
+            st.io.input_holds == 0 && st.io.timer.as_ref().is_some_and(|(_, at)| at.is_some())
+        });
+        assert!(shared.lock().core.state() < CoreState::Closing);
+        assert!(client.ping_timeout(Duration::from_secs(10)).is_ok());
+        client.close();
+        server.close();
     }
 
     /// A split carrier reports its own failure only if both halves do: a

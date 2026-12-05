@@ -186,19 +186,26 @@ async fn za07_an_activation_error_aborts_the_session_silently() {
 }
 
 #[tokio::test(start_paused = true)]
-async fn za10_close_during_the_hook_is_bounded_and_silent() {
+async fn za10_close_during_the_hook_is_bounded_and_reaches_the_client() {
     tokio::time::timeout(Duration::from_mins(5), async {
         let mut rig = rig().await;
         let call = next(&mut rig.calls).await;
         let server = rig.listener.accept().await.unwrap();
-        server.close().await;
+        // The hook is still running: close and its wait return.
+        server
+            .close_with_error(zmux::VarInt::from_u32(7), b"DRAIN")
+            .await;
         let _ = server.closed().await;
         assert!(call.point.cancel.is_cancelled());
-        assert_eq!(rig.after_mark(Ev::Write), 0);
-        call.release.send(Ok(())).unwrap();
-        // The carrier closes after the hook: the client sees the end.
-        let _ = rig.client.closed().await;
-        assert_eq!(rig.after_mark(Ev::Write), 0);
+        // The close goes out after the parameters, not waiting for the hook.
+        assert!(rig.after_mark(Ev::Write) > 0);
+        match rig.client.closed().await {
+            zmux::SessionError::ApplicationClosed {
+                code, remote: true, ..
+            } => assert_eq!(code, zmux::VarInt::from_u32(7)),
+            other => panic!("the client ended with {other:?}"),
+        }
+        let _ = call.release.send(Ok(()));
     })
     .await
     .unwrap();

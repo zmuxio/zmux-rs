@@ -579,3 +579,67 @@ fn backlog_bound_carriers_are_held_at_the_mark() {
     a.set_pipe_unsent(PipeId(2), 0, now);
     assert!(!held(&a, 2), "a drained carrier stays held");
 }
+
+/// The replacement room is the free steady slots plus the steady slots the
+/// drained local attachments return, within the unretired cap: a member the
+/// peer joined returns none.
+#[cfg(all(any(feature = "tokio", feature = "blocking"), not(loom)))]
+#[test]
+fn replacement_room_counts_the_steady_slots_the_drained_members_return() {
+    let (mut a, _) = two_pipes(Scheduler::SpreadEta, None, 0);
+    let now = a.now;
+    // One steady slot, which the live local joins fill; two more may
+    // coexist beyond it.
+    let limits = &mut std::sync::Arc::make_mut(&mut a.config)
+        .session_policy
+        .limits;
+    limits.steady_attachments = 1;
+    limits.join_headroom = 2;
+    let own = a.member_for_pipe(PipeId(2)).unwrap();
+    assert!(a.att(2).unwrap().joiner_local());
+    assert_eq!(
+        a.replacement_join_room(now, &[], 0),
+        0,
+        "no free steady slot"
+    );
+    assert_eq!(a.replacement_join_room(now, &[own], 0), 1);
+    // Unknown members return nothing.
+    assert_eq!(
+        a.replacement_join_room(now, &[crate::MemberId(1 << 40)], 0),
+        0
+    );
+    // What a batch in progress holds is not available.
+    assert_eq!(a.replacement_join_room(now, &[own], 1), 0);
+    // A drained member that the peer joined returns no steady slot.
+    let theirs = a.member_for_pipe(PipeId(0)).unwrap();
+    let returned = usize::from(a.att(0).unwrap().joiner_local());
+    assert_eq!(a.replacement_join_room(now, &[theirs], 0), returned);
+    // Without headroom the cap leaves nothing beyond the steady target.
+    std::sync::Arc::make_mut(&mut a.config)
+        .session_policy
+        .limits
+        .join_headroom = 0;
+    assert_eq!(a.replacement_join_room(now, &[own], 0), 0);
+}
+
+/// A drained member's failed local attachment already left the steady
+/// count, so retiring it returns no further slot.
+#[cfg(all(any(feature = "tokio", feature = "blocking"), not(loom)))]
+#[test]
+fn replacement_room_skips_failed_drained_attachments() {
+    let (mut a, _) = two_pipes(Scheduler::SpreadEta, None, 0);
+    let now = a.now;
+    let limits = &mut std::sync::Arc::make_mut(&mut a.config)
+        .session_policy
+        .limits;
+    limits.steady_attachments = 2;
+    limits.join_headroom = 2;
+    assert!(a.att(0).unwrap().joiner_local() && a.att(2).unwrap().joiner_local());
+    let failed = a.member_for_pipe(PipeId(2)).unwrap();
+    assert!(a.att_mut(2).unwrap().fail());
+    assert_eq!(
+        a.replacement_join_room(now, &[failed], 0),
+        1,
+        "a failed attachment returns no steady slot"
+    );
+}

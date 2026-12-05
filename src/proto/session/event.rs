@@ -156,6 +156,14 @@ pub enum CoreEvent {
         /// Who holds it.
         held_by: crate::proto::session::HoldSource,
     },
+    /// The local hold of an attachment settled
+    /// ([`SessionCore::hold_settled`](crate::proto::session::SessionCore::hold_settled)).
+    PipeHoldSettled {
+        /// The attachment.
+        pipe: PipeId,
+        /// Who holds it.
+        held_by: crate::proto::session::HoldSource,
+    },
     /// A tier of the local outbound direction entered or left saturation; at
     /// most one event per tier per second,
     /// the latest state winning.

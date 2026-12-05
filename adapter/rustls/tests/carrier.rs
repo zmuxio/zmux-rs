@@ -6,6 +6,10 @@
 //! cannot check it (which shows the binding was announced), a lost
 //! connection is a failure, never a clean end, and the PROXY protocol
 //! header of a trusted intermediary is read before the handshake.
+#![allow(
+    deprecated,
+    reason = "rustls deprecates its ring provider for lacking post-quantum groups; zmux tests use ring to avoid a C toolchain"
+)]
 
 #[path = "../../test-support/tls.rs"]
 mod tls;
