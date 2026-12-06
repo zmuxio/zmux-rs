@@ -189,9 +189,12 @@ pub(super) fn join_standby(spec: &mut MemberSpec) {
     }
 }
 
+// Dev-only and absent from published trees: `include!` keeps rustfmt from
+// resolving the file there.
 #[cfg(all(test, zmux_dev_checkout))]
-#[path = "roles_vectors.rs"]
-mod vectors;
+mod vectors {
+    include!("roles_vectors.rs");
+}
 
 #[cfg(test)]
 #[path = "roles_managed.rs"]
