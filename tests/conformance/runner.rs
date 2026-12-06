@@ -1859,7 +1859,7 @@ impl Runner {
                         // the carrier's early data.
                         if pipe == 0
                             && remembered_plain.is_none()
-                            && self.session.role() == zmux::proto::session::Role::Client
+                            && self.session.role() == Role::Client
                         {
                             let early = self.session.carrier_early_parameters();
                             self.pipe_mut(pipe).early_out = early;

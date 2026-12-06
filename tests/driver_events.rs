@@ -168,14 +168,14 @@ async fn quality_events_reach_the_application() {
         let band = Some(QualityBand::new(Some(Duration::from_millis(5)), Some(bad)));
         assert!(matches!(
             client.set_quality_band(band),
-            Err(zmux::PipeError::InvalidOptions(_))
+            Err(PipeError::InvalidOptions(_))
         ));
         assert!(matches!(
             pipe.update(&zmux::PipeUpdate {
                 quality_band: zmux::Change::Set(band),
                 ..Default::default()
             }),
-            Err(zmux::PipeError::InvalidOptions(_))
+            Err(PipeError::InvalidOptions(_))
         ));
     }
     for bad in [0.0, f64::NAN, -1.0, 0.5, 0.999, f64::INFINITY] {
@@ -183,12 +183,12 @@ async fn quality_events_reach_the_application() {
         floor.recovery_ratio = bad;
         assert!(matches!(
             client.set_capacity_floor(Some(floor)),
-            Err(zmux::PipeError::InvalidOptions(_))
+            Err(PipeError::InvalidOptions(_))
         ));
     }
     assert!(matches!(
         client.set_capacity_floor(Some(CapacityFloor::new(0))),
-        Err(zmux::PipeError::InvalidOptions(_))
+        Err(PipeError::InvalidOptions(_))
     ));
     let mut floor = CapacityFloor::new(1);
     floor.recovery_ratio = 1.0;
@@ -676,7 +676,7 @@ async fn the_tracer_is_told_one_retirement_per_pipe() {
     until("every retirement was traced", || {
         let retired = |id| {
             gated.told().iter().any(|r| {
-                matches!(r, TraceRecord::Event(zmux::SessionEvent::PipesRetired { last, .. }) if *last == [id])
+                matches!(r, TraceRecord::Event(SessionEvent::PipesRetired { last, .. }) if *last == [id])
             })
         };
         ids.iter().all(|&id| retired(id))
@@ -687,12 +687,12 @@ async fn the_tracer_is_told_one_retirement_per_pipe() {
         let (failed, closed) = if round % 2 == 0 { (1, 0) } else { (0, 1) };
         let told = gated.told();
         let one = told.iter().filter(|r| {
-            matches!(r, TraceRecord::Event(zmux::SessionEvent::PipesRetired { last, .. }) if *last == [*id])
+            matches!(r, TraceRecord::Event(SessionEvent::PipesRetired { last, .. }) if *last == [*id])
         });
         assert_eq!(one.clone().count(), 1);
         assert!(
             one.into_iter().all(|r| *r
-                == TraceRecord::Event(zmux::SessionEvent::PipesRetired {
+                == TraceRecord::Event(SessionEvent::PipesRetired {
                     retired: 1,
                     failed,
                     closed,

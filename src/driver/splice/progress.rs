@@ -1,7 +1,6 @@
-//! Completion progress of a splice direction (splice-hooks.md "Completion
-//! progress"): one accumulator per direction, the only source of the
-//! result's `bytes` and `datagram_bytes`, and the optional observer it
-//! notifies.
+//! Completion progress of a splice direction: one accumulator per
+//! direction, the only source of the result's `bytes` and
+//! `datagram_bytes`, and the optional observer it notifies.
 
 use std::fmt;
 use std::sync::Arc;

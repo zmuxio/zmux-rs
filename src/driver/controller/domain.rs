@@ -1,5 +1,5 @@
-use std::collections::{BTreeMap, BTreeSet, VecDeque};
-use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
+use std::collections::{BTreeMap, VecDeque};
+use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, Weak};
 
 use tokio::sync::watch;
@@ -113,53 +113,98 @@ impl Domain {
     }
 }
 
+/// The start opportunities of one demand owner. It names
+/// them and never deduplicates: the key's cache entry counts each blocked
+/// start once per (key, demand identity, opportunity, slot). An opportunity
+/// ends when the target revision changes, the demand is satisfied, the
+/// key's start happens, or the key's recovery demand is withdrawn; a change
+/// of the missing directions alone keeps it.
 #[derive(Clone, Default)]
-pub(in crate::driver) struct StartOpportunities(Arc<Mutex<BTreeMap<(Key, bool), Suppression>>>);
+pub(in crate::driver) struct StartOpportunities(Arc<Mutex<Opportunities>>);
 
-impl StartOpportunities {
-    pub(in crate::driver) fn opportunity(&self, key: Key, recovery: bool) -> Suppression {
-        lock(&self.0).entry((key, recovery)).or_default().clone()
-    }
-
-    pub(in crate::driver) fn retain_recovery(&self, wanted: &BTreeSet<Key>) {
-        lock(&self.0).retain(|(key, recovery), _| !recovery || wanted.contains(key));
-    }
-
-    pub(in crate::driver) fn finish_ordinary(&self) {
-        lock(&self.0).retain(|(_, recovery), _| *recovery);
-    }
-
-    pub(in crate::driver) fn transfer(
-        &self,
-        next: &Self,
-        recovery_keys: &BTreeSet<Key>,
-        same_target: bool,
-    ) {
-        let old = lock(&self.0);
-        lock(&next.0).extend(
-            old.iter()
-                .filter(|((key, recovery), _)| {
-                    if *recovery {
-                        recovery_keys.contains(key)
-                    } else {
-                        same_target
-                    }
-                })
-                .map(|(key, value)| (key.clone(), value.clone())),
-        );
-    }
+#[derive(Default)]
+struct Opportunities {
+    /// The demand identity in the cache's counter; a takeover keeps it.
+    identity: Arc<()>,
+    epoch: u64,
+    started: BTreeMap<Key, u64>,
+    plan: Option<u64>,
+    /// The keys the demand's recovery holds now: a direction it still
+    /// needs. Not handed over: the successor's demand holds its own.
+    recovery: std::collections::BTreeSet<Key>,
 }
 
-#[derive(Clone, Default)]
-pub(in crate::driver) struct Suppression(Arc<AtomicBool>);
+/// One start opportunity of a demand owner on a key. `slot` tells apart
+/// the starts of one opportunity that wait at once (the further starts of
+/// an affinity quota behind its attempt); 0 otherwise.
+#[derive(Clone, Debug)]
+pub(in crate::driver) struct StartOpportunity {
+    pub(in crate::driver) identity: Weak<()>,
+    pub(in crate::driver) epoch: u64,
+    pub(in crate::driver) started: u64,
+    pub(in crate::driver) slot: u64,
+    /// The demand's recovery holds the key (a recovery start may count).
+    pub(in crate::driver) recovery_held: bool,
+}
 
-impl Suppression {
-    pub(in crate::driver) fn count(&self) -> bool {
-        !self.0.swap(true, Ordering::Relaxed)
+impl StartOpportunities {
+    pub(in crate::driver) fn opportunity(&self, key: &Key, slot: u64) -> StartOpportunity {
+        let state = lock(&self.0);
+        StartOpportunity {
+            identity: Arc::downgrade(&state.identity),
+            epoch: state.epoch,
+            started: state.started.get(key).copied().unwrap_or(0),
+            slot,
+            recovery_held: state.recovery.contains(key),
+        }
     }
 
-    pub(in crate::driver) fn started(&self) {
-        self.0.store(false, Ordering::Relaxed);
+    /// The target revision of the next choice: a new one opens new
+    /// opportunities.
+    pub(in crate::driver) fn prepare(&self, revision: u64) {
+        let mut state = lock(&self.0);
+        if state.plan != Some(revision) {
+            state.plan = Some(revision);
+            state.epoch += 1;
+            state.started.clear();
+        }
+    }
+
+    /// The demand is satisfied: its opportunities end.
+    pub(in crate::driver) fn end(&self) {
+        let mut state = lock(&self.0);
+        state.epoch += 1;
+        state.started.clear();
+    }
+
+    /// The key's start happened, or its recovery demand was withdrawn: its
+    /// next blocked start is a new opportunity.
+    pub(in crate::driver) fn started(&self, key: &Key) {
+        *lock(&self.0).started.entry(key.clone()).or_default() += 1;
+    }
+
+    /// The demand's recovery holds `key` (`true`) or withdrew it; a
+    /// withdrawal ends the key's opportunity.
+    pub(in crate::driver) fn hold_recovery(&self, key: &Key, held: bool) {
+        let mut state = lock(&self.0);
+        if held {
+            state.recovery.insert(key.clone());
+        } else if state.recovery.remove(key) {
+            *state.started.entry(key.clone()).or_default() += 1;
+        }
+    }
+
+    /// A binding commit that keeps the target's groups and replace policy
+    /// hands the demand's identity, epoch and start counts, ordinary and
+    /// recovery alike, to its successor: no new opportunity opens at the
+    /// cut.
+    pub(in crate::driver) fn inherit(&self, previous: &Self) {
+        let old = lock(&previous.0);
+        let mut state = lock(&self.0);
+        state.identity = old.identity.clone();
+        state.epoch = old.epoch;
+        state.started = old.started.clone();
+        state.plan = old.plan;
     }
 }
 
@@ -618,37 +663,24 @@ mod tests {
 
 #[cfg(test)]
 #[test]
-fn a_suppressed_recovery_opportunity_survives_grant_and_handoff() {
-    let domain = Domain::new(ControllerLimits::default());
-    let next_domain = Domain::new(ControllerLimits::default());
-    let first = domain.owner();
-    let next = next_domain.owner();
+fn a_handed_over_opportunity_keeps_its_identity_epoch_and_starts() {
+    let first = Domain::new(ControllerLimits::default()).owner();
+    let next = Domain::new(ControllerLimits::default()).owner();
     let key = (
         "shared".into(),
         crate::CarrierKind::Streaming,
         String::new(),
     );
-    let opportunity = first.starts.opportunity(key.clone(), true);
-    assert!(opportunity.count());
-    let grant = first
-        .grant(
-            Demand {
-                opener: true,
-                cleanup: 1,
-            },
-            false,
-        )
-        .unwrap();
-    assert_eq!(first.usage(), (1, 1));
-    assert_eq!(domain.usage(), (1, 1));
-    assert_eq!(next.usage(), (0, 0));
-    assert!(!opportunity.count());
-    first
-        .starts
-        .transfer(&next.starts, &BTreeSet::from([key.clone()]), false);
-    assert!(!next.starts.opportunity(key.clone(), true).count());
-    drop(grant);
-    assert_eq!(first.usage(), (0, 0));
-    next.starts.retain_recovery(&BTreeSet::new());
-    assert!(next.starts.opportunity(key, true).count());
+    first.starts.prepare(1);
+    first.starts.started(&key);
+    let before = first.starts.opportunity(&key, 0);
+    next.starts.inherit(&first.starts);
+    let after = next.starts.opportunity(&key, 0);
+    assert!(before.identity.ptr_eq(&after.identity));
+    assert_eq!((before.epoch, before.started), (after.epoch, after.started));
+    // The same revision opens nothing new; a new one does.
+    next.starts.prepare(1);
+    assert_eq!(next.starts.opportunity(&key, 0).epoch, after.epoch);
+    next.starts.prepare(2);
+    assert_ne!(next.starts.opportunity(&key, 0).epoch, after.epoch);
 }

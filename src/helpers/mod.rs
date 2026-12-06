@@ -24,6 +24,9 @@ pub use crate::driver::packet::{
     DEFAULT_MAX_PACKET, Packet, PacketError, PacketOptions, PacketReceiver, PacketSender,
     PacketStats, PacketStream, SendPolicy, Sent,
 };
+/// What a host-contract fixture reads of a running direction.
+#[cfg(all(feature = "tokio", feature = "test-hooks"))]
+pub use crate::driver::splice::SpliceFixtureView;
 /// Splicing lives in the driver: it moves the shared chunks of two streams
 /// with the drivers' own low-level stream operations.
 #[cfg(feature = "tokio")]

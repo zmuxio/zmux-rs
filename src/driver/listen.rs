@@ -66,7 +66,7 @@ pub struct PipeHint {
     /// listener and 8 per source by default
     /// ([`crate::ListenerLimits::max_pending`],
     /// [`crate::ListenerLimits::max_pending_per_source`]), a source
-    /// counted by its prefix ([`crate::ListenerConfig::source_prefix_v4`]).
+    /// counted by its prefix ([`crate::ListenerLimits::source_prefix_v4`]).
     /// Without an admission
     /// ([`crate::ListenerConfig::admission`]), a few sources can keep
     /// those slots full and delay other clients' split bootstraps: serve a
@@ -1229,18 +1229,14 @@ impl Entry {
     }
 
     /// The deadline of the admission, started at the first call: the end
-    /// of the outer handshake. A timeout beyond the clock's range never ends.
+    /// of the outer handshake. No timeout, or one beyond the clock's range,
+    /// never ends.
     fn start(&mut self) -> Option<(Admission, Option<Instant>)> {
         self.handshaken = true;
         let adm = self.shared.admission.clone()?;
         let deadline = self.deadline.get_or_insert_with(|| {
-            PeekDeadline(
-                self.shared
-                    .config
-                    .clock_domain
-                    .now()
-                    .checked_add(adm.peek_timeout()),
-            )
+            let now = self.shared.config.clock_domain.now();
+            PeekDeadline(adm.peek_timeout().and_then(|t| now.checked_add(t)))
         });
         Some((adm, deadline.0))
     }
@@ -1814,7 +1810,7 @@ impl Entry {
     /// closes, or a duration in the admission's stall interval has passed,
     /// a function of the source alone for the listener's lifetime (a keyed
     /// MAC of the source, aggregated to its prefix as for every per-source
-    /// limit, [`ListenerConfig::source_prefix_v4`]), or a new
+    /// limit, [`ListenerLimits::source_prefix_v4`]), or a new
     /// carrier that found every slot of the listener taken evicts it. The
     /// slots stay held meanwhile, until the entry is dropped. The caller
     /// then ends the carrier and drops the entry. [`Entry::admit`] stalls
@@ -1868,7 +1864,7 @@ impl Entry {
         let deadline = clock.now().checked_add(duration);
         let wait = async {
             if let Some(r) = reader {
-                discard(r, adm.discard_buffer(), records).await;
+                discard(r, records).await;
             } else {
                 std::future::pending::<()>().await;
             }
@@ -1889,7 +1885,7 @@ impl Entry {
     pub fn set_source(&mut self, source: SocketAddr) -> bool {
         let (key, moved) = {
             let mut st = self.shared.lock();
-            let key = st.core.config().source_key(source.ip());
+            let key = st.core.config().limits.source_key(source.ip());
             let moved =
                 key == self.key || self.setup.slot().is_some_and(|s| st.core.move_slot(s, key));
             (key, moved)
@@ -2045,7 +2041,7 @@ pub struct ListenerAdapter<'a> {
 impl<'a> ListenerAdapter<'a> {
     /// The first step of every carrier at every entry of the listener,
     /// before its outer handshake: a source slot (`source`, or `peer` when
-    /// unset; counted by its prefix, [`ListenerConfig::source_prefix_v4`])
+    /// unset; counted by its prefix, [`ListenerLimits::source_prefix_v4`])
     /// and a slot of the
     /// listener, held by the returned [`Entry`]. With every slot of the
     /// listener taken, the carrier stalled longest is closed to make room.
@@ -2431,7 +2427,7 @@ impl Listener {
         let mut wakes = WakeList::default();
         entry.key = entry.setup.reserve(&self.shared, || {
             let mut st = self.shared.lock();
-            let key = st.core.config().source_key(source.ip());
+            let key = st.core.config().limits.source_key(source.ip());
             if st.closed {
                 return Err(HandleError::Refused);
             }
@@ -3148,7 +3144,11 @@ impl Listener {
         {
             // Dropped before a session exists, its parameters written: they
             // end with the close.
-            self.close_presented(w, atomic).await;
+            let core = presented
+                .as_mut()
+                .and_then(|p| p.as_mut().ok())
+                .and_then(|p| p.core.as_mut());
+            self.close_presented(core, w, atomic).await;
         }
         let classified = read
             .ok_or(HandleError::Refused)?
@@ -3610,7 +3610,8 @@ impl Listener {
                 }
             };
             if closed || self.shared.lock().closed {
-                self.close_presented(w, atomic).await;
+                self.close_presented(presented.core.as_mut(), w, atomic)
+                    .await;
                 return Some(Err(HandleError::Refused));
             }
             super::present::first_flight_written(&mut presented, total as u64, clock.now());
@@ -3620,19 +3621,31 @@ impl Listener {
 
     /// Ends a carrier the listener wrote its parameters on and drops before
     /// a session exists (it shuts down, or the first record did not come):
-    /// `CONNECTION_CLOSE` with `NO_ERROR` first, as the session it presented
-    /// would, within the close hand-off bound.
-    async fn close_presented(&self, writer: &mut super::tokio::Writer, atomic: bool) {
-        let framing = if atomic {
-            Framing::Records
-        } else {
-            Framing::ByteStream
+    /// the presented core's `CONNECTION_CLOSE` with `NO_ERROR`, as the
+    /// session it presented would, within the close hand-off bound.
+    async fn close_presented(
+        &self,
+        core: Option<&mut crate::proto::session::SessionCore>,
+        writer: &mut super::tokio::Writer,
+        atomic: bool,
+    ) {
+        let Some(core) = core else {
+            return;
         };
-        let mut out = [0; 64];
-        let record = super::present::close_record(framing, &mut out);
         let clock = &self.shared.config.clock_domain;
-        let (mut at, mut ended) = (0, false);
-        let write = super::sealed::write_writer_unit(writer, atomic, record, &mut at, &mut ended);
+        let units = super::present::unstarted_close(
+            core,
+            crate::proto::TransportErrorCode::NO_ERROR,
+            None,
+            clock.now(),
+        );
+        let write = async {
+            for unit in &units {
+                let (mut at, mut ended) = (0, false);
+                super::sealed::write_writer_unit(writer, atomic, unit, &mut at, &mut ended).await?;
+            }
+            Ok::<(), io::Error>(())
+        };
         let _ = timeout(clock, clock.now().checked_add(CLOSE_HANDOFF_LIMIT), write).await;
     }
 
@@ -3730,9 +3743,13 @@ impl Listener {
                 p.core = None;
                 return Ok(Some(session));
             }
+            let now = self.shared.config.clock_domain.now();
             if written != 0 {
-                let now = self.shared.config.clock_domain.now();
                 super::present::first_flight_written(p, written as u64, now);
+            }
+            // The commit point: the session's handshake timeout starts here.
+            if let Some(core) = p.core.as_mut() {
+                core.start_handshake_timeout(now);
             }
             let receipts = actual.establish_receipts();
             if receipts.iter().any(Option::is_some)
@@ -5123,6 +5140,27 @@ impl Presenter {
     pub fn first_flight(&mut self, like: &PipeIo) -> &[Vec<u8>] {
         self.flight_for(like.bootstrap_pipe());
         &self.units
+    }
+
+    /// The session it presented refused before it started (an Establish's
+    /// gate refused the client after its parameters went out): the
+    /// presented core's own `CONNECTION_CLOSE`, `CONNECTION_REFUSED` or the
+    /// application close `application`, encoded with the carrier's shaping
+    /// plan, as the units to write. Empty when no core was presented.
+    #[doc(hidden)]
+    pub fn refusal(&mut self, application: Option<(VarInt, &[u8])>) -> Vec<Vec<u8>> {
+        let now = self.listener.shared.config.clock_domain.now();
+        match self.presented.as_deref_mut() {
+            Some(Ok(p)) => p.core.as_mut().map_or_else(Vec::new, |core| {
+                super::present::unstarted_close(
+                    core,
+                    crate::proto::TransportErrorCode::CONNECTION_REFUSED,
+                    application,
+                    now,
+                )
+            }),
+            _ => Vec::new(),
+        }
     }
 
     /// [`Self::configure`] and [`Self::first_flight`] for a carrier still in

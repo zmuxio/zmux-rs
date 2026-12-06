@@ -474,7 +474,7 @@ impl Listener {
             let mut st = inner.lock();
             let key = hint
                 .source
-                .map_or(0, |a| st.core.config().source_key(a.ip()));
+                .map_or(0, |a| st.core.config().limits.source_key(a.ip()));
             if st.closed {
                 return Err(HandleError::Refused);
             }
@@ -597,15 +597,13 @@ impl Listener {
             {
                 // Marked before the write starts: a close from then on has
                 // the writer end the carrier with the close.
-                let end = Arc::new(PresentEnd::new(watchdog.bound()));
+                let end = Arc::new(PresentEnd::new(
+                    watchdog.bound(),
+                    p.core.take(),
+                    clock.clone(),
+                ));
                 inner.lock().presenting.insert(id, end.clone());
-                let framing = pipe.handshake_framing();
-                match PresentWrite::spawn(
-                    pipe.take_writer(),
-                    units,
-                    (framing, &end),
-                    &inner.writers,
-                ) {
+                match PresentWrite::spawn(pipe.take_writer(), units, &end, &inner.writers) {
                     Ok(w) => writing = Some((w, end)),
                     Err(writer) => {
                         inner.lock().presenting.remove(&id);
@@ -638,6 +636,9 @@ impl Listener {
             // the peer's): joined before anything else.
             let (writer, written) = w.join();
             pipe.put_writer(writer);
+            if let Some(Ok(p)) = &mut presented {
+                p.core = end.take_core();
+            }
             let Some(written) = written else {
                 // Its carrier was closed under it: by its bound, the listener
                 // or the peer.
@@ -663,9 +664,21 @@ impl Listener {
             }
             if matches!(classified, Classified::Reject) && watchdog.expired() {
                 // Dropped before a session exists, its parameters written.
-                let mut out = [0; 64];
-                let _ =
-                    pipe.write_handshake(present::close_record(pipe.handshake_framing(), &mut out));
+                if let Some(Ok(p)) = &mut presented
+                    && let Some(core) = p.core.as_mut()
+                {
+                    let close = present::unstarted_close(
+                        core,
+                        crate::proto::TransportErrorCode::NO_ERROR,
+                        None,
+                        clock.now_with(Blocking::now),
+                    );
+                    for unit in &close {
+                        if pipe.write_handshake(unit).is_err() {
+                            break;
+                        }
+                    }
+                }
                 return Err(HandleError::TimedOut);
             }
             if let Some(Ok(p)) = &mut presented {
@@ -909,6 +922,10 @@ impl Listener {
             let now = self.inner.config.clock_domain.now_with(Blocking::now);
             if written != 0 {
                 present::first_flight_written(p, written as u64, now);
+            }
+            // The commit point: the session's handshake timeout starts here.
+            if let Some(core) = p.core.as_mut() {
+                core.start_handshake_timeout(now);
             }
             let receipts = actual.establish_receipts();
             if receipts.iter().any(Option::is_some)
@@ -1683,8 +1700,9 @@ impl ListenerAdapter<'_> {
     }
 }
 
+use crate::ClockDomain;
 #[cfg(test)]
-use crate::{ClockDomain, MonotonicClock};
+use crate::MonotonicClock;
 
 #[cfg(test)]
 #[path = "../../tests/common/clock.rs"]
@@ -1724,6 +1742,27 @@ impl Presenter {
     pub fn with_psk_identity(mut self, identity: Vec<u8>) -> Self {
         self.psk_identity = Some(identity);
         self
+    }
+
+    /// The session it presented refused before it started (an Establish's
+    /// gate refused the client after its parameters went out): the
+    /// presented core's own `CONNECTION_CLOSE`, `CONNECTION_REFUSED` or the
+    /// application close `application`, encoded with the carrier's shaping
+    /// plan, as the units to write. Empty when no core was presented.
+    #[doc(hidden)]
+    pub fn refusal(&mut self, application: Option<(VarInt, &[u8])>) -> Vec<Vec<u8>> {
+        let now = self.inner.config.clock_domain.now_with(Blocking::now);
+        match self.presented.as_deref_mut() {
+            Some(Ok(p)) => p.core.as_mut().map_or_else(Vec::new, |core| {
+                present::unstarted_close(
+                    core,
+                    crate::proto::TransportErrorCode::CONNECTION_REFUSED,
+                    application,
+                    now,
+                )
+            }),
+            _ => Vec::new(),
+        }
     }
 
     /// Asks the listener whether it would start a new session now and the
@@ -1792,6 +1831,7 @@ struct PresentEnd {
     state: Mutex<PresentState>,
     changed: Condvar,
     bound: WatchdogBound,
+    clock: ClockDomain,
 }
 
 #[derive(Default)]
@@ -1800,15 +1840,33 @@ struct PresentState {
     written: bool,
     /// `Some(true)` when the close follows them.
     closing: Option<bool>,
+    /// The presented session's core while its parameters are written: a
+    /// close decided meanwhile is its `CONNECTION_CLOSE` (`close`).
+    core: Option<crate::proto::session::SessionCore>,
+    /// The close units the writer adds after the parameters.
+    close: Vec<Vec<u8>>,
 }
 
 impl PresentEnd {
-    fn new(bound: WatchdogBound) -> Self {
+    fn new(
+        bound: WatchdogBound,
+        core: Option<crate::proto::session::SessionCore>,
+        clock: ClockDomain,
+    ) -> Self {
         Self {
-            state: Mutex::default(),
+            state: Mutex::new(PresentState {
+                core,
+                ..PresentState::default()
+            }),
             changed: Condvar::new(),
             bound,
+            clock,
         }
+    }
+
+    /// The presented core back, the close not decided on.
+    fn take_core(&self) -> Option<crate::proto::session::SessionCore> {
+        self.lock().core.take()
     }
 
     fn lock(&self) -> std::sync::MutexGuard<'_, PresentState> {
@@ -1843,6 +1901,15 @@ impl PresentEnd {
         if st.closing.is_none() {
             st.closing = Some(closing);
             if closing {
+                // The core's own close of a session that never started.
+                if let Some(mut core) = st.core.take() {
+                    st.close = present::unstarted_close(
+                        &mut core,
+                        crate::proto::TransportErrorCode::NO_ERROR,
+                        None,
+                        self.clock.now_with(Blocking::now),
+                    );
+                }
                 self.bound.reset(crate::proto::session::CLOSE_HANDOFF_LIMIT);
             }
             self.changed.notify_all();
@@ -1850,15 +1917,15 @@ impl PresentEnd {
     }
 
     /// The writer done with the parameters (`ok` when they are out whole):
-    /// whether the close follows them, once decided.
-    fn wrote(&self, ok: bool) -> bool {
+    /// the close that follows them, once decided (`None` without one).
+    fn wrote(&self, ok: bool) -> Option<Vec<Vec<u8>>> {
         let mut st = self.done(self.lock());
         if !ok {
-            return false;
+            return None;
         }
         loop {
             if let Some(closing) = st.closing {
-                return closing;
+                return closing.then(|| std::mem::take(&mut st.close));
             }
             st = self
                 .changed
@@ -1884,7 +1951,7 @@ impl PresentWrite {
     fn spawn(
         writer: Option<Box<dyn io::Write + Send>>,
         units: Vec<Vec<u8>>,
-        (framing, end): (Framing, &Arc<PresentEnd>),
+        end: &Arc<PresentEnd>,
         count: &Arc<std::sync::atomic::AtomicUsize>,
     ) -> Result<Self, Option<Box<dyn io::Write + Send>>> {
         let end = end.clone();
@@ -1908,13 +1975,13 @@ impl PresentWrite {
                         r
                     })
                 });
-                if end.wrote(ok)
+                if let Some(close) = end.wrote(ok)
                     && let Some(w) = writer.as_mut()
                 {
                     // Dropped before a session exists, its parameters written.
-                    let mut out = [0; 64];
-                    let _ = w
-                        .write_all(present::close_record(framing, &mut out))
+                    let _ = close
+                        .iter()
+                        .try_for_each(|u| w.write_all(u))
                         .and_then(|()| w.flush());
                 }
                 (writer, ok.then_some(written))
@@ -2116,7 +2183,7 @@ mod tests {
                 accepting.handle_pipe(PipeIo::from_tcp(server), from(1))
             });
             assert_eq!(handled.join().unwrap(), Err(HandleError::Rejected));
-            let key = ListenerConfig::default().source_key(from(1).source.unwrap().ip());
+            let key = ListenerLimits::default().source_key(from(1).source.unwrap().ip());
             assert_eq!(l.inner.lock().core.stalled(key).1, 1);
             tokio::time::timeout(Duration::from_secs(30), async {
                 while timers.recv().await.unwrap() != deadline {}
@@ -2131,7 +2198,7 @@ mod tests {
             ..Default::default()
         };
         let l = refusing(Config::default(), 2, limits, long);
-        let key = ListenerConfig::default().source_key([192, 0, 2, 1].into());
+        let key = ListenerLimits::default().source_key([192, 0, 2, 1].into());
         let (client, server) = pair();
         let accepting = l.clone();
         let handled =
@@ -2159,9 +2226,9 @@ mod tests {
         };
         let l = refusing(Config::default(), 1, limits, hour);
         let stalled = |key| l.inner.lock().core.stalled(key).1;
-        let key = ListenerConfig::default().source_key([192, 0, 2, 1].into());
+        let key = ListenerLimits::default().source_key([192, 0, 2, 1].into());
         let other_addr = SocketAddr::from(([198, 51, 100, 1], 3));
-        let other_key = ListenerConfig::default().source_key(other_addr.ip());
+        let other_key = ListenerLimits::default().source_key(other_addr.ip());
         let (c1, s1) = pair();
         assert_eq!(
             l.handle_pipe(PipeIo::from_tcp(s1), from(1)),
@@ -2239,14 +2306,17 @@ mod tests {
     }
 
     /// With /24 and /56 source prefixes, addresses of one prefix share the per-source
-    /// bound and addresses of another prefix do not; 0 and values past the family's
+    /// bound and addresses of another prefix do not; values past the family's
     /// length are the configuration error.
     #[test]
     fn source_prefixes_aggregate_the_per_source_bound() {
-        for bad in [(0, 64), (33, 64), (32, 0), (32, 129)] {
+        for bad in [(Some(33), None), (None, Some(129))] {
             let limits = ListenerConfig {
-                source_prefix_v4: bad.0,
-                source_prefix_v6: bad.1,
+                limits: ListenerLimits {
+                    source_prefix_v4: bad.0,
+                    source_prefix_v6: bad.1,
+                    ..ListenerLimits::default()
+                },
                 ..Default::default()
             };
             assert!(Listener::new(Config::default(), limits, None).is_err());
@@ -2255,11 +2325,11 @@ mod tests {
             limits: ListenerLimits {
                 first_record_timeout: Duration::from_secs(3600),
                 max_pending_per_source: 2,
+                source_prefix_v4: Some(24),
+                source_prefix_v6: Some(56),
                 ..ListenerLimits::default()
             },
             handshake_timeout: Duration::from_secs(3600),
-            source_prefix_v4: 24,
-            source_prefix_v6: 56,
             ..Default::default()
         };
         let (transform, entering) = track_setups();

@@ -153,7 +153,7 @@ async fn handle_pipe_releases_the_carrier_on_every_failure() {
     .unwrap();
 }
 
-async fn futures_poll_once<F: std::future::Future + Unpin>(mut f: F) -> Option<F::Output> {
+async fn futures_poll_once<F: Future + Unpin>(mut f: F) -> Option<F::Output> {
     std::future::poll_fn(|cx| {
         Poll::Ready(match Pin::new(&mut f).poll(cx) {
             Poll::Ready(v) => Some(v),

@@ -3511,8 +3511,14 @@ impl Session {
                     }),
                 )
                 .map_err(change_error)?;
-            let result =
-                wait_in_domain(&clock, deadline, attempt.wait()).ok_or(WaitError::TimedOut)?;
+            // The batch carries the caller's deadline: its verdict ends the
+            // attempt, so the wait reads no clock of its own. A wait that
+            // gave up at the deadline would drop the change and abort the
+            // attempt before the verdict could name the deadline. The
+            // attempt has a deadline (the caller's or the join wait), and its
+            // own timer settles it then, as a session end or the batch's
+            // rollback does: the wait always returns.
+            let result = run(attempt.wait(), None).expect("a wait without a deadline returns");
             if let Some(&id) = result.pipes.first() {
                 report.set_pipe(id);
             }
@@ -3578,7 +3584,10 @@ impl Session {
 
     /// Waits until the peer's parameters arrived (the session is
     /// established: with early data it is usable before), or fails with the
-    /// error that ended the session first.
+    /// error that ended the session first. The handshake timeout runs on
+    /// until the local parameters were written: the session may still end
+    /// with [`SessionError::HandshakeTimeout`](SessionError::HandshakeTimeout)
+    /// after this returned.
     pub fn established(&self) -> Result<(), WaitError> {
         call(self.established_op())
     }
@@ -4092,6 +4101,148 @@ mod tests {
         });
         assert!(shared.lock().core.state() < CoreState::Closing);
         assert!(client.ping_timeout(Duration::from_secs(10)).is_ok());
+        client.close();
+        server.close();
+    }
+
+    /// An opener whose refusal was handed over before the deadline verdict
+    /// keeps its reason, even when the batch's verdict settles the attempt
+    /// before the attempt applies the refusal.
+    #[test]
+    fn opener_result_before_the_deadline_timer_keeps_its_reason() {
+        use std::cell::RefCell;
+        use std::net::{TcpListener, TcpStream};
+        use std::sync::{Arc, Mutex, mpsc};
+        use std::time::{Duration, Instant};
+
+        use super::{CarrierOpener, Session};
+        use crate::{ClockDomain, Config, MonotonicClock};
+
+        /// A clock the test moves, whose timers notice it only when the
+        /// test wakes them: none fires by itself.
+        struct Stepped(Arc<Mutex<Instant>>, Arc<Mutex<Vec<std::task::Waker>>>);
+        impl MonotonicClock for Stepped {
+            fn now(&self) -> Instant {
+                *self.0.lock().unwrap()
+            }
+            fn sleep_until(
+                &self,
+                deadline: Instant,
+            ) -> std::pin::Pin<Box<dyn Future<Output = ()> + Send + '_>> {
+                Box::pin(std::future::poll_fn(move |cx| {
+                    if self.now() >= deadline {
+                        std::task::Poll::Ready(())
+                    } else {
+                        self.1.lock().unwrap().push(cx.waker().clone());
+                        std::task::Poll::Pending
+                    }
+                }))
+            }
+        }
+
+        /// Reports the end of the opener's thread: its result was handed
+        /// over by then.
+        struct Exit(mpsc::Sender<()>);
+        impl Drop for Exit {
+            fn drop(&mut self) {
+                let _ = self.0.send(());
+            }
+        }
+        thread_local! {
+            static EXIT: RefCell<Option<Exit>> = const { RefCell::new(None) };
+        }
+
+        let config = |clock: ClockDomain| Config {
+            clock_domain: clock,
+            session_policy: crate::SessionPolicy::with_steady_attachments(6),
+            resume_timeout: Some(Duration::from_secs(120)),
+            pipe_auth: crate::PipeAuth::psk([42; 32]).with_end_to_end(),
+            max_idle_timeout: None,
+            ..Config::default()
+        };
+        let joins = super::super::blocking_listen::Listener::new(
+            config(ClockDomain::default()),
+            crate::ListenerConfig::default(),
+            None,
+        )
+        .unwrap();
+        let tcp = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = tcp.local_addr().unwrap();
+        let server = std::thread::spawn({
+            let joins = joins.clone();
+            move || {
+                let (b, _) = tcp.accept().unwrap();
+                std::thread::spawn(move || {
+                    let _ = joins.handle_pipe(
+                        PipeIo::from_tcp(b),
+                        super::super::blocking_listen::PipeHint::default(),
+                    );
+                });
+            }
+        });
+        let time = Arc::new(Mutex::new(Instant::now()));
+        let timers = Arc::new(Mutex::new(Vec::<std::task::Waker>::new()));
+        let client = Session::connect(
+            PipeIo::from_tcp(TcpStream::connect(addr).unwrap()),
+            config(ClockDomain::with_source(Stepped(
+                time.clone(),
+                timers.clone(),
+            ))),
+        )
+        .unwrap();
+        server.join().unwrap();
+        let server = joins.accept().unwrap();
+        let mut request = crate::ChangeRequest::new(client.capacity(), Duration::from_secs(10));
+        request.add.push(crate::MemberSpec {
+            candidate: None,
+            attachments: vec![crate::AttachmentSpec::new(
+                crate::Directions::BOTH,
+                crate::PipeOptions::default(),
+            )],
+        });
+        let change = client.begin_change(request).unwrap();
+        // The attempt waits before it applies its opener's result, so the
+        // batch's deadline verdict, woken past the deadline, settles first.
+        let (applied, hold) = mpsc::channel::<()>();
+        crate::driver::capacity_change::opener_applied::hold(
+            client.shared().lock().session_id(),
+            hold,
+        );
+        let (opening, opened) = mpsc::channel();
+        let (release, gate) = mpsc::channel::<()>();
+        let (exit, exited) = mpsc::channel();
+        let gate = Mutex::new(gate);
+        let attempt = change
+            .start_member(
+                0,
+                CarrierOpener::blocking(move |_| {
+                    EXIT.with(|slot| *slot.borrow_mut() = Some(Exit(exit.clone())));
+                    let _ = opening.send(());
+                    let _ = gate.lock().unwrap().recv();
+                    Err::<Vec<PipeIo>, _>(std::io::Error::from(crate::CarrierRetryAfter::new(
+                        Duration::from_secs(30),
+                    )))
+                }),
+            )
+            .unwrap();
+        opened.recv().unwrap();
+        release.send(()).unwrap();
+        exited.recv().unwrap();
+        // The refusal was handed over; only then does the clock pass the
+        // deadline and the timers see it.
+        *time.lock().unwrap() += Duration::from_secs(11);
+        for timer in std::mem::take(&mut *timers.lock().unwrap()) {
+            timer.wake();
+        }
+        let result = super::run(attempt.wait(), None).unwrap();
+        assert_eq!(
+            result.reason,
+            crate::AttemptReason::DialFailed,
+            "{result:?}"
+        );
+        assert!(result.open_error.is_some(), "{result:?}");
+        drop(applied);
+        drop(change);
         client.close();
         server.close();
     }

@@ -1,4 +1,4 @@
-//! Splice completion progress (splice-hooks.md "Completion progress"): the
+//! Splice completion progress: the
 //! observer on `SpliceOptions::progress`, on the static byte splice, the
 //! static packet relay and the controlled relay. Cumulative, monotonic per
 //! direction, one final notification per direction equal to the result,

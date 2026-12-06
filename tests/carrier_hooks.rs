@@ -549,9 +549,20 @@ async fn controller_bootstrap_waits_for_dial_after_and_records_authenticated_ref
         zmux::CarrierCacheConfig::default().backoff.min
     );
     assert!(started_at >= after);
+    // Ordinary cooldown is the earlier gate; the peer retry outlasts it.
     assert_eq!(
         cache.retry_admission("retry-key", CarrierKind::Split, ""),
-        Err(RetryAdmission::RetryAfter)
+        Err(RetryAdmission::Cooling)
+    );
+    let cooled = cache
+        .score("retry-key", CarrierKind::Split, "")
+        .cooldown
+        .unwrap()
+        .retry_at;
+    tokio::time::advance(cooled.saturating_duration_since(clock.now())).await;
+    assert_eq!(
+        cache.retry_admission("retry-key", CarrierKind::Split, ""),
+        Err(RetryAdmission::PeerRetry)
     );
 
     let mut options =
@@ -591,6 +602,7 @@ async fn managed_dial_after_publishes_next_time_and_follows_binding_updates() {
             id: "main".into(),
             quotas: vec![MemberQuota {
                 affinity: None,
+                primary_percent: 0,
                 id: "extra".into(),
                 count: 1,
                 directions: Directions::BOTH,

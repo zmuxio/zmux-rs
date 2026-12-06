@@ -222,8 +222,9 @@ pub use proto::limit::{DatagramLimiter, LimitError, Limiter, Permit};
 #[cfg(all(feature = "tokio", not(loom)))]
 pub use proto::listener::OnPipeAttached;
 pub use proto::listener::{
-    DEFAULT_FIRST_RECORD_TIMEOUT, HandleError, ListenerConfig, ListenerLimits, MAX_INSTANCE_ID_LEN,
-    MemoryPressure, OnMemoryPressure, OnReject, RejectAction, RejectError, RejectInfo,
+    DEFAULT_FIRST_RECORD_TIMEOUT, DEFAULT_SOURCE_PREFIX_V4, DEFAULT_SOURCE_PREFIX_V6, HandleError,
+    ListenerConfig, ListenerLimits, MAX_INSTANCE_ID_LEN, MemoryPressure, OnMemoryPressure,
+    OnReject, RejectAction, RejectError, RejectInfo,
 };
 pub use proto::listener::{SessionCarrier, SessionConfigAnswer, SessionConfigFn};
 pub use proto::meter::{AppBytes, Meter};
@@ -243,7 +244,8 @@ pub use proto::session::{
     AccountingPolicy, AckDelivery, CandidateOutcome, CandidateResult, Cap, CapacityFloor,
     CarrierConnId, CarrierCounts, CarrierFailureEvent, CarrierFailureReport, CarrierHalfSource,
     CarrierHalfSources, CarrierKind, CarrierLoss, CarrierLossUnit, CarrierSample, CarrierSource,
-    Change, Config, DEFAULT_DATAGRAM_STREAM_BYTES, DEFAULT_HANDSHAKE_TIMEOUT, DEFAULT_JOIN_TIMEOUT,
+    Change, Config, DEFAULT_DATAGRAM_SEND_BYTES, DEFAULT_DATAGRAM_STREAM_BYTES,
+    DEFAULT_DATAGRAM_STREAM_QUEUE, DEFAULT_HANDSHAKE_TIMEOUT, DEFAULT_JOIN_TIMEOUT,
     DEFAULT_KEEP_ALIVE_PERIOD, DEFAULT_LATENCY_BUDGET, DEFAULT_MAX_BACKOFF,
     DEFAULT_MAX_IDLE_TIMEOUT, DEFAULT_MEMORY_BUDGET, DEFAULT_MIN_BACKOFF, DEFAULT_OVERFLOW_DELAY,
     DEFAULT_PROBE_INTERVAL, DEFAULT_PROBE_JITTER, DEFAULT_STANDBY_PROBE, DEFAULT_SUSPECT_FLOOR,
@@ -332,11 +334,12 @@ pub type Candidate = driver::choice::Candidate<driver::tokio::Tokio>;
 pub use driver::choice::{BootstrapError, HttpTarget};
 #[cfg(all(any(feature = "tokio", feature = "blocking"), not(loom)))]
 pub use driver::controller::{
-    AffinityBlocker, AffinityCause, AffinitySwitches, CandidateAvoidance, ChoicePolicy,
-    ControllerBlock, ControllerError, ControllerLimits, ControllerSnapshot, GroupTarget,
-    MemberQuota, QualityMeasurement, QualityReference, QuotaAffinity, QuotaAffinityView,
-    QuotaDeficit, ReplaceIntent, ReplacementOutcome, ReplacementReason, ReplacementState,
-    ReturnHold, RotationPolicy, SessionTarget, TargetCandidate,
+    AffinityCause, AffinitySwitches, CandidateAvoidance, CandidateEligibility,
+    CandidateQualification, ChoicePolicy, ControllerBlock, ControllerError, ControllerLimits,
+    ControllerSnapshot, EligibilityUpdate, GroupTarget, MemberQuota, QualityMeasurement,
+    QualityReference, QuotaAffinity, QuotaAffinityView, QuotaDeficit, QuotaRoles, ReplaceIntent,
+    ReplacementOutcome, ReplacementReason, ReplacementState, ReturnHold, RotationPolicy,
+    SessionTarget, TargetCandidate,
 };
 #[cfg(all(any(feature = "tokio", feature = "blocking"), not(loom)))]
 pub use driver::handle::{PreparedRead, StreamDatagram, Written};
@@ -558,13 +561,14 @@ pub mod test_hooks {
         session.fixture_splice_receive_datagram(stream, context, data, expires)
     }
 
-    /// Observes queued items, receive root capacity, and expiry for splice fixtures.
+    /// Observes the receive queue, its root capacity, expiry, and the roots
+    /// a splice took, for splice fixtures.
     #[cfg(all(feature = "tokio", not(loom)))]
     #[must_use]
     pub fn splice_receive_state(
         session: &crate::Session,
         stream: u64,
-    ) -> Option<(usize, usize, u64)> {
+    ) -> Option<crate::proto::session::SpliceReceiveState> {
         session.fixture_splice_receive_state(stream)
     }
 
@@ -775,7 +779,7 @@ pub mod test_hooks {
 
     #[cfg(feature = "tokio")]
     pub use crate::driver::tokio::{
-        expire_blocked_datagram, fire_session_timers, fixture_pipe_writability,
+        abort_all_pipes, expire_blocked_datagram, fire_session_timers, fixture_pipe_writability,
         inject_stall_evidence, measure_session_polls, record_ack_delivery, reliable_setup_end,
         seed_datagram_sequence, tap_datagram_channel,
     };

@@ -108,6 +108,8 @@ pub use crate::proto::seal::RecordMode;
 pub use accounting::{
     AccountingPolicy, CarrierHalfSource, CarrierHalfSources, HalfTotals, PipeAccounting,
 };
+#[cfg(all(feature = "test-hooks", feature = "tokio", not(loom)))]
+pub use api::SpliceReceiveState;
 pub use api::{SendCapacity, SendOutcomeKind};
 pub use app_event::{
     CandidateOutcome, CandidateResult, CarrierKind, GoAway, SessionEvent, SessionId, Support,
@@ -131,8 +133,9 @@ pub use config::{
     RecordPolicyInput,
 };
 pub use config::{
-    Cap, Change, Config, DEFAULT_DATAGRAM_STREAM_BYTES, DEFAULT_HANDSHAKE_TIMEOUT,
-    DEFAULT_JOIN_TIMEOUT, DEFAULT_KEEP_ALIVE_PERIOD, DEFAULT_LATENCY_BUDGET, DEFAULT_MAX_BACKOFF,
+    Cap, Change, Config, DEFAULT_DATAGRAM_SEND_BYTES, DEFAULT_DATAGRAM_STREAM_BYTES,
+    DEFAULT_DATAGRAM_STREAM_QUEUE, DEFAULT_HANDSHAKE_TIMEOUT, DEFAULT_JOIN_TIMEOUT,
+    DEFAULT_KEEP_ALIVE_PERIOD, DEFAULT_LATENCY_BUDGET, DEFAULT_MAX_BACKOFF,
     DEFAULT_MAX_IDLE_TIMEOUT, DEFAULT_MEMORY_BUDGET, DEFAULT_MIN_BACKOFF, DEFAULT_OVERFLOW_DELAY,
     DEFAULT_PROBE_INTERVAL, DEFAULT_PROBE_JITTER, DEFAULT_STANDBY_PROBE, DEFAULT_SUSPECT_FLOOR,
     DeadTimeout, EarlyData, Inherit, Liveness, LogFn, LogLevel, Logger, MAX_STREAM_CREDIT,
@@ -474,6 +477,17 @@ pub struct SessionStats {
     pub datagrams_dropped_recv: u64,
     /// Datagrams dropped by a datagram limiter, sent or received.
     pub datagrams_dropped_limit: u64,
+    /// Requested extra datagram copies not dispatched for the shared copy
+    /// budget or the `datagram_send_bytes` bound, one per copy (a copy
+    /// never requested, before the OPEN fence, is not counted).
+    pub datagram_copy_budget_dropped: u64,
+    /// Requested extra copies not delivered for want of a usable path: no
+    /// eligible pipe, its size, its deadline or writability, or a carrier
+    /// that refused, cancelled or let expire a dispatched copy; one per copy.
+    pub datagram_copy_path_dropped: u64,
+    /// Requested extra copies not dispatched because the required
+    /// independence (fate evidence) could not be shown; one per copy.
+    pub datagram_copy_independence_dropped: u64,
     /// The datagrams of `datagrams_sent` that went on a carrier's datagram
     /// channel rather than in a record.
     pub datagrams_sent_channel: u64,
@@ -898,7 +912,11 @@ const WAITING_COST: usize = 64;
 
 /// How long an application close waits for the carriers to take
 /// `CONNECTION_CLOSE` before the session ends locally.
-pub(crate) const CLOSE_HANDOFF_LIMIT: Duration = Duration::from_secs(1);
+///
+/// Public only for the crates of this workspace (the secure carrier writes
+/// its refusals within it); not part of the API.
+#[doc(hidden)]
+pub const CLOSE_HANDOFF_LIMIT: Duration = Duration::from_secs(1);
 
 impl WaitingDatagram {
     fn cost(&self) -> usize {
@@ -1237,6 +1255,10 @@ pub struct SessionCore {
     receive_credit: Option<memory::ReceiveCredit>,
     #[cfg(all(any(feature = "tokio", feature = "blocking"), not(loom)))]
     read_loans: std::sync::OnceLock<Arc<recv_buf::ReadLoans>>,
+    /// Receive roots a splice took without copying, and the takes its
+    /// bounds refused (`test_hooks::splice_receive_state`).
+    #[cfg(all(feature = "test-hooks", feature = "tokio", not(loom)))]
+    splice_roots: (u64, u64),
     /// The outbound pipe whose batch is being built.
     tx: u64,
     /// The lane of `tx` the batch is for, and whether `tx` has lanes.
@@ -1299,6 +1321,10 @@ pub struct SessionCore {
     /// operations) act at this time.
     now: Instant,
     handshake_deadline: Option<Instant>,
+    /// Pipe 0's record with the local parameters was written
+    /// ([`SessionCore::batch_written`]); with the peer's processed, the
+    /// handshake is done and its timeout ends (SPEC.md Section 6.1 step 3).
+    params_written: bool,
     /// Pipe 0 writes nothing yet ([`EarlyData::hold_first_flight`]) until
     /// the release or this time; `Some(None)`: no timeout. Boxed: rarely
     /// used, and every session holds the field.
@@ -1542,6 +1568,7 @@ impl SessionCore {
             early: None,
             // With the first flight held it runs from the release.
             handshake_deadline: start_timeout.filter(|_| !hold),
+            params_written: false,
             first_held: hold.then(|| Box::new(start_timeout)),
             boot_hold: None,
             config,
@@ -1569,6 +1596,8 @@ impl SessionCore {
             memory_opener: false,
             #[cfg(all(any(feature = "tokio", feature = "blocking"), not(loom)))]
             read_loans: std::sync::OnceLock::new(),
+            #[cfg(all(feature = "test-hooks", feature = "tokio", not(loom)))]
+            splice_roots: (0, 0),
             tx: 0,
             tx_lane: 0,
             tx_lanes: false,
@@ -1748,6 +1777,19 @@ impl SessionCore {
     /// The error that ended the session, once it is closing.
     pub fn error(&self) -> Option<&SessionError> {
         self.error.as_deref()
+    }
+
+    /// Whether pipe 0's record with the local parameters was written, or
+    /// pipe 0 has no outbound half to write it on.
+    fn params_out(&self) -> bool {
+        self.params_written || self.out_ref(0).is_none()
+    }
+
+    /// Establishment in the sense of SPEC.md Section 6.1 step 3, which ends
+    /// the handshake timeout: the local parameters were written and the
+    /// peer's processed.
+    fn handshake_done(&self) -> bool {
+        self.established && self.params_out()
     }
 
     /// Whether the session was established at some point (its
@@ -2399,7 +2441,7 @@ impl SessionCore {
         }
         if self.handshake_deadline.is_some_and(|d| now >= d) {
             self.handshake_deadline = None;
-            if self.state == State::Establishing {
+            if self.state < State::Closing && !self.handshake_done() {
                 self.set_error(SessionError::HandshakeTimeout);
                 self.closed_now();
                 return;
@@ -2574,6 +2616,63 @@ impl SessionCore {
             }),
             now,
         );
+    }
+
+    /// The carrier a secure handshake presented this session on was handed
+    /// to the listener (its gate's commit returned): the handshake timeout
+    /// starts now, so time in the secure handshake or its commit is not
+    /// charged to it.
+    #[cfg(all(any(feature = "tokio", feature = "blocking"), not(loom)))]
+    pub(crate) fn start_handshake_timeout(&mut self, now: Instant) {
+        if self.state < State::Closing
+            && !self.handshake_done()
+            && self.handshake_deadline.is_some()
+        {
+            self.handshake_deadline = now.checked_add(self.config.handshake_wait());
+        }
+    }
+
+    /// Ends a session that never started, on the carrier it presented its
+    /// parameters on: its own `CONNECTION_CLOSE`, encoded with the carrier's
+    /// shaping plan as any close. `application` selects an application close
+    /// (a host refusal); `None` the transport `code`. Does nothing once the
+    /// session is closing.
+    #[cfg(all(any(feature = "tokio", feature = "blocking"), not(loom)))]
+    pub(crate) fn close_unstarted(
+        &mut self,
+        code: TransportErrorCode,
+        application: Option<(VarInt, &[u8])>,
+        now: Instant,
+    ) {
+        if self.state >= State::Closing {
+            return;
+        }
+        let frame = match application {
+            Some((code, reason)) => CloseFrame::Application {
+                code: code.into_inner(),
+                reason: Bytes::copy_from_slice(clip_reason(reason)),
+            },
+            None => CloseFrame::Transport {
+                code: code.0,
+                frame_type: 0,
+                reason: Bytes::new(),
+            },
+        };
+        self.set_error(match &frame {
+            CloseFrame::Application { code, reason } => SessionError::ApplicationClosed {
+                code: VarInt::from_u64(*code).unwrap_or(VarInt::ZERO),
+                reason: reason.clone(),
+                remote: false,
+            },
+            CloseFrame::Transport { code, reason, .. } => SessionError::TransportClosed {
+                code: TransportErrorCode(*code),
+                frame_type: 0,
+                reason: reason.clone(),
+                details: Vec::new(),
+                remote: false,
+            },
+        });
+        self.enter_closing(Some(frame), now);
     }
 
     fn protocol_error(&mut self, e: Error, now: Instant) {
@@ -3058,7 +3157,9 @@ impl SessionCore {
         );
         self.peer_tp = Some(tp::TpValues::of(tp));
         self.state = State::Active;
-        self.handshake_deadline = None;
+        if self.params_out() {
+            self.handshake_deadline = None;
+        }
         self.pipe_ack_setup();
         if self.features.multipath {
             self.mp_setup(&local, tp, now);

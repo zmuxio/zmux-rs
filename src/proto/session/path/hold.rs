@@ -171,10 +171,12 @@ impl SessionCore {
         settle.settled = false;
     }
 
-    /// An attachment on its way out (failed, abandoned or retired): its hold
-    /// settles no more.
+    /// An attachment on its way out (failed, abandoned, retired, or its
+    /// join's confirmation failed and the peer's attachment was discarded):
+    /// its hold settles no more. The API's exit list, no other condition.
     fn hold_ending(a: &Attachment) -> bool {
         a.failed()
+            || a.peer_discarded()
             || a.unattached()
             || a.abandoning()
             || a.out().is_some_and(|o| {

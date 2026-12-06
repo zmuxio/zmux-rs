@@ -245,8 +245,10 @@ pub enum SessionEvent {
         to: Option<super::CandidateId>,
         /// Commit point of the change.
         cause: crate::AffinityCause,
-        /// For a failover, why the previous anchor was unavailable.
-        blocker: Option<crate::AffinityBlocker>,
+        /// For a failover, why the previous anchor was unavailable: one of
+        /// `Cooling`, `PeerRetry`, `RefusalBackoff`, `Unauthorized` or
+        /// `Coverage`.
+        blocker: Option<crate::ControllerBlock>,
     },
     /// Cover acceptance, rejection or carrier completion.
     Shaping(Box<super::shaping::Event>),

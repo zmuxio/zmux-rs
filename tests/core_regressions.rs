@@ -271,7 +271,7 @@ fn no_stream_opens_after_a_goaway() {
 fn stream_datagrams_stay_within_their_stream_bound() {
     let mut cfg = Config::default();
     cfg.enable_datagrams = true;
-    cfg.datagram_stream_queue = 64;
+    cfg.datagram_stream_queue = Some(64);
     let mut p = Pair::new(cfg.clone(), cfg);
     let mut keys = Vec::new();
     for _ in 0..4 {
@@ -704,6 +704,7 @@ impl Line {
                 }
                 let mut v = Vec::new();
                 self.out.copy_to_vec(&mut v);
+                e.s.pipe_written(P0, v.len() as u64, now);
                 for piece in v.chunks(64 * 1024) {
                     e.busy =
                         e.busy.max(now) + Duration::from_secs_f64(piece.len() as f64 / self.rate);

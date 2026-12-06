@@ -149,7 +149,7 @@ impl NativeDatagram {
                 sequence,
                 flow,
                 bytes: data.len() as u64,
-                queue_bytes: data.len() + if replica { prefix.encoded_len() } else { 0 },
+                queue_bytes: data.len(),
                 wire_len: size - route_prefix.outer_bytes(),
                 pad,
                 dispatch,
@@ -642,6 +642,7 @@ impl SessionCore {
         now: Instant,
     ) {
         self.tick(now);
+        let was_full = self.datagram_queue_full();
         if outcome.replica {
             self.dgram_mut()
                 .copies
@@ -649,7 +650,6 @@ impl SessionCore {
                 .expect("native replica charge")
                 .finish_native(outcome.queue_bytes);
         } else {
-            let was_full = self.datagram_queue_full();
             let stream = match outcome.flow {
                 Flow::Session => None,
                 Flow::Stream { stream_id, .. } => Some(stream_id),
@@ -657,10 +657,8 @@ impl SessionCore {
             self.dgram_mut()
                 .send
                 .finish_native(stream, outcome.queue_bytes);
-            if was_full {
-                self.events.push_back(CoreEvent::DatagramsUnblocked);
-            }
         }
+        self.datagram_room_returned(was_full);
         self.channel_kick();
         let accepted = result == NativeDatagramResult::Accepted;
         let wire = if accepted { outcome.wire_len as u64 } else { 0 };

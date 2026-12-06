@@ -139,6 +139,23 @@ impl SpliceMirrorReceiver {
     }
 }
 
+#[cfg(feature = "test-hooks")]
+impl SpliceMirrorReceiver {
+    /// The samples queued and the distinct backing bytes they hold, as a
+    /// host-contract fixture projects the mirror (`queued_items`,
+    /// `held_bytes`).
+    #[doc(hidden)]
+    #[must_use]
+    pub fn fixture_state(&self) -> (usize, usize) {
+        let state = self.0.lock();
+        let mut roots = Roots::default();
+        for &(_, root) in &state.queue {
+            let _ = roots.add_backing(root, usize::MAX);
+        }
+        (state.queue.len(), roots.bytes())
+    }
+}
+
 impl Drop for SpliceMirrorReceiver {
     fn drop(&mut self) {
         self.0.close(&mut self.0.lock());

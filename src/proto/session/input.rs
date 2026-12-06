@@ -2027,8 +2027,8 @@ impl SessionCore {
         data: super::Chunk,
         expires: Option<Instant>,
     ) -> bool {
-        let stream_queue = self.config.datagram_stream_queue;
-        let stream_bytes = self.config.datagram_config().stream_receive_bytes;
+        let stream_queue = self.config.stream_queue_bound();
+        let stream_bytes = self.config.stream_bytes_bound();
         let now = self.now;
         let mut dropped = 0;
         let len = data.len();
@@ -2038,7 +2038,8 @@ impl SessionCore {
         let s = s.datagrams_mut();
         let dgram = self.dgram.get_or_insert_with(Box::default);
         let mut refresh_expiry = expires.is_some();
-        while (s.queue.len() >= stream_queue || stream_bytes.is_some_and(|cap| s.bytes + len > cap))
+        while (stream_queue.is_some_and(|bound| s.queue.len() >= bound)
+            || stream_bytes.is_some_and(|cap| s.bytes + len > cap))
             && let Some(old) = s.queue.pop_front()
         {
             super::debit(&mut s.bytes, old.data.len());

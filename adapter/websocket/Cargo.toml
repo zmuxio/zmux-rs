@@ -1,6 +1,6 @@
 [package]
 name = "zmux-websocket"
-version = "1.4.3"
+version = "1.4.4"
 edition = "2024"
 rust-version = "1.95"
 license = "Apache-2.0"
@@ -21,9 +21,9 @@ hyper = { version = "1.13", optional = true, default-features = false, features 
 hyper-util = { version = "0.1.21", optional = true, default-features = false, features = ["tokio"] }
 # wss:// in dial and connect (feature `wss`): the Mozilla roots.
 webpki-roots = { version = "1.0.12", optional = true }
-zmux = { version = "1.4.3", path = "../.." }
-zmux-http-head = { version = "1.4.3", path = "../http-head" }
-zmux-rustls = { version = "1.4.3", path = "../rustls" }
+zmux = { version = "1.4.4", path = "../.." }
+zmux-http-head = { version = "1.4.4", path = "../http-head" }
+zmux-rustls = { version = "1.4.4", path = "../rustls" }
 # serve_tls: the admission metadata of a TLS connection.
 
 [features]

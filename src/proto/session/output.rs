@@ -7,6 +7,7 @@ use std::time::Instant;
 
 use bytes::Bytes;
 
+use super::lanes::LanePlace;
 use super::ledger::Tag;
 use super::pipes::{Attachment, BatchStart, OutPipe};
 use super::sched::Decision;
@@ -141,10 +142,35 @@ impl Pick for SinglePick {
 pub(super) struct LanePick {
     pub(super) lane: u64,
     pub(super) skipped: Vec<StreamKey>,
+    /// The batch's directions and the queue's length at the last check
+    /// for a direction waiting for a lane the pipe may open.
+    pub(super) checked: Option<(usize, usize)>,
 }
 
 impl Pick for LanePick {
     fn next(&mut self, c: &mut SessionCore, pipe: u64, _w: &mut Records<'_>) -> Next {
+        let Some(o) = c.out_ref(pipe) else {
+            return Next::Stop;
+        };
+        // A direction waiting for a lane the pipe may open now asks for it.
+        // Only a lane the pipe may ask for makes a direction wait for one
+        // with `open`, and within a batch a direction's placement changes
+        // only with the directions the batch carries: the queue is
+        // checked again only when those or its length changed.
+        let state = (
+            o.lanes().map_or(0, pipes::OutLanes::batch_len),
+            c.streams.queue().len(),
+        );
+        if self.checked != Some(state) && c.may_request_lane(o) {
+            self.checked = Some(state);
+            if c.streams
+                .queue()
+                .keys()
+                .any(|key| c.lane_place(o, key) == LanePlace::Wait { open: true })
+            {
+                c.request_lane(pipe);
+            }
+        }
         let Some(o) = c.out_ref(pipe) else {
             return Next::Stop;
         };
@@ -154,7 +180,8 @@ impl Pick for LanePick {
                 .level(u)
                 .iter()
                 .position(|ready| {
-                    !self.skipped.contains(&ready.key) && c.lane_for(o, ready.key) == self.lane
+                    !self.skipped.contains(&ready.key)
+                        && c.lane_place(o, ready.key) == LanePlace::Lane(self.lane)
                 })
                 .map(|i| (u, i))
         });
@@ -280,7 +307,7 @@ impl SessionCore {
         if self.first_held.take().is_none() {
             return false;
         }
-        if self.state == State::Establishing {
+        if self.state < State::Closing && !self.handshake_done() {
             self.handshake_deadline = now.checked_add(self.config.handshake_wait());
         }
         true
@@ -1990,7 +2017,10 @@ impl SessionCore {
                     self.maybe_open_lane(pipe, key);
                     if self
                         .out_ref(pipe)
-                        .is_some_and(|o| self.lane_for(o, key) != self.tx_lane)
+                        .is_some_and(|o| match self.lane_place(o, key) {
+                            LanePlace::Lane(n) => n != self.tx_lane,
+                            LanePlace::Wait { .. } => true,
+                        })
                     {
                         i += 1;
                         continue;

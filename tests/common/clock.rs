@@ -43,7 +43,7 @@ impl MonotonicClock for ManualClock {
     fn sleep_until(
         &self,
         deadline: Instant,
-    ) -> std::pin::Pin<Box<dyn std::future::Future<Output = ()> + Send + '_>> {
+    ) -> std::pin::Pin<Box<dyn Future<Output = ()> + Send + '_>> {
         let mut clock = self.time.subscribe();
         Box::pin(async move {
             let _ = clock.wait_for(|&now| now >= deadline).await;

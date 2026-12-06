@@ -377,6 +377,19 @@ pub fn tap_datagram_channel(
     pipe
 }
 
+/// Aborts every pipe of `session` in one session-owner commit: the
+/// controller observes the whole outage at once, never a state between
+/// two aborts, whatever the runtime runs in between.
+#[cfg(feature = "test-hooks")]
+pub fn abort_all_pipes(session: &Session) {
+    session.command(|state| {
+        let now = state.now();
+        for pipe in state.core.pipe_ids() {
+            let _ = state.core.remove_pipe(pipe, false, now);
+        }
+    });
+}
+
 /// Reads the lane-zero wire positions after pending setup acknowledgements.
 #[cfg(feature = "test-hooks")]
 #[must_use]

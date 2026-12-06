@@ -616,9 +616,17 @@ impl Period {
 /// setting, and 0 keeps meaning none).
 pub const MAX_STREAM_CREDIT: u64 = crate::proto::frame::MAX_COUNT;
 
+/// The default of [`Config::datagram_send_bytes`]: 1 MiB.
+pub const DEFAULT_DATAGRAM_SEND_BYTES: std::num::NonZeroUsize =
+    std::num::NonZeroUsize::new(1024 * 1024).expect("nonzero");
+
 /// The default payload bytes of a stream's received datagram queue
 /// ([`super::DatagramConfig::stream_receive_bytes`]): 512 KiB.
 pub const DEFAULT_DATAGRAM_STREAM_BYTES: usize = 512 * 1024;
+
+/// The default datagram entries per stream and direction
+/// ([`Config::datagram_stream_queue`]): 32.
+pub const DEFAULT_DATAGRAM_STREAM_QUEUE: usize = 32;
 
 /// The default handshake timeout ([`Config::handshake_timeout`]).
 pub const DEFAULT_HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(10);
@@ -777,7 +785,9 @@ pub enum Redundancy {
 pub struct Config {
     /// Abandon establishment after this long (default
     /// [`DEFAULT_HANDSHAKE_TIMEOUT`], 10 s; `None` is no timeout). It
-    /// bounds establishment only.
+    /// bounds establishment only: the peer's parameters processed and pipe
+    /// 0's record with the local ones written, which may come after
+    /// [`CoreEvent::Established`](super::CoreEvent::Established).
     pub handshake_timeout: Option<Duration>,
     /// The join deadline (default [`DEFAULT_JOIN_TIMEOUT`], 10 s; a
     /// positive duration of at most [`MAX_JOIN_DEADLINE`](super::MAX_JOIN_DEADLINE),
@@ -852,14 +862,33 @@ pub struct Config {
     /// outcome, new datagrams are dropped. Copies have their own queue
     /// with the same bound.
     pub datagram_send_queue: usize,
+    /// Payload bytes the session holds for sending datagrams (default
+    /// [`DEFAULT_DATAGRAM_SEND_BYTES`], 1 MiB): the session queue, every
+    /// stream's send queue, extra copies waiting for dispatch and native
+    /// submissions whose carrier outcome is not settled yet, one bound for
+    /// originals and copies together. An original that does not fit drops
+    /// the oldest queued originals; a copy that does not fit is not made
+    /// (counted as a copy degraded by budget). A single datagram larger
+    /// than the bound is kept alone. It has no unlimited setting: it is a
+    /// memory bound.
+    pub datagram_send_bytes: std::num::NonZeroUsize,
     /// Additional datagram limits and defaults. An unset value uses [`super::DatagramConfig::default`].
     pub datagram: Option<Arc<super::DatagramConfig>>,
     /// Received session datagrams (flow 0) waiting for the application
     /// (default 128, at least 1); the oldest make room.
     pub datagram_receive_queue: usize,
-    /// Received datagrams waiting per stream (default 32, at least 1); the
-    /// stream's oldest make room.
-    pub datagram_stream_queue: usize,
+    /// Datagram entries held per stream and direction (default `Some(32)`;
+    /// `Some(0)` is the default; `None` sets no per-stream entry bound).
+    /// Receiving, the stream's queued datagrams; sending, its queued and
+    /// natively submitted datagrams and its queued capsules together. The
+    /// stream's oldest evictable entries make room. Without this bound,
+    /// sending is still bound by the session's send limits
+    /// (`datagram_send_queue`, `datagram_send_bytes`), while received stream
+    /// datagrams never count against `datagram_receive_bytes`: with
+    /// [`DatagramConfig::stream_receive_bytes`](super::DatagramConfig::stream_receive_bytes)
+    /// also `None`, only the queueing delay and the receive lifetime drop
+    /// from a stream's receive queue.
+    pub datagram_stream_queue: Option<usize>,
     /// Payload bytes of the received session datagrams and of those held
     /// for streams not opened yet, together (default 1 MiB, at least 1);
     /// stream queues are bounded by their own limits and do not count.
@@ -1309,9 +1338,10 @@ impl Default for Config {
             max_incoming_uni_streams: UniCredit::Staged,
             enable_datagrams: false,
             datagram_send_queue: 64,
+            datagram_send_bytes: DEFAULT_DATAGRAM_SEND_BYTES,
             datagram: None,
             datagram_receive_queue: 128,
-            datagram_stream_queue: 32,
+            datagram_stream_queue: Some(DEFAULT_DATAGRAM_STREAM_QUEUE),
             datagram_receive_bytes: 1024 * 1024,
             datagram_queue_delay: Some(super::codel::DEFAULT_DATAGRAM_QUEUE_DELAY),
             send_buffer: 4 * 1024 * 1024,
@@ -1704,6 +1734,24 @@ impl Config {
             .unwrap_or(&super::datagram::DEFAULT_DATAGRAM_CONFIG)
     }
 
+    /// The per-stream datagram entry bound in effect: `None` without one.
+    pub(crate) fn stream_queue_bound(&self) -> Option<usize> {
+        match self.datagram_stream_queue {
+            Some(0) => Some(DEFAULT_DATAGRAM_STREAM_QUEUE),
+            bound => bound,
+        }
+    }
+
+    /// The per-stream datagram byte bound in effect
+    /// ([`super::DatagramConfig::stream_receive_bytes`], `Some(0)` the
+    /// default): `None` without one.
+    pub(crate) fn stream_bytes_bound(&self) -> Option<usize> {
+        match self.datagram_config().stream_receive_bytes {
+            Some(0) => Some(DEFAULT_DATAGRAM_STREAM_BYTES),
+            bound => bound,
+        }
+    }
+
     /// Customizes the datagram limits and defaults.
     pub fn datagram_config_mut(&mut self) -> &mut super::DatagramConfig {
         Arc::make_mut(
@@ -1813,21 +1861,8 @@ impl Config {
         }
         for (field, zero) in [
             ("datagram_send_queue", self.datagram_send_queue == 0),
-            (
-                "datagram_send_bytes",
-                self.datagram_config().send_bytes == 0,
-            ),
-            (
-                "datagram_send_flow_queue",
-                self.datagram_config().send_flow_queue == 0,
-            ),
             ("datagram_receive_queue", self.datagram_receive_queue == 0),
-            ("datagram_stream_queue", self.datagram_stream_queue == 0),
             ("datagram_receive_bytes", self.datagram_receive_bytes == 0),
-            (
-                "datagram_stream_bytes",
-                self.datagram_config().stream_receive_bytes == Some(0),
-            ),
             (
                 "datagram_queue_delay",
                 self.datagram_queue_delay == Some(Duration::ZERO),

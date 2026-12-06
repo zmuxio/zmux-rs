@@ -2233,6 +2233,12 @@ impl OutPipe {
         }
     }
 
+    /// Whether the batch of lane 0 was taken whole and the parameters were
+    /// in the first one.
+    pub(crate) fn parameters_written(&self) -> bool {
+        self.tp_sent && self.writing == 0
+    }
+
     /// `Q_p`: bytes committed to the pipe and not yet transmitted, over its
     /// lanes: those of the batches whose write calls have not finished (in
     /// full until a call returns, then what the carrier did not take) plus

@@ -2054,6 +2054,14 @@ impl SessionCore {
                 || self.state == State::Suspended && self.displaceable(true))
     }
 
+    /// Sets the peer's Join refusal backoff, as a refusal would.
+    #[cfg(all(test, zmux_dev_checkout))]
+    pub(crate) fn set_join_backoff(&mut self, until: Instant) {
+        if let Some(mp) = self.mp.as_deref_mut() {
+            mp.join_backoff = Some(until);
+        }
+    }
+
     #[cfg(all(any(feature = "tokio", feature = "blocking"), not(loom)))]
     pub(in crate::proto::session) fn peer_join_retry(&self) -> Option<Instant> {
         self.mp.as_ref()?.join_backoff.filter(|&at| at > self.now)
@@ -3877,6 +3885,18 @@ impl SessionCore {
         let at = at.into();
         if let Some(o) = self.out_mut(at.pipe.0) {
             o.written(at.lane.0, bytes);
+        }
+        // Pipe 0's first batch carries the local parameters: once the
+        // carrier took it whole, the local half of the handshake is done.
+        if at.pipe.0 == 0
+            && at.lane.0 == 0
+            && !self.params_written
+            && self.out_ref(0).is_some_and(OutPipe::parameters_written)
+        {
+            self.params_written = true;
+            if self.established {
+                self.handshake_deadline = None;
+            }
         }
         self.settle_pipe(at.pipe.0, now);
         // The linger runs from the delivery of CONNECTION_CLOSE to the

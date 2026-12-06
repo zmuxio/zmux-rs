@@ -10,14 +10,16 @@ use tokio::sync::watch;
 
 mod affinity;
 pub(super) mod domain;
+mod eligibility;
 mod evidence;
-pub use affinity::{
-    AffinityBlocker, AffinityCause, AffinitySwitches, QuotaAffinity, QuotaAffinityView, ReturnHold,
-};
+mod roles;
+pub use affinity::{AffinityCause, AffinitySwitches, QuotaAffinity, QuotaAffinityView, ReturnHold};
 use domain::{Demand, Domain, Owner};
 #[cfg(all(feature = "test-hooks", feature = "tokio"))]
 pub use domain::{DomainView, PermitProbe};
+pub use eligibility::{CandidateEligibility, CandidateQualification, EligibilityUpdate};
 pub use evidence::{QualityMeasurement, QualityReference};
+pub use roles::QuotaRoles;
 
 use super::capacity_change::{
     Attempt, AttemptCause, AttemptReason, CapacityChangeFor, ChangeAdmissionFor, ChangeError,
@@ -41,7 +43,8 @@ pub struct TargetCandidate {
     pub id: CandidateId,
     /// Optional outbound preference.
     pub send: Option<PathPreference>,
-    /// Optional local inbound preference.
+    /// Optional inbound preference: the local read order, and its standby
+    /// flag and tier sent to the peer as the receive request (`PIPE_STATUS`).
     pub receive: Option<PathPreference>,
 }
 
@@ -62,6 +65,16 @@ pub struct MemberQuota {
     /// suppressions once per attempt; a count raised mid-attempt is counted
     /// at the next attempt.
     pub affinity: Option<QuotaAffinity>,
+    /// Keeps `max(1, floor(n * primary_percent / 100))` of the `n` complete
+    /// members matched to the quota as primaries and marks every direction
+    /// of the others standby: the outbound one locally, the inbound one by
+    /// the receive request to the peer. Draining members keep their flags
+    /// and are not counted. It decides how many members carry traffic, not
+    /// how traffic is split among them (that is the weight). Zero is off:
+    /// every member keeps its candidate's preferences. Values above 100 make
+    /// the target invalid. A changed value rewrites the standby flags of the
+    /// existing members in place.
+    pub primary_percent: u8,
 }
 
 /// Replacement thresholds for members of a group.
@@ -160,6 +173,7 @@ impl SessionTarget {
                     || !quota_ids.insert(&quota.id)
                     || quota.directions == Directions::NONE
                     || (quota.count != 0 && quota.candidates.is_empty())
+                    || quota.primary_percent > 100
                     || quota.affinity.is_some_and(|affinity| {
                         matches!(affinity.return_hold, Some(ReturnHold::After(hold))
                             if controller.clock.now().checked_add(hold).is_none())
@@ -311,6 +325,9 @@ pub enum ControllerError {
     },
     /// The controller or session has closed.
     Closed,
+    /// An eligibility update of an older generation, or not after the
+    /// last sequence of its generation.
+    EligibilityOrder,
     /// A rekey names a candidate this controller does not have.
     NoEligibleCandidate,
 }
@@ -323,42 +340,148 @@ impl fmt::Display for ControllerError {
 
 impl std::error::Error for ControllerError {}
 
-/// Reason the current target cannot advance.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+/// Why the current target cannot advance: one closed set with stable names
+/// ([`ControllerBlock::name`]), the same in every binding. Suppression
+/// counts and affinity blockers report the same set.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
 #[non_exhaustive]
 pub enum ControllerBlock {
-    /// A quality-driven replacement requires fresh observations.
-    StaleDecision,
-    /// The host or protocol has no room for more attachments.
+    /// `blocked_capacity`: the host or protocol has no room for another
+    /// attachment.
     Capacity,
-    /// No complete replacement fits in the available Join headroom.
-    NoJoinCapacity,
-    /// The domain has no available opener slot.
+    /// `blocked_execution`: the domain has no free opener slot.
     Execution,
-    /// The domain has insufficient attachment cleanup capacity.
+    /// `blocked_cleanup`: the domain has too few attachment cleanup permits.
     Cleanup,
-    /// The domain cannot accept another pending owner.
+    /// `queue_full`: the domain cannot accept another pending owner.
     QueueFull,
-    /// The controller no longer accepts work.
-    OwnerClosed,
-    /// No candidate can supply the required member.
-    NoEligibleCandidate,
-    /// No replacement can start while the remaining candidates are avoided.
-    CandidateAvoided,
-    /// The current topology disallows the requested directions.
+    /// `no_join_capacity`: no complete replacement fits the available Join
+    /// headroom.
+    NoJoinCapacity,
+    /// `unauthorized`: authorization or the current directional topology
+    /// excludes the requested directions.
     Unauthorized,
-    /// Candidate admission is waiting for a cache event or retry.
-    Retry,
-    /// The host requires a later start for the candidate.
+    /// `no_eligible_candidate`: no registered candidate can supply the
+    /// required member.
+    NoEligibleCandidate,
+    /// `candidate_avoided`: every remaining candidate is avoided by a
+    /// replace intent.
+    CandidateAvoided,
+    /// `cooling`: the candidate's ordinary cooldown is running; the next
+    /// retry is known.
+    Cooling,
+    /// `recovery_wait`: the candidate waits for its recovery retry time; the
+    /// next retry is known.
+    RecoveryWait,
+    /// `peer_retry`: an authenticated peer retry delay for the key is
+    /// running; the next retry is known.
+    PeerRetry,
+    /// `refusal_backoff`: the peer's protocol Join refusal backoff is
+    /// running; the next retry is known.
+    RefusalBackoff,
+    /// `dial_after`: the host requires a later start for the candidate.
     DialAfter,
-    /// No time remains for an attempt.
-    Deadline,
-    /// A replacement is waiting for stability.
+    /// `in_flight`: further starts wait for the attempt in flight on the
+    /// same key.
+    InFlight,
+    /// `confirmation`: a started member waits for confirmation.
+    Confirmation,
+    /// `stability`: a replacement waits for its new member to become stable.
     Stability,
-    /// A proposed retirement would remove required coverage.
+    /// `coverage`: a proposed retirement would remove required coverage.
     Coverage,
-    /// A replacement is waiting for the minimum epoch.
+    /// `epoch`: a change waits for the session's epoch to advance.
     Epoch,
+    /// `stale_target`: a newer target revision superseded the work.
+    StaleTarget,
+    /// `stale_decision`: a quality-driven replacement needs fresh
+    /// observations.
+    StaleDecision,
+    /// `deadline`: no time remains for an attempt.
+    Deadline,
+    /// `owner_closed`: the binding stopped or the controller no longer
+    /// accepts work.
+    OwnerClosed,
+}
+
+impl ControllerBlock {
+    /// The reason's stable name.
+    #[must_use]
+    pub const fn name(self) -> &'static str {
+        match self {
+            Self::Capacity => "blocked_capacity",
+            Self::Execution => "blocked_execution",
+            Self::Cleanup => "blocked_cleanup",
+            Self::QueueFull => "queue_full",
+            Self::NoJoinCapacity => "no_join_capacity",
+            Self::Unauthorized => "unauthorized",
+            Self::NoEligibleCandidate => "no_eligible_candidate",
+            Self::CandidateAvoided => "candidate_avoided",
+            Self::Cooling => "cooling",
+            Self::RecoveryWait => "recovery_wait",
+            Self::PeerRetry => "peer_retry",
+            Self::RefusalBackoff => "refusal_backoff",
+            Self::DialAfter => "dial_after",
+            Self::InFlight => "in_flight",
+            Self::Confirmation => "confirmation",
+            Self::Stability => "stability",
+            Self::Coverage => "coverage",
+            Self::Epoch => "epoch",
+            Self::StaleTarget => "stale_target",
+            Self::StaleDecision => "stale_decision",
+            Self::Deadline => "deadline",
+            Self::OwnerClosed => "owner_closed",
+        }
+    }
+
+    /// The blocking reason of a failed candidate admission.
+    #[must_use]
+    pub const fn from_admission(reason: RetryAdmission) -> Self {
+        match reason {
+            RetryAdmission::AlreadyInFlight => Self::InFlight,
+            RetryAdmission::RecoveryWait => Self::RecoveryWait,
+            RetryAdmission::Cooling => Self::Cooling,
+            RetryAdmission::PeerRetry => Self::PeerRetry,
+            RetryAdmission::RefusalBackoff => Self::RefusalBackoff,
+            RetryAdmission::DialAfter => Self::DialAfter,
+            RetryAdmission::Coverage => Self::NoEligibleCandidate,
+            RetryAdmission::Unauthorized => Self::Unauthorized,
+            RetryAdmission::CandidateAvoided => Self::CandidateAvoided,
+            RetryAdmission::Capacity => Self::Capacity,
+            RetryAdmission::Deadline => Self::Deadline,
+            RetryAdmission::Stale => Self::StaleTarget,
+        }
+    }
+
+    /// Whether the reason is a timed gate whose next retry is known.
+    pub(crate) const fn is_timed(self) -> bool {
+        matches!(
+            self,
+            Self::Cooling
+                | Self::RecoveryWait
+                | Self::PeerRetry
+                | Self::RefusalBackoff
+                | Self::DialAfter
+        )
+    }
+
+    /// Why work planned for target `revision` can no longer be applied:
+    /// the binding stopped, or a newer target superseded it.
+    const fn superseded(stopped: bool, current: u64, revision: u64) -> Option<Self> {
+        if stopped {
+            Some(Self::OwnerClosed)
+        } else if current != revision {
+            Some(Self::StaleTarget)
+        } else {
+            None
+        }
+    }
+}
+
+impl fmt::Display for ControllerBlock {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(self.name())
+    }
 }
 
 impl ControllerBlock {
@@ -456,6 +579,30 @@ fn replacement_states(
         .collect()
 }
 
+/// A candidate's place in the controller order without admission.
+type OrderKey = (bool, u64, std::cmp::Reverse<u64>, usize);
+
+/// The controller order of a candidate registered at `index`: standby
+/// last, then tier, then descending score where `score` ranks (D160), then
+/// registration order.
+fn order_key(standby: bool, tier: u64, score: Option<f64>, index: usize) -> OrderKey {
+    (
+        standby,
+        tier,
+        std::cmp::Reverse(score.map_or(0, score_order)),
+        index,
+    )
+}
+
+/// The score part of the automatic upgrade gate: at least three settled
+/// handshakes and an upgrade score of at least `floor`, the incumbent's
+/// upgrade score times the upgrade ratio. Starts check pending retries
+/// through admission; the role swap, which starts nothing, checks them
+/// itself.
+fn upgrade_score_passes(score: &super::cache::CarrierRank, floor: f64) -> bool {
+    score.attempts >= 3 && score.reliability >= floor
+}
+
 /// Latest progress from the controller.
 #[derive(Debug, Clone)]
 #[non_exhaustive]
@@ -497,6 +644,9 @@ pub struct ControllerSnapshot {
     pub affinity: Vec<QuotaAffinityView>,
     /// Anchor changes of this binding, by cause.
     pub affinity_switches: AffinitySwitches,
+    /// Each quota with a primary percent: its primary and standby members as
+    /// last applied, in deterministic group and quota order.
+    pub roles: Vec<QuotaRoles>,
 }
 
 static DOMAINS: std::sync::LazyLock<Mutex<BTreeMap<String, Weak<Domain>>>> =
@@ -506,16 +656,55 @@ fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
     mutex.lock().unwrap_or_else(PoisonError::into_inner)
 }
 
+/// A binding's host start inputs: the candidates' `DialAfter` times and
+/// the direction degradation.
 #[derive(Clone, Default)]
-pub(super) struct DialSchedule(Arc<Mutex<BTreeMap<CandidateId, Instant>>>);
+pub(super) struct DialSchedule(
+    Arc<Mutex<BTreeMap<CandidateId, Instant>>>,
+    Arc<Mutex<eligibility::Eligibility>>,
+);
 
 impl DialSchedule {
     pub(super) fn from_options(options: BTreeMap<CandidateId, Instant>) -> Self {
-        Self(Arc::new(Mutex::new(options)))
+        Self(Arc::new(Mutex::new(options)), Arc::default())
     }
 
+    /// A copy for a new binding: the `DialAfter` times carry over, the
+    /// degradation facts start empty.
     fn independent(&self) -> Self {
         Self::from_options(lock(&self.0).clone())
+    }
+
+    /// Resolves the degradation for one planning pass on the session's
+    /// current evidence.
+    fn resolve_degradation(
+        &self,
+        session: crate::SessionId,
+        capacity: CapacitySnapshot,
+        (members, stats): (&[MemberSnapshot], &[crate::PipeStats]),
+        now: Instant,
+    ) {
+        let current = |candidate: &CandidateId, reference: &QualityReference| {
+            reference.valid(session, capacity, members, stats, now)
+                && members
+                    .iter()
+                    .any(|m| m.id == reference.member && m.candidate.as_ref() == Some(candidate))
+        };
+        lock(&self.1).resolve(&eligibility::Evidence {
+            now,
+            scope: (capacity.policy_revision, capacity.auth_generation),
+            current: &current,
+        });
+    }
+
+    #[cfg(test)]
+    pub(super) fn degrade(&self, candidate: &CandidateId, directions: Directions, end: Instant) {
+        lock(&self.1).degrade(candidate, directions, end);
+    }
+
+    /// When `candidate` stays degraded in one of `directions`.
+    fn degraded_until(&self, candidate: &CandidateId, directions: Directions) -> Option<Instant> {
+        lock(&self.1).degraded_until(candidate, directions)
     }
 
     pub(super) fn blocked(&self, candidate: &CandidateId, now: Instant) -> Option<Instant> {
@@ -530,6 +719,8 @@ impl DialSchedule {
             schedule: self.clone(),
             candidate: candidate.clone(),
             recovery_cutoff: None,
+            recovery_stagger: None,
+            degradation: Directions::NONE,
         }
     }
 
@@ -548,6 +739,10 @@ pub(super) struct DialGate {
     schedule: DialSchedule,
     candidate: CandidateId,
     recovery_cutoff: Option<Instant>,
+    recovery_stagger: Option<Instant>,
+    /// The directions an ordinary start through this gate needs, whose
+    /// degradation holds it.
+    degradation: Directions,
 }
 
 impl DialGate {
@@ -561,9 +756,34 @@ impl DialGate {
         self.recovery_cutoff
     }
 
-    const fn with_recovery_cutoff(mut self, cutoff: Option<Instant>) -> Self {
+    /// What a start through this gate is, for its suppression count.
+    pub(super) const fn start_kind(&self, recovery: bool) -> super::cache::StartKind {
+        super::cache::StartKind::of(recovery, self.recovery_cutoff, self.recovery_stagger)
+    }
+
+    /// Sets a recovery start's cutoff and its race stagger, the time it
+    /// may start after the previous recovery start.
+    const fn with_recovery(mut self, cutoff: Option<Instant>, stagger: Option<Instant>) -> Self {
         self.recovery_cutoff = cutoff;
+        self.recovery_stagger = stagger;
         self
+    }
+
+    /// Sets the directions an ordinary start through this gate needs.
+    pub(super) const fn with_degradation(mut self, directions: Directions) -> Self {
+        self.degradation = directions;
+        self
+    }
+
+    /// When the degradation of a needed direction ends, while it holds an
+    /// ordinary start; hard recovery only ranks by it.
+    pub(super) fn degraded(&self, recovery: bool, now: Instant) -> Option<Instant> {
+        if recovery {
+            return None;
+        }
+        self.schedule
+            .degraded_until(&self.candidate, self.degradation)
+            .filter(|&end| now < end)
     }
 }
 
@@ -996,11 +1216,13 @@ impl<D: Driver> SessionController<D> {
             if let Some(old) = previous
                 && old.controller.cache.shares_history(&self.0.cache)
             {
+                // A successor that keeps the groups and the replace policy
+                // takes over the demand's opportunities; one that changes
+                // either starts new ones.
                 let prior = old.target.borrow();
-                let same_target = prior.groups == target.groups && prior.replace == target.replace;
-                old.owner
-                    .starts
-                    .transfer(&owner.starts, &demand.held, same_target);
+                if prior.groups == target.groups && prior.replace == target.replace {
+                    owner.starts.inherit(&old.owner.starts);
+                }
             }
             state.control.as_mut().expect("installed control").demand = Some(demand);
             let outage = super::cache::OutageLog::new(self.0.cache.clone());
@@ -1069,6 +1291,7 @@ impl<D: Driver> SessionController<D> {
             domain_cleanup,
             affinity: Vec::new(),
             affinity_switches: AffinitySwitches::default(),
+            roles: Vec::new(),
         };
         let state = Arc::new(Binding {
             generation,
@@ -1083,9 +1306,12 @@ impl<D: Driver> SessionController<D> {
             snapshot: watch::Sender::new(snapshot),
             install: Mutex::new(()),
             affinity: Mutex::default(),
+            roles: Mutex::default(),
             replaced: Mutex::default(),
             #[cfg(test)]
             passes: std::sync::atomic::AtomicU64::new(0),
+            #[cfg(test)]
+            role_notices: std::sync::atomic::AtomicU64::new(0),
         });
         {
             let mut bound = lock(&self.0.bound);
@@ -1238,10 +1464,16 @@ struct Binding<D: Driver> {
     install: Mutex<()>,
     /// Quota anchors; changed only under the session owner.
     affinity: Mutex<affinity::Anchors>,
+    /// The roles last applied to the members of each quota with a primary
+    /// percent, by group and quota.
+    roles: Mutex<BTreeMap<(String, String), roles::Applied>>,
     replaced: Mutex<BTreeSet<MemberId>>,
     /// Passes of the reconcile loop, for tests that bound its wakeups.
     #[cfg(test)]
     passes: std::sync::atomic::AtomicU64,
+    /// Capacity notifications of role flips, for tests that count them.
+    #[cfg(test)]
+    role_notices: std::sync::atomic::AtomicU64,
 }
 
 /// The optional controller binding of an established session.
@@ -1257,6 +1489,22 @@ impl<D: Driver> fmt::Debug for SessionControl<D> {
 }
 
 impl<D: Driver> SessionControl<D> {
+    /// Accepts a degradation end time for `candidate` in `directions`
+    /// under the session's current scope, as an accepted eligibility
+    /// update would, without its evidence check.
+    #[cfg(test)]
+    pub(in crate::driver) fn accept_degradation(
+        &self,
+        candidate: &CandidateId,
+        directions: Directions,
+        end: Instant,
+    ) {
+        let session = self.0.session.upgrade().expect("live session");
+        let capacity = session.capacity();
+        let scope = (capacity.policy_revision, capacity.auth_generation);
+        lock(&self.0.dial_after.1).accept_end(candidate, directions, (end, scope));
+    }
+
     /// Installs one coherent new target revision.
     ///
     /// # Errors
@@ -1320,7 +1568,7 @@ impl<D: Driver> SessionControl<D> {
                 initial: false,
                 predecessor: None,
             });
-            self.0.owner.starts.finish_ordinary();
+            self.0.owner.starts.prepare(target.revision);
             lock(&self.0.replaced)
                 .retain(|id| target.replace.iter().any(|r| r.members.contains(id)));
             self.0.target.send_replace(target);
@@ -1351,6 +1599,62 @@ impl<D: Driver> SessionControl<D> {
                 return Err(ControllerError::Closed);
             }
             self.0.dial_after.set(candidate, at);
+            state.notify_capacity_change();
+            Ok(())
+        })
+    }
+
+    /// Replaces this binding's direction qualifications: a candidate
+    /// degraded in a direction a start needs ranks after the others of its
+    /// stage and tier, and an ordinary start (growth, affinity, upgrade)
+    /// waits for the end of the degradation, reported as
+    /// [`ControllerBlock::Cooling`]; hard recovery may still use it. A new
+    /// binding starts with none. A rejected update changes nothing.
+    ///
+    /// # Errors
+    ///
+    /// [`ControllerError::Invalid`] for an unregistered candidate, a
+    /// direction other than one the candidate serves or a duplicate entry;
+    /// [`ControllerError::EligibilityOrder`] for a late update;
+    /// [`ControllerError::StaleDecision`] for evidence that is not current
+    /// evidence of its candidate; [`ControllerError::StaleBinding`] or
+    /// [`ControllerError::Closed`] as for any change.
+    pub fn update_eligibility(&self, update: EligibilityUpdate) -> Result<(), ControllerError> {
+        let session = self.0.session.upgrade().ok_or(ControllerError::Closed)?;
+        let controller = &self.0.controller;
+        session.command(|state| {
+            if !state.controller_current((self.0.generation, self.0.target.borrow().revision)) {
+                return Err(ControllerError::StaleBinding);
+            }
+            if *controller.closed.borrow() || state.core.error().is_some() {
+                return Err(ControllerError::Closed);
+            }
+            let (members, paths, capacity) = (
+                state.core.members(),
+                state.control_paths(),
+                state.capacity(),
+            );
+            let id = state.session_id();
+            let now = state.now();
+            let current = |candidate: &CandidateId, reference: &QualityReference| {
+                reference.valid(id, capacity, &members, &paths, now)
+                    && members.iter().any(|m| {
+                        m.id == reference.member && m.candidate.as_ref() == Some(candidate)
+                    })
+            };
+            let evidence = eligibility::Evidence {
+                now,
+                scope: (capacity.policy_revision, capacity.auth_generation),
+                current: &current,
+            };
+            lock(&self.0.dial_after.1).apply(
+                update,
+                |candidate| {
+                    let index = *controller.by_id.get(candidate)?;
+                    Some(controller.member_spec(index).expected())
+                },
+                &evidence,
+            )?;
             state.notify_capacity_change();
             Ok(())
         })
@@ -1467,11 +1771,13 @@ impl RecoveryDemand {
             .collect();
         for key in wanted.difference(&self.held) {
             self.cache.recovery_demand(key, true);
+            self.starts.hold_recovery(key, true);
         }
         for key in self.held.difference(&wanted) {
             self.cache.recovery_demand(key, false);
+            // The recovery demand ended: a later one is a new opportunity.
+            self.starts.hold_recovery(key, false);
         }
-        self.starts.retain_recovery(&wanted);
         self.held = wanted;
     }
 }
@@ -1480,6 +1786,7 @@ impl Drop for RecoveryDemand {
     fn drop(&mut self) {
         for key in &self.held {
             self.cache.recovery_demand(key, false);
+            self.starts.hold_recovery(key, false);
         }
     }
 }
@@ -1490,6 +1797,17 @@ struct CandidateSelection {
     retry: Option<(Instant, ControllerBlock)>,
     suppressed: Vec<BlockedStart>,
 }
+
+/// See [`Controller::rank`].
+type CandidateRank = (
+    u8,
+    u64,
+    bool,
+    Option<Instant>,
+    bool,
+    std::cmp::Reverse<u64>,
+    usize,
+);
 
 struct BlockedStart {
     index: usize,
@@ -1536,6 +1854,9 @@ impl<D: Driver> Controller<D> {
         }
     }
 
+    /// A member's per-direction scheduling preference: the target's, else
+    /// the registered values. It schedules attached members and never ranks
+    /// candidates.
     fn priority(&self, index: usize, preferred: Option<PathPreference>) -> PathPreference {
         let candidate = self.candidate(index);
         preferred.unwrap_or(PathPreference {
@@ -1558,6 +1879,59 @@ impl<D: Driver> Controller<D> {
         )
     }
 
+    /// A candidate's place in one start opportunity: stage (ready, then
+    /// ordinarily cooling in recovery, then standby), registered tier, the
+    /// ordinary retry in recovery's cooling stage, anchors first, score
+    /// where it ranks, registration order.
+    fn rank(
+        &self,
+        index: usize,
+        (recovery, degraded): (bool, bool),
+        at: Instant,
+        anchors: &BTreeSet<usize>,
+    ) -> CandidateRank {
+        let candidate = &*self.candidate(index);
+        let stage = if candidate.standby {
+            2
+        } else {
+            u8::from(recovery && self.cache.cooling(candidate.key(), candidate))
+        };
+        let score = self.score_of(candidate, at);
+        let bucket = if recovery || self.choice == ChoicePolicy::D160 {
+            score_order(score.score)
+        } else {
+            0
+        };
+        let cool = score.retry_at.filter(|_| recovery && stage == 1);
+        (
+            stage,
+            candidate.tier,
+            degraded,
+            cool,
+            !anchors.contains(&index),
+            std::cmp::Reverse(bucket),
+            index,
+        )
+    }
+
+    /// The rank of `index` for an ordinary start of `quota`.
+    fn ordinary_rank(
+        &self,
+        schedule: &DialSchedule,
+        index: usize,
+        quota: &MemberQuota,
+        at: Instant,
+    ) -> CandidateRank {
+        let degraded = schedule
+            .degraded_until(self.id(index), quota.directions)
+            .is_some();
+        self.rank(index, (false, degraded), at, &BTreeSet::new())
+    }
+
+    /// One start opportunity: the candidates that can cover `need`, in rank
+    /// order, each through the hard gates in their fixed order. The first
+    /// that passes every gate starts; only the blocked candidates ranked
+    /// before it were due, so only they are reported.
     fn choose(
         &self,
         (schedule, session): (&DialSchedule, &Session<D>),
@@ -1567,28 +1941,37 @@ impl<D: Driver> Controller<D> {
         at: Instant,
         anchors: &BTreeSet<usize>,
     ) -> CandidateSelection {
-        let mut best = None;
         let mut selection = CandidateSelection::default();
         let policy = session.session_policy();
         let cutoff = recovery
             .then(|| recovery_cutoff(session, self.timeout))
             .flatten();
-        for path in eligible {
-            let index = self.by_id[&path.id];
+        let mut ranked: Vec<_> = eligible
+            .iter()
+            .filter_map(|path| {
+                let index = self.by_id[&path.id];
+                let expected = self.member_spec(index).expected();
+                let covers_need = if recovery {
+                    expected.difference(need) != expected
+                } else {
+                    expected.contains(need)
+                };
+                // The directions this start needs of the candidate.
+                let needed = if recovery {
+                    expected.difference(expected.difference(need))
+                } else {
+                    need
+                };
+                let degraded = schedule.degraded_until(self.id(index), needed);
+                covers_need.then(|| {
+                    let rank = self.rank(index, (recovery, degraded.is_some()), at, anchors);
+                    (rank, index, expected, degraded)
+                })
+            })
+            .collect();
+        ranked.sort_unstable_by_key(|&(rank, ..)| rank);
+        for (_, index, expected, degraded) in ranked {
             let candidate = &*self.candidate(index);
-            let expected = self.member_spec(index).expected();
-            let covers_need = if recovery {
-                expected.difference(need) != expected
-            } else {
-                expected.contains(need)
-            };
-            if !covers_need {
-                continue;
-            }
-            let gate = schedule.blocked(self.id(index), at);
-            let key_retry =
-                self.cache
-                    .next_candidate_retry(candidate.key(), candidate, recovery, cutoff);
             let recovery_due = !recovery
                 || self
                     .cache
@@ -1602,69 +1985,40 @@ impl<D: Driver> Controller<D> {
                 }
                 continue;
             }
-            if let Some(after) = gate {
-                if recovery_due {
-                    selection.suppressed.push(BlockedStart {
-                        index,
-                        reason: RetryAdmission::DialAfter,
-                    });
+            // Gate 4 for an ordinary start counts the degradation as
+            // cooling, its end one of the timed gates.
+            let host = super::cache::HostGates {
+                degraded: degraded.filter(|&end| !recovery && at < end),
+                refusal: None,
+                dial_after: schedule.blocked(self.id(index), at),
+            };
+            match self
+                .cache
+                .candidate_admission(candidate.key(), candidate, recovery, cutoff, host)
+            {
+                Ok(_) => {
+                    selection.dial = Some(index);
+                    break;
                 }
-                note_retry(
-                    &mut selection.retry,
-                    key_retry.map_or(after, |due| due.max(after)),
-                    ControllerBlock::DialAfter,
-                );
-                continue;
-            }
-            let preference = self.priority(
-                index,
-                if need == Directions::RECEIVE {
-                    path.receive
-                } else {
-                    path.send
-                },
-            );
-            let admission =
-                self.cache
-                    .candidate_admission(candidate.key(), candidate, recovery, cutoff);
-            let cooling = match admission {
-                Ok(cooling) => cooling,
                 Err(reason) => {
-                    if let Some(next) = key_retry {
-                        note_retry(&mut selection.retry, next, ControllerBlock::Retry);
+                    // The next start is the latest over every timed gate
+                    // that fails.
+                    let timed = Some(ControllerBlock::from_admission(reason))
+                        .filter(|block| block.is_timed());
+                    let next = self
+                        .cache
+                        .next_candidate_retry(candidate.key(), candidate, recovery, cutoff)
+                        .max(host.dial_after)
+                        .max(host.degraded);
+                    if let (Some(block), Some(next)) = (timed, next) {
+                        note_retry(&mut selection.retry, next, block);
                     }
                     if recovery_due {
                         selection.suppressed.push(BlockedStart { index, reason });
                     }
-                    continue;
                 }
-            };
-            let stage = if preference.standby {
-                2
-            } else {
-                u8::from(cooling)
-            };
-            let score = self.score_of(candidate, at);
-            let bucket = if recovery || self.choice == ChoicePolicy::D160 {
-                score_order(score.score)
-            } else {
-                0
-            };
-            let cool = score.retry_at.filter(|_| recovery && stage == 1);
-            // Within one stage and tier an anchor ranks before score.
-            let rank = (
-                stage,
-                preference.tier,
-                cool,
-                !anchors.contains(&index),
-                std::cmp::Reverse(bucket),
-                index,
-            );
-            if best.is_none_or(|previous| rank < previous) {
-                best = Some(rank);
             }
         }
-        selection.dial = best.map(|rank| rank.5);
         selection
     }
 
@@ -1683,17 +2037,18 @@ impl<D: Driver> Controller<D> {
             return CandidateSelection::default();
         };
         let floor = self.score(current, at).reliability * self.upgrade_ratio;
+        let tier = self.candidate(current).tier;
         let alternatives: Vec<_> = quota
             .candidates
             .iter()
             .filter(|path| {
                 let index = self.by_id[&path.id];
+                let candidate = self.candidate(index);
                 let score = self.score(index, at);
-                let preference = self.priority(index, path.send);
                 index != current
-                    && !preference.standby
-                    && score.attempts >= 3
-                    && score.reliability >= floor
+                    && !candidate.standby
+                    && candidate.tier <= tier
+                    && upgrade_score_passes(&score, floor)
             })
             .cloned()
             .collect();
@@ -1740,7 +2095,8 @@ impl<D: Driver> Controller<D> {
                     matches!(
                         reason,
                         RetryAdmission::Cooling
-                            | RetryAdmission::RetryAfter
+                            | RetryAdmission::PeerRetry
+                            | RetryAdmission::RefusalBackoff
                             | RetryAdmission::Unauthorized
                     )
                 })
@@ -1748,34 +2104,12 @@ impl<D: Driver> Controller<D> {
         (selection, unavailable)
     }
 
-    /// Ranking order without admission: standby, tier, score under D160,
-    /// registration.
-    fn order_key(
-        &self,
-        index: usize,
-        path: &TargetCandidate,
-        directions: Directions,
-        at: Instant,
-    ) -> (bool, u64, std::cmp::Reverse<u64>, usize) {
-        let preference = self.priority(
-            index,
-            if directions == Directions::RECEIVE {
-                path.receive
-            } else {
-                path.send
-            },
-        );
-        let bucket = if self.choice == ChoicePolicy::D160 {
-            score_order(self.score(index, at).score)
-        } else {
-            0
-        };
-        (
-            preference.standby,
-            preference.tier,
-            std::cmp::Reverse(bucket),
-            index,
-        )
+    /// Ranking order without admission: the registered standby and tier,
+    /// score under D160, registration.
+    fn order_key(&self, index: usize, at: Instant) -> OrderKey {
+        let candidate = self.candidate(index);
+        let score = (self.choice == ChoicePolicy::D160).then(|| self.score(index, at).score);
+        order_key(candidate.standby, candidate.tier, score, index)
     }
 
     /// The start that fills one missing member of a quota.
@@ -1895,27 +2229,27 @@ impl<D: Driver> Controller<D> {
         else {
             return out;
         };
-        let Some(own) = rule.candidates.iter().find(|p| &p.id == self.id(anchor)) else {
+        if !rule.candidates.iter().any(|p| &p.id == self.id(anchor)) {
             return out;
-        };
-        let incumbent = self.order_key(anchor, own, rule.directions, at);
+        }
+        let incumbent = self.order_key(anchor, at);
         let floor = self.score(anchor, at).reliability * self.upgrade_ratio;
         let mut ahead: Vec<_> = rule
             .candidates
             .iter()
             .filter_map(|path| {
                 let index = self.by_id[&path.id];
-                let key = self.order_key(index, path, rule.directions, at);
+                let key = self.order_key(index, at);
                 (key < incumbent).then_some((key, index, path))
             })
             .collect();
         ahead.sort_unstable_by_key(|&(key, ..)| key);
         for (key, index, path) in ahead {
-            if self.choice == ChoicePolicy::D160 && (key.0, key.1) == (incumbent.0, incumbent.1) {
-                let score = self.score(index, at);
-                if score.attempts < 3 || score.reliability < floor {
-                    continue;
-                }
+            if self.choice == ChoicePolicy::D160
+                && (key.0, key.1) == (incumbent.0, incumbent.1)
+                && !upgrade_score_passes(&self.score(index, at), floor)
+            {
+                continue;
             }
             let candidate = self.candidate(index);
             let since = self.cache.fault_since(candidate.key(), &candidate);
@@ -2199,6 +2533,9 @@ struct ReplacementPlan<'a> {
     avoided: BTreeSet<&'a CandidateId>,
     epoch: u64,
     next: Option<Instant>,
+    /// The timed gate behind `next` when the peer's Join refusal backoff
+    /// set it.
+    retry: Option<ControllerBlock>,
     stale: bool,
 }
 
@@ -2213,6 +2550,7 @@ impl<'a> ReplacementPlan<'a> {
         let mut epoch = 0;
         let mut stale = false;
         let mut next = capacity.peer_retry_at.filter(|&retry| retry > at);
+        let retry = next.map(|_| ControllerBlock::RefusalBackoff);
         let mut avoided = BTreeSet::new();
         let mut retiring = BTreeSet::new();
         let serving = |id: MemberId| {
@@ -2263,6 +2601,7 @@ impl<'a> ReplacementPlan<'a> {
             avoided,
             epoch,
             next,
+            retry,
             stale,
         }
     }
@@ -2271,12 +2610,19 @@ impl<'a> ReplacementPlan<'a> {
 struct Plan {
     deficit: Vec<QuotaDeficit>,
     pool: Option<String>,
-    dial: Option<(usize, AttemptCause)>,
+    /// The start: candidate, cause and, for an ordinary start, the
+    /// directions whose degradation holds it.
+    dial: Option<(usize, AttemptCause, Directions)>,
+    /// The start fills a quota with a primary percent: the new member joins
+    /// with its outbound directions standby until an evaluation admits it.
+    standby_start: bool,
     needed: Directions,
     drain: Vec<MemberId>,
     replace_limit: usize,
     epoch: u64,
     next: Option<Instant>,
+    /// The timed gate behind `next`, when one is.
+    retry: Option<ControllerBlock>,
     blocked: Option<ControllerBlock>,
     suppressed: Vec<BlockedStart>,
     affinity: Vec<QuotaAffinityView>,
@@ -2318,12 +2664,14 @@ impl Plan {
     /// A target dial that drains a member is a replacement.
     fn mark_replace(&mut self, drain: &[MemberId]) {
         if !drain.is_empty()
-            && let Some((_, cause @ AttemptCause::Target)) = &mut self.dial
+            && let Some((_, cause @ AttemptCause::Target, _)) = &mut self.dial
         {
             *cause = AttemptCause::Replace;
         }
     }
 
+    /// Applies one start opportunity's result: the only place a choice's
+    /// suppressions, retry and block reach the plan.
     fn consider(&mut self, selection: CandidateSelection) -> Option<usize> {
         if selection.dial.is_none()
             && selection
@@ -2331,13 +2679,14 @@ impl Plan {
                 .iter()
                 .any(|s| s.reason == RetryAdmission::AlreadyInFlight)
         {
-            self.blocked = Some(ControllerBlock::Execution);
+            self.blocked = Some(ControllerBlock::InFlight);
         }
         self.suppressed.extend(selection.suppressed);
         if let Some((at, reason)) = selection.retry
             && self.next.is_none_or(|next| at <= next)
         {
             self.next = Some(at);
+            self.retry = Some(reason);
             self.blocked = Some(reason);
         }
         selection.dial
@@ -2347,7 +2696,10 @@ impl Plan {
         matches!(
             self.blocked,
             Some(
-                ControllerBlock::Execution | ControllerBlock::Cleanup | ControllerBlock::QueueFull
+                ControllerBlock::Execution
+                    | ControllerBlock::InFlight
+                    | ControllerBlock::Cleanup
+                    | ControllerBlock::QueueFull
             )
         )
     }
@@ -2359,8 +2711,8 @@ impl Plan {
             .any(|start| start.reason == RetryAdmission::CandidateAvoided)
         {
             ControllerBlock::CandidateAvoided
-        } else if self.next.is_some() {
-            ControllerBlock::Retry
+        } else if let Some(retry) = self.retry {
+            retry
         } else if self
             .suppressed
             .iter()
@@ -2374,7 +2726,7 @@ impl Plan {
 
     /// Records a running batch attempt. Once it has started, each further
     /// due start of its key that it holds back counts one in-flight
-    /// suppression, once per attempt; rescans add none (cooldown.md).
+    /// suppression, once per attempt; rescans add none.
     fn hold_behind<D: Driver>(
         &self,
         dial: &mut InProgress,
@@ -2395,23 +2747,29 @@ impl Plan {
             .in_flight
             .get(&dial.index)
             .map_or(0, |missing| missing.saturating_sub(1));
-        if waiting <= dial.held {
+        if waiting == 0 {
             return;
         }
+        // Each waiting start reports in its own slot of the current
+        // opportunity; the cache counts each once, and the next attempt's
+        // start opens a new opportunity.
         let controller = &binding.controller;
         session.command(|state| {
             if state.controller_current((binding.generation, revision)) {
-                for _ in dial.held..waiting {
-                    let candidate = controller.candidate(dial.index);
-                    controller.cache.suppress(
+                let candidate = controller.candidate(dial.index);
+                let key = super::cache::candidate_key(candidate.key(), &candidate);
+                for slot in 1..=waiting as u64 {
+                    let opportunity = binding.owner.starts.opportunity(&key, slot);
+                    controller.cache.suppress_start(
                         candidate.key(),
                         &candidate,
-                        RetryAdmission::AlreadyInFlight,
+                        &opportunity,
+                        super::cache::StartKind::Ordinary,
+                        ControllerBlock::InFlight,
                     );
                 }
             }
         });
-        dial.held = waiting;
     }
 
     fn count_due_starts<D: Driver>(
@@ -2419,6 +2777,7 @@ impl Plan {
         binding: &Binding<D>,
         session: &Session<D>,
         revision: u64,
+        stagger: Option<Instant>,
     ) {
         let due = || {
             self.suppressed.iter().filter(|start| {
@@ -2428,14 +2787,22 @@ impl Plan {
         if due().next().is_none() {
             return;
         }
+        let recovery = if self.needed == Directions::NONE {
+            super::cache::StartKind::Ordinary
+        } else {
+            super::cache::StartKind::Recovery {
+                cutoff: recovery_cutoff(session, binding.controller.timeout),
+                stagger,
+            }
+        };
         session.command(|state| {
             if state.controller_current((binding.generation, revision)) {
                 for start in due() {
                     binding.controller.source.suppress_due(
                         &binding.owner,
                         &binding.controller.candidate(start.index),
-                        self.needed != Directions::NONE,
-                        start.reason,
+                        recovery,
+                        ControllerBlock::from_admission(start.reason),
                     );
                 }
             }
@@ -2492,6 +2859,53 @@ impl Plan {
         });
     }
 
+    /// Installs each matched member's candidate preferences, with every
+    /// direction standby where a quota's primary percent keeps the member
+    /// standby.
+    fn install_preferences<D: Driver>(
+        binding: &Binding<D>,
+        session: &Session<D>,
+        target: &SessionTarget,
+        slots: &QuotaMatching,
+        (members, at): (&[MemberSnapshot], Instant),
+    ) {
+        let controller = &binding.controller;
+        let (standby, flipped) = binding.assign_roles(slots, members, at);
+        for (&quota, member) in slots.quota_slots.iter().zip(&slots.members) {
+            if let Some(index) = *member {
+                let member = &members[index];
+                let rule = slots.quotas[quota].1;
+                let Some(path) = rule
+                    .candidates
+                    .iter()
+                    .find(|path| Some(&path.id) == member.candidate.as_ref())
+                else {
+                    continue;
+                };
+                let candidate = controller.by_id[&path.id];
+                let mut send = controller.priority(candidate, path.send);
+                let mut receive = controller.priority(candidate, path.receive);
+                if standby.contains(&member.id) {
+                    send.standby = true;
+                    receive.standby = true;
+                }
+                session.install_member_preferences(
+                    (binding.generation, target.revision),
+                    &member.pipes,
+                    send,
+                    receive,
+                );
+            }
+        }
+        // A role flip is a capacity change for hosts that watch it.
+        if flipped && session.notify_role_change((binding.generation, target.revision)) {
+            #[cfg(test)]
+            binding
+                .role_notices
+                .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        }
+    }
+
     fn new<D: Driver>(
         binding: &Binding<D>,
         session: &Session<D>,
@@ -2503,11 +2917,13 @@ impl Plan {
     ) -> Self {
         let controller = &binding.controller;
         let schedule = &binding.dial_after;
+        schedule.resolve_degradation(SessionApi::id(session), capacity, (members, stats), at);
         let ReplacementPlan {
             retiring,
             avoided,
             epoch,
             mut next,
+            retry,
             stale,
         } = ReplacementPlan::new(
             binding,
@@ -2532,11 +2948,13 @@ impl Plan {
             deficit: slots.deficits(),
             pool: None,
             dial: None,
+            standby_start: false,
             needed: need,
             drain: Vec::new(),
             replace_limit: 1,
             epoch,
             next,
+            retry,
             blocked: stale.then_some(ControllerBlock::StaleDecision),
             suppressed: Vec::new(),
             affinity: Vec::new(),
@@ -2545,28 +2963,7 @@ impl Plan {
             in_flight_quotas: BTreeSet::new(),
         };
         let need = plan.needed;
-        for (&quota, member) in slots.quota_slots.iter().zip(&slots.members) {
-            if let Some(index) = *member {
-                let member = &members[index];
-                let rule = slots.quotas[quota].1;
-                let Some(path) = rule
-                    .candidates
-                    .iter()
-                    .find(|path| Some(&path.id) == member.candidate.as_ref())
-                else {
-                    continue;
-                };
-                let candidate = controller.by_id[&path.id];
-                let send = controller.priority(candidate, path.send);
-                let receive = controller.priority(candidate, path.receive);
-                session.install_member_preferences(
-                    (binding.generation, target.revision),
-                    &member.pipes,
-                    send,
-                    receive,
-                );
-            }
-        }
+        Self::install_preferences(binding, session, target, &slots, (members, at));
         let anchored = binding.observe_affinity(session, target, &slots, members, at, &mut plan);
         if need != Directions::NONE {
             let all: Vec<_> = controller
@@ -2588,7 +2985,7 @@ impl Plan {
                 &anchored,
             )) {
                 let expected = controller.member_spec(index).expected();
-                plan.dial = Some((index, AttemptCause::Recovery));
+                plan.dial = Some((index, AttemptCause::Recovery, Directions::NONE));
                 plan.blocked = None;
                 plan.needed = need.difference(need.difference(expected));
                 plan.epoch = 0;
@@ -2655,7 +3052,13 @@ impl Plan {
                 filtered.as_ref().map_or(rule, |(filtered, _)| filtered),
                 at,
             );
-            if let Some((_, suppressed)) = filtered {
+            if let Some((_, mut suppressed)) = filtered {
+                // Avoided candidates ranked after the starter were not due.
+                if let Some(dial) = selection.dial {
+                    let rank = |index| controller.ordinary_rank(schedule, index, rule, at);
+                    let started = rank(dial);
+                    suppressed.retain(|blocked| rank(blocked.index) < started);
+                }
                 selection.suppressed.extend(suppressed);
             }
             if selection.dial.is_none() {
@@ -2666,7 +3069,8 @@ impl Plan {
                     drain.retain(|id| !retiring.contains(id));
                     plan.epoch = 0;
                 }
-                plan.dial = Some((index, AttemptCause::Target));
+                plan.dial = Some((index, AttemptCause::Target, rule.directions));
+                plan.standby_start = rule.primary_percent != 0;
                 plan.pool = Some(group.id.clone());
                 let count: usize = group
                     .quotas
@@ -2709,7 +3113,8 @@ impl Plan {
                         quota,
                         at,
                     )) {
-                        plan.dial = Some((candidate, AttemptCause::Target));
+                        plan.dial = Some((candidate, AttemptCause::Target, quota.directions));
+                        plan.standby_start = quota.primary_percent != 0;
                         plan.pool = Some(group.id.clone());
                         drain.push(members[index].id);
                         break;
@@ -2734,7 +3139,8 @@ impl Plan {
                 if let Some(candidate) = plan.consider(selection)
                     && let Some(retire) = retire
                 {
-                    plan.dial = Some((candidate, AttemptCause::Target));
+                    plan.dial = Some((candidate, AttemptCause::Target, rule.directions));
+                    plan.standby_start = rule.primary_percent != 0;
                     plan.pool = Some(group.id.clone());
                     drain.push(retire);
                     break;
@@ -2761,8 +3167,8 @@ struct InProgress {
     attempt: Attempt,
     index: usize,
     slot: usize,
-    /// Starts counted as waiting behind this attempt.
-    held: usize,
+    /// The directions whose degradation holds the batch's next start.
+    need: Directions,
 }
 
 struct Recovery<D: Driver> {
@@ -2949,8 +3355,8 @@ impl<D: Driver> Binding<D> {
                 self.controller.source.suppress_due(
                     &self.owner,
                     &self.controller.candidate(*index),
-                    false,
-                    RetryAdmission::Stale,
+                    super::cache::StartKind::Ordinary,
+                    ControllerBlock::StaleDecision,
                 );
             }
         }
@@ -3057,7 +3463,10 @@ impl<D: Driver> Binding<D> {
                     let (selection, _) =
                         controller.affinity_probe(schedule, session, path, rule.directions, at);
                     if selection.dial.is_none() {
-                        view.blocked = selection.suppressed.first().map(|s| s.reason);
+                        view.blocked = selection
+                            .suppressed
+                            .first()
+                            .map(|s| ControllerBlock::from_admission(s.reason));
                     }
                 }
                 let ahead = controller.return_target((schedule, session), rule, index, at);
@@ -3109,13 +3518,17 @@ impl<D: Driver> Binding<D> {
         }
         match plan.blocked {
             Some(
-                ControllerBlock::Execution | ControllerBlock::Cleanup | ControllerBlock::QueueFull,
+                ControllerBlock::Execution
+                | ControllerBlock::InFlight
+                | ControllerBlock::Cleanup
+                | ControllerBlock::QueueFull,
             ) => {}
             // Work in progress waits for its commit, not for domain permits:
             // withdraw the demand a renewed target queued so arbitration
             // does not keep waking this binding.
             Some(
                 ControllerBlock::Stability
+                | ControllerBlock::Confirmation
                 | ControllerBlock::Coverage
                 | ControllerBlock::StaleDecision,
             ) if active => {
@@ -3125,10 +3538,15 @@ impl<D: Driver> Binding<D> {
             // deadline gives up its ready position; it enters again at the
             // tail once ready.
             Some(
-                ControllerBlock::Retry
+                ControllerBlock::Cooling
+                | ControllerBlock::RecoveryWait
+                | ControllerBlock::PeerRetry
+                | ControllerBlock::RefusalBackoff
                 | ControllerBlock::DialAfter
                 | ControllerBlock::Deadline
                 | ControllerBlock::Capacity
+                | ControllerBlock::StaleTarget
+                | ControllerBlock::OwnerClosed
                 | ControllerBlock::NoJoinCapacity
                 | ControllerBlock::NoEligibleCandidate
                 | ControllerBlock::CandidateAvoided
@@ -3158,6 +3576,113 @@ impl<D: Driver> Binding<D> {
             }
         }
         true
+    }
+
+    /// Evaluates the roles of every quota from the roles last applied,
+    /// records those of the quotas with a primary percent and returns the
+    /// standby members and whether a role flipped. A quota whose percent
+    /// became zero returns its members to primary, which flips the standby
+    /// ones.
+    fn assign_roles(
+        &self,
+        slots: &QuotaMatching<'_>,
+        members: &[MemberSnapshot],
+        at: Instant,
+    ) -> (BTreeSet<MemberId>, bool) {
+        let controller = &self.controller;
+        let d160 = controller.choice == ChoicePolicy::D160;
+        let mut applied = lock(&self.roles);
+        let mut next = BTreeMap::new();
+        let mut standby = BTreeSet::new();
+        let mut flipped = false;
+        let empty = roles::Applied::new();
+        for (quota, (group, rule)) in slots.quotas.iter().enumerate() {
+            let key = (group.id.clone(), rule.id.clone());
+            let previous = applied.get(&key).unwrap_or(&empty);
+            if rule.primary_percent == 0 && previous.is_empty() {
+                continue;
+            }
+            let candidates: BTreeMap<_, _> = rule
+                .candidates
+                .iter()
+                .map(|path| {
+                    let index = controller.by_id[&path.id];
+                    let candidate = controller.candidate(index);
+                    let score = controller.score(index, at);
+                    let degraded = self
+                        .dial_after
+                        .degraded_until(&path.id, rule.directions)
+                        .is_some_and(|end| at < end);
+                    let role = roles::RoleCandidate {
+                        order: order_key(
+                            candidate.standby,
+                            candidate.tier,
+                            d160.then_some(score.score),
+                            index,
+                        ),
+                        standby: candidate.standby,
+                        tier: candidate.tier,
+                        score,
+                        degraded,
+                    };
+                    (&path.id, role)
+                })
+                .collect();
+            let inputs: Vec<_> = slots
+                .quota_members(quota, members)
+                .into_iter()
+                .map(|member| roles::RoleInput {
+                    id: member.id,
+                    candidate: member.candidate.as_ref().and_then(|id| candidates.get(id)),
+                    settled: member.stable.contains(member.expected),
+                    held: !member.held.is_empty(),
+                })
+                .collect();
+            let ranking = roles::RoleRanking {
+                percent: rule.primary_percent,
+                ratio: controller.upgrade_ratio,
+                d160,
+            };
+            let roles = roles::evaluate(ranking, &inputs, previous);
+            flipped |= roles::flipped(rule.primary_percent, previous, &roles);
+            if rule.primary_percent != 0 {
+                standby.extend(roles.iter().filter(|&(_, &p)| !p).map(|(&id, _)| id));
+                next.insert(key, roles);
+            }
+        }
+        *applied = next;
+        (standby, flipped)
+    }
+
+    /// The applied roles of the target's quotas with a primary percent.
+    fn roles_view(&self, target: &SessionTarget) -> Vec<QuotaRoles> {
+        let applied = lock(&self.roles);
+        let mut out: Vec<_> = target
+            .groups
+            .iter()
+            .flat_map(|group| group.quotas.iter().map(move |quota| (group, quota)))
+            .filter(|(_, quota)| quota.primary_percent != 0)
+            .map(|(group, quota)| {
+                let mut view = QuotaRoles {
+                    group: group.id.clone(),
+                    quota: quota.id.clone(),
+                    primary_percent: quota.primary_percent,
+                    primary: Vec::new(),
+                    standby: Vec::new(),
+                };
+                let key = (group.id.clone(), quota.id.clone());
+                for (&id, &primary) in applied.get(&key).into_iter().flatten() {
+                    if primary {
+                        view.primary.push(id);
+                    } else {
+                        view.standby.push(id);
+                    }
+                }
+                view
+            })
+            .collect();
+        out.sort_unstable_by(|a, b| (&a.group, &a.quota).cmp(&(&b.group, &b.quota)));
+        out
     }
 
     fn publish_snapshot(
@@ -3207,6 +3732,7 @@ impl<D: Driver> Binding<D> {
             domain_cleanup,
             affinity: plan.affinity,
             affinity_switches: lock(&self.affinity).switches,
+            roles: self.roles_view(target),
         });
     }
 }
@@ -3329,7 +3855,7 @@ async fn reconcile<D: Driver>(binding: Arc<Binding<D>>) {
             if let Some(due) = recovery.stagger.filter(|&due| due > at) {
                 plan.next = earliest(plan.next, Some(due));
             } else if recovery.awaiting_start.is_none() {
-                plan.count_due_starts(&binding, &session, target.revision);
+                plan.count_due_starts(&binding, &session, target.revision, recovery.stagger);
                 if plan.dial.is_some() {
                     match apply_plan(
                         &binding,
@@ -3364,7 +3890,7 @@ async fn reconcile<D: Driver>(binding: Arc<Binding<D>>) {
         } else {
             let epoch_ready = plan.epoch <= session.epoch().unwrap_or(0);
             if epoch_ready {
-                plan.count_due_starts(&binding, &session, target.revision);
+                plan.count_due_starts(&binding, &session, target.revision, None);
             }
             if (plan.dial.is_some() || !plan.drain.is_empty()) && plan.blocked.is_none() {
                 if epoch_ready {
@@ -3398,7 +3924,7 @@ async fn reconcile<D: Driver>(binding: Arc<Binding<D>>) {
             }
         }
         if plan.blocked == Some(ControllerBlock::DialAfter)
-            && let Some((index, _)) = plan.dial
+            && let Some((index, ..)) = plan.dial
         {
             let after = binding
                 .dial_after
@@ -3410,7 +3936,7 @@ async fn reconcile<D: Driver>(binding: Arc<Binding<D>>) {
         }
         let active = in_progress.is_some() || !recovery.running.is_empty();
         if !active && plan.dial.is_none() && plan.suppressed.is_empty() && plan.deficit.is_empty() {
-            binding.owner.starts.finish_ordinary();
+            binding.owner.starts.end();
         }
         if !binding.update_pending(target.revision, &mut plan, active, need) {
             continue;
@@ -3513,7 +4039,12 @@ fn drive_batch<D: Driver>(
             if dial.slot + 1 == job.count {
                 true
             } else {
-                match start_replacement(binding, target, &job.change, dial.index, dial.slot + 1) {
+                match start_replacement(
+                    binding,
+                    target,
+                    &job.change,
+                    (dial.index, dial.slot + 1, dial.need),
+                ) {
                     Ok(next) => {
                         *dial = next;
                         return BatchProgress::Advanced;
@@ -3557,8 +4088,12 @@ fn apply_plan<D: Driver>(
     (admission, recovery): (&mut Option<ChangeAdmissionFor<D>>, Option<&mut Recovery<D>>),
 ) -> Result<Option<Batch<D>>, ControllerBlock> {
     let _install = lock(&binding.install);
-    if *binding.stop.borrow() || binding.target.borrow().revision != target.revision {
-        return Err(ControllerBlock::Capacity);
+    if let Some(block) = ControllerBlock::superseded(
+        *binding.stop.borrow(),
+        binding.target.borrow().revision,
+        target.revision,
+    ) {
+        return Err(block);
     }
     let controller = &binding.controller;
     let owner = &binding.owner;
@@ -3568,7 +4103,7 @@ fn apply_plan<D: Driver>(
     let mut request = ChangeRequest::new(capacity, controller.timeout);
     request.drain.clone_from(&plan.drain);
     request.min_epoch = plan.epoch;
-    let Some((index, cause)) = plan.dial else {
+    let Some((index, cause, need)) = plan.dial else {
         let change = session
             .begin_target_change(request, Some((binding.generation, target.revision)))
             .map_err(|error| blocked(&error))?;
@@ -3581,27 +4116,31 @@ fn apply_plan<D: Driver>(
     // The key this attempt starts under, for admission, its feedback and
     // the release of its token alike.
     let candidate = controller.candidate(index);
-    let count_block = |error: ChangeError| {
-        let reason = match error {
-            ChangeError::Coverage => RetryAdmission::Coverage,
-            ChangeError::Unauthorized => RetryAdmission::Unauthorized,
-            ChangeError::Deadline => RetryAdmission::Deadline,
-            ChangeError::Capacity | ChangeError::Busy(_) => RetryAdmission::Capacity,
-            _ => RetryAdmission::Stale,
-        };
-        controller
-            .source
-            .suppress_due(owner, &candidate, cause == AttemptCause::Recovery, reason);
-        blocked(&error)
+    let (cutoff, stagger) = if cause == AttemptCause::Recovery {
+        (
+            recovery_cutoff(session, controller.timeout),
+            recovery.as_ref().and_then(|recovery| recovery.stagger),
+        )
+    } else {
+        (None, None)
     };
-    let cutoff = (cause == AttemptCause::Recovery)
-        .then(|| recovery_cutoff(session, controller.timeout))
-        .flatten();
     let gate = binding
         .dial_after
         .gate(controller.id(index))
-        .with_recovery_cutoff(cutoff);
-    let spec = controller.member_spec(index);
+        .with_recovery(cutoff, stagger)
+        .with_degradation(need);
+    let recovery_start = gate.start_kind(cause == AttemptCause::Recovery);
+    let count_block = |error: ChangeError| {
+        let block = start_blocked(&error);
+        controller
+            .source
+            .suppress_due(owner, &candidate, recovery_start, block);
+        block
+    };
+    let mut spec = controller.member_spec(index);
+    if plan.standby_start {
+        roles::join_standby(&mut spec);
+    }
     let count = if request.drain.is_empty() {
         1
     } else {
@@ -3671,7 +4210,7 @@ fn apply_plan<D: Driver>(
                 }
             }
         });
-    if !matches!(next, Err(ChangeError::Capacity | ChangeError::Busy(_))) {
+    if !matches!(next, Err(ChangeError::Capacity)) {
         *admission = None;
     }
     if matches!(next, Err(ChangeError::Deadline)) {
@@ -3715,7 +4254,7 @@ fn apply_plan<D: Driver>(
         attempt,
         index,
         slot,
-        held: 0,
+        need,
     };
     if let Some(recovery) = recovery {
         recovery.start(change, dial);
@@ -3733,16 +4272,22 @@ fn start_replacement<D: Driver>(
     binding: &Binding<D>,
     target: &SessionTarget,
     change: &CapacityChangeFor<D>,
-    index: usize,
-    slot: usize,
+    (index, slot, need): (usize, usize, Directions),
 ) -> Result<InProgress, ControllerBlock> {
     let _install = lock(&binding.install);
-    if *binding.stop.borrow() || binding.target.borrow().revision != target.revision {
-        return Err(ControllerBlock::Capacity);
+    if let Some(block) = ControllerBlock::superseded(
+        *binding.stop.borrow(),
+        binding.target.borrow().revision,
+        target.revision,
+    ) {
+        return Err(block);
     }
     let controller = &binding.controller;
     let candidate = controller.candidate(index);
-    let gate = binding.dial_after.gate(controller.id(index));
+    let gate = binding
+        .dial_after
+        .gate(controller.id(index))
+        .with_degradation(need);
     binding
         .owner
         .enqueue()
@@ -3772,7 +4317,7 @@ fn start_replacement<D: Driver>(
         attempt,
         index,
         slot,
-        held: 0,
+        need,
     })
 }
 
@@ -3801,8 +4346,12 @@ fn commit_change<D: Driver>(
     change: &CapacityChangeFor<D>,
 ) -> Result<(), ControllerBlock> {
     let _install = lock(&binding.install);
-    if *binding.stop.borrow() || binding.target.borrow().revision != target.revision {
-        return Err(ControllerBlock::Capacity);
+    if let Some(block) = ControllerBlock::superseded(
+        *binding.stop.borrow(),
+        binding.target.borrow().revision,
+        target.revision,
+    ) {
+        return Err(block);
     }
     let owner = &binding.owner;
     let mut cleanup = None;
@@ -3854,6 +4403,19 @@ fn commit_change<D: Driver>(
     Ok(())
 }
 
+/// The reason a blocked start reports and counts: [`blocked`], except
+/// that missing direction coverage on a start means the candidate cannot
+/// supply the needed directions (`coverage` names a retirement that would
+/// remove required coverage, which no start reports).
+fn start_blocked(error: &ChangeError) -> ControllerBlock {
+    match error {
+        ChangeError::Coverage => ControllerBlock::NoEligibleCandidate,
+        error => blocked(error),
+    }
+}
+
+/// The one classification of a capacity change error, for the snapshot and
+/// the suppression counters alike.
 fn blocked(error: &ChangeError) -> ControllerBlock {
     match error {
         ChangeError::Deadline => ControllerBlock::Deadline,
@@ -3862,6 +4424,11 @@ fn blocked(error: &ChangeError) -> ControllerBlock {
         ChangeError::StaleDecision => ControllerBlock::StaleDecision,
         ChangeError::Unstable => ControllerBlock::Stability,
         ChangeError::Epoch => ControllerBlock::Epoch,
+        ChangeError::Unconfirmed => ControllerBlock::Confirmation,
+        ChangeError::Closed(_) => ControllerBlock::OwnerClosed,
+        ChangeError::Stale | ChangeError::Cancelled | ChangeError::UnknownMember(_) => {
+            ControllerBlock::StaleTarget
+        }
         _ => ControllerBlock::Capacity,
     }
 }
@@ -4088,8 +4655,11 @@ impl<D: Driver> State<D> {
 }
 
 impl<D: Driver> Session<D> {
-    /// Updates the local receive service preference of an attachment.
-    /// The preference is evaluated by this endpoint's driver.
+    /// Updates the receive service preference of an attachment: this
+    /// endpoint's driver orders its reads by it, and its standby flag and
+    /// tier are sent to the peer as the receive request (`PIPE_STATUS`),
+    /// replacing the earlier one. `None` removes the local order and leaves
+    /// the request in force.
     ///
     /// # Errors
     ///
@@ -4111,6 +4681,18 @@ impl<D: Driver> Session<D> {
     #[must_use]
     pub fn local_receive_preference(&self, pipe: PipeId) -> Option<PathPreference> {
         self.shared().lock().core.local_receive_preference(pipe)
+    }
+
+    /// Notifies a capacity change for the binding revision `stamp`; false
+    /// when a newer binding or revision owns the session.
+    fn notify_role_change(&self, stamp: (u64, u64)) -> bool {
+        self.command(|state| {
+            let current = state.control.as_ref().and_then(|c| c.changes.controller) == Some(stamp);
+            if current {
+                state.notify_capacity_change();
+            }
+            current
+        })
     }
 
     fn install_member_preferences(
@@ -4154,6 +4736,37 @@ mod recovery_tests {
         assert_eq!(need.0, Directions::NONE);
         assert!(!need.includes(Directions::BOTH));
     }
+
+    /// A blocked start counts under the reason the snapshot reports, never
+    /// merged; only missing coverage on a start reads as
+    /// `no_eligible_candidate`.
+    #[test]
+    fn a_blocked_start_counts_the_snapshot_reason() {
+        use super::{ChangeError, ControllerBlock, blocked, start_blocked};
+
+        for error in [
+            ChangeError::Deadline,
+            ChangeError::Unauthorized,
+            ChangeError::StaleDecision,
+            ChangeError::Unstable,
+            ChangeError::Epoch,
+            ChangeError::Unconfirmed,
+            ChangeError::Stale,
+            ChangeError::Cancelled,
+            ChangeError::Capacity,
+        ] {
+            assert_eq!(start_blocked(&error), blocked(&error), "{error:?}");
+        }
+        assert_eq!(
+            start_blocked(&ChangeError::StaleDecision),
+            ControllerBlock::StaleDecision
+        );
+        assert_eq!(
+            start_blocked(&ChangeError::Coverage),
+            ControllerBlock::NoEligibleCandidate
+        );
+        assert_eq!(blocked(&ChangeError::Coverage), ControllerBlock::Coverage);
+    }
 }
 
 #[cfg(all(test, feature = "tokio"))]
@@ -4168,7 +4781,7 @@ pub(super) mod owner_tests {
         .await
     }
 
-    async fn session_with_policy(
+    pub(in crate::driver) async fn session_with_policy(
         policy: crate::SessionPolicy,
         clock_domain: ClockDomain,
     ) -> (crate::Session, crate::Session, crate::Listener) {
@@ -4810,7 +5423,172 @@ pub(super) mod owner_tests {
         .unwrap();
     }
 
-    struct PausedTokioClock;
+    /// A one-member request with a 10 s deadline.
+    fn manual_member(session: &crate::Session) -> CapacityChangeFor<super::super::tokio::Tokio> {
+        let mut request = ChangeRequest::new(session.capacity(), Duration::from_secs(10));
+        request.add.push(MemberSpec {
+            candidate: None,
+            attachments: vec![crate::AttachmentSpec::new(
+                Directions::BOTH,
+                crate::PipeOptions::default(),
+            )],
+        });
+        session.begin_change(request).unwrap()
+    }
+
+    async fn manual_session(
+        time: &watch::Sender<Instant>,
+    ) -> (crate::Session, crate::Session, crate::Listener) {
+        session_with_policy(
+            crate::SessionPolicy::with_steady_attachments(6),
+            ClockDomain::with_source(Manual(time.clone())),
+        )
+        .await
+    }
+
+    /// The host cancels a batch past its deadline before the deadline
+    /// verdict ran: the cancellation keeps its reason.
+    #[tokio::test]
+    async fn cancel_before_the_verdict_is_no_deadline() {
+        tokio::time::timeout(Duration::from_secs(10), async {
+            let time = watch::Sender::new(Instant::now());
+            let (session, _peer, _listener) = manual_session(&time).await;
+            let change = manual_member(&session);
+            let attempt = change
+                .start_member(
+                    0,
+                    crate::CarrierOpener::new(|_| {
+                        std::future::pending::<std::io::Result<Vec<crate::PipeIo>>>()
+                    }),
+                )
+                .unwrap();
+            // Past the deadline, with no turn for its verdict in between.
+            time.send_modify(|now| *now += Duration::from_secs(11));
+            change.cancel();
+            assert_eq!(attempt.wait().await.reason, AttemptReason::NoLongerNeeded);
+        })
+        .await
+        .unwrap();
+    }
+
+    /// An opener failure applied after the deadline verdict ran is the
+    /// verdict's: the attempt ended with the deadline, without the refusal.
+    #[tokio::test]
+    async fn refusal_after_the_verdict_is_the_deadline() {
+        tokio::time::timeout(Duration::from_secs(10), async {
+            let time = watch::Sender::new(Instant::now());
+            let (session, _peer, _listener) = manual_session(&time).await;
+            let change = manual_member(&session);
+            let (release, gate) = tokio::sync::oneshot::channel::<()>();
+            let (opened, mut started) = watch::channel(false);
+            let gate = Mutex::new(Some(gate));
+            let attempt = change
+                .start_member(
+                    0,
+                    crate::CarrierOpener::new(move |_| {
+                        opened.send_replace(true);
+                        let gate = gate.lock().unwrap().take().expect("one open");
+                        async move {
+                            let _ = gate.await;
+                            Err::<Vec<crate::PipeIo>, _>(
+                                crate::CarrierRetryAfter::new(Duration::from_secs(30)).into(),
+                            )
+                        }
+                    }),
+                )
+                .unwrap();
+            started.wait_for(|&open| open).await.unwrap();
+            time.send_modify(|now| *now += Duration::from_secs(11));
+            let result = attempt.wait().await;
+            let _ = release.send(());
+            tokio::task::yield_now().await;
+            assert_eq!(result.reason, AttemptReason::Deadline);
+            assert!(result.open_error.is_none());
+            assert_eq!(attempt.wait().await.reason, AttemptReason::Deadline);
+            assert!(matches!(change.commit(), Err(ChangeError::Deadline)));
+        })
+        .await
+        .unwrap();
+    }
+
+    static SAMPLING: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+    static SAMPLED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+    /// A recovery sampler the test holds until it lets go.
+    fn held_sample() -> f64 {
+        SAMPLING.store(true, std::sync::atomic::Ordering::SeqCst);
+        while !SAMPLED.load(std::sync::atomic::Ordering::SeqCst) {
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        1.0
+    }
+
+    /// A refusal applied before the deadline, whose result still waits for
+    /// its recovery sample when the deadline passes and its verdict runs,
+    /// stays a refusal with its retry-after.
+    #[tokio::test]
+    async fn refusal_before_the_verdict_keeps_its_retry_after() {
+        tokio::time::timeout(Duration::from_secs(10), async {
+            let time = watch::Sender::new(Instant::now());
+            let clock = ClockDomain::with_source(Manual(time.clone()));
+            let (session, _peer, _listener) = session_with_policy(
+                crate::SessionPolicy::with_steady_attachments(6),
+                clock.clone(),
+            )
+            .await;
+            let calls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+            let candidate = crate::Candidate::new(crate::CarrierKind::Streaming, {
+                let calls = calls.clone();
+                move || {
+                    let first = calls.fetch_add(1, std::sync::atomic::Ordering::SeqCst) == 0;
+                    async move {
+                        if first {
+                            Err(crate::CarrierRetryAfter::new(Duration::from_secs(30)).into())
+                        } else {
+                            std::future::pending::<std::io::Result<crate::PipeIo>>().await
+                        }
+                    }
+                }
+            })
+            .with_identity("refusing", "refusing");
+            let mut config = CarrierCacheConfig::default();
+            config.clock_domain = clock.clone();
+            config.recovery_sample = held_sample;
+            let mut opts = ControllerOptions::new("refusal-before-verdict", vec![candidate]);
+            opts.cache = Some(CarrierCache::new(config).unwrap());
+            opts.clock_domain = clock;
+            let ctl = SessionController::new(opts).unwrap();
+            session.pipe(PipeId(0)).unwrap().abort().unwrap();
+            let handle = ctl.manage(&session, SessionTarget::default()).unwrap();
+            while !SAMPLING.load(std::sync::atomic::Ordering::SeqCst) {
+                tokio::time::sleep(Duration::from_millis(1)).await;
+            }
+            // The refusal is applied; its result waits for the sample. The
+            // deadline passes and its verdict runs before the sample.
+            time.send_modify(|now| *now += Duration::from_secs(11));
+            tokio::time::sleep(Duration::from_millis(50)).await;
+            SAMPLED.store(true, std::sync::atomic::Ordering::SeqCst);
+            let result = loop {
+                if let Some(result) = handle.snapshot().last_attempt {
+                    break result;
+                }
+                tokio::time::sleep(Duration::from_millis(1)).await;
+            };
+            assert_eq!(result.reason, AttemptReason::DialFailed, "{result:?}");
+            let retry = result
+                .open_error
+                .as_ref()
+                .and_then(|error| error.get_ref())
+                .and_then(|error| error.downcast_ref::<crate::CarrierRetryAfter>());
+            assert!(retry.is_some(), "{result:?}");
+            assert_eq!(calls.load(std::sync::atomic::Ordering::SeqCst), 1);
+            handle.release().unwrap();
+        })
+        .await
+        .unwrap();
+    }
+
+    pub(in crate::driver) struct PausedTokioClock;
 
     impl crate::MonotonicClock for PausedTokioClock {
         fn now(&self) -> Instant {
@@ -4909,6 +5687,99 @@ pub(super) mod owner_tests {
         .unwrap();
     }
 
+    /// A replacement batch's later member starts through the batch's
+    /// quota directions: a degradation that appears while the first member
+    /// opens holds the next one as cooling.
+    #[tokio::test(start_paused = true)]
+    async fn a_replacement_batch_rechecks_degradation_for_its_next_member() {
+        tokio::time::timeout(Duration::from_secs(5), async {
+            let clock = ClockDomain::with_source(PausedTokioClock);
+            let mut policy = crate::SessionPolicy::with_steady_attachments(4);
+            policy.limits.join_headroom = 2;
+            let (session, _peer, listener) = session_with_policy(policy, clock.clone()).await;
+            let control: Arc<Mutex<Option<SessionControl<crate::driver::tokio::Tokio>>>> =
+                Arc::default();
+            let opened = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+            let candidate = {
+                let (control, opened) = (control.clone(), opened.clone());
+                crate::Candidate::new(crate::CarrierKind::Streaming, move || {
+                    if let Some(control) = lock(&control).as_ref() {
+                        opened.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                        let end =
+                            crate::MonotonicClock::now(&PausedTokioClock) + Duration::from_secs(60);
+                        control.accept_degradation(&"next".into(), Directions::SEND, end);
+                    }
+                    let (near, far) = tokio::io::duplex(64 * 1024);
+                    let joins = listener.clone();
+                    tokio::spawn(async move {
+                        let _ = joins
+                            .handle_pipe(crate::PipeIo::new(far), crate::PipeHint::default())
+                            .await;
+                    });
+                    async move { Ok(crate::PipeIo::new(near)) }
+                })
+                .with_identity("next", "next")
+            };
+            let mut old = Vec::new();
+            for _ in 0..3 {
+                let mut req = ChangeRequest::new(session.capacity(), Duration::from_secs(10));
+                req.add.push(MemberSpec {
+                    candidate: Some("next".into()),
+                    attachments: candidate.layout.clone(),
+                });
+                let change = session.begin_change(req).unwrap();
+                let result = change
+                    .start_member(0, candidate.opener())
+                    .unwrap()
+                    .wait()
+                    .await;
+                assert_eq!(result.reason, AttemptReason::Confirmed);
+                change.commit().unwrap();
+                old.push(result.member.unwrap());
+            }
+            let mut opts = ControllerOptions::new("batch-degradation", vec![candidate]);
+            opts.clock_domain = clock;
+            let ctl = SessionController::new(opts).unwrap();
+            let target = SessionTarget {
+                revision: 1,
+                groups: vec![GroupTarget {
+                    max_replace_batch: NonZeroUsize::new(2),
+                    id: "main".into(),
+                    quotas: vec![MemberQuota {
+                        affinity: None,
+                        primary_percent: 0,
+                        id: "member".into(),
+                        count: 3,
+                        directions: Directions::BOTH,
+                        candidates: vec![TargetCandidate {
+                            id: "next".into(),
+                            send: None,
+                            receive: None,
+                        }],
+                    }],
+                    rotation: RotationPolicy::default(),
+                }],
+                replace: vec![ReplaceIntent {
+                    avoid: Vec::new(),
+                    id: "migration".into(),
+                    members: old,
+                    min_epoch: 0,
+                    observations: Vec::new(),
+                }],
+            };
+            let handle = ctl.manage(&session, target).unwrap();
+            *lock(&control) = Some(handle.clone());
+            let mut view = handle.subscribe();
+            view.wait_for(|s| s.blocked == Some(ControllerBlock::Cooling))
+                .await
+                .unwrap();
+            assert_eq!(opened.load(std::sync::atomic::Ordering::Relaxed), 1);
+            ctl.close();
+        })
+        .await
+        .unwrap();
+    }
+
     #[tokio::test(start_paused = true)]
     async fn replacement_batch_obeys_headroom() {
         // The replacement room is the free steady slots plus the slots the
@@ -4967,6 +5838,7 @@ pub(super) mod owner_tests {
                         id: "main".into(),
                         quotas: vec![MemberQuota {
                             affinity: None,
+                            primary_percent: 0,
                             id: "member".into(),
                             count: 3,
                             directions: Directions::BOTH,
@@ -5043,6 +5915,7 @@ pub(super) mod owner_tests {
                             send: None,
                         }],
                         affinity: None,
+                        primary_percent: 0,
                     }],
                     rotation: RotationPolicy::default(),
                 }],
@@ -5212,6 +6085,7 @@ pub(super) mod owner_tests {
                             send: None,
                         }],
                         affinity: None,
+                        primary_percent: 0,
                     }],
                     rotation: RotationPolicy::default(),
                 }],
@@ -5237,7 +6111,7 @@ pub(super) mod owner_tests {
                 assert_eq!(blocked.replacements[0].reason, ReplacementReason::Present);
                 assert_eq!(blocked.attempts, []);
                 let metrics = cache.retry_metrics("next", crate::CarrierKind::Streaming, "");
-                assert_eq!(metrics.suppressions[&RetryAdmission::CandidateAvoided], 1);
+                assert_eq!(metrics.suppressions[&ControllerBlock::CandidateAvoided], 1);
                 assert_eq!(metrics.attempted_starts, 0);
                 assert_eq!(metrics.faults, 0);
                 assert_eq!(metrics.remaining, Duration::ZERO);
@@ -5250,7 +6124,7 @@ pub(super) mod owner_tests {
             assert_eq!(settled.replacements[0].reason, ReplacementReason::Retired);
             assert_ne!(settled.blocked, Some(ControllerBlock::CandidateAvoided));
             let metrics = cache.retry_metrics("next", crate::CarrierKind::Streaming, "");
-            assert_eq!(metrics.suppressions[&RetryAdmission::CandidateAvoided], 1);
+            assert_eq!(metrics.suppressions[&ControllerBlock::CandidateAvoided], 1);
             assert!(metrics.attempted_starts > 0);
         })
         .await
@@ -5311,6 +6185,7 @@ pub(super) mod owner_tests {
                         })
                         .collect(),
                     affinity: None,
+                    primary_percent: 0,
                 }],
                 max_replace_batch: None,
                 rotation: RotationPolicy::default(),
@@ -5353,7 +6228,7 @@ pub(super) mod owner_tests {
             assert_ne!(confirmed.blocked, Some(ControllerBlock::CandidateAvoided));
             let metrics = |name| cache.retry_metrics(name, crate::CarrierKind::Streaming, "");
             let skipped = metrics("resident");
-            assert_eq!(skipped.suppressions[&RetryAdmission::CandidateAvoided], 1);
+            assert_eq!(skipped.suppressions[&ControllerBlock::CandidateAvoided], 1);
             assert_eq!(skipped.attempted_starts, 0);
             assert_eq!(skipped.faults, 0);
             assert_eq!(skipped.remaining, Duration::ZERO);
@@ -5369,7 +6244,7 @@ pub(super) mod owner_tests {
             assert!(
                 !metrics("grow")
                     .suppressions
-                    .contains_key(&RetryAdmission::CandidateAvoided)
+                    .contains_key(&ControllerBlock::CandidateAvoided)
             );
         })
         .await
@@ -5433,6 +6308,7 @@ pub(super) mod owner_tests {
                     id: "main".into(),
                     quotas: vec![MemberQuota {
                         affinity: None,
+                        primary_percent: 0,
                         id: "member".into(),
                         count: 1,
                         directions: Directions::BOTH,
@@ -5564,6 +6440,7 @@ pub(super) mod owner_tests {
                             receive: None,
                         }],
                         affinity: Some(QuotaAffinity::default()),
+                        primary_percent: 0,
                     }],
                     rotation: RotationPolicy::default(),
                 }],
@@ -5660,6 +6537,7 @@ pub(super) mod owner_tests {
                             })
                             .to_vec(),
                         affinity: Some(QuotaAffinity::default()),
+                        primary_percent: 0,
                     }],
                     rotation: RotationPolicy::default(),
                 }],
@@ -5681,17 +6559,17 @@ pub(super) mod owner_tests {
             let snapshot = handle.snapshot();
             assert_eq!(*lock(&calls), ["x"], "growth must wait for the anchor");
             assert_eq!(snapshot.deficits[0].missing, 3);
-            assert_eq!(snapshot.blocked, Some(ControllerBlock::Execution));
+            assert_eq!(snapshot.blocked, Some(ControllerBlock::InFlight));
             assert_eq!(
                 snapshot.affinity[0].blocked,
-                Some(RetryAdmission::AlreadyInFlight)
+                Some(ControllerBlock::InFlight)
             );
             assert_eq!(snapshot.affinity_switches, AffinitySwitches::default());
             let suppressed = |name| {
                 cache
                     .retry_metrics(name, crate::CarrierKind::Streaming, "")
                     .suppressions
-                    .get(&RetryAdmission::AlreadyInFlight)
+                    .get(&ControllerBlock::InFlight)
                     .copied()
                     .unwrap_or(0)
             };
@@ -5705,7 +6583,7 @@ pub(super) mod owner_tests {
                 tokio::task::yield_now().await;
             }
             assert!(handle.0.passes.load(std::sync::atomic::Ordering::Relaxed) > before);
-            assert_eq!(handle.snapshot().blocked, Some(ControllerBlock::Execution));
+            assert_eq!(handle.snapshot().blocked, Some(ControllerBlock::InFlight));
             assert_eq!((suppressed("x"), suppressed("y")), (2, 0));
             handle.release().unwrap();
         })
@@ -5779,5 +6657,88 @@ pub(super) mod owner_tests {
         })
         .await
         .unwrap();
+    }
+}
+
+#[cfg(test)]
+mod block_tests {
+    use super::*;
+
+    /// A stopped binding is `owner_closed`, a newer target revision
+    /// `stale_target`; neither is capacity.
+    #[test]
+    fn superseded_work_reports_its_own_reason() {
+        assert_eq!(
+            ControllerBlock::superseded(true, 2, 1),
+            Some(ControllerBlock::OwnerClosed)
+        );
+        assert_eq!(
+            ControllerBlock::superseded(false, 2, 1),
+            Some(ControllerBlock::StaleTarget)
+        );
+        assert_eq!(ControllerBlock::superseded(false, 1, 1), None);
+        assert_eq!(blocked(&ChangeError::Stale), ControllerBlock::StaleTarget);
+        assert_eq!(
+            blocked(&ChangeError::Unconfirmed),
+            ControllerBlock::Confirmation
+        );
+    }
+
+    #[test]
+    fn blocking_reasons_have_the_spec_names() {
+        use ControllerBlock as B;
+        let names: Vec<_> = [
+            B::Capacity,
+            B::Execution,
+            B::Cleanup,
+            B::QueueFull,
+            B::NoJoinCapacity,
+            B::Unauthorized,
+            B::NoEligibleCandidate,
+            B::CandidateAvoided,
+            B::Cooling,
+            B::RecoveryWait,
+            B::PeerRetry,
+            B::RefusalBackoff,
+            B::DialAfter,
+            B::InFlight,
+            B::Confirmation,
+            B::Stability,
+            B::Coverage,
+            B::Epoch,
+            B::StaleTarget,
+            B::StaleDecision,
+            B::Deadline,
+            B::OwnerClosed,
+        ]
+        .map(B::name)
+        .into();
+        assert_eq!(
+            names,
+            [
+                "blocked_capacity",
+                "blocked_execution",
+                "blocked_cleanup",
+                "queue_full",
+                "no_join_capacity",
+                "unauthorized",
+                "no_eligible_candidate",
+                "candidate_avoided",
+                "cooling",
+                "recovery_wait",
+                "peer_retry",
+                "refusal_backoff",
+                "dial_after",
+                "in_flight",
+                "confirmation",
+                "stability",
+                "coverage",
+                "epoch",
+                "stale_target",
+                "stale_decision",
+                "deadline",
+                "owner_closed",
+            ]
+        );
     }
 }

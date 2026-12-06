@@ -10,9 +10,12 @@ use tokio::sync::{OwnedSemaphorePermit, Semaphore, mpsc, oneshot, watch};
 
 use crate::{DatagramDrop, DatagramError, VarInt, helpers::SpliceHandoffs};
 
+#[cfg(feature = "test-hooks")]
+use super::probe::SpliceFixtureView;
 use super::{
     SpliceAbort, SpliceEnd, SpliceHooks, SpliceKind, SpliceRoute,
     hooks::{HookChain, ResolvedLimits, UnitBounds},
+    probe::Probe,
 };
 
 /// Handles for one controlled splice. Poll the accompanying future to
@@ -91,7 +94,7 @@ pub struct SpliceControl {
     handoffs: SpliceHandoffs,
     pre_admission_refunds: Arc<AtomicU64>,
     #[cfg(feature = "test-hooks")]
-    fixture: Arc<FixtureState>,
+    probe: Probe,
 }
 
 /// Why a direction refused a command.
@@ -274,13 +277,16 @@ impl SplicePause {
     }
 }
 
-type Reply<T> = oneshot::Sender<Result<T, SpliceCommandError>>;
+pub(super) type Reply<T> = oneshot::Sender<Result<T, SpliceCommandError>>;
 
 pub(super) enum Command {
     Replace(HookChain, Reply<u64>),
     Pause(mpsc::WeakSender<Command>, Reply<SplicePause>),
     Resume(u64, Reply<()>),
     Inject(SpliceInjection, OwnedSemaphorePermit, Reply<SpliceReceipt>),
+    /// Admits the injections a fixture parked.
+    #[cfg(feature = "test-hooks")]
+    ReleaseHeld,
 }
 
 pub(super) struct Inbox {
@@ -289,27 +295,13 @@ pub(super) struct Inbox {
     pub(super) handoffs: SpliceHandoffs,
     pub(super) pre_admission_refunds: Arc<AtomicU64>,
     pub(super) generation: AtomicU64,
-    #[cfg(feature = "test-hooks")]
-    pub(super) fixture: Arc<FixtureState>,
-}
-
-#[cfg(feature = "test-hooks")]
-#[derive(Debug, Default)]
-pub(super) struct FixtureState {
-    pub(super) source_batches: AtomicU64,
-    pub(super) control_reads: AtomicU64,
-    pub(super) queue_full: AtomicU64,
-    pub(super) refused: AtomicU64,
+    pub(super) probe: Probe,
 }
 
 impl Inbox {
     pub(super) fn start_source_batch(&self) -> u64 {
-        #[cfg(feature = "test-hooks")]
-        self.fixture.source_batches.fetch_add(1, Ordering::Relaxed);
-        let generation = self.generation.load(Ordering::Relaxed);
-        #[cfg(feature = "test-hooks")]
-        self.fixture.control_reads.fetch_add(1, Ordering::Relaxed);
-        generation
+        self.probe.source_batch();
+        self.generation.load(Ordering::Relaxed)
     }
 
     pub(super) fn finish(mut self, end: SpliceEnd) {
@@ -332,6 +324,8 @@ impl Inbox {
                 Command::Inject(_, _, reply) => {
                     let _ = reply.send(Err(error));
                 }
+                #[cfg(feature = "test-hooks")]
+                Command::ReleaseHeld => {}
             }
         }
         self.end.send_replace(Some(end));
@@ -350,8 +344,7 @@ impl SpliceControl {
         let (finish, end) = watch::channel(None);
         let handoffs = SpliceHandoffs::default();
         let pre_admission_refunds = Arc::new(AtomicU64::default());
-        #[cfg(feature = "test-hooks")]
-        let fixture = Arc::new(FixtureState::default());
+        let probe = Probe::new();
         (
             Self {
                 tx,
@@ -362,7 +355,7 @@ impl SpliceControl {
                 handoffs: handoffs.clone(),
                 pre_admission_refunds: pre_admission_refunds.clone(),
                 #[cfg(feature = "test-hooks")]
-                fixture: fixture.clone(),
+                probe: probe.clone(),
             },
             Inbox {
                 commands,
@@ -370,8 +363,7 @@ impl SpliceControl {
                 handoffs,
                 pre_admission_refunds,
                 generation: AtomicU64::default(),
-                #[cfg(feature = "test-hooks")]
-                fixture,
+                probe,
             },
         )
     }
@@ -389,26 +381,29 @@ impl SpliceControl {
         self.pre_admission_refunds.load(Ordering::Relaxed)
     }
 
-    /// Observes the number of source read batches and atomic control reads.
+    /// Reads the direction's fixture projection. Gauges are refreshed when
+    /// the relay idles, so read them at a quiescent point.
     #[cfg(feature = "test-hooks")]
     #[doc(hidden)]
     #[must_use]
-    pub fn fixture_read_work(&self) -> (u64, u64) {
-        (
-            self.fixture.source_batches.load(Ordering::Relaxed),
-            self.fixture.control_reads.load(Ordering::Relaxed),
-        )
+    pub fn fixture_view(&self) -> SpliceFixtureView {
+        self.probe.view()
     }
 
-    /// Observes settled queue and limiter rejections for a fixture barrier.
+    /// Parks every injection command at admission until
+    /// [`fixture_release_injections`](Self::fixture_release_injections).
     #[cfg(feature = "test-hooks")]
     #[doc(hidden)]
-    #[must_use]
-    pub fn fixture_datagram_drops(&self) -> (u64, u64) {
-        (
-            self.fixture.queue_full.load(Ordering::Relaxed),
-            self.fixture.refused.load(Ordering::Relaxed),
-        )
+    pub fn fixture_hold_injections(&self) {
+        self.probe.set_holding_injections(true);
+    }
+
+    /// Ends the hold and admits the parked commands in arrival order.
+    #[cfg(feature = "test-hooks")]
+    #[doc(hidden)]
+    pub fn fixture_release_injections(&self) {
+        self.probe.set_holding_injections(false);
+        let _ = self.tx.try_send(Command::ReleaseHeld);
     }
 
     /// Observe the direction's reliable end. Session-owned datagrams may

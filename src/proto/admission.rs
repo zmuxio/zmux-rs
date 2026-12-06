@@ -97,9 +97,8 @@ pub struct Admission {
     peek: usize,
     max_peek: usize,
     max_message: usize,
-    peek_timeout: Duration,
+    peek_timeout: Option<Duration>,
     stall: (Duration, Duration),
-    discard_buffer: usize,
     fallback_on_peek_timeout: bool,
     #[cfg(all(feature = "tokio", not(loom)))]
     first_message_ticket: bool,
@@ -121,7 +120,6 @@ impl std::fmt::Debug for Admission {
             .field("max_message", &self.max_message)
             .field("peek_timeout", &self.peek_timeout)
             .field("stall", &self.stall)
-            .field("discard_buffer", &self.discard_buffer)
             .field("fallback_on_peek_timeout", &self.fallback_on_peek_timeout)
             .finish_non_exhaustive()
     }
@@ -173,9 +171,8 @@ impl Admission {
             peek,
             max_peek: 0,
             max_message: 0,
-            peek_timeout,
+            peek_timeout: Some(peek_timeout),
             stall: (min, max),
-            discard_buffer: 512,
             fallback_on_peek_timeout: false,
             #[cfg(all(feature = "tokio", not(loom)))]
             first_message_ticket: false,
@@ -235,8 +232,16 @@ impl Admission {
     #[must_use]
     pub fn with_peek_timeout(mut self, timeout: Duration) -> Self {
         if !timeout.is_zero() {
-            self.peek_timeout = timeout;
+            self.peek_timeout = Some(timeout);
         }
+        self
+    }
+
+    /// Without a peek timeout: reading the prefix and deciding may take
+    /// as long as the carrier stays open.
+    #[must_use]
+    pub fn without_peek_timeout(mut self) -> Self {
+        self.peek_timeout = None;
         self
     }
 
@@ -264,21 +269,14 @@ impl Admission {
     }
 
     /// With this stall interval: a stall lasts a duration in `[min, max]`
-    /// (`max` when `min` is above it) that the listener derives from the
-    /// carrier's source. A `max` of zero keeps the drawn interval.
+    /// that the listener derives from the carrier's source. A `max` of zero
+    /// keeps the drawn interval; a `min` above `max` makes the listener's
+    /// configuration invalid.
     #[must_use]
     pub fn with_stall_interval(mut self, min: Duration, max: Duration) -> Self {
         if !max.is_zero() {
-            self.stall = (min.min(max), max);
+            self.stall = (min, max);
         }
-        self
-    }
-
-    /// With this read size for the bytes a stall discards (default 512,
-    /// at least 1).
-    #[must_use]
-    pub fn with_discard_buffer(mut self, bytes: usize) -> Self {
-        self.discard_buffer = bytes.max(1);
         self
     }
 
@@ -327,9 +325,10 @@ impl Admission {
         }
     }
 
-    /// The peek timeout.
+    /// The peek timeout; `None` without one
+    /// ([`Admission::without_peek_timeout`]).
     #[must_use]
-    pub fn peek_timeout(&self) -> Duration {
+    pub fn peek_timeout(&self) -> Option<Duration> {
         self.peek_timeout
     }
 
@@ -337,12 +336,6 @@ impl Admission {
     #[must_use]
     pub fn stall_interval(&self) -> (Duration, Duration) {
         self.stall
-    }
-
-    /// The read size of a stall's discarding.
-    #[must_use]
-    pub fn discard_buffer(&self) -> usize {
-        self.discard_buffer
     }
 
     /// The host decider, when supplied by the application.
@@ -369,6 +362,18 @@ impl Admission {
             return Err(crate::InvalidConfig::new(
                 "Admission::max_message",
                 "above MAX_ADMISSION_MESSAGE",
+            ));
+        }
+        if self.stall.0 > self.stall.1 {
+            return Err(crate::InvalidConfig::new(
+                "Admission::stall_interval",
+                "min above max",
+            ));
+        }
+        if self.max_peek != 0 && self.max_peek < self.peek {
+            return Err(crate::InvalidConfig::new(
+                "Admission::max_peek",
+                "below the peek length",
             ));
         }
         Ok(())
@@ -1029,17 +1034,27 @@ mod tests {
     fn drawn_bounds() {
         for _ in 0..64 {
             let a = Admission::new(0, |_, _: &[u8]| AdmissionVerdict::Close);
-            assert!((PEEK_TIMEOUT_DRAWN.0..=PEEK_TIMEOUT_DRAWN.1).contains(&a.peek_timeout()));
+            let timeout = a.peek_timeout().unwrap();
+            assert!((PEEK_TIMEOUT_DRAWN.0..=PEEK_TIMEOUT_DRAWN.1).contains(&timeout));
             let (min, max) = a.stall_interval();
             assert!((STALL_MAX_DRAWN.0..=STALL_MAX_DRAWN.1).contains(&max));
             assert!(min >= max / 4 && min <= max * 3 / 4);
         }
-        let a = Admission::new(0, |_, _: &[u8]| AdmissionVerdict::Close)
-            .with_stall_interval(Duration::from_secs(3), Duration::from_secs(1));
-        assert_eq!(
-            a.stall_interval(),
-            (Duration::from_secs(1), Duration::from_secs(1))
-        );
+        let a = Admission::new(0, |_, _: &[u8]| AdmissionVerdict::Close);
+        assert_eq!(a.without_peek_timeout().peek_timeout(), None);
+    }
+
+    /// A stall interval with min above max, and a max peek below the peek
+    /// length, are configuration errors.
+    #[test]
+    fn inverted_bounds_are_invalid() {
+        let a = |peek| Admission::new(peek, |_, _: &[u8]| AdmissionVerdict::Close);
+        let (one, three) = (Duration::from_secs(1), Duration::from_secs(3));
+        assert!(a(0).with_stall_interval(three, one).validate().is_err());
+        assert!(a(0).with_stall_interval(one, one).validate().is_ok());
+        assert!(a(4).with_max_peek(2).validate().is_err());
+        assert!(a(4).with_max_peek(4).validate().is_ok());
+        assert!(a(4).validate().is_ok());
     }
 
     fn round(stage: AdmissionStage, framing: Framing, len: usize) -> Round {
@@ -1144,8 +1159,8 @@ mod tests {
         let a = a.with_max_message(MAX_ADMISSION_MESSAGE + 1);
         assert!(a.validate().is_err());
         // max_peek bounds byte streams only.
-        let a = Admission::new(4, |_, _: &[u8]| AdmissionVerdict::Close).with_max_peek(2);
-        assert_eq!(a.max_peek(), 4);
+        let a = Admission::new(4, |_, _: &[u8]| AdmissionVerdict::Close).with_max_peek(8);
+        assert_eq!(a.max_peek(), 8);
         assert_eq!(a.max_message(), MAX_ADMISSION_MESSAGE);
     }
 

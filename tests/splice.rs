@@ -1117,7 +1117,10 @@ fn transparent_capsule_error_resets_at_the_last_complete_capsule() {
     check_transparent_capsule_error(b"\x21\x01a\x22\x02b", 3);
 }
 
-fn check_transparent_capsule_error(raw: &[u8], prefix_size: u64) {
+/// Drives a transparent splice into a capsule error. Returns whether the
+/// target ended with FIN and the reliable size of its reset, which is the
+/// complete output the splice had written.
+fn check_transparent_capsule_error(raw: &[u8], prefix_size: u64) -> (bool, u64) {
     common::paused(async {
         let hop = Hop::default().await;
         let ((mut a, mut reverse), ra, rb, (mut b, mut read)) = prepared_hop(&hop).await;
@@ -1148,10 +1151,14 @@ fn check_transparent_capsule_error(raw: &[u8], prefix_size: u64) {
         );
         let (bytes, error) = watchdog(60, "read after reset", read_until_end(&mut read)).await;
         assert_eq!(bytes, [] as [u8; 0]);
-        assert!(
-            matches!(error, Some(StreamError::Reset { code: reset_code, reliable_size })
-            if reset_code == code && reliable_size == prefix_size)
-        );
+        let Some(StreamError::Reset {
+            code: reset_code,
+            reliable_size,
+        }) = error
+        else {
+            panic!("the target is reset: {error:?}");
+        };
+        assert!(reset_code == code && reliable_size == prefix_size);
         assert!(
             watchdog(60, "reverse FIN", reverse.read_chunk(1))
                 .await
@@ -1161,7 +1168,8 @@ fn check_transparent_capsule_error(raw: &[u8], prefix_size: u64) {
         let result = watchdog(60, "splice result", relay).await.unwrap().unwrap();
         assert_eq!(result.a_to_b.end, SpliceEnd::PacketError);
         assert_eq!(result.b_to_a.end, SpliceEnd::Finished);
-    });
+        (error.is_none(), reliable_size)
+    })
 }
 
 #[test]

@@ -127,7 +127,12 @@ pub enum SessionError {
         /// Caused by the peer.
         remote: bool,
     },
-    /// The peer's parameters did not arrive in time.
+    /// The handshake did not complete within
+    /// [`Config::handshake_timeout`](super::Config::handshake_timeout): the
+    /// peer's parameters were not processed, or pipe 0's carrier did not
+    /// take the record with the local ones. In the second case
+    /// [`CoreEvent::Established`](super::CoreEvent::Established) was already
+    /// emitted: the session ends with this error after it.
     HandshakeTimeout,
     /// The carrier's own handshake (TLS, QUIC, an Establish) failed before
     /// it completed: no session existed, nothing of the peer's early input

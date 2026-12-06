@@ -2089,7 +2089,9 @@ impl SessionCore {
         }
         let turn = self.streams.next_send_turn();
         let dgram = self.dgram.get_or_insert_with(Box::default);
-        let (accepted, dropped) = dgram.send.queue(packet, &self.config, turn);
+        let copies = dgram.copy_charge();
+        let (accepted, evicted) = dgram.send.queue(packet, &self.config, turn, copies);
+        let dropped = self.send_datagrams_evicted(evicted, accepted);
         self.count_datagram_drop(DatagramDrop::QueueOverflow, dropped);
         self.constrain_native_flows();
         self.prepare_datagram_dispatch();
@@ -2101,26 +2103,66 @@ impl SessionCore {
         }
     }
 
-    /// Removes the queued datagram `i`, which leaves the send queue; the
-    /// queue's delay bound ends when it empties.
+    /// Serves the head of send Flow `i`: the Flow moves to the end of the
+    /// rotation.
     pub(super) fn take_send_datagram(&mut self, i: usize) -> Option<OutDatagram> {
-        let send_queue = self.config.datagram_send_queue;
-        if let Some(pipe) = self
-            .dgram()
-            .send
-            .get(i)
-            .and_then(|p| self.reserved_native_pipe(p.tag))
-        {
-            self.clear_native_plan(pipe);
-        }
         let turn = self.streams.next_send_turn();
+        self.leave_send_queue(i, Some(turn), None)
+    }
+
+    /// Drops the head of send Flow `i` without serving it; the Flow keeps
+    /// its place. `reason`: what the shaping engine records for a native
+    /// plan the original held.
+    pub(super) fn remove_send_datagram(
+        &mut self,
+        i: usize,
+        reason: crate::shaping::RuntimeReason,
+    ) -> Option<OutDatagram> {
+        self.leave_send_queue(i, None, Some(reason))
+    }
+
+    fn leave_send_queue(
+        &mut self,
+        i: usize,
+        turn: Option<u64>,
+        reason: Option<crate::shaping::RuntimeReason>,
+    ) -> Option<OutDatagram> {
+        let was_full = self.datagram_queue_full();
         let d = self.dgram_mut();
-        let was_full = d.send.occupied() >= send_queue;
-        let o = d.send.take(i, turn)?;
-        if was_full && d.send.occupied() < send_queue {
-            self.events.push_back(CoreEvent::DatagramsUnblocked);
-        }
+        let o = match turn {
+            Some(turn) => d.send.take(i, turn),
+            None => d.send.remove(i),
+        }?;
+        self.datagram_room_returned(was_full);
+        self.send_datagram_left(o.tag, reason);
         Some(o)
+    }
+
+    /// The one exit of every original leaving the send queue (served,
+    /// evicted, expired or dropped): a native plan it held is withdrawn,
+    /// and the shaping engine records `reason` when it was not served.
+    pub(super) fn send_datagram_left(
+        &mut self,
+        tag: u64,
+        reason: Option<crate::shaping::RuntimeReason>,
+    ) {
+        if let Some(pipe) = self.reserved_native_pipe(tag) {
+            self.clear_native_plan(pipe);
+            if let Some(reason) = reason {
+                self.note_shape_reason(reason);
+            }
+        }
+    }
+
+    /// Originals the session bound evicted for an admission: each leaves
+    /// through [`Self::send_datagram_left`]. The drops to count, the
+    /// refused newcomer included.
+    pub(super) fn send_datagrams_evicted(&mut self, evicted: Vec<u64>, accepted: bool) -> u64 {
+        let dropped = evicted.len() as u64 + u64::from(!accepted);
+        for tag in evicted {
+            self.send_datagram_left(tag, Some(crate::shaping::RuntimeReason::Cancelled));
+        }
+        dropped
     }
 
     /// Decides on the queued datagram `i`, about to leave the send queue
@@ -2132,15 +2174,24 @@ impl SessionCore {
         if !d.send.delayed(i, now, target) {
             return false;
         }
-        let _ = self.take_send_datagram(i);
+        let _ = self.remove_send_datagram(i, crate::shaping::RuntimeReason::Cancelled);
         self.count_datagram_drop(DatagramDrop::Codel, 1);
         true
     }
 
     /// Whether the datagram send queue is full (a waiting sender waits for
-    /// [`CoreEvent::DatagramsUnblocked`]).
+    /// [`CoreEvent::DatagramsUnblocked`]): the bound admission applies,
+    /// over originals and extra copies together.
     pub fn datagram_queue_full(&self) -> bool {
-        self.dgram().send.occupied() >= self.config.datagram_send_queue
+        self.dgram().held_send_items() >= self.config.datagram_send_queue
+    }
+
+    /// Signals [`CoreEvent::DatagramsUnblocked`] once the send queue,
+    /// full before an original or a copy left (`was_full`), has room.
+    pub(super) fn datagram_room_returned(&mut self, was_full: bool) {
+        if was_full && !self.datagram_queue_full() {
+            self.events.push_back(CoreEvent::DatagramsUnblocked);
+        }
     }
 
     /// Whether received datagrams are held for the receive limiter
@@ -2339,6 +2390,10 @@ impl SessionCore {
                 && fits_root(backing)
             {
                 let packet = self.take_stream_datagram(key);
+                #[cfg(all(feature = "test-hooks", feature = "tokio", not(loom)))]
+                {
+                    self.splice_roots.0 += backing.size as u64;
+                }
                 let chunk = super::Chunk::backed(loan.attach(packet.data.bytes), backing);
                 return Ok(Some(super::SpliceDatagram::Data {
                     context: packet.context,
@@ -2350,6 +2405,10 @@ impl SessionCore {
                 }));
             }
             if !fits_copy(len) {
+                #[cfg(all(feature = "test-hooks", feature = "tokio", not(loom)))]
+                {
+                    self.splice_roots.1 += 1;
+                }
                 return Err(StreamError::BorrowLimit);
             }
             let copy = super::Chunk::copy_from_slice(&head.data);
@@ -2381,17 +2440,26 @@ impl SessionCore {
     }
 
     #[cfg(all(feature = "test-hooks", feature = "tokio", not(loom)))]
-    pub(crate) fn fixture_splice_receive_state(&self, stream: u64) -> Option<(usize, usize, u64)> {
+    pub(crate) fn fixture_splice_receive_state(&self, stream: u64) -> Option<SpliceReceiveState> {
         let queue = self
             .streams
             .get(self.streams.key_of(stream)?)?
             .datagrams
             .as_ref()?;
-        Some((
-            queue.queue.len(),
-            self.dgram().stream_bytes,
-            queue.counts.expired_recv,
-        ))
+        let loans = self
+            .read_loans
+            .get()
+            .map(|loans| (loans.held().0, loans.peak()));
+        let (borrowed_bytes, peak_borrowed_bytes) = loans.unwrap_or_default();
+        Some(SpliceReceiveState {
+            queued_datagrams: queue.queue.len(),
+            held_root_bytes: self.dgram().stream_bytes,
+            receive_expired: queue.counts.expired_recv,
+            transferred_root_bytes: self.splice_roots.0,
+            borrowed_bytes,
+            peak_borrowed_bytes,
+            borrow_limit_failures: self.splice_roots.1,
+        })
     }
 
     /// Raises the number of bidirectional and of unidirectional streams the
@@ -2494,4 +2562,26 @@ fn reset_error(code: u64, reliable_app: u64) -> StreamError {
             reliable_size: reliable_app,
         }
     }
+}
+
+/// What a splice fixture reads of a stream's receive side
+/// (`test_hooks::splice_receive_state`). The root counters are the
+/// session's; the queue figures are the stream's.
+#[cfg(all(feature = "test-hooks", feature = "tokio", not(loom)))]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct SpliceReceiveState {
+    /// Datagrams waiting in the receive queue.
+    pub queued_datagrams: usize,
+    /// Root capacity those datagrams hold against the receive budget.
+    pub held_root_bytes: usize,
+    /// Datagrams that expired in the receive queue.
+    pub receive_expired: u64,
+    /// Root capacity a splice took from the queue without copying.
+    pub transferred_root_bytes: u64,
+    /// Root capacity lent to readers now.
+    pub borrowed_bytes: usize,
+    /// The most root capacity lent at once.
+    pub peak_borrowed_bytes: usize,
+    /// Takes a splice's bounds refused with `BorrowLimit`.
+    pub borrow_limit_failures: u64,
 }

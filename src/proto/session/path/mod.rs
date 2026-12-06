@@ -449,7 +449,7 @@ impl SessionCore {
                 .streams
                 .queue()
                 .keys()
-                .any(|key| (!stalled || self.fin_only(key)) && self.lane_for(o, key) == lane);
+                .any(|key| (!stalled || self.fin_only(key)) && self.writes_on_lane(o, key, lane));
         }
         if !o.takes_new_data() || !o.writable() {
             return false;
@@ -464,8 +464,17 @@ impl SessionCore {
                 .is_some_and(|send| send.has_lost() || fresh)
                 || self.fin_only(key))
                 && self.stream_on_pipe(&d, key)
-                && self.lane_for(o, key) == lane
+                && self.writes_on_lane(o, key, lane)
         })
+    }
+
+    /// Whether `key` has work for lane `lane` of `o`: it writes there, or it
+    /// waits for a lane the pipe may open now and lane 0's writer asks for it.
+    fn writes_on_lane(&self, o: &OutPipe, key: StreamKey, lane: u64) -> bool {
+        match self.lane_place(o, key) {
+            lanes::LanePlace::Lane(n) => n == lane,
+            lanes::LanePlace::Wait { open } => open && lane == 0,
+        }
     }
 
     /// Accounts a batch handed to pipe `id`: its position, the retained
@@ -769,6 +778,7 @@ impl SessionCore {
                 &mut LanePick {
                     lane,
                     skipped: Vec::new(),
+                    checked: None,
                 },
                 w,
                 datagram_limit,
@@ -918,6 +928,16 @@ impl SessionCore {
         let drops = self.dgram().stats.drops;
         s.datagrams_dropped_send = drops.without_limiter();
         s.datagrams_dropped_limit += drops.limiter;
+        let copies = self.dgram().stats.replica_degradation;
+        s.datagram_copy_budget_dropped = copies.budget;
+        // A copy the carrier refused or cancelled after its dispatch was
+        // not delivered either: it counts as a path drop.
+        s.datagram_copy_path_dropped = copies.no_eligible_pipe
+            + copies.size
+            + copies.deadline
+            + copies.carrier_rejected
+            + copies.carrier_cancelled;
+        s.datagram_copy_independence_dropped = copies.fate;
         s.no_effect_budget = self.budget.tokens();
         if let Some(mp) = self.mp.as_deref() {
             s.bytes_reinjected = mp.counters.bytes_reinjected;

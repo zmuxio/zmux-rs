@@ -99,14 +99,17 @@ where
     }
 }
 
-/// Reads and discards what arrives on `r`, `chunk` bytes at a time (a
-/// message at a time on a message-framed carrier, `records`, one too long
-/// for the chunk dropped by the reader), until it ends or fails.
-pub(crate) async fn discard<R>(r: &mut R, chunk: usize, records: bool)
+/// The read size of a stall's discarding.
+const DISCARD_CHUNK: usize = 512;
+
+/// Reads and discards what arrives on `r`, [`DISCARD_CHUNK`] bytes at a
+/// time (a message at a time on a message-framed carrier, `records`, one
+/// too long for the chunk dropped by the reader), until it ends or fails.
+pub(crate) async fn discard<R>(r: &mut R, records: bool)
 where
     R: AsyncRead + Unpin + ?Sized,
 {
-    let mut buf = vec![0u8; chunk.max(1)];
+    let mut buf = vec![0u8; DISCARD_CHUNK];
     loop {
         match r.read(&mut buf).await {
             Ok(0) => break,
@@ -1156,11 +1159,11 @@ mod tests {
             ]
             .into(),
         );
-        discard(&mut r, 16, true).await;
+        discard(&mut r, true).await;
         assert!(r.0.is_empty(), "read on past the long ones to the error");
         // A byte stream's error ends it.
         let mut r = Messages(vec![Err(crate::adapter::message_too_large()), Ok(vec![1])].into());
-        discard(&mut r, 16, false).await;
+        discard(&mut r, false).await;
         assert_eq!(r.0.len(), 1);
     }
 

@@ -138,11 +138,17 @@ pub(crate) fn bootstrap_core<D: Driver>(
 /// and the batch they came in, which [`first_flight_written`] reports on.
 pub(crate) fn first_flight(core: &mut SessionCore, now: Instant) -> (Vec<Vec<u8>>, TransmitBuf) {
     let mut out = TransmitBuf::default();
-    let mut bytes = Vec::new();
     if core.wants_write(PipeId(0)) {
         core.poll_transmit(PipeId(0), now, &mut out);
-        out.copy_to_vec(&mut bytes);
     }
+    (batch_units(&out), out)
+}
+
+/// The units of a batch of pipe 0: grouped by carrier message or shaped
+/// write boundary.
+pub(crate) fn batch_units(out: &TransmitBuf) -> Vec<Vec<u8>> {
+    let mut bytes = Vec::new();
+    out.copy_to_vec(&mut bytes);
     let lens = out.message_lens();
     if lens.is_empty() {
         let units = if !out.write_boundaries().is_empty() {
@@ -162,18 +168,16 @@ pub(crate) fn first_flight(core: &mut SessionCore, now: Instant) -> (Vec<Vec<u8>
         } else {
             vec![bytes]
         };
-        return (units, out);
+        return units;
     }
     let mut at = 0;
-    let units = lens
-        .iter()
+    lens.iter()
         .map(|&n| {
             let unit = bytes[at..at + n].to_vec();
             at += n;
             unit
         })
-        .collect();
-    (units, out)
+        .collect()
 }
 
 /// The carrier took the first flight of `presented`, `bytes` of it: reported
@@ -272,26 +276,21 @@ pub(crate) fn present_core<D: Driver>(
     Some(units)
 }
 
-/// The record a listener writes on a carrier whose parameters it wrote and
-/// that it drops before a session exists: `CONNECTION_CLOSE` with
-/// `NO_ERROR`, in `framing`.
-pub(crate) fn close_record(framing: Framing, out: &mut [u8; 64]) -> &[u8] {
-    use crate::proto::frame::{ConnectionClose, Frame};
-    use crate::proto::record::RecordBuilder;
-
-    let mut record = RecordBuilder::new(out, 62).expect("close record fits");
-    let close = Frame::ConnectionClose(ConnectionClose {
-        application: false,
-        error_code: crate::proto::TransportErrorCode::NO_ERROR.0,
-        frame_type: 0,
-        reason: b"",
-    });
-    record.push(&close).expect("close fits");
-    let len = record.finish().expect("valid close record");
-    let start = if framing == Framing::Records {
-        len - close.encoded_len()
-    } else {
-        0
-    };
-    &out[start..len]
+/// The close of a session that never started, written after the
+/// parameters its core presented: the core's own `CONNECTION_CLOSE`,
+/// encoded with the carrier's shaping plan as any close of a session that
+/// never started. `application` is a host refusal's application close;
+/// without one the transport error `transport` (`NO_ERROR` for a carrier
+/// the listener drops, `CONNECTION_REFUSED` for a refusal). The units to
+/// write, as [`batch_units`] groups them.
+pub(crate) fn unstarted_close(
+    core: &mut SessionCore,
+    transport: crate::proto::TransportErrorCode,
+    application: Option<(crate::VarInt, &[u8])>,
+    now: Instant,
+) -> Vec<Vec<u8>> {
+    core.close_unstarted(transport, application, now);
+    let mut out = TransmitBuf::default();
+    core.poll_transmit(PipeId(0), now, &mut out);
+    batch_units(&out)
 }

@@ -55,6 +55,34 @@ impl Chunk {
         }
     }
 
+    /// A chunk over `data` whose backing capacity is `capacity`, counting in
+    /// `releases` each time the last view of the allocation is dropped: the
+    /// host-contract fixtures' `last_owner_releases`.
+    #[cfg(feature = "test-hooks")]
+    #[doc(hidden)]
+    #[must_use]
+    pub fn fixture_counted(
+        data: Vec<u8>,
+        capacity: usize,
+        releases: Arc<std::sync::atomic::AtomicU64>,
+    ) -> Self {
+        struct Counted(Vec<u8>, Arc<std::sync::atomic::AtomicU64>);
+        impl AsRef<[u8]> for Counted {
+            fn as_ref(&self) -> &[u8] {
+                &self.0
+            }
+        }
+        impl Drop for Counted {
+            fn drop(&mut self) {
+                self.1.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            }
+        }
+        Self::backed(
+            Bytes::from_owner(Counted(data, releases)),
+            Backing::new(capacity),
+        )
+    }
+
     /// Whether no other view owns these bytes.
     pub fn is_unique(&self) -> bool {
         self.bytes.is_unique()

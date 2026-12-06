@@ -1,6 +1,7 @@
 //! The datagram queue knobs:
 //! each bounds its queue as configured, the oldest making
-//! room, and zero is not a configuration.
+//! room; zero is the default for the per-stream bounds and not a
+//! configuration for the others.
 
 #![allow(
     clippy::many_single_char_names,
@@ -32,7 +33,7 @@ fn pair(a: Config, b: Config) -> Pair {
     p
 }
 
-fn received(core: &mut SessionCore, now: std::time::Instant) -> Vec<Bytes> {
+fn received(core: &mut SessionCore, now: Instant) -> Vec<Bytes> {
     std::iter::from_fn(|| core.recv_datagram(now).unwrap()).collect()
 }
 
@@ -69,7 +70,10 @@ fn the_receive_queue_keeps_the_newest() {
 
 #[test]
 fn the_stream_queue_keeps_the_newest() {
-    let mut p = pair(config(|_| {}), config(|c| c.datagram_stream_queue = 2));
+    let mut p = pair(
+        config(|_| {}),
+        config(|c| c.datagram_stream_queue = Some(2)),
+    );
     let k = p.a.open(Dir::Bidi).unwrap();
     p.a.write(k, b"x").unwrap();
     p.pump();
@@ -82,6 +86,56 @@ fn the_stream_queue_keeps_the_newest() {
     let got: Vec<_> = std::iter::from_fn(|| p.b.recv_stream_datagram(s, p.now).unwrap()).collect();
     assert_eq!(got, [(0, Bytes::from(vec![1])), (0, Bytes::from(vec![2]))]);
     assert_eq!(p.b.stats().datagrams_dropped_recv, 1);
+}
+
+/// `Some(0)` is the default bound of 32 entries; `None` sets no per-stream
+/// bound, on either side.
+#[test]
+fn the_stream_queue_default_and_unbounded() {
+    for (bound, kept) in [(Some(0), 32), (None, 40)] {
+        let set = |c: &mut Config| c.datagram_stream_queue = bound;
+        let mut p = pair(config(set), config(set));
+        let k = p.a.open(Dir::Bidi).unwrap();
+        p.a.write(k, b"x").unwrap();
+        p.pump();
+        let s = p.b.accept(Dir::Bidi).unwrap().expect("opened");
+        for i in 0..40u8 {
+            p.a.send_stream_datagram(k, 0, Bytes::from(vec![i]), true, p.now)
+                .unwrap();
+        }
+        p.pump();
+        let got = std::iter::from_fn(|| p.b.recv_stream_datagram(s, p.now).unwrap()).count();
+        assert_eq!(got, kept, "{bound:?}");
+    }
+}
+
+/// `Some(0)` stream bytes is the default 512 KiB, on either side.
+#[test]
+fn the_stream_bytes_zero_is_the_default() {
+    let set = |c: &mut Config| {
+        c.datagram_stream_queue = None;
+        c.datagram_send_queue = 1000;
+        c.datagram_config_mut().stream_receive_bytes = Some(0);
+    };
+    let mut p = pair(config(set), config(set));
+    let k = p.a.open(Dir::Bidi).unwrap();
+    p.a.write(k, b"x").unwrap();
+    p.pump();
+    let s = p.b.accept(Dir::Bidi).unwrap().expect("opened");
+    for i in 0..600u16 {
+        p.a.send_stream_datagram(
+            k,
+            0,
+            Bytes::from(vec![i.to_le_bytes()[0]; 1000]),
+            true,
+            p.now,
+        )
+        .unwrap();
+    }
+    p.pump();
+    let got = std::iter::from_fn(|| p.b.recv_stream_datagram(s, p.now).unwrap()).count();
+    // 524 datagrams of 1000 bytes fit 512 KiB; 525 do not.
+    assert_eq!(got, 524);
 }
 
 #[test]
@@ -166,12 +220,10 @@ fn the_stream_bytes_bound_each_stream_queue() {
 
 #[test]
 fn zero_is_not_a_queue_size() {
-    let sets: [fn(&mut Config); 5] = [
+    let sets: [fn(&mut Config); 3] = [
         |c| c.datagram_send_queue = 0,
         |c| c.datagram_receive_queue = 0,
-        |c| c.datagram_stream_queue = 0,
         |c| c.datagram_receive_bytes = 0,
-        |c| c.datagram_config_mut().stream_receive_bytes = Some(0),
     ];
     for set in sets {
         let r = SessionCore::new(config(set), Role::Client, None, Instant::now());
@@ -219,7 +271,7 @@ fn a_stream_queue_read_late_drops_by_sojourn() {
     let mut p = pair(
         config(|_| {}),
         config(|c| {
-            c.datagram_stream_queue = 1000;
+            c.datagram_stream_queue = Some(1000);
             c.datagram_config_mut().stream_receive_bytes = None;
         }),
     );

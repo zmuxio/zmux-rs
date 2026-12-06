@@ -32,8 +32,10 @@ pub enum RetryAdmission {
     RecoveryWait,
     /// The ordinary scoring cooldown is active.
     Cooling,
-    /// An authoritative carrier retry delay has not elapsed.
-    RetryAfter,
+    /// An authenticated peer retry delay for the key has not elapsed.
+    PeerRetry,
+    /// The peer's protocol Join refusal backoff has not elapsed.
+    RefusalBackoff,
     /// The host's candidate schedule prohibits this start.
     DialAfter,
     /// Current direction demand does not authorize this work.
@@ -56,7 +58,8 @@ impl fmt::Display for RetryAdmission {
             Self::AlreadyInFlight => "a candidate attempt is already in flight",
             Self::RecoveryWait => "waiting for recovery cadence",
             Self::Cooling => "the candidate is cooling",
-            Self::RetryAfter => "the carrier requires a later retry",
+            Self::PeerRetry => "the peer requires a later retry",
+            Self::RefusalBackoff => "the peer's Join refusal backoff is running",
             Self::DialAfter => "the host requires a later start",
             Self::Coverage => "the candidate no longer supplies needed coverage",
             Self::Unauthorized => "the candidate is excluded by authorization or topology",
@@ -72,8 +75,10 @@ impl std::error::Error for RetryAdmission {}
 
 /// Key gate for a controller-owned opener. Manual and private attempts need no gate.
 pub(super) trait OpenerAdmission: Send + Sync {
-    fn start(&self) -> Result<(), RetryAdmission>;
-    fn suppress(&self, reason: RetryAdmission);
+    /// Opener entry, with the session's Join refusal backoff and whether
+    /// the attempt's deadline has passed.
+    fn start(&self, refusal: Option<Instant>, expired: bool) -> Result<(), RetryAdmission>;
+    fn suppress(&self, reason: crate::ControllerBlock);
     fn host_returned(&self);
     fn replied(&self, at: Instant);
 }
@@ -508,7 +513,8 @@ pub enum ChangeError {
     StaleDecision,
     /// The absolute deadline has arrived.
     Deadline,
-    /// Protocol or physical capacity is occupied.
+    /// Protocol or physical capacity is occupied, including a member that
+    /// another transaction already intends to remove.
     Capacity,
     /// Current topology excludes one of the requested candidate directions.
     Unauthorized,
@@ -516,8 +522,6 @@ pub enum ChangeError {
     Invalid,
     /// The named member is no longer indexed.
     UnknownMember(MemberId),
-    /// Another transaction already intends to remove a member of this batch.
-    Busy(MemberId),
     /// The new members have not confirmed.
     Unconfirmed,
     /// The new members have not completed their stability hold.
@@ -582,6 +586,7 @@ impl Queued {
         capacity: crate::CapacitySnapshot,
         at: Instant,
     ) -> bool {
+        // Before the batch exists: nothing awaited has happened yet.
         if self.deadline.is_some_and(|deadline| at >= deadline)
             || self.request.policy_revision != capacity.policy_revision
             || self.request.min_epoch > state.core.epoch().unwrap_or(0)
@@ -831,6 +836,9 @@ fn check_request<D: Driver>(
     if let Some(error) = core.error() {
         return Err(ChangeError::Closed(error.clone()));
     }
+    // Only before work starts (an attempt, a continuation, a Join not yet
+    // sent): the awaited event cannot have happened, so refusing at the
+    // deadline classifies nothing that already ended.
     if start.is_some_and(|(deadline, at)| at >= deadline) {
         return Err(ChangeError::Deadline);
     }
@@ -860,7 +868,13 @@ struct AttemptWork {
     need: Option<Directions>,
     pipes: Vec<PipeId>,
     attempt: Option<AttemptSettlement>,
+    // An ending already applied while its result waits for the recovery
+    // sample: a later settle (the deadline verdict's included) keeps it.
+    ended: Option<Ending>,
 }
+
+/// An attempt's applied ending: its reason and the errors it carries.
+type Ending = (AttemptReason, Option<PipeError>, Option<Arc<io::Error>>);
 
 struct AttemptSettlement {
     progress: watch::Sender<AttemptSnapshot>,
@@ -903,6 +917,7 @@ impl AttemptWork {
             need: None,
             pipes: Vec::new(),
             attempt: None,
+            ended: None,
         }
     }
 }
@@ -914,7 +929,30 @@ pub(super) struct Submission {
 }
 
 impl Submission {
-    pub(super) fn check<D: Driver>(self, state: &State<D>, at: Instant) -> Result<(), PipeError> {
+    /// Applies the ending an opener returned, as it hands it over: whoever
+    /// settles the attempt later keeps it.
+    fn opener_ended<D: Driver>(
+        self,
+        state: &mut State<D>,
+        (reason, open_error): (AttemptReason, Option<Arc<io::Error>>),
+    ) {
+        if let Some(work) = state
+            .control
+            .as_mut()
+            .and_then(|pool| pool.changes.batches.get_mut(&self.batch))
+            .and_then(|batch| batch.work.get_mut(&self.index))
+            .filter(|work| work.attempt.is_some() && work.ended.is_none())
+        {
+            work.ended = Some((reason, None, open_error));
+        }
+    }
+
+    /// The batch's and member's gates; with `at`, the deadline as well.
+    pub(super) fn check<D: Driver>(
+        self,
+        state: &State<D>,
+        at: Option<Instant>,
+    ) -> Result<(), PipeError> {
         let changes = state
             .control
             .as_ref()
@@ -924,7 +962,11 @@ impl Submission {
             .batches
             .get(&self.batch)
             .ok_or(PipeError::Deferred)?;
-        batch.check(state, at).map_err(|error| match error {
+        at.map_or_else(
+            || batch.check_committable(state),
+            |at| batch.check(state, at),
+        )
+        .map_err(|error| match error {
             ChangeError::Deadline => PipeError::Failed(PipeFailure::CallerDeadline),
             ChangeError::Closed(error) => PipeError::SessionLost(error),
             _ => PipeError::Deferred,
@@ -987,14 +1029,9 @@ impl Submission {
         }) {
             return Err(reason);
         }
-        if state.now() >= request.deadline {
-            if let Some(permit) = admission {
-                permit.suppress(RetryAdmission::Deadline);
-            }
-            return Err(AttemptReason::Deadline);
-        }
         let at = state.now();
-        self.check(state, at).map_err(|error| {
+        // The deadline is gate 7, checked after the key's gates below.
+        self.check(state, None).map_err(|error| {
             let reason = join_failure(&error);
             if let Some(permit) = admission {
                 let stale_binding = state.control.as_ref().is_none_or(|ctl| {
@@ -1004,7 +1041,6 @@ impl Submission {
                 });
                 let blocked = match reason {
                     AttemptReason::NoLongerNeeded if stale_binding => RetryAdmission::Stale,
-                    AttemptReason::Deadline => RetryAdmission::Deadline,
                     AttemptReason::NoLongerNeeded
                         if request.cause == AttemptCause::Recovery && {
                             let capacity = state.capacity();
@@ -1017,29 +1053,30 @@ impl Submission {
                     AttemptReason::NoLongerNeeded => RetryAdmission::Unauthorized,
                     _ => RetryAdmission::Stale,
                 };
-                permit.suppress(blocked);
+                permit.suppress(crate::ControllerBlock::from_admission(blocked));
             }
             reason
         })?;
-        if let Some(permit) = admission
-            && state
-                .capacity()
-                .peer_retry_at
-                .is_some_and(|retry| at < retry)
-        {
-            permit.suppress(RetryAdmission::RetryAfter);
-            return Err(AttemptReason::NoLongerNeeded);
-        }
+        // The Join refusal backoff is the last timed gate, after the key's
+        // own.
+        let refusal = state.capacity().peer_retry_at;
         let changes = &mut state.control.as_mut().expect("admitted attempt").changes;
         let id = changes
             .attempts
             .checked_add(1)
             .ok_or(AttemptReason::HookFailed)?;
+        // Before the opener starts: no ending can have been applied yet.
+        let expired = at >= request.deadline;
         if let Some(permit) = admission {
-            permit.start().map_err(|reason| match reason {
-                RetryAdmission::DialAfter => AttemptReason::DialAfter,
-                _ => AttemptReason::NoLongerNeeded,
-            })?;
+            permit
+                .start(refusal, expired)
+                .map_err(|reason| match reason {
+                    RetryAdmission::DialAfter => AttemptReason::DialAfter,
+                    RetryAdmission::Deadline => AttemptReason::Deadline,
+                    _ => AttemptReason::NoLongerNeeded,
+                })?;
+        } else if expired {
+            return Err(AttemptReason::Deadline);
         }
         let work = changes
             .batches
@@ -1079,11 +1116,12 @@ impl Submission {
         else {
             return;
         };
-        let deadline = batch.deadline();
         let Some(work) = batch.work.get_mut(&self.index) else {
             return;
         };
-        if work.confirmed || work.cancelled || at >= deadline {
+        // No clock read: a cancellation before the deadline verdict ran
+        // keeps its reason; after it, the attempt has already ended.
+        if work.confirmed || work.cancelled {
             return;
         }
         let pipes: Vec<_> = work
@@ -1124,7 +1162,24 @@ impl Submission {
             || batch.request.policy_revision != state.core.session_policy().revision;
         let work = batch.work.get_mut(&self.index)?;
         let attempt = work.attempt.as_ref()?;
-        let reason = if binding_changed || work.cancelled {
+        let reason = if binding_changed {
+            // A binding no longer current cancels whatever ended the
+            // attempt, as in Go.
+            error = None;
+            open_error = None;
+            AttemptReason::Cancelled
+        } else if let Some((reason, applied, opened)) = work
+            .ended
+            .clone()
+            .filter(|_| proposed != AttemptReason::HookFailed)
+        {
+            // Applied first: whoever settles it later (the deadline verdict
+            // included) keeps its reason and errors. Only a recovery
+            // sampler that failed while finishing it replaces it.
+            error = applied;
+            open_error = opened;
+            reason
+        } else if work.cancelled {
             error = None;
             open_error = None;
             AttemptReason::Cancelled
@@ -1148,6 +1203,7 @@ impl Submission {
                 outage.as_ref(),
             )
         {
+            work.ended = Some((reason, error, open_error));
             return Some(start);
         }
         let AttemptSettlement {
@@ -1537,7 +1593,7 @@ impl<D: Driver> Session<D> {
                     return Err(ChangeError::UnknownMember(*member));
                 }
                 if batches.is_some_and(|b| b.values().any(|p| p.request.drain.contains(member))) {
-                    return Err(ChangeError::Busy(*member));
+                    return Err(ChangeError::Capacity);
                 }
             }
             let recovery = match admission {
@@ -1733,7 +1789,7 @@ impl<D: Driver> ChangeAdmissionFor<D> {
         );
         match &result {
             Ok(_) => self.id = 0,
-            Err(ChangeError::Capacity | ChangeError::Busy(_)) => {}
+            Err(ChangeError::Capacity) => {}
             Err(_) => self.withdraw(&session),
         }
         result
@@ -1761,7 +1817,7 @@ impl<D: Driver> ChangeAdmissionFor<D> {
         loop {
             let observed = shared.lock().capacity_observed();
             match self.try_admit() {
-                Err(ChangeError::Capacity | ChangeError::Busy(_)) => {}
+                Err(ChangeError::Capacity) => {}
                 result => return result,
             }
             tokio::select! {
@@ -2113,7 +2169,9 @@ impl<D: Driver> CapacityChangeFor<D> {
             .control
             .as_ref()
             .and_then(|control| control.changes.batches.get(&self.id))
-            .is_some_and(|batch| batch.check(&state, state.now()).is_ok())
+            // No clock read: the batch stays active until its deadline
+            // verdict ends it.
+            .is_some_and(|batch| batch.check_committable(&state).is_ok())
     }
 
     pub(super) fn finish_recovery(&self, slot: usize, need: Directions) -> Directions {
@@ -2314,10 +2372,11 @@ fn rollback_batch<D: Driver>(state: &mut State<D>, id: u64, reason: AttemptReaso
         Submission { batch: id, index }.settle(state, reason, None, None, Some(1.0), at);
     }
     if let Some(batch) = state.control.as_mut().and_then(|p| p.changes.remove(id)) {
-        let deadline = batch.deadline();
         let finished = batch.recovered && batch.work.is_empty();
         let pipes: Vec<_> = batch.work.into_values().flat_map(|m| m.pipes).collect();
-        if at >= deadline && reason != AttemptReason::Cancelled {
+        // Only the deadline verdict expires the joins; another ending
+        // keeps its reason whatever the clock reads.
+        if reason == AttemptReason::Deadline {
             for &pipe in &pipes {
                 state.core.expire_join(pipe.get(), at);
             }
@@ -2364,20 +2423,13 @@ pub(super) fn close_batches<D: Driver>(state: &mut State<D>) {
     }
 }
 
+/// The host's cancellation. A batch still here has no deadline verdict
+/// yet (the verdict removes it), so it ends as no longer needed whatever
+/// the clock reads.
 fn cancel_batch<D: Driver>(session: &Session<D>, id: u64) {
     session.command(|state| {
         let at = state.now();
-        let reason = if state
-            .control
-            .as_ref()
-            .and_then(|p| p.changes.batches.get(&id))
-            .is_some_and(|batch| at >= batch.deadline())
-        {
-            AttemptReason::Deadline
-        } else {
-            AttemptReason::NoLongerNeeded
-        };
-        rollback_batch(state, id, reason, at);
+        rollback_batch(state, id, AttemptReason::NoLongerNeeded, at);
     });
 }
 
@@ -2386,6 +2438,30 @@ struct OpenerStatus<'a> {
     cancelled: &'a watch::Receiver<bool>,
     batch_finished: &'a watch::Receiver<bool>,
     progress: &'a watch::Sender<AttemptSnapshot>,
+}
+
+/// A test's hold of an attempt between its opener result and applying it,
+/// per session.
+#[cfg(test)]
+pub(super) mod opener_applied {
+    use std::collections::BTreeMap;
+    use std::sync::{Mutex, mpsc};
+
+    use crate::SessionId;
+
+    static HOLDS: Mutex<BTreeMap<SessionId, mpsc::Receiver<()>>> = Mutex::new(BTreeMap::new());
+
+    /// Holds the session's next attempt until `release` sends or drops.
+    pub(in crate::driver) fn hold(session: SessionId, release: mpsc::Receiver<()>) {
+        HOLDS.lock().unwrap().insert(session, release);
+    }
+
+    pub(super) fn wait(session: SessionId) {
+        let hold = HOLDS.lock().unwrap().remove(&session);
+        if let Some(release) = hold {
+            let _ = release.recv();
+        }
+    }
 }
 
 #[allow(
@@ -2419,11 +2495,12 @@ async fn run_attempt<D: Driver>(
         });
         let host_deadline = deadline_at.clone();
         let layout = request.layout.clone();
+        let layout_len = layout.len();
         let owner = shared.clone();
         let stopped = cancelled.clone();
         let batch_ended = batch_finished.clone();
         let host_progress = progress.clone();
-        let (handoff, host) = tokio::sync::oneshot::channel();
+        let (handoff, mut host) = tokio::sync::oneshot::channel();
         D::spawn_join(&shared, async move {
             let run = async move {
                 #[cfg(all(test, zmux_dev_checkout, feature = "test-hooks", feature = "tokio"))]
@@ -2437,53 +2514,70 @@ async fn run_attempt<D: Driver>(
                     .as_ref()
                     .map(|start| start as &dyn OpenerAdmission);
                 let _host = admission.map(OpenerLifetime);
-                let (opener, reservation) = owner.command(|state| {
-                    request.deadline = *host_deadline.borrow();
-                    submission.start_opener(
-                        state,
-                        &mut request,
-                        opener,
-                        OpenerStatus {
-                            cancelled: &stopped,
-                            batch_finished: &batch_ended,
-                            progress: &host_progress,
-                        },
-                        admission,
-                    )
-                })?;
-                let open = catch_callback(async move { opener.open(request).await })
-                    .await
-                    .map_err(|_| AttemptReason::HookFailed)?;
-                Ok((open, reservation))
+                let (opener, reservation) = owner
+                    .command(|state| {
+                        request.deadline = *host_deadline.borrow();
+                        submission.start_opener(
+                            state,
+                            &mut request,
+                            opener,
+                            OpenerStatus {
+                                cancelled: &stopped,
+                                batch_finished: &batch_ended,
+                                progress: &host_progress,
+                            },
+                            admission,
+                        )
+                    })
+                    .map_err(|reason| (reason, None))?;
+                let open = catch_callback(async move { opener.open(request).await }).await;
+                // An ending the opener returned is applied before it is
+                // handed over: a deadline verdict that settles the attempt
+                // first keeps it.
+                let ending = match open {
+                    Err(_) => (AttemptReason::HookFailed, None),
+                    Ok(OpenedCarriersFor {
+                        error: Some(failure),
+                        ..
+                    }) => (AttemptReason::DialFailed, Some(Arc::new(failure))),
+                    Ok(open) if open.carriers.len() != layout_len => {
+                        (AttemptReason::HookFailed, None)
+                    }
+                    Ok(open) => return Ok((open.carriers, reservation)),
+                };
+                owner.command(|state| submission.opener_ended(state, ending.clone()));
+                Err(ending)
             };
             let _ = handoff.send(run.await);
         });
         let open = tokio::select! {
             biased;
-            () = expires.as_mut() => break 'attempt AttemptReason::Deadline,
+            // An opener result already returned happened before the
+            // verdict looks: it is applied first, in every driver.
+            open = &mut host => open,
+            // Looked at once more: the opener may have returned while the
+            // verdict waited for input already read.
+            () = expires.as_mut() => match host.try_recv() {
+                Ok(open) => Ok(open),
+                Err(_) => break 'attempt AttemptReason::Deadline,
+            },
             () = session_ended_wait(&shared) => break 'attempt AttemptReason::SessionClosed,
             Ok(_) = cancelled.wait_for(|&stop| stop) => break 'attempt AttemptReason::Cancelled,
             _ = batch_finished.wait_for(|&stop| stop) => break 'attempt AttemptReason::NoLongerNeeded,
-            open = host => open,
         };
-        let (
-            OpenedCarriersFor {
-                carriers,
-                error: failure,
-            },
-            mut reservation,
-        ) = match open {
+        #[cfg(test)]
+        {
+            let session = shared.lock().session_id();
+            opener_applied::wait(session);
+        }
+        let (carriers, mut reservation) = match open {
             Ok(Ok(handoff)) => handoff,
-            Ok(Err(reason)) => break 'attempt reason,
+            Ok(Err((reason, failure))) => {
+                open_error = failure;
+                break 'attempt reason;
+            }
             Err(_) => break 'attempt AttemptReason::HookFailed,
         };
-        if let Some(failure) = failure {
-            open_error = Some(Arc::new(failure));
-            break 'attempt AttemptReason::DialFailed;
-        }
-        if carriers.len() != layout.len() {
-            break 'attempt AttemptReason::HookFailed;
-        }
         for (carrier, spec) in carriers.into_iter().zip(layout) {
             tokio::select! {
                 biased;
@@ -2552,13 +2646,15 @@ async fn run_attempt<D: Driver>(
                 // No time is left for the draw: the failure takes the full
                 // nominal wait, as with a failed sampler. Without a sample
                 // the commit would wait for one again, and the attempt
-                // would never reach its result.
+                // would never reach its result. The deadline bounds the
+                // draw only: the ending was applied before it and keeps
+                // its reason.
                 shared.command(|state| {
                     submission.settle(
                         state,
-                        AttemptReason::Deadline,
-                        None,
-                        None,
+                        reason,
+                        error.clone(),
+                        open_error.clone(),
                         Some(1.0),
                         state.now(),
                     );

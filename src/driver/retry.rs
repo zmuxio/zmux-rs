@@ -15,10 +15,19 @@ pub(super) struct RecoveryCadence {
     pub(super) retry_at: Option<Instant>,
 }
 
+/// The recovery sequence: nominal 1, 2, 4 … 60 s, sampled with full jitter
+/// over [0, nominal] (cooldown contract, `RecoveryCadence`).
+const RECOVERY: Backoff = Backoff {
+    min: Duration::from_secs(1),
+    max: Duration::from_secs(60),
+    jitter: 1.0,
+    jitter_up: 0.0,
+};
+
 impl RecoveryCadence {
     pub(super) fn advance(&mut self, now: Instant, sample: f64) {
-        self.nominal = (self.nominal * 2).clamp(Duration::from_secs(1), Duration::from_secs(60));
-        self.sampled = crate::backoff::scale_nanos(self.nominal, sample);
+        self.nominal = RECOVERY.next_nominal(self.nominal);
+        self.sampled = RECOVERY.sampled_wait(self.nominal, sample);
         self.retry_at = now.checked_add(self.sampled);
     }
 }
@@ -325,5 +334,29 @@ impl PrivateMember {
             self.healthy_since = None;
             self.reset = false;
         }
+    }
+}
+
+#[cfg(test)]
+mod cadence_tests {
+    use super::*;
+
+    #[test]
+    fn recovery_follows_the_shared_backoff_sequence() {
+        let now = Instant::now();
+        let mut c = RecoveryCadence::default();
+        let mut seen = Vec::new();
+        for _ in 0..9 {
+            c.advance(now, 0.5);
+            seen.push(c.nominal.as_secs());
+            assert_eq!(c.sampled, c.nominal / 2);
+            assert_eq!(c.retry_at, now.checked_add(c.sampled));
+        }
+        assert_eq!(seen, [1, 2, 4, 8, 16, 32, 60, 60, 60]);
+        // Full jitter covers [0, nominal], both ends included.
+        c.advance(now, 0.0);
+        assert_eq!(c.sampled, Duration::ZERO);
+        c.advance(now, 1.0);
+        assert_eq!(c.sampled, Duration::from_secs(60));
     }
 }

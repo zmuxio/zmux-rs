@@ -351,7 +351,7 @@ pub(crate) async fn write_writer_unit(
         return Ok(());
     }
     let mut rest = crate::Chunk::copy_from_slice(unit);
-    std::future::poll_fn(|cx| {
+    poll_fn(|cx| {
         while !rest.is_empty() {
             *attempted = true;
             let progress = match &mut *w {
@@ -496,7 +496,7 @@ pub(crate) async fn read_unit(p: &mut PipeIo, into: &mut Vec<u8>) -> io::Result<
     let at = into.len();
     into.resize(at + super::HANDSHAKE_READ, 0);
     let mut rb = ReadBuf::new(&mut into[at..]);
-    let got = std::future::poll_fn(|cx| Pin::new(&mut *r).poll_read(cx, &mut rb)).await;
+    let got = poll_fn(|cx| Pin::new(&mut *r).poll_read(cx, &mut rb)).await;
     let n = rb.filled().len();
     into.truncate(at + n);
     got?;

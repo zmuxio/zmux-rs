@@ -310,9 +310,11 @@ let fallback = Fallback::new(|t: Takeover| async move {
   unlimited) from the moment it is taken, through its handshake,
   admission, transform, pairing and classification, and through a stall,
   until it enters a session or is closed. A source is counted by its
-  prefix, `ListenerConfig::source_prefix_v4` (default 32, 1 to 32) and
-  `source_prefix_v6` (default 64, 1 to 128), for the slots, the stalls and
-  the stall duration alike. A source without a free slot has
+  prefix, `ListenerLimits::source_prefix_v4` (`None` for 32, 0 to 32) and
+  `source_prefix_v6` (`None` for 64, 0 to 128), for the slots, the stalls and
+  the stall duration alike; 0 counts a whole family as one source.
+  `set_limits` changes the prefixes for carriers that arrive afterwards,
+  while a held carrier keeps the source key it was counted under on arrival. A source without a free slot has
   its carrier closed at once (`refused`). With every listener slot taken, a
   new carrier closes the carrier stalled longest to take its slot, or is
   closed at once (`rejected`) when none is stalled. Stalls hold at most

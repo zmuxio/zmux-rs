@@ -870,17 +870,19 @@ impl SessionCore {
         let a = self.atts.at(i);
         let outbound = a.out().is_some();
         let inbound = a.inp().is_some();
-        if outbound && effective(a) != (send.tier, send.standby, send.weight) {
+        let send_changed = outbound && effective(a) != (send.tier, send.standby, send.weight);
+        if send_changed {
             self.change_tier(i, |tier| {
                 tier.set_send_priority(Some(send.tier));
                 tier.set_send_standby(Some(send.standby));
                 tier.set_weight(send.weight);
             });
         }
-        inbound
+        let received = inbound
             && self
                 .set_local_receive_preference(pipe, Some(receive))
-                .unwrap_or(false)
+                .unwrap_or(false);
+        send_changed || received
     }
 
     #[cfg(all(any(feature = "tokio", feature = "blocking"), not(loom)))]
@@ -898,7 +900,7 @@ impl SessionCore {
             return Ok(false);
         }
         let control = mp.join_control.get_or_insert_default();
-        let changed = control.receive.get(&pipe) != preference.as_ref();
+        let mut changed = control.receive.get(&pipe) != preference.as_ref();
         if changed {
             if let Some(preference) = preference {
                 control.receive.insert(pipe, preference);
@@ -906,6 +908,18 @@ impl SessionCore {
                 control.receive.remove(&pipe);
             }
             control.receive_changed = true;
+        }
+        // The peer serves this direction: its standby flag and tier go out
+        // as the receive request, replacing the earlier one (the Hello's
+        // included). Clearing the preference leaves the request in force.
+        if let Some(preference) = preference {
+            let t = self.atts.at(i).tier();
+            let wanted = (preference.standby, preference.tier);
+            if (t.receive_standby(), t.receive_priority()) != wanted {
+                self.change_tier(i, |t| t.set_receive(Some(wanted.0), Some(wanted.1)));
+                self.request_status(i);
+                changed = true;
+            }
         }
         Ok(changed)
     }

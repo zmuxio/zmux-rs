@@ -205,6 +205,9 @@ pub(crate) struct OutLanes {
     /// The directions whose STREAM frames the batch being written
     /// carries: they bind to its lane.
     batch: Vec<StreamKey>,
+    /// The entries of `batch` not bound yet ([`Self::batch_unbound`]),
+    /// kept as `batch` and the bindings change.
+    batch_unbound: usize,
     /// The copy lane: it pairs with
     /// lane 0 for the redundant chunks of a tier whose only usable pipe
     /// this is, and no data direction binds to it. A lane is wanted for it
@@ -295,6 +298,7 @@ impl OutLanes {
             by_lane: Vec::new(),
             released: Vec::new(),
             batch: Vec::new(),
+            batch_unbound: 0,
             copy_lane: None,
             copy_wanted: false,
             copies: VecDeque::new(),
@@ -528,6 +532,7 @@ impl OutLanes {
         if moved {
             let floor = self.floor_of(n);
             let (released, lane_of) = (&mut self.released, &mut self.lane_of);
+            let (batch, batch_unbound) = (&self.batch, &mut self.batch_unbound);
             if let Some(bound) = usize::try_from(n)
                 .ok()
                 .and_then(|i| self.by_lane.get_mut(i))
@@ -537,6 +542,7 @@ impl OutLanes {
                     if !keep {
                         lane_of.remove(&key);
                         released.push(key);
+                        *batch_unbound += batch.iter().filter(|&&k| k == key).count();
                     }
                     keep
                 });
@@ -583,6 +589,7 @@ impl OutLanes {
         }
         self.zero.forget();
         self.lane_of = HashMap::new();
+        self.batch_unbound = self.batch.len();
         self.by_lane = Vec::new();
         self.copies = VecDeque::new();
         self.held = HeldBytes::default();
@@ -763,6 +770,12 @@ impl OutLanes {
         self.lane_of.get(&key).copied()
     }
 
+    /// Every binding: lane and direction.
+    #[cfg(feature = "test-hooks")]
+    pub(crate) fn bindings(&self) -> Vec<(u64, StreamKey)> {
+        self.lane_of.iter().map(|(&k, &n)| (n, k)).collect()
+    }
+
     /// The directions bound to lane `n`.
     #[inline]
     pub(crate) fn bound_on(&self, n: u64) -> usize {
@@ -772,12 +785,33 @@ impl OutLanes {
             .map_or(0, Vec::len)
     }
 
+    /// Whether the batch being written carries `key`: it binds to the
+    /// batch's lane once the batch is written, and counts as bound there.
+    #[inline]
+    pub(crate) fn in_batch(&self, key: StreamKey) -> bool {
+        self.batch.contains(&key)
+    }
+
+    /// The entries of the batch being written: one per change of
+    /// direction ([`Self::note`]).
+    #[inline]
+    pub(crate) fn batch_len(&self) -> usize {
+        self.batch.len()
+    }
+
+    /// The directions of the batch being written not bound yet.
+    #[inline]
+    pub(crate) fn batch_unbound(&self) -> usize {
+        self.batch_unbound
+    }
+
     /// The batch being written carries a STREAM frame of `key` (a direction
     /// listed twice binds once).
     #[inline]
     pub(crate) fn note(&mut self, key: StreamKey) {
         if self.batch.last() != Some(&key) {
             self.batch.push(key);
+            self.batch_unbound += usize::from(!self.lane_of.contains_key(&key));
         }
     }
 
@@ -785,6 +819,7 @@ impl OutLanes {
     /// directions it carried stay on the lane until that is acknowledged.
     pub(crate) fn bind_batch(&mut self, n: u64, end: u64) {
         let mut keys = std::mem::take(&mut self.batch);
+        self.batch_unbound = 0;
         for &k in &keys {
             self.bind(k, n, end);
         }

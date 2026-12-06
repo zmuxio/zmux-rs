@@ -77,7 +77,7 @@ async fn prefix_auth_token_then_session() {
     )
     .await;
     let mut tcp = TcpStream::connect(&addr).await.unwrap();
-    tcp.write_all(&auth.token(&zmux::CarrierInfo::new()).unwrap())
+    tcp.write_all(&auth.token(&CarrierInfo::new()).unwrap())
         .await
         .unwrap();
     let session = tokio::time::timeout(
@@ -476,22 +476,25 @@ async fn a_source_stalls_at_most_its_share_less_one() {
 
 /// With `source_prefix_v4` 24 and `source_prefix_v6` 56, two sources of one
 /// /24 or one /56 share the per-source bound, the stalled-carrier count and
-/// the stall duration, while sources of different prefixes do not; 33, 129
-/// and 0 are the configuration error.
+/// the stall duration, while sources of different prefixes do not; 33 and
+/// 129 are the configuration error.
 #[tokio::test(start_paused = true)]
 async fn source_prefixes_aggregate_every_per_source_limit() {
-    for (v4, v6) in [(0, 64), (33, 64), (32, 0), (32, 129)] {
+    for (v4, v6) in [(Some(33), None), (None, Some(129))] {
         let mut c = ListenerConfig::default();
-        c.source_prefix_v4 = v4;
-        c.source_prefix_v6 = v6;
-        assert!(Listener::new(Config::default(), c).is_err(), "{v4} {v6}");
+        c.limits.source_prefix_v4 = v4;
+        c.limits.source_prefix_v6 = v6;
+        assert!(
+            Listener::new(Config::default(), c).is_err(),
+            "{v4:?} {v6:?}"
+        );
     }
     let (min, max) = (Duration::from_secs(1), Duration::from_secs(1000));
     let admission = Admission::new(0, |_, _| AdmissionVerdict::Stall).with_stall_interval(min, max);
     let mut config = limits(admission, None);
     config.limits.max_pending_per_source = 3;
-    config.source_prefix_v4 = 24;
-    config.source_prefix_v6 = 56;
+    config.limits.source_prefix_v4 = Some(24);
+    config.limits.source_prefix_v6 = Some(56);
     let listener = Listener::new(Config::default(), config).expect("valid listener configuration");
     let enter = |s: &str| listener.adapter().enter(s.parse().unwrap(), None);
     async fn admit(e: &mut zmux::adapter::Entry) -> Admit {
@@ -923,9 +926,9 @@ async fn handle_pipe_returns_when_admission_owns_the_stall() {
         let before = tokio::time::Instant::now();
         assert_eq!(
             listener
-                .handle_pipe(zmux::PipeIo::new(io), zmux::PipeHint::from_peer(peer))
+                .handle_pipe(PipeIo::new(io), PipeHint::from_peer(peer))
                 .await,
-            Err(zmux::HandleError::NotAdmitted)
+            Err(HandleError::NotAdmitted)
         );
         assert_eq!(before.elapsed(), Duration::ZERO);
         let totals = listener.stats().admission;
@@ -1120,7 +1123,7 @@ async fn a_refused_outer_upgrade_cannot_hand_off_to_a_stopped_listener() {
         !listener
             .adapter()
             .take_over(
-                zmux::CarrierInfo::new(),
+                CarrierInfo::new(),
                 zmux::adapter::AdmitIo::pipe(PipeIo::new(io)),
                 Vec::new(),
             )
@@ -1136,7 +1139,7 @@ async fn a_refused_outer_upgrade_cannot_hand_off_to_a_stopped_listener() {
 // HS-55
 async fn timed_out_decision_keeps_capacity_until_its_worker_exits() {
     struct External(tokio::sync::mpsc::UnboundedSender<Box<dyn Send + Sync>>);
-    impl zmux::Decide for External {
+    impl Decide for External {
         fn decide(&self, _: CarrierInfo, _: &[u8]) -> zmux::Decision<zmux::AdmissionDecision> {
             unreachable!("listener provides a worker scope")
         }
@@ -1158,7 +1161,7 @@ async fn timed_out_decision_keeps_capacity_until_its_worker_exits() {
     );
     cfg.limits.max_pending_per_source = 2;
     let listener = Listener::new(Config::default(), cfg).unwrap();
-    let source = std::net::SocketAddr::from((std::net::Ipv4Addr::LOCALHOST, 0));
+    let source = SocketAddr::from((std::net::Ipv4Addr::LOCALHOST, 0));
     let _other = listener.adapter().enter(source, None).unwrap();
     let entry = listener.adapter().enter(source, None).unwrap();
     let task = tokio::spawn(async move {
@@ -1167,7 +1170,7 @@ async fn timed_out_decision_keeps_capacity_until_its_worker_exits() {
     });
     let worker = workers.recv().await.unwrap();
     tokio::time::advance(peek).await;
-    assert!(matches!(task.await.unwrap(), zmux::adapter::Admit::Close));
+    assert!(matches!(task.await.unwrap(), Admit::Close));
     assert!(listener.adapter().enter(source, None).is_none());
     drop(worker);
     assert!(listener.adapter().enter(source, None).is_some());

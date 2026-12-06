@@ -40,7 +40,11 @@ use super::{
     },
     mirror::MirrorPublisher,
     permit::{Grant, ReliableRequest, Request, Requests},
+    probe::Probe,
 };
+
+#[cfg(feature = "test-hooks")]
+use super::{control::Reply, probe::Gauges};
 
 type Halves = (SendStream, RecvStream);
 
@@ -665,6 +669,9 @@ struct Relay<'a> {
     reliable_hooks: Option<Arc<Semaphore>>,
     datagram_hooks: Option<Arc<Semaphore>>,
     mirror: Option<MirrorPublisher>,
+    probe: Probe,
+    #[cfg(feature = "test-hooks")]
+    held: Vec<(SpliceInjection, OwnedSemaphorePermit, Reply<SpliceReceipt>)>,
     events: Option<&'a SpliceEventSink>,
     progress: Progress<'a>,
     hooks: HookChain,
@@ -744,21 +751,33 @@ impl<'a> Relay<'a> {
         if let Some(inbox) = &mut commands {
             *inbox.generation.get_mut() = u64::from(!hooks.empty());
         }
+        let probe = commands
+            .as_ref()
+            .map_or_else(Probe::new, |inbox| inbox.probe.clone());
+        let requests = limiter.as_ref().map(|limiter| {
+            Requests::new(
+                limiter.clone(),
+                commands
+                    .as_ref()
+                    .map_or_else(Arc::default, |inbox| inbox.pre_admission_refunds.clone()),
+                opts.limits.reliable_cleanup_slots,
+                opts.limits.datagram_cleanup_slots,
+                probe.inflight(),
+            )
+        });
+        #[cfg(feature = "test-hooks")]
+        if let Some(requests) = &requests {
+            probe.watch_datagram_slots(
+                requests.datagram_slots(),
+                opts.limits.datagram_cleanup_slots,
+            );
+        }
         Self {
             r,
             w,
             r_wait: r.wait_slot(),
             w_wait: w.wait_slot(),
-            requests: limiter.as_ref().map(|limiter| {
-                Requests::new(
-                    limiter.clone(),
-                    commands
-                        .as_ref()
-                        .map_or_else(Arc::default, |inbox| inbox.pre_admission_refunds.clone()),
-                    opts.limits.reliable_cleanup_slots,
-                    opts.limits.datagram_cleanup_slots,
-                )
-            }),
+            requests,
             abort: opts.abort,
             handoffs: commands
                 .as_ref()
@@ -772,6 +791,9 @@ impl<'a> Relay<'a> {
             reliable_hooks: None,
             datagram_hooks: None,
             mirror: mirror.map(SpliceMirror::attach),
+            probe,
+            #[cfg(feature = "test-hooks")]
+            held: Vec::new(),
             events: opts.policy.and_then(|policy| policy.events.as_ref()),
             progress: Progress::new(route, forwarding.progress.as_ref()),
             read_batch: ReadBatch::default(),
@@ -902,16 +924,10 @@ impl<'a> Relay<'a> {
         self.finish_wait(&mut group, self.now());
         self.counts.drops.count(reason);
         group.settle(Status::Dropped(reason));
-        #[cfg(feature = "test-hooks")]
-        if let Some(inbox) = &self.commands {
-            let counter = match reason {
-                DropReason::QueueFull => Some(&inbox.fixture.queue_full),
-                DropReason::Limiter => Some(&inbox.fixture.refused),
-                _ => None,
-            };
-            if let Some(counter) = counter {
-                counter.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-            }
+        match reason {
+            DropReason::QueueFull => self.probe.queue_full(),
+            DropReason::Limiter => self.probe.limiter_refused(),
+            _ => {}
         }
     }
 
@@ -981,6 +997,8 @@ impl<'a> Relay<'a> {
             let now = self.now();
             if !self.step(cx, now) {
                 self.timer(cx, now);
+                #[cfg(feature = "test-hooks")]
+                self.publish_gauges();
                 return;
             }
         }
@@ -1219,7 +1237,24 @@ impl<'a> Relay<'a> {
                     let _ = reply.send(Err(CommandError::StalePause));
                 }
             }
-            Command::Inject(injection, _budget, reply) => self.inject(injection, reply, now),
+            Command::Inject(injection, budget, reply) => {
+                #[cfg(feature = "test-hooks")]
+                if self.probe.holding_injections() {
+                    self.held.push((injection, budget, reply));
+                    self.probe.held_injections(self.held.len());
+                    return true;
+                }
+                self.inject(injection, reply, now);
+                drop(budget);
+            }
+            #[cfg(feature = "test-hooks")]
+            Command::ReleaseHeld => {
+                for (injection, budget, reply) in std::mem::take(&mut self.held) {
+                    self.inject(injection, reply, now);
+                    drop(budget);
+                }
+                self.probe.held_injections(0);
+            }
         }
         true
     }
@@ -1408,6 +1443,7 @@ impl<'a> Relay<'a> {
                 self.counts.mirror_copy_bytes += copied as u64;
             } else {
                 self.counts.mirror_misses += 1;
+                self.probe.mirror_missed();
             }
         }
         if let Some(chain) = chain {
@@ -1426,6 +1462,7 @@ impl<'a> Relay<'a> {
                 label: self.label.clone(),
                 payload,
                 header: group.original_header.as_ref().map(|chunk| chunk.backing),
+                probe: self.probe.clone(),
             }));
         } else {
             self.apply_verdict(&mut group, Ok((vec![payload], Readiness::default(), 0)));
@@ -2617,6 +2654,38 @@ impl<'a> Relay<'a> {
         admitted.checked_add(self.limits.wait_cap?)
     }
 
+    /// Refreshes the fixture gauges at the point the direction idles.
+    #[cfg(feature = "test-hooks")]
+    fn publish_gauges(&self) {
+        {
+            let held = || {
+                self.active
+                    .iter()
+                    .chain(&self.reliable.groups)
+                    .chain(&self.datagrams.groups)
+            };
+            let mut roots = std::collections::HashSet::new();
+            for backing in held().flat_map(Group::roots) {
+                if backing.size != 0 {
+                    roots.insert(backing.id);
+                }
+            }
+            self.probe.gauges(Gauges {
+                delayed_items: self.datagrams.groups.len(),
+                fallback_groups: held().filter(|group| group.fallback()).count(),
+                queued_root_bytes: self.queue_roots().map_or(0, |roots| roots.bytes()),
+                live_group_roots: roots.len(),
+                dropped_expired: self.counts.drops.dropped_expired,
+                capsule_count: self.counts.capsules,
+                reserved_bytes: held()
+                    .filter_map(|group| group.grant.as_ref())
+                    .chain(self.permit.as_ref())
+                    .map(Grant::len)
+                    .sum(),
+            });
+        }
+    }
+
     fn timer(&mut self, cx: &mut Context<'_>, now: Instant) {
         let held = self
             .active
@@ -2644,6 +2713,7 @@ impl<'a> Relay<'a> {
                     .clock
                     .wait_until(at.into_std())
                     .unwrap_or_else(|| Box::pin(sleep_until(at)));
+                self.probe.timer_armed();
                 self.timer = Some((at, timer));
             }
             if let Some((_, timer)) = &mut self.timer

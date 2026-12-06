@@ -48,6 +48,9 @@ mod loans {
         bytes: usize,
         slots: usize,
         roots: HashMap<u64, usize>,
+        /// The most root bytes held at once.
+        #[cfg(feature = "test-hooks")]
+        peak: usize,
     }
 
     #[derive(Debug)]
@@ -91,6 +94,15 @@ mod loans {
             (state.bytes, state.slots)
         }
 
+        /// The most root bytes held at once.
+        #[cfg(feature = "test-hooks")]
+        pub(crate) fn peak(&self) -> usize {
+            self.state
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .peak
+        }
+
         pub(in crate::proto::session) fn lend(
             self: &Arc<Self>,
             backing: Backing,
@@ -117,6 +129,10 @@ mod loans {
                 }
                 state.roots.insert(backing.id, 1);
                 state.bytes = charged;
+                #[cfg(feature = "test-hooks")]
+                {
+                    state.peak = state.peak.max(charged);
+                }
             }
             state.slots += 1;
             Some(ReadLoan {

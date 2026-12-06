@@ -96,6 +96,16 @@ pub(crate) trait Carrier: Sized + Send {
         let _ = identity;
         self
     }
+    /// The close of the session `presenter` presented, refused by the gate after its
+    /// parameters went out: written by the session core (Section 4.4), never a record
+    /// Establish assembles; empty when no session was presented.
+    fn refusal(
+        presenter: &mut Self::Presenter,
+        refusal: Option<&crate::RefusalError>,
+    ) -> Vec<Vec<u8>> {
+        let _ = (presenter, refusal);
+        Vec::new()
+    }
     /// The finished carrier with the session presented on it, if any.
     fn presented(self, presenter: Option<Self::Presenter>) -> Self {
         let _ = presenter;
@@ -171,6 +181,12 @@ impl Carrier for zmux::PipeIo {
             Some(id) => self.with_psk_identity(id),
             None => self,
         }
+    }
+    fn refusal(
+        presenter: &mut Self::Presenter,
+        refusal: Option<&crate::RefusalError>,
+    ) -> Vec<Vec<u8>> {
+        presenter.refusal(refusal.map(|r| (r.code, r.reason.as_bytes())))
     }
     fn presented(self, presenter: Option<Self::Presenter>) -> Self {
         match presenter {
@@ -270,6 +286,12 @@ impl Carrier for zmux::blocking::PipeIo {
             Some(id) => self.with_psk_identity(id),
             None => self,
         }
+    }
+    fn refusal(
+        presenter: &mut Self::Presenter,
+        refusal: Option<&crate::RefusalError>,
+    ) -> Vec<Vec<u8>> {
+        presenter.refusal(refusal.map(|r| (r.code, r.reason.as_bytes())))
     }
     fn presented(self, presenter: Option<Self::Presenter>) -> Self {
         match presenter {

@@ -402,15 +402,18 @@ pub struct RetryMetrics {
     /// Unique episodes that committed a local cooldown.
     pub faults: u64,
     /// Blocked start opportunities by reason.
-    pub suppressions: BTreeMap<RetryAdmission, u64>,
+    pub suppressions: BTreeMap<crate::ControllerBlock, u64>,
     /// Elapsed time since the current fault, when anchored.
     pub elapsed: Option<Duration>,
     /// Remaining ordinary local cooldown, excluding hard restrictions.
     pub remaining: Duration,
+    /// Whether an attempt holds the key's in-flight token, whatever
+    /// earlier gate [`CarrierCache::retry_admission`] reports.
+    pub in_flight: bool,
 }
 
 impl RetryMetrics {
-    fn suppress(&mut self, reason: RetryAdmission) {
+    fn suppress(&mut self, reason: crate::ControllerBlock) {
         let count = self.suppressions.entry(reason).or_default();
         *count = count.saturating_add(1);
     }
@@ -708,9 +711,91 @@ struct Entry {
     last_fault: Option<Instant>,
     #[serde(skip)]
     prior_fault: Option<Instant>,
+    /// The start opportunity each demand identity and slot last counted:
+    /// the one place of the once-per-opportunity rule.
+    #[serde(skip)]
+    counted: Vec<CountedStart>,
+}
+
+/// What a blocked start is, for its count: a recovery start counts only
+/// once it is due, at the later of its scheduled retry (capped by the dial
+/// gate's `cutoff`) and its race `stagger`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum StartKind {
+    Ordinary,
+    Recovery {
+        cutoff: Option<Instant>,
+        stagger: Option<Instant>,
+    },
+}
+
+impl StartKind {
+    pub(super) const fn of(
+        recovery: bool,
+        cutoff: Option<Instant>,
+        stagger: Option<Instant>,
+    ) -> Self {
+        if recovery {
+            Self::Recovery { cutoff, stagger }
+        } else {
+            Self::Ordinary
+        }
+    }
+}
+
+/// A blocked start counted on a key: its demand identity and slot, and the
+/// opportunity (epoch, start count) it was counted in.
+#[derive(Debug, Clone, Default)]
+struct CountedStart {
+    identity: std::sync::Weak<()>,
+    slot: u64,
+    mark: (u64, u64),
 }
 
 impl Entry {
+    /// Counts a blocked start once per (demand identity, opportunity, slot);
+    /// a start without an opportunity always counts. Records of ended
+    /// demand identities go.
+    ///
+    /// A recovery start counts only while its demand holds the key and it
+    /// is due: its initial opportunity or scheduled retry (capped by the
+    /// dial gate's cutoff) and its race stagger both arrived. Waiting for
+    /// that time is no suppression.
+    fn suppress_start(
+        &mut self,
+        opportunity: Option<&super::controller::domain::StartOpportunity>,
+        start: StartKind,
+        now: Instant,
+        reason: crate::ControllerBlock,
+    ) {
+        if let StartKind::Recovery { cutoff, stagger } = start
+            && (opportunity.is_some_and(|o| !o.recovery_held)
+                || recovery_gate(&self.recovery, cutoff)
+                    .max(stagger)
+                    .is_some_and(|due| now < due))
+        {
+            return;
+        }
+        if let Some(o) = opportunity {
+            self.counted.retain(|c| c.identity.strong_count() > 0);
+            let mark = (o.epoch, o.started);
+            match self
+                .counted
+                .iter_mut()
+                .find(|c| c.slot == o.slot && c.identity.ptr_eq(&o.identity))
+            {
+                Some(c) if c.mark == mark => return,
+                Some(c) => c.mark = mark,
+                None => self.counted.push(CountedStart {
+                    identity: o.identity.clone(),
+                    slot: o.slot,
+                    mark,
+                }),
+            }
+        }
+        self.metrics.suppress(reason);
+    }
+
     fn has_snapshot_data(&self) -> bool {
         [
             &self.history.point,
@@ -1243,6 +1328,7 @@ impl CarrierCache {
                     .cooling
                     .active(now)
                     .map_or(Duration::ZERO, |at| at - now);
+                metrics.in_flight = entry.pins.in_flight().is_some();
                 metrics
             },
         )
@@ -1272,16 +1358,20 @@ impl CarrierCache {
             .map_or(0, |entry| entry.pins.demand())
     }
 
-    pub(super) fn suppress<D: Driver>(
+    /// Reports a blocked start of `candidate` in `opportunity`: counted once
+    /// per (key, demand identity, opportunity, slot).
+    pub(super) fn suppress_start<D: Driver>(
         &self,
         key: &str,
         candidate: &Candidate<D>,
-        reason: RetryAdmission,
+        opportunity: &super::controller::domain::StartOpportunity,
+        start: StartKind,
+        reason: crate::ControllerBlock,
     ) {
+        let now = self.clock_domain().now();
         self.entries()
             .use_entry(&candidate_key(key, candidate))
-            .metrics
-            .suppress(reason);
+            .suppress_start(Some(opportunity), start, now, reason);
     }
 
     /// Returns the current score and backing evidence.
@@ -1657,14 +1747,22 @@ impl CarrierCache {
         candidate: &Candidate<D>,
         recover_direction: bool,
         cutoff: Option<Instant>,
+        host: HostGates,
     ) -> Result<bool, RetryAdmission> {
         let entries = self.entries();
         let now = self.clock_domain().now();
-        entries
+        entries.get(&candidate_key(key, candidate)).map_or_else(
+            || host.check().map(|()| false),
+            |entry| Self::admission(entry, now, recover_direction, cutoff, host),
+        )
+    }
+
+    /// Whether the key is ordinarily cooling now, for ranking.
+    pub(super) fn cooling<D: Driver>(&self, key: &str, candidate: &Candidate<D>) -> bool {
+        let now = self.clock_domain().now();
+        self.entries()
             .get(&candidate_key(key, candidate))
-            .map_or(Ok(false), |entry| {
-                Self::admission(entry, now, recover_direction, cutoff)
-            })
+            .is_some_and(|entry| entry.cooling.active(now).is_some())
     }
 
     pub(super) fn recovery_due<D: Driver>(
@@ -1792,23 +1890,47 @@ impl CarrierCache {
         self.entries()
             .get(&(key.to_owned(), kind, variant.to_owned()))
             .map_or(Ok(()), |entry| {
-                Self::admission(entry, now, false, None).map(|_| ())
+                Self::admission(entry, now, false, None, HostGates::default()).map(|_| ())
             })
     }
 
+    /// The key's hard gates in their fixed order: the recovery time gate,
+    /// ordinary cooldown where it gates and the host's direction
+    /// degradation, the peer retry, the Join refusal backoff, the host's
+    /// `DialAfter`, then the
+    /// in-flight token. The first that fails is the reason. Returns whether
+    /// the key is ordinarily cooling.
     fn admission(
         entry: &Entry,
         now: Instant,
         recover_direction: bool,
         cutoff: Option<Instant>,
+        host: HostGates,
     ) -> Result<bool, RetryAdmission> {
+        let cooling = Self::key_gates(entry, now, recover_direction, cutoff, host)?;
         if entry.pins.in_flight().is_some() {
             return Err(RetryAdmission::AlreadyInFlight);
         }
-        if entry.hard_retry.is_some_and(|retry_at| retry_at > now) {
-            return Err(RetryAdmission::RetryAfter);
+        Ok(cooling)
+    }
+
+    /// The timed gates of [`Self::admission`], without the in-flight token.
+    fn key_gates(
+        entry: &Entry,
+        now: Instant,
+        recovery: bool,
+        cutoff: Option<Instant>,
+        host: HostGates,
+    ) -> Result<bool, RetryAdmission> {
+        let cooling = Self::time_admission(entry, now, recovery, cutoff)?;
+        if host.degraded.is_some() {
+            return Err(RetryAdmission::Cooling);
         }
-        Self::time_admission(entry, now, recover_direction, cutoff)
+        if entry.hard_retry.is_some_and(|retry_at| retry_at > now) {
+            return Err(RetryAdmission::PeerRetry);
+        }
+        host.check()?;
+        Ok(cooling)
     }
 
     fn time_admission(
@@ -1852,21 +1974,14 @@ impl CarrierCache {
         let mut entries = self.entries();
         let now = self.clock_domain().now();
         let entry = entries.use_entry(&key);
-        let admission = if dial
-            .as_ref()
-            .is_some_and(|gate| gate.blocked(now).is_some())
-        {
-            Err(RetryAdmission::DialAfter)
-        } else {
-            Self::admission(
-                entry,
-                now,
-                recover_direction,
-                dial.as_ref()
-                    .and_then(super::controller::DialGate::recovery_cutoff),
-            )
-        };
-        admission?;
+        Self::admission(
+            entry,
+            now,
+            recover_direction,
+            dial.as_ref()
+                .and_then(super::controller::DialGate::recovery_cutoff),
+            HostGates::of(dial.as_ref(), recover_direction, now),
+        )?;
         let ticket = Arc::new(AttemptTicket {
             key: key.clone(),
             started: AtomicBool::new(false),
@@ -2091,13 +2206,54 @@ struct AttemptTicket {
     started: AtomicBool,
 }
 
+/// The gates on one start outside the key, as of one instant: the end of
+/// a direction degradation that holds an ordinary start and the session's
+/// Join refusal backoff (both gate 4), and the `DialAfter` time that holds
+/// it now (gate 5).
+#[derive(Debug, Clone, Copy, Default)]
+pub(super) struct HostGates {
+    pub(super) degraded: Option<Instant>,
+    pub(super) refusal: Option<Instant>,
+    pub(super) dial_after: Option<Instant>,
+}
+
+impl HostGates {
+    pub(super) fn of(
+        dial: Option<&super::controller::DialGate>,
+        recovery: bool,
+        now: Instant,
+    ) -> Self {
+        dial.map_or_else(Self::default, |gate| Self {
+            degraded: gate.degraded(recovery, now),
+            refusal: None,
+            dial_after: gate.blocked(now),
+        })
+    }
+
+    /// The gates without a cache entry: degradation, refusal backoff, then
+    /// `DialAfter`.
+    fn check(self) -> Result<(), RetryAdmission> {
+        if self.degraded.is_some() {
+            return Err(RetryAdmission::Cooling);
+        }
+        if self.refusal.is_some() {
+            return Err(RetryAdmission::RefusalBackoff);
+        }
+        if self.dial_after.is_some() {
+            return Err(RetryAdmission::DialAfter);
+        }
+        Ok(())
+    }
+}
+
 #[derive(Clone)]
 pub(super) struct AttemptStart {
     target: Option<Arc<crate::HttpTarget>>,
     cache: CarrierCache,
     ticket: Arc<AttemptTicket>,
     dial: Option<super::controller::DialGate>,
-    opportunity: Option<super::controller::domain::Suppression>,
+    /// The demand owner's opportunities on this key, which the start ends.
+    opportunity: Option<super::controller::domain::StartOpportunities>,
 }
 
 impl AttemptStart {
@@ -2129,27 +2285,49 @@ impl AttemptStart {
     }
 
     pub(super) fn start(&self) -> Result<(), RetryAdmission> {
+        self.start_after(None, false)
+    }
+
+    /// Opener entry: the key's gates in their fixed order, with the
+    /// session's Join refusal backoff (`refusal`) after the peer retry and
+    /// the attempt's deadline (`expired`) after them all.
+    pub(super) fn start_after(
+        &self,
+        refusal: Option<Instant>,
+        expired: bool,
+    ) -> Result<(), RetryAdmission> {
         let mut entries = self.cache.entries();
         let now = self.cache.clock_domain().now();
         let Some(entry) = entries.touch(&self.ticket.key) else {
             return Err(RetryAdmission::Stale);
         };
-        let result = self.check_start(entry, now);
+        let mut result = self.check_start(entry, now, refusal);
+        if result.is_ok() && expired {
+            result = Err(RetryAdmission::Deadline);
+        }
         if let Err(reason) = result {
-            if self.count_suppression() {
-                entry.metrics.suppress(reason);
-            }
+            entry.suppress_start(
+                self.current_opportunity().as_ref(),
+                self.start_kind(),
+                now,
+                crate::ControllerBlock::from_admission(reason),
+            );
             return Err(reason);
         }
-        if let Some(opportunity) = &self.opportunity {
-            opportunity.started();
+        if let Some(opportunities) = &self.opportunity {
+            opportunities.started(&self.ticket.key);
         }
         self.ticket.started.store(true, Ordering::Relaxed);
         entry.metrics.attempted_starts = entry.metrics.attempted_starts.saturating_add(1);
         Ok(())
     }
 
-    fn check_start(&self, entry: &mut Entry, now: Instant) -> Result<(), RetryAdmission> {
+    fn check_start(
+        &self,
+        entry: &mut Entry,
+        now: Instant,
+        refusal: Option<Instant>,
+    ) -> Result<(), RetryAdmission> {
         if self.ticket.started.load(Ordering::Relaxed)
             || entry
                 .pins
@@ -2158,42 +2336,44 @@ impl AttemptStart {
         {
             return Err(RetryAdmission::Stale);
         }
-        if self
-            .dial
-            .as_ref()
-            .is_some_and(|gate| gate.blocked(now).is_some())
-        {
-            return Err(RetryAdmission::DialAfter);
-        }
-        if entry.hard_retry.is_some_and(|at| at > now) {
-            return Err(RetryAdmission::RetryAfter);
-        }
-        CarrierCache::time_admission(
+        // This attempt holds the key's in-flight token itself.
+        CarrierCache::key_gates(
             entry,
             now,
             self.ticket.recovery,
             self.dial
                 .as_ref()
                 .and_then(super::controller::DialGate::recovery_cutoff),
+            HostGates {
+                refusal: refusal.filter(|&until| now < until),
+                ..HostGates::of(self.dial.as_ref(), self.ticket.recovery, now)
+            },
         )
         .map(|_| ())
     }
 
-    fn count_suppression(&self) -> bool {
+    fn current_opportunity(&self) -> Option<super::controller::domain::StartOpportunity> {
         self.opportunity
             .as_ref()
-            .is_none_or(super::controller::domain::Suppression::count)
+            .map(|starts| starts.opportunity(&self.ticket.key, 0))
     }
 
-    pub(super) fn suppress(&self, reason: RetryAdmission) {
-        if !self.count_suppression() {
-            return;
-        }
+    /// For a recovery start, the dial gate's recovery cutoff and stagger.
+    fn start_kind(&self) -> StartKind {
+        self.dial
+            .as_ref()
+            .map_or(StartKind::of(self.ticket.recovery, None, None), |gate| {
+                gate.start_kind(self.ticket.recovery)
+            })
+    }
+
+    pub(super) fn suppress(&self, reason: crate::ControllerBlock) {
+        let opportunity = self.current_opportunity();
+        let now = self.cache.clock_domain().now();
         self.cache
             .entries()
             .use_entry(&self.ticket.key)
-            .metrics
-            .suppress(reason);
+            .suppress_start(opportunity.as_ref(), self.start_kind(), now, reason);
     }
 
     pub(super) fn sample(&self) -> f64 {
@@ -2223,10 +2403,10 @@ impl AttemptStart {
 }
 
 impl OpenerAdmission for AttemptStart {
-    fn start(&self) -> Result<(), RetryAdmission> {
-        self.start()
+    fn start(&self, refusal: Option<Instant>, expired: bool) -> Result<(), RetryAdmission> {
+        self.start_after(refusal, expired)
     }
-    fn suppress(&self, reason: RetryAdmission) {
+    fn suppress(&self, reason: crate::ControllerBlock) {
         self.suppress(reason);
     }
     fn host_returned(&self) {
@@ -2254,7 +2434,7 @@ pub(crate) struct AttemptPermit(AttemptStart);
 impl AttemptPermit {
     pub(super) fn with_opportunity(
         mut self,
-        opportunity: super::controller::domain::Suppression,
+        opportunity: super::controller::domain::StartOpportunities,
     ) -> Self {
         self.0.opportunity = Some(opportunity);
         self

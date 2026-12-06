@@ -125,7 +125,7 @@ impl PacketSend {
 impl SessionCore {
     /// The per-stream, per-direction byte budget, `None` for unbounded.
     pub(super) fn stream_datagram_budget(&self) -> Option<usize> {
-        self.config.datagram_config().stream_receive_bytes
+        self.config.stream_bytes_bound()
     }
 
     fn packet_send(&self, key: StreamKey) -> Option<&PacketSend> {
@@ -182,15 +182,15 @@ impl SessionCore {
     }
 
     /// The stream's send charge: items and payload bytes of its queued and
-    /// native in-flight datagrams, queued capsules, and committed capsule
-    /// bytes not sent yet.
+    /// native in-flight datagrams, queued capsules, and committed capsules
+    /// not sent yet, one item each.
     pub(super) fn stream_send_charge(&mut self, key: StreamKey) -> (usize, usize) {
         let id = self.streams.get(key).and_then(|s| s.id);
         let (mut items, mut bytes) = id.map_or((0, 0), |id| self.dgram().send.stream_charge(id));
         let sent = self.app_bytes_sent(key);
         if let Some(p) = self.packet_send_mut(key) {
             let unsent = p.retire(sent);
-            items += p.queue.len();
+            items += p.queue.len() + p.committed.len();
             bytes += p.queued + unsent;
         }
         (items, bytes)
@@ -201,12 +201,14 @@ impl SessionCore {
     /// one more item fit the stream's budget, or nothing evictable is left.
     pub(super) fn make_stream_room(&mut self, key: StreamKey, len: usize) {
         let budget = self.stream_datagram_budget();
-        let slots = self.config.datagram_config().send_flow_queue;
+        let slots = self.config.stream_queue_bound();
         let id = self.streams.get(key).and_then(|s| s.id);
         let mut evicted_datagrams = false;
         loop {
             let (items, bytes) = self.stream_send_charge(key);
-            if items < slots && budget.is_none_or(|b| bytes.saturating_add(len) <= b) {
+            if slots.is_none_or(|slots| items < slots)
+                && budget.is_none_or(|b| bytes.saturating_add(len) <= b)
+            {
                 break;
             }
             let datagram = id.and_then(|id| self.dgram().send.oldest_of(id));
@@ -223,7 +225,7 @@ impl SessionCore {
             };
             match (datagram, capsule) {
                 (Some((i, _)), _) if datagram_first => {
-                    self.dgram_mut().send.remove(i);
+                    self.remove_send_datagram(i, crate::shaping::RuntimeReason::Cancelled);
                     self.count_datagram_drop(DatagramDrop::QueueOverflow, 1);
                     self.count_packet(key, |c| c.dropped_overflow += 1);
                     evicted_datagrams = true;

@@ -734,3 +734,145 @@ fn the_last_inbound_end_during_the_close_wait_ends_its_wait() {
         "CONNECTION_CLOSE was not written with every inbound lane ended"
     );
 }
+
+/// Writes `streams` directions of `len` bytes each at once, in the same
+/// round, then runs both sides until every one arrived; records the first
+/// data lane each direction was bound to. Returns those lanes.
+fn spread_run(p: &mut LanePair, streams: usize, len: usize) -> Vec<Option<u64>> {
+    let keys: Vec<StreamKey> = (0..streams).map(|_| p.a.open(Dir::Uni).unwrap()).collect();
+    let base = keys
+        .iter()
+        .map(|&k| p.a.stream_id(k).unwrap())
+        .min()
+        .unwrap();
+    let data: Vec<Vec<u8>> = (0..streams).map(|i| pattern(i, len)).collect();
+    let mut written = vec![0usize; streams];
+    let mut got: Vec<Vec<u8>> = vec![Vec::new(); streams];
+    let mut peers: Vec<Option<StreamKey>> = vec![None; streams];
+    let mut first: Vec<Option<u64>> = vec![None; streams];
+    let mut done = 0;
+    for _ in 0..200_000 {
+        for i in 0..streams {
+            while written[i] < len {
+                let end = (written[i] + 16 * 1024).min(len);
+                match p.a.write(keys[i], &data[i][written[i]..end]) {
+                    Ok(n) if n > 0 => {
+                        written[i] += n;
+                        if written[i] == len {
+                            p.a.finish(keys[i]).unwrap();
+                        }
+                    }
+                    _ => break,
+                }
+            }
+        }
+        // One round of every lane, then the bindings it made.
+        for _ in 0..64 {
+            p.events();
+            // The bindings A's batches made, before B acknowledges them.
+            let mut moved = p.send(true);
+            for (lane, key) in p.a.lane_bindings(P0) {
+                if let Some(i) = keys.iter().position(|&k| k == key)
+                    && lane != 0
+                {
+                    first[i].get_or_insert(lane);
+                }
+            }
+            moved += p.send(false);
+            if moved == 0 {
+                break;
+            }
+        }
+        p.now += Duration::from_millis(1);
+        p.a.handle_timeout(p.now);
+        p.b.handle_timeout(p.now);
+        while let Ok(Some(k)) = p.b.accept(Dir::Uni) {
+            let id = p.b.peek_stream_id(k).unwrap();
+            peers[((id - base) >> 2) as usize] = Some(k);
+        }
+        for i in 0..streams {
+            if let Some(k) = peers[i]
+                && got[i].len() < len
+                && LanePair::read_all(&mut p.b, k, &mut got[i])
+            {
+                done += 1;
+            }
+        }
+        if done == streams {
+            break;
+        }
+    }
+    assert_eq!(p.a.state(), State::Active, "{:?}", p.a.error());
+    assert_eq!(p.b.state(), State::Active, "{:?}", p.b.error());
+    for i in 0..streams {
+        assert!(got[i] == data[i], "stream {i} arrived whole and in order");
+    }
+    first
+}
+
+fn three_lane_config() -> Config {
+    let mut c = Config::default();
+    // Lane 0 and three data lanes.
+    c.max_lanes = 4u64.try_into().unwrap();
+    c
+}
+
+/// Lane placement: directions that start together spread
+/// over the data lanes, a direction of the batch being built counting as
+/// bound to its lane. Six directions at once on three open data lanes: two
+/// on each.
+#[test]
+fn directions_starting_together_spread_over_the_open_lanes() {
+    let mut p = LanePair::new(three_lane_config(), three_lane_config());
+    // Three data lanes opened first, then idle again.
+    spread_run(&mut p, 6, 256 * 1024);
+    p.run(Duration::from_millis(200));
+    assert_eq!(p.a.pipe_info(P0).unwrap().lanes_out, 4);
+    assert_eq!(p.a.lane_bindings(P0), []);
+    let first = spread_run(&mut p, 6, 64 * 1024);
+    let mut per_lane = std::collections::BTreeMap::new();
+    for lane in first {
+        *per_lane
+            .entry(lane.expect("bound to a data lane"))
+            .or_insert(0) += 1;
+    }
+    assert_eq!(per_lane.len(), 3, "every data lane used: {per_lane:?}");
+    let (min, max) = (
+        per_lane.values().min().unwrap(),
+        per_lane.values().max().unwrap(),
+    );
+    assert!(max - min <= 1, "spread evenly: {per_lane:?}");
+}
+
+/// Lane placement: directions that wrote on lane 0
+/// before any data lane was confirmed leave it once one is: six bulk
+/// directions started on a pipe with no lane yet open all three data
+/// lanes, arrive whole, and leave no binding behind.
+#[test]
+fn bulk_directions_leave_lane_zero_for_the_data_lanes() {
+    let mut p = LanePair::new(three_lane_config(), three_lane_config());
+    let first = spread_run(&mut p, 6, 1024 * 1024);
+    assert_eq!(p.a.pipe_info(P0).unwrap().lanes_out, 4);
+    assert!(
+        first.iter().all(Option::is_some),
+        "every direction reached a data lane: {first:?}"
+    );
+    p.run(Duration::from_millis(200));
+    assert_eq!(p.a.lane_bindings(P0), []);
+}
+
+/// A closing session opens no lane, its graceful flush included: data
+/// written before the close goes on the lanes the pipe already has.
+#[test]
+fn a_graceful_close_flush_opens_no_lane() {
+    let mut p = LanePair::new(Config::default(), Config::default());
+    p.reverse = false;
+    assert_eq!(p.lanes_a, Vec::<u64>::new());
+    let key = p.a.open(Dir::Uni).unwrap();
+    let data = pattern(0, 64 * 1024);
+    assert!(p.a.write(key, &data).unwrap() > 0);
+    p.a.finish(key).ok();
+    p.a.close(zmux::proto::VarInt::from_u32(1), b"", p.now);
+    p.run(Duration::from_millis(200));
+    assert_eq!(p.lanes_a, Vec::<u64>::new(), "lanes opened");
+}

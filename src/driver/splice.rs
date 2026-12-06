@@ -45,6 +45,7 @@ mod control;
 mod hooks;
 mod mirror;
 mod permit;
+mod probe;
 mod progress;
 mod relay;
 
@@ -58,6 +59,8 @@ pub use hooks::{
     SpliceMeta, SplicePayloads, SpliceRoute, SpliceSignal, SpliceUnit, SpliceWait,
 };
 pub use mirror::{SpliceMirror, SpliceMirrorMode, SpliceMirrorReceiver, SpliceSample};
+#[cfg(feature = "test-hooks")]
+pub use probe::SpliceFixtureView;
 use progress::Progress;
 pub use progress::{SpliceProgress, SpliceProgressSink};
 pub use relay::{controlled_splice, controlled_splice_packets};

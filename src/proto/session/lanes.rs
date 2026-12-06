@@ -249,7 +249,7 @@ impl SessionCore {
         let Some(max) = self.peer_tp.as_ref().map(TpValues::max_lanes) else {
             return;
         };
-        if self.state >= State::Closing || self.peer_lane_key().is_none() {
+        if self.closing_for_lanes() || self.peer_lane_key().is_none() {
             return;
         }
         let now = self.now;
@@ -317,6 +317,16 @@ impl SessionCore {
 
     // ---- placement -------------------------------------
 
+    /// The stream directions bound to a lane of `pipe`, with the lane.
+    #[cfg(feature = "test-hooks")]
+    #[doc(hidden)]
+    pub fn lane_bindings(&self, pipe: super::PipeId) -> Vec<(u64, StreamKey)> {
+        self.out_ref(pipe.0)
+            .and_then(OutPipe::lanes)
+            .map(OutLanes::bindings)
+            .unwrap_or_default()
+    }
+
     /// The lane of outbound pipe `o` stream direction `key` writes on now:
     /// the lane it is bound to while its data there is unacknowledged;
     /// lane 0 for the directions that go there (urgent, or sent
@@ -330,6 +340,10 @@ impl SessionCore {
         if let Some(n) = lanes.bound(key) {
             return n;
         }
+        // A direction of the batch being built binds to its lane.
+        if lanes.in_batch(key) {
+            return self.tx_lane;
+        }
         // Outside multipath a direction with data on lane 0 from before the
         // pipe had lanes stays there until it is acknowledged.
         if self.on_lane_zero(key) || (!self.is_multipath() && lanes.before_unacked()) {
@@ -338,7 +352,7 @@ impl SessionCore {
         lanes
             .iter()
             .filter(|&(n, _)| lanes.data_lane(n))
-            .map(|(n, _)| (lanes.bound_on(n), lanes.unacked(n), n))
+            .map(|(n, _)| (self.lane_load(lanes, n), lanes.unacked(n), n))
             .min()
             .map_or(0, |(_, _, n)| n)
     }
@@ -354,12 +368,76 @@ impl SessionCore {
             None => true,
             Some(lanes) => {
                 lanes.bound(key).is_none()
+                    && !lanes.in_batch(key)
                     && lanes
                         .iter()
                         .filter(|&(n, _)| lanes.data_lane(n))
-                        .all(|(n, _)| lanes.bound_on(n) > 0)
+                        .all(|(n, _)| self.lane_load(lanes, n) > 0)
             }
         }
+    }
+
+    /// The directions on lane `n`: those bound to it, and those of the
+    /// batch being built for it, which bind to it once it is written.
+    fn lane_load(&self, lanes: &OutLanes, n: u64) -> usize {
+        let batch = if self.tx_lanes && self.tx_lane == n {
+            lanes.batch_unbound()
+        } else {
+            0
+        };
+        lanes.bound_on(n) + batch
+    }
+
+    /// A closing session, its graceful flush included, opens no lane and
+    /// waits for none: what is left goes on the lanes it has.
+    fn closing_for_lanes(&self) -> bool {
+        self.state >= State::Closing || self.close_flush.is_some()
+    }
+
+    /// Whether the writer may ask for another lane of `o` now.
+    pub(super) fn may_request_lane(&self, o: &OutPipe) -> bool {
+        !self.closing_for_lanes()
+            && self.peer_lane_key().is_some()
+            && self
+                .peer_tp
+                .as_ref()
+                .is_some_and(|tp| o.may_open_lane(tp.max_lanes(), self.now))
+    }
+
+    /// Where direction `key` writes on `o` now ([`Self::lane_for`]), or
+    /// that it waits:
+    /// - a direction that does not belong on lane 0 but is bound there
+    ///   stops writing on it once the pipe has a confirmed data lane; its
+    ///   binding then ends with lane 0's acknowledgement and it moves;
+    /// - an unbound direction whose lane already carries a direction (bound,
+    ///   or in the batch being built) waits while the pipe opens a lane or
+    ///   may open one (`open`: the writer asks for it now). Only when no
+    ///   lane is free and none can be opened, or the session is closing,
+    ///   does it share one.
+    pub(super) fn lane_place(&self, o: &OutPipe, key: StreamKey) -> LanePlace {
+        let n = self.lane_for(o, key);
+        let Some(lanes) = o.lanes() else {
+            return LanePlace::Lane(n);
+        };
+        if self.on_lane_zero(key) {
+            return LanePlace::Lane(n);
+        }
+        let has_data_lane = lanes.iter().any(|(m, _)| lanes.data_lane(m));
+        if n == 0 && lanes.bound(key) == Some(0) && has_data_lane {
+            return LanePlace::Wait { open: false };
+        }
+        if !self.closing_for_lanes()
+            && lanes.bound(key).is_none()
+            && !lanes.in_batch(key)
+            && self.lane_load(lanes, n) > 0
+            && self.wants_data_lane(o, key)
+        {
+            let open = self.may_request_lane(o);
+            if open || lanes.unconfirmed().is_some() {
+                return LanePlace::Wait { open };
+            }
+        }
+        LanePlace::Lane(n)
     }
 
     /// Notes that the batch being written carries a STREAM frame of `key`:
@@ -637,4 +715,13 @@ pub(super) fn lane_infos(
         }
     }
     lanes
+}
+
+/// Where a stream direction writes on a pipe now ([`SessionCore::lane_place`]).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum LanePlace {
+    /// On this lane.
+    Lane(u64),
+    /// Nowhere yet: it waits for a lane; `open` when the writer asks for one now.
+    Wait { open: bool },
 }

@@ -477,7 +477,7 @@ async fn prepare_bootstrap<D: Driver>(
         let _execution = execution;
         let result = async {
             if host_clock.now() >= deadline {
-                host_admission.suppress(crate::RetryAdmission::Deadline);
+                host_admission.suppress(ControllerBlock::Deadline);
                 return Err(crate::RetryAdmission::Deadline);
             }
             let _host = super::capacity_change::OpenerLifetime(&host_admission);
@@ -712,7 +712,15 @@ pub(super) fn score_order(score: f64) -> u64 {
     } else {
         score
     };
-    rounded.to_bits()
+    // A key in the scores' numeric order: negative scores' bit patterns
+    // run backwards, so they are inverted, and the positive ones sort
+    // above them (`-0.0` became `+0.0` above).
+    let bits = rounded.to_bits();
+    if bits >> 63 == 1 {
+        !bits
+    } else {
+        bits | 1 << 63
+    }
 }
 
 struct OpeningTrial<'a, D: Driver> {
@@ -1365,8 +1373,12 @@ impl<D: Driver> ChoiceSource<D> {
             match self.grant_attempt(owner, candidate, 1, false, true, &gate) {
                 Ok(grant) => return Some(grant),
                 Err(
-                    ControllerBlock::Retry
+                    ControllerBlock::Cooling
+                    | ControllerBlock::RecoveryWait
+                    | ControllerBlock::PeerRetry
+                    | ControllerBlock::RefusalBackoff
                     | ControllerBlock::DialAfter
+                    | ControllerBlock::InFlight
                     | ControllerBlock::OwnerClosed,
                 ) => return None,
                 Err(_) => {
@@ -1383,17 +1395,15 @@ impl<D: Driver> ChoiceSource<D> {
         &self,
         owner: &Owner,
         candidate: &Candidate<D>,
-        recovery: bool,
-        reason: crate::RetryAdmission,
+        start: super::cache::StartKind,
+        reason: ControllerBlock,
     ) {
         let key = candidate.key();
-        if owner
+        let opportunity = owner
             .starts
-            .opportunity(super::cache::candidate_key(key, candidate), recovery)
-            .count()
-        {
-            self.cache.suppress(key, candidate, reason);
-        }
+            .opportunity(&super::cache::candidate_key(key, candidate), 0);
+        self.cache
+            .suppress_start(key, candidate, &opportunity, start, reason);
     }
 
     pub(super) fn grant_attempt(
@@ -1406,24 +1416,19 @@ impl<D: Driver> ChoiceSource<D> {
         gate: &super::controller::DialGate,
     ) -> Result<(Grant, AttemptPermit), ControllerBlock> {
         let key = candidate.key();
-        let block = |reason| {
-            if reason == crate::RetryAdmission::DialAfter {
-                ControllerBlock::DialAfter
-            } else {
-                ControllerBlock::Retry
-            }
-        };
         let suppress = |reason| {
-            self.suppress_due(owner, candidate, recovery, reason);
-            block(reason)
+            let block = ControllerBlock::from_admission(reason);
+            self.suppress_due(owner, candidate, gate.start_kind(recovery), block);
+            block
         };
         let at = self.cache.clock_domain().now();
-        if let Err(reason) = if gate.blocked(at).is_some() {
-            Err(crate::RetryAdmission::DialAfter)
-        } else {
-            self.cache
-                .candidate_admission(key, candidate, recovery, gate.recovery_cutoff())
-        } {
+        if let Err(reason) = self.cache.candidate_admission(
+            key,
+            candidate,
+            recovery,
+            gate.recovery_cutoff(),
+            super::cache::HostGates::of(Some(gate), recovery, at),
+        ) {
             owner.blocked();
             return Err(suppress(reason));
         }
@@ -1437,16 +1442,10 @@ impl<D: Driver> ChoiceSource<D> {
             || {
                 self.cache
                     .begin(key, candidate, recovery, Some(gate.clone()))
-                    .map(|permit| {
-                        permit.with_opportunity(
-                            owner
-                                .starts
-                                .opportunity(super::cache::candidate_key(key, candidate), recovery),
-                        )
-                    })
+                    .map(|permit| permit.with_opportunity(owner.starts.clone()))
                     .map_err(|reason| {
                         refused = Some(reason);
-                        block(reason)
+                        ControllerBlock::from_admission(reason)
                     })
             },
         );
@@ -1454,10 +1453,12 @@ impl<D: Driver> ChoiceSource<D> {
             owner.blocked();
             suppress(reason);
         } else if let Err(
-            ControllerBlock::Execution | ControllerBlock::Cleanup | ControllerBlock::QueueFull,
-        ) = &grant
+            block @ (ControllerBlock::Execution
+            | ControllerBlock::Cleanup
+            | ControllerBlock::QueueFull),
+        ) = grant
         {
-            self.suppress_due(owner, candidate, recovery, crate::RetryAdmission::Capacity);
+            self.suppress_due(owner, candidate, gate.start_kind(recovery), block);
         }
         grant
     }
@@ -1534,6 +1535,9 @@ fn score_order_treats_signed_zero_as_one_bucket() {
     assert_eq!(score_order(-0.0), score_order(0.0));
     assert_eq!(score_order(0.5e-9), score_order(0.0));
     assert!(score_order(1e-9) > score_order(0.0));
+    assert!(score_order(-1.0) < score_order(-0.5));
+    assert!(score_order(-0.5) < score_order(0.0));
+    assert!(score_order(0.0) < score_order(0.5));
 }
 
 #[cfg(test)]

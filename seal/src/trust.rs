@@ -201,6 +201,10 @@ pub enum VerifyError {
     Unavailable(String),
     /// The gate refused a session with an application close.
     Refused(RefusalError),
+    /// [`Gate::resolve`] does not know the Handle: the local reason
+    /// `unknown_handle`. From any other `Gate` method, or any other error
+    /// of `resolve`, the reason is `gate_error`.
+    UnknownHandle,
 }
 
 /// An application close selected by [`Gate::commit`].
@@ -244,6 +248,7 @@ impl std::fmt::Display for VerifyError {
             Self::Rejected(why) => write!(f, "peer rejected: {why}"),
             Self::Unavailable(why) => write!(f, "verification unavailable: {why}"),
             Self::Refused(r) => r.fmt(f),
+            Self::UnknownHandle => f.write_str("unknown handle"),
         }
     }
 }
@@ -516,6 +521,57 @@ impl Resolution {
     }
 }
 
+impl Resolution {
+    /// Checks the resolution against `profile`, once, right after
+    /// [`Gate::resolve`] returned it.
+    pub(crate) fn check(&self, profile: Profile) -> Result<(), InvalidResolution> {
+        let expected = profile.psk_len().unwrap_or(0);
+        if self.psk.len() != expected {
+            return Err(InvalidResolution::PskLength {
+                expected,
+                actual: self.psk.len(),
+            });
+        }
+        if self
+            .static_key
+            .as_ref()
+            .is_some_and(|key| *key.scalar() == [0; 32])
+        {
+            return Err(InvalidResolution::ZeroStaticKey);
+        }
+        Ok(())
+    }
+}
+
+/// Why a [`Resolution`] cannot be used: the cause kept on a `gate_error`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[non_exhaustive]
+pub enum InvalidResolution {
+    /// The pre-shared key's length is not the Profile suite's.
+    PskLength {
+        /// The suite's pre-shared key length.
+        expected: usize,
+        /// The resolved key's length.
+        actual: usize,
+    },
+    /// The static key's scalar is all zero.
+    ZeroStaticKey,
+}
+
+impl std::fmt::Display for InvalidResolution {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::PskLength { expected, actual } => write!(
+                f,
+                "resolved pre-shared key is {actual} bytes, the Profile needs {expected}"
+            ),
+            Self::ZeroStaticKey => f.write_str("resolved static key is all zero"),
+        }
+    }
+}
+
+impl std::error::Error for InvalidResolution {}
+
 impl From<Vec<u8>> for Resolution {
     fn from(psk: Vec<u8>) -> Self {
         Self::new(psk)
@@ -535,7 +591,10 @@ pub trait Gate: Send + Sync {
     /// What the host knows of a Handle: its pre-shared key and, optionally, the static
     /// key its clients pin. It runs before any authentication, for whoever sends a
     /// Handle, and has no side effect; a host negatively caches what it looks up,
-    /// unknown Handles included.
+    /// unknown Handles included. An unknown Handle is
+    /// [`VerifyError::UnknownHandle`] (the local reason `unknown_handle`); any other
+    /// error, or a panic, is a host failure (`gate_error`). The two look the same on
+    /// the wire. The `KeyId` of the handshake is always derived from the chosen key.
     fn resolve<'a>(
         &'a self,
         handle: &'a [u8],
@@ -561,6 +620,12 @@ pub trait Gate: Send + Sync {
     /// parameters, an error sends a terminal `CONNECTION_CLOSE` before closing the
     /// carrier. [`VerifyError::Refused`] selects an application close. Other
     /// errors send the transport code `CONNECTION_REFUSED`.
+    ///
+    /// The handshake deadline is checked before the call and does not bound
+    /// it: once it starts, the server waits for its result however long it
+    /// takes. An implementation that may block (a database or a remote
+    /// service) must bound its own time and return an error when the bound
+    /// passes.
     fn commit<'a>(
         &'a self,
         admission: Admission<'a>,

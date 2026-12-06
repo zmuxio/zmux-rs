@@ -36,6 +36,9 @@ pub enum CoreEvent {
     /// This epoch, its keys and its Locators were deleted.
     EpochDeleted(u64),
     /// The peer's parameters were processed; roles and features are fixed.
+    /// The handshake timeout keeps running until pipe 0's carrier took the
+    /// record with the local parameters: the session may still end with
+    /// [`SessionError::HandshakeTimeout`](SessionError::HandshakeTimeout).
     Established {
         /// The local role.
         role: Role,

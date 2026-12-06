@@ -217,10 +217,7 @@ async fn a_join_under_pressure_goes_to_the_reject_policy() {
 /// starts with and the process-level lane entry uses.
 #[test]
 fn the_first_record_timeout_has_one_exported_default() {
-    assert_eq!(
-        zmux::DEFAULT_FIRST_RECORD_TIMEOUT,
-        std::time::Duration::from_secs(2)
-    );
+    assert_eq!(zmux::DEFAULT_FIRST_RECORD_TIMEOUT, Duration::from_secs(2));
     assert_eq!(
         ListenerConfig::default().limits.first_record_timeout,
         zmux::DEFAULT_FIRST_RECORD_TIMEOUT

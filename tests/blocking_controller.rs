@@ -53,6 +53,7 @@ fn native_controller_opens_transfers_and_releases() {
             id: "active".into(),
             quotas: vec![MemberQuota {
                 affinity: None,
+                primary_percent: 0,
                 id: "both".into(),
                 count: 1,
                 directions: Directions::BOTH,
@@ -120,10 +121,7 @@ fn native_open_timeout_keeps_the_key_until_host_return() {
     started.recv().unwrap();
     clock.advance(Duration::from_secs(3));
     assert!(opening.join().unwrap().is_err());
-    assert_eq!(
-        cache.retry_admission("uplink", kind, ""),
-        Err(zmux::RetryAdmission::AlreadyInFlight)
-    );
+    assert!(cache.retry_metrics("uplink", kind, "").in_flight);
     release.send(()).unwrap();
     controller.close();
     controller.done_blocking().unwrap();

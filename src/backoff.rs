@@ -96,6 +96,13 @@ impl Backoff {
         previous.saturating_mul(2).clamp(self.min, self.max)
     }
 
+    /// The wait for `nominal` with the uniform fraction `sample` in
+    /// \[0, 1\] drawn once for the fault.
+    #[cfg(all(any(feature = "tokio", feature = "blocking"), not(loom)))]
+    pub(crate) fn sampled_wait(&self, nominal: Duration, sample: f64) -> Duration {
+        jittered(nominal, self.jitter, self.jitter_up, sample)
+    }
+
     pub(crate) fn wait_upper(&self) -> Duration {
         scale_nanos(self.max, 1.0 + self.jitter_up)
     }

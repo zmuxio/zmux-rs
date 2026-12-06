@@ -503,11 +503,11 @@ fn blocking_read_timeout() {
     let mut b = [0u8; 4];
     assert_eq!(sr.read(&mut b).unwrap(), Some(1));
     sr.set_read_timeout(Some(Duration::from_millis(50)));
-    assert_eq!(sr.read(&mut b), Err(zmux::blocking::WaitError::TimedOut));
+    assert_eq!(sr.read(&mut b), Err(blocking::WaitError::TimedOut));
 }
 
 /// Whether `f` completes on one more poll.
-async fn ready_now<F: std::future::Future>(f: &mut std::pin::Pin<&mut F>) -> bool {
+async fn ready_now<F: Future>(f: &mut std::pin::Pin<&mut F>) -> bool {
     std::future::poll_fn(|cx| std::task::Poll::Ready(f.as_mut().poll(cx).is_ready())).await
 }
 

@@ -374,20 +374,19 @@ async fn split_exporter_ends_on_listener_stop_or_last_withdrawal() {
 #[tokio::test]
 // HS-44
 async fn unmatched_token_stays_reserved_while_worker_is_alive() {
-    let listener =
-        zmux::Listener::new(zmux::Config::default(), zmux::ListenerConfig::default()).unwrap();
-    let mut first = zmux::PipeIo::reader(tokio::io::empty());
+    let listener = Listener::new(Config::default(), ListenerConfig::default()).unwrap();
+    let mut first = PipeIo::reader(tokio::io::empty());
     let worker = first.worker_guard();
-    let hint = || zmux::PipeHint::default().with_pair_header(TOKEN);
-    let mut cx = std::task::Context::from_waker(std::task::Waker::noop());
+    let hint = || PipeHint::default().with_pair_header(TOKEN);
+    let mut cx = Context::from_waker(Waker::noop());
     let mut first_setup = Box::pin(listener.handle_pipe(first, hint()));
     assert!(first_setup.as_mut().poll(&mut cx).is_pending());
     drop(first_setup);
     let mut replacement =
-        Box::pin(listener.handle_pipe(zmux::PipeIo::reader(tokio::io::empty()), hint()));
+        Box::pin(listener.handle_pipe(PipeIo::reader(tokio::io::empty()), hint()));
     assert!(matches!(
         replacement.as_mut().poll(&mut cx),
-        std::task::Poll::Ready(Err(zmux::HandleError::Rejected))
+        std::task::Poll::Ready(Err(HandleError::Rejected))
     ));
     drop(worker);
 }
@@ -395,18 +394,18 @@ async fn unmatched_token_stays_reserved_while_worker_is_alive() {
 #[tokio::test(start_paused = true)]
 // HS-41
 async fn expired_split_half_releases_token_after_worker() {
-    let config = zmux::ListenerConfig::default();
+    let config = ListenerConfig::default();
     let deadline = config.handshake_timeout;
-    let listener = zmux::Listener::new(zmux::Config::default(), config).unwrap();
+    let listener = Listener::new(Config::default(), config).unwrap();
     let mut half = PipeIo::reader(tokio::io::empty());
     let guard = half.worker_guard();
     let make = || PipeIo::reader(tokio::io::empty());
-    let hint = || zmux::PipeHint::default().with_pair_header(TOKEN);
+    let hint = || PipeHint::default().with_pair_header(TOKEN);
     let mut first = Box::pin(listener.handle_pipe(half, hint()));
     assert!(
         first
             .as_mut()
-            .poll(&mut std::task::Context::from_waker(std::task::Waker::noop()))
+            .poll(&mut Context::from_waker(Waker::noop()))
             .is_pending()
     );
     tokio::time::advance(deadline).await;
@@ -419,7 +418,7 @@ async fn expired_split_half_releases_token_after_worker() {
     let mut next = Box::pin(listener.handle_pipe(make(), hint()));
     assert!(
         next.as_mut()
-            .poll(&mut std::task::Context::from_waker(std::task::Waker::noop()))
+            .poll(&mut Context::from_waker(Waker::noop()))
             .is_pending()
     );
 }
@@ -428,17 +427,17 @@ async fn expired_split_half_releases_token_after_worker() {
 #[tokio::test]
 // HS-30
 async fn a_drained_split_bootstrap_receives_the_captured_reason() {
-    let l = zmux::Listener::new(zmux::Config::default(), zmux::ListenerConfig::default()).unwrap();
+    let l = Listener::new(Config::default(), ListenerConfig::default()).unwrap();
     l.drain(b"split drain");
     let (client, up, down) = carriers();
     let (up, _) = tokio::io::split(up);
     let (_, down) = tokio::io::split(down);
     let (dial, first, second) = tokio::join!(
-        Session::connect(client, zmux::Config::default()),
+        Session::connect(client, Config::default()),
         l.handle_pipe(PipeIo::reader(up), hint()),
         l.handle_pipe(PipeIo::writer(down), hint())
     );
-    assert_eq!(first, Err(zmux::HandleError::Refused));
+    assert_eq!(first, Err(HandleError::Refused));
     assert_eq!(first, second);
     let end = match dial {
         Ok(s) => s.closing().await,
@@ -454,7 +453,7 @@ async fn a_drained_split_bootstrap_receives_the_captured_reason() {
 #[tokio::test]
 // HS-42
 async fn one_remaining_split_caller_can_publish_a_duplex_session() {
-    let l = zmux::Listener::new(zmux::Config::default(), zmux::ListenerConfig::default()).unwrap();
+    let l = Listener::new(Config::default(), ListenerConfig::default()).unwrap();
     let (client, up, down) = carriers();
     let (up, _) = tokio::io::split(up);
     let (_, down) = tokio::io::split(down);
@@ -464,7 +463,7 @@ async fn one_remaining_split_caller_can_publish_a_duplex_session() {
     assert!(a.as_mut().poll(&mut cx).is_pending());
     assert!(b.as_mut().poll(&mut cx).is_pending());
     drop(a);
-    let (c, r) = tokio::join!(Session::connect(client, zmux::Config::default()), b);
+    let (c, r) = tokio::join!(Session::connect(client, Config::default()), b);
     r.unwrap();
     let c = c.unwrap();
     let s = l.accept().await.unwrap();

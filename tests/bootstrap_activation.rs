@@ -186,7 +186,7 @@ async fn za07_an_activation_error_aborts_the_session_silently() {
 }
 
 #[tokio::test(start_paused = true)]
-async fn za10_close_during_the_hook_is_bounded_and_reaches_the_client() {
+async fn za10_a_session_closed_during_the_hook_writes_nothing_after_it() {
     tokio::time::timeout(Duration::from_mins(5), async {
         let mut rig = rig().await;
         let call = next(&mut rig.calls).await;
@@ -197,15 +197,71 @@ async fn za10_close_during_the_hook_is_bounded_and_reaches_the_client() {
             .await;
         let _ = server.closed().await;
         assert!(call.point.cancel.is_cancelled());
-        // The close goes out after the parameters, not waiting for the hook.
-        assert!(rig.after_mark(Ev::Write) > 0);
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        // Nothing is written while the hook runs.
+        assert_eq!(rig.after_mark(Ev::Write), 0);
+        call.release.send(Ok(())).unwrap();
+        // Released after the session ended: nothing more on the pipe.
+        assert!(!matches!(
+            rig.client.closed().await,
+            zmux::SessionError::ApplicationClosed { remote: true, .. }
+        ));
+        assert_eq!(rig.after_mark(Ev::Write), 0);
+    })
+    .await
+    .unwrap();
+}
+
+#[tokio::test(start_paused = true)]
+async fn za10_a_close_pending_at_the_release_goes_out_after_it() {
+    tokio::time::timeout(Duration::from_mins(5), async {
+        let mut rig = rig().await;
+        let call = next(&mut rig.calls).await;
+        let server = rig.listener.accept().await.unwrap();
+        let (mut send, _recv) = server.open_bi().await.unwrap();
+        send.write_all(b"last").await.unwrap();
+        send.finish().unwrap();
+        // A graceful close waits for the stream, which the hold keeps back.
+        let closing = server.clone();
+        let close = tokio::spawn(async move {
+            closing
+                .close_with_error(zmux::VarInt::from_u32(7), b"DRAIN")
+                .await;
+        });
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        assert_eq!(rig.after_mark(Ev::Write), 0);
+        assert!(!call.point.cancel.is_cancelled());
+        call.release.send(Ok(())).unwrap();
         match rig.client.closed().await {
             zmux::SessionError::ApplicationClosed {
                 code, remote: true, ..
             } => assert_eq!(code, zmux::VarInt::from_u32(7)),
             other => panic!("the client ended with {other:?}"),
         }
-        let _ = call.release.send(Ok(()));
+        close.await.unwrap();
+    })
+    .await
+    .unwrap();
+}
+
+#[tokio::test(start_paused = true)]
+async fn za10_close_during_a_failing_hook_writes_nothing() {
+    tokio::time::timeout(Duration::from_mins(5), async {
+        let mut rig = rig().await;
+        let call = next(&mut rig.calls).await;
+        let server = rig.listener.accept().await.unwrap();
+        server
+            .close_with_error(zmux::VarInt::from_u32(7), b"DRAIN")
+            .await;
+        let _ = server.closed().await;
+        call.release.send(Err("host write failed".into())).unwrap();
+        tokio::time::sleep(Duration::from_secs(1)).await;
+        // Failed: no CONNECTION_CLOSE, ever.
+        assert_eq!(rig.after_mark(Ev::Write), 0);
+        assert!(!matches!(
+            rig.client.closed().await,
+            zmux::SessionError::ApplicationClosed { remote: true, .. }
+        ));
     })
     .await
     .unwrap();

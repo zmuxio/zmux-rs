@@ -15,8 +15,8 @@ use crate::proto::session::{InvalidConfig, SessionError, StreamError};
 #[non_exhaustive]
 pub enum ConnectError {
     /// The session ended during establishment: among others
-    /// [`SessionError::HandshakeTimeout`] when the peer's parameters did not
-    /// arrive in time.
+    /// [`SessionError::HandshakeTimeout`] when the peer's parameters were
+    /// not processed, or the local ones not written, in time.
     SessionLost(SessionError),
     /// The carrier failed, or the driver could not start its I/O.
     Io(Arc<io::Error>),

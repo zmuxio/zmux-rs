@@ -159,7 +159,7 @@ pub struct QualityEntrySpec {
     pub lost: Option<u64>,
 }
 
-fn uint<'de, D: serde::Deserializer<'de>>(deserializer: D) -> Result<u64, D::Error> {
+fn uint<'de, D: Deserializer<'de>>(deserializer: D) -> Result<u64, D::Error> {
     #[derive(Deserialize)]
     #[serde(untagged)]
     enum Uint {
@@ -168,7 +168,7 @@ fn uint<'de, D: serde::Deserializer<'de>>(deserializer: D) -> Result<u64, D::Err
     }
     match Uint::deserialize(deserializer)? {
         Uint::Number(n) => Ok(n),
-        Uint::Decimal(s) => s.parse().map_err(serde::de::Error::custom),
+        Uint::Decimal(s) => s.parse().map_err(de::Error::custom),
     }
 }
 

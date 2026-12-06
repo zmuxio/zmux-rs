@@ -183,6 +183,7 @@ impl Relay {
                         id: "relay".into(),
                         quotas: vec![MemberQuota {
                             affinity: None,
+                            primary_percent: 0,
                             id: "one".into(),
                             count: 1,
                             directions: Directions::BOTH,
@@ -193,7 +194,7 @@ impl Relay {
                             }],
                         }],
 
-                        rotation: zmux::RotationPolicy::default(),
+                        rotation: RotationPolicy::default(),
                     }],
                     replace: Vec::new(),
                 },
@@ -401,6 +402,7 @@ async fn a_confirmed_recovery_releases_the_alternates_protocol_reservation() {
                 id: "recovery".into(),
                 quotas: vec![MemberQuota {
                     affinity: None,
+                    primary_percent: 0,
                     id: "coverage".into(),
                     count: 1,
                     directions: Directions::BOTH,
@@ -413,7 +415,7 @@ async fn a_confirmed_recovery_releases_the_alternates_protocol_reservation() {
                         .into(),
                 }],
 
-                rotation: zmux::RotationPolicy::default(),
+                rotation: RotationPolicy::default(),
             }],
             ..SessionTarget::default()
         };
@@ -610,7 +612,7 @@ async fn a_blocked_due_start_is_counted_once_across_controller_wakeups() {
                 cache
                     .retry_metrics("scheduled", CarrierKind::Streaming, "")
                     .suppressions
-                    .get(&zmux::RetryAdmission::DialAfter),
+                    .get(&zmux::ControllerBlock::DialAfter),
                 Some(&1)
             );
         }
@@ -673,6 +675,7 @@ async fn queued_sessions_rotate_before_the_next_ready_pool() {
             id: id.into(),
             quotas: vec![MemberQuota {
                 affinity: None,
+                primary_percent: 0,
                 id: "coverage".into(),
                 count,
                 directions: Directions::BOTH,
@@ -683,7 +686,7 @@ async fn queued_sessions_rotate_before_the_next_ready_pool() {
                 }],
             }],
 
-            rotation: zmux::RotationPolicy::default(),
+            rotation: RotationPolicy::default(),
         };
         let stalled = |control: &SessionControl| {
             let mut view = control.subscribe();
@@ -898,6 +901,7 @@ async fn a_managed_ack_stall_preserves_coverage_and_waits_for_actual_opener_fail
                         id: "coverage".into(),
                         quotas: vec![MemberQuota {
                             affinity: None,
+                            primary_percent: 0,
                             id: "one".into(),
                             count: 1,
                             directions: Directions::BOTH,
@@ -907,7 +911,7 @@ async fn a_managed_ack_stall_preserves_coverage_and_waits_for_actual_opener_fail
                                 receive: None,
                             }],
                         }],
-                        rotation: zmux::RotationPolicy::default(),
+                        rotation: RotationPolicy::default(),
                     }],
                     ..SessionTarget::default()
                 },
@@ -971,6 +975,7 @@ async fn controller_empty_target_keeps_redundant_coverage() {
                         id: "pool".into(),
                         quotas: vec![MemberQuota {
                             affinity: None,
+                            primary_percent: 0,
                             id: "duplex".into(),
                             count: 1,
                             directions: Directions::BOTH,

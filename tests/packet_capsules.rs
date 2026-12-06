@@ -425,15 +425,14 @@ fn z3_t3_datagrams_and_capsules_share_the_stream_budget() {
 
 #[test]
 fn z3_t12_the_stream_budget_is_the_single_authority() {
-    // Lock 6: the default per-stream budget is 512 KiB, the send entries 64.
+    // Lock 6: the default per-stream budget is 512 KiB, the entries 32.
     let d = DatagramConfig::default();
     assert_eq!(d.stream_receive_bytes, Some(512 * 1024));
     assert_eq!(zmux::DEFAULT_DATAGRAM_STREAM_BYTES, 512 * 1024);
-    assert_eq!(d.send_flow_queue, 64);
+    assert_eq!(Config::default().datagram_stream_queue, Some(32));
     let mut c = Config::default();
     c.datagram_config_mut().stream_receive_bytes = Some(0);
-    let e = c.validate().unwrap_err();
-    assert!(e.to_string().contains("datagram_stream_bytes"), "{e}");
+    c.validate().unwrap();
     c.datagram_config_mut().stream_receive_bytes = None;
     c.validate().unwrap();
 
@@ -449,6 +448,23 @@ fn z3_t12_the_stream_budget_is_the_single_authority() {
             (s.pending_capsule_bytes as usize, s.dropped_overflow),
             (2 * P, 3)
         );
+    });
+}
+
+/// The stream entry bound counts a committed capsule not yet sent as one
+/// entry beside the queued ones.
+#[test]
+fn a_committed_unsent_capsule_takes_a_stream_entry() {
+    paused(async {
+        let mut c = config(true);
+        c.datagram_stream_queue = Some(3);
+        let mut r = zero_window(c.clone(), c, options(SendPolicy::StreamOnly, P)).await;
+        assert_eq!(r.p.try_send(0, pkt(0, P)), Ok(Sent::Capsule));
+        for i in 1..6 {
+            assert_eq!(r.p.try_send(0, pkt(i, P)), Ok(Sent::CapsuleQueued));
+        }
+        assert_eq!(r.p.stats().dropped_overflow, 3);
+        assert_eq!(reopen(&mut r.q, 3).await, [0, 4, 5]);
     });
 }
 

@@ -172,7 +172,8 @@ fn recovery_cadence_uses_one_sample_per_failure_and_waits_for_the_host() {
                 .is_ok()
         );
         drop(permit);
-        assert!(matches!(begin(), Err(RetryAdmission::AlreadyInFlight)));
+        // The recovery time gate comes before the token the host still holds.
+        assert!(matches!(begin(), Err(RetryAdmission::RecoveryWait)));
         drop(host);
         clock.advance(
             Duration::from_secs(seconds)
@@ -380,17 +381,21 @@ fn authenticated_refusal_defers_every_attempt_on_the_same_key() {
     permit.record_refusal(&std::io::Error::other(refusal));
     permit.record_refusal(&CarrierRetryAfter::new(Duration::from_secs(1)).into());
     drop(permit);
-    for early in [false, true] {
-        assert!(matches!(
-            cache.begin("route", &candidate, early, None),
-            Err(RetryAdmission::RetryAfter)
-        ));
+    // Ordinary cooldown, where it gates, comes before the peer retry.
+    for (early, reason) in [
+        (false, RetryAdmission::Cooling),
+        (true, RetryAdmission::PeerRetry),
+    ] {
+        assert_eq!(
+            cache.begin("route", &candidate, early, None).err(),
+            Some(reason)
+        );
     }
     assert!(cache.begin("other", &candidate, false, None).is_ok());
     clock.advance(Duration::from_mins(2) - Duration::from_nanos(1));
     assert!(matches!(
         cache.begin("route", &candidate, true, None),
-        Err(RetryAdmission::RetryAfter)
+        Err(RetryAdmission::PeerRetry)
     ));
     clock.advance(Duration::from_nanos(1));
     assert!(
@@ -400,6 +405,67 @@ fn authenticated_refusal_defers_every_attempt_on_the_same_key() {
             .start_handle()
             .start()
             .is_ok()
+    );
+}
+
+/// The opener-entry fence checks gate 4 in the reservation's order: a
+/// degradation that began after the reservation holds an ordinary start as
+/// cooling, ahead of `DialAfter`; hard recovery only ranks
+/// by it.
+#[test]
+fn degradation_is_rechecked_at_opener_start_before_later_gates() {
+    use super::super::controller::DialSchedule;
+    let (config, clock, candidate) = retry_cache();
+    let cache = CarrierCache::new(config).unwrap();
+    let id = crate::CandidateId::from("first");
+    let schedule = DialSchedule::default();
+    let gate = || schedule.gate(&id).with_degradation(crate::Directions::SEND);
+    let ordinary = cache
+        .begin("ordinary", &candidate, false, Some(gate()))
+        .unwrap();
+    let recovery = cache
+        .begin("recovery", &candidate, true, Some(gate()))
+        .unwrap();
+    let now = clock.now();
+    schedule.degrade(&id, crate::Directions::SEND, now + Duration::from_secs(5));
+    schedule.set(id.clone(), Some(now + Duration::from_secs(9)));
+    assert_eq!(
+        ordinary.start_handle().start(),
+        Err(RetryAdmission::Cooling)
+    );
+    assert_eq!(
+        recovery.start_handle().start(),
+        Err(RetryAdmission::DialAfter)
+    );
+}
+
+/// The session's Join refusal backoff is the last timed gate at opener
+/// entry: after degradation, ahead of `DialAfter`.
+#[test]
+fn refusal_backoff_follows_the_keys_timed_gates_at_opener_start() {
+    use super::super::controller::DialSchedule;
+    let (config, clock, candidate) = retry_cache();
+    let cache = CarrierCache::new(config).unwrap();
+    let id = crate::CandidateId::from("first");
+    let schedule = DialSchedule::default();
+    let gate = || schedule.gate(&id).with_degradation(crate::Directions::SEND);
+    let ordinary = cache
+        .begin("ordinary", &candidate, false, Some(gate()))
+        .unwrap();
+    let recovery = cache
+        .begin("recovery", &candidate, true, Some(gate()))
+        .unwrap();
+    let now = clock.now();
+    let refusal = Some(now + Duration::from_secs(7));
+    schedule.degrade(&id, crate::Directions::SEND, now + Duration::from_secs(5));
+    schedule.set(id.clone(), Some(now + Duration::from_secs(9)));
+    assert_eq!(
+        ordinary.start_handle().start_after(refusal, false),
+        Err(RetryAdmission::Cooling)
+    );
+    assert_eq!(
+        recovery.start_handle().start_after(refusal, false),
+        Err(RetryAdmission::RefusalBackoff)
     );
 }
 
@@ -450,7 +516,7 @@ fn dial_after_is_candidate_scoped_and_rechecked_at_opener_start() {
     }
     let metrics = cache.retry_metrics(key, candidate.kind(), "");
     assert_eq!(metrics.attempted_starts, 2);
-    assert_eq!(metrics.suppressions[&RetryAdmission::DialAfter], 1);
+    assert_eq!(metrics.suppressions[&crate::ControllerBlock::DialAfter], 1);
 }
 
 #[test]
@@ -511,7 +577,7 @@ fn cooldown_events_publish_committed_waits_and_one_reset_per_sequence() {
     assert!(
         !metrics
             .suppressions
-            .contains_key(&RetryAdmission::AlreadyInFlight)
+            .contains_key(&crate::ControllerBlock::InFlight)
     );
     let report = |duration| {
         cache
@@ -853,11 +919,11 @@ fn recovery_wait_is_capped_at_the_session_cutoff() {
     clock.advance(Duration::from_secs(5));
     assert!(
         cache
-            .candidate_admission("a", &candidate, true, Some(cutoff))
+            .candidate_admission("a", &candidate, true, Some(cutoff), HostGates::default())
             .is_ok()
     );
     assert!(matches!(
-        cache.candidate_admission("a", &candidate, true, None),
+        cache.candidate_admission("a", &candidate, true, None, HostGates::default()),
         Err(RetryAdmission::RecoveryWait)
     ));
 }
@@ -1010,4 +1076,170 @@ fn last_fault_survives_a_health_reset() {
     assert_eq!(cache.score("route", candidate.kind(), "").cooldown_level, 0);
     // The quota affinity return hold still counts from the fault.
     assert_eq!(cache.fault_since("route", &candidate), Some(at));
+}
+
+/// The key's entry counts a blocked start once per (demand
+/// identity, opportunity, slot). Reporting again, rechecking the same
+/// revision or a takeover keeping the target count nothing more; the key's
+/// start, a new revision, another slot or a takeover changing the target
+/// open a new opportunity.
+#[test]
+fn a_blocked_start_counts_once_per_opportunity_at_the_key() {
+    use crate::driver::controller::domain::StartOpportunities;
+
+    let (config, _, candidate) = retry_cache();
+    let cache = CarrierCache::new(config).unwrap();
+    let key = candidate_key("once", &candidate);
+    let counted = || {
+        cache
+            .retry_metrics("once", CarrierKind::Quic, "")
+            .suppressions
+            .get(&crate::ControllerBlock::Capacity)
+            .copied()
+            .unwrap_or(0)
+    };
+    let report = |starts: &StartOpportunities, slot| {
+        cache.suppress_start(
+            "once",
+            &candidate,
+            &starts.opportunity(&key, slot),
+            StartKind::Ordinary,
+            crate::ControllerBlock::Capacity,
+        );
+    };
+    let owner = StartOpportunities::default();
+    owner.prepare(1);
+    report(&owner, 0);
+    report(&owner, 0);
+    owner.prepare(1);
+    report(&owner, 0);
+    assert_eq!(counted(), 1, "one opportunity");
+    report(&owner, 1);
+    assert_eq!(counted(), 2, "another slot");
+    owner.started(&key);
+    report(&owner, 0);
+    assert_eq!(counted(), 3, "after the key's start");
+    // A successor keeping the target inherits the opportunity.
+    let kept = StartOpportunities::default();
+    kept.inherit(&owner);
+    report(&kept, 0);
+    assert_eq!(counted(), 3, "takeover keeping the target");
+    // A successor changing the target starts its own.
+    let changed = StartOpportunities::default();
+    changed.prepare(1);
+    report(&changed, 0);
+    assert_eq!(counted(), 4, "takeover changing the target");
+    kept.prepare(2);
+    report(&kept, 0);
+    assert_eq!(counted(), 5, "a new revision");
+}
+
+/// A recovery start counts as suppressed only while its demand
+/// holds the key and its scheduled retry arrived; waiting for that time
+/// counts nothing.
+#[test]
+fn a_recovery_start_counts_only_once_its_retry_arrived() {
+    use crate::driver::controller::domain::StartOpportunities;
+
+    let (config, clock, candidate) = retry_cache();
+    let cache = CarrierCache::new(config).unwrap();
+    let key = candidate_key("recovery", &candidate);
+    let counted = || {
+        cache
+            .retry_metrics("recovery", CarrierKind::Quic, "")
+            .suppressions
+            .get(&crate::ControllerBlock::Capacity)
+            .copied()
+            .unwrap_or(0)
+    };
+    let owner = StartOpportunities::default();
+    owner.prepare(1);
+    let report = |slot| {
+        cache.suppress_start(
+            "recovery",
+            &candidate,
+            &owner.opportunity(&key, slot),
+            StartKind::Recovery {
+                cutoff: None,
+                stagger: None,
+            },
+            crate::ControllerBlock::Capacity,
+        );
+    };
+    let now = cache.clock_domain().now();
+    cache.entries().use_entry(&key).recovery.retry_at = Some(now + Duration::from_secs(5));
+    // Not held by the demand: nothing counts.
+    report(0);
+    assert_eq!(counted(), 0, "a key the demand does not hold");
+    cache.recovery_demand(&key, true);
+    owner.hold_recovery(&key, true);
+    report(1);
+    assert_eq!(counted(), 0, "waiting for the scheduled retry");
+    clock.advance(Duration::from_secs(5));
+    report(2);
+    assert_eq!(counted(), 1, "the retry arrived");
+    owner.hold_recovery(&key, false);
+    report(3);
+    assert_eq!(counted(), 1, "the demand withdrew the key");
+}
+
+/// A recovery start is due at the later of its retry and its
+/// race stagger; a start held only by its stagger counts nothing.
+#[test]
+fn a_recovery_start_counts_only_once_its_stagger_passed() {
+    use crate::driver::controller::CONTROLLER_STAGGER;
+    use crate::driver::controller::domain::StartOpportunities;
+
+    let (config, clock, candidate) = retry_cache();
+    let cache = CarrierCache::new(config).unwrap();
+    let key = candidate_key("staggered", &candidate);
+    let counted = || {
+        cache
+            .retry_metrics("staggered", CarrierKind::Quic, "")
+            .suppressions
+            .get(&crate::ControllerBlock::Capacity)
+            .copied()
+            .unwrap_or(0)
+    };
+    let owner = StartOpportunities::default();
+    owner.prepare(1);
+    cache.recovery_demand(&key, true);
+    owner.hold_recovery(&key, true);
+    let stagger = cache.clock_domain().now() + CONTROLLER_STAGGER;
+    let report = |slot| {
+        cache.suppress_start(
+            "staggered",
+            &candidate,
+            &owner.opportunity(&key, slot),
+            StartKind::Recovery {
+                cutoff: None,
+                stagger: Some(stagger),
+            },
+            crate::ControllerBlock::Capacity,
+        );
+    };
+    report(0);
+    assert_eq!(counted(), 0, "waiting for the race stagger");
+    clock.advance(CONTROLLER_STAGGER);
+    report(1);
+    assert_eq!(counted(), 1, "the stagger passed");
+}
+
+/// Suppressions are reported in the controller's closed set of blocking
+/// reasons, under the spec's names: an in-flight start is `in_flight`.
+#[test]
+fn suppressions_use_the_controller_reason_names() {
+    let (config, _, candidate) = retry_cache();
+    let cache = CarrierCache::new(config).unwrap();
+    let held = cache.begin("named", &candidate, false, None).unwrap();
+    held.start_handle()
+        .suppress(crate::ControllerBlock::InFlight);
+    drop(held);
+    let names: Vec<_> = cache
+        .retry_metrics("named", candidate.kind(), "")
+        .suppressions
+        .into_iter()
+        .map(|(reason, count)| (reason.name(), count))
+        .collect();
+    assert_eq!(names, [("in_flight", 1)]);
 }

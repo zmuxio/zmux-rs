@@ -1,6 +1,6 @@
 [package]
 name = "zmux-shaping"
-version = "1.4.3"
+version = "1.4.4"
 edition = "2024"
 rust-version = "1.95"
 license = "Apache-2.0"
@@ -17,13 +17,13 @@ tokio = ["zmux/tokio"]
 [dependencies]
 rand_chacha = "0.10"
 getrandom = "0.4.3"
-zmux = { version = "1.4.3", path = "..", default-features = false }
+zmux = { version = "1.4.4", path = "..", default-features = false }
 
 [dev-dependencies]
 serde_json = "1.0.154"
 tokio = { version = "1.54.1", features = ["full"] }
 # test-hooks: the deterministic fixture cores of the host contract driver.
-zmux = { version = "1.4.3", path = "..", features = ["tokio", "test-hooks"] }
+zmux = { version = "1.4.4", path = "..", features = ["tokio", "test-hooks"] }
 
 [lints]
 workspace = true

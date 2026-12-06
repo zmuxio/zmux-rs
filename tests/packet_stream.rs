@@ -922,8 +922,10 @@ fn a_packet_relay_takes_one_whole_grant_per_capsule() {
         for (i, (c, p)) in got.iter().enumerate() {
             assert_eq!((*c, p.len()), (i as u64, sizes[i]));
         }
-        drop(r);
+        // Finish B's sending direction before A drops its receiving half:
+        // the STOP_SENDING that drop relays would otherwise race the finish.
         q.close().await.unwrap();
+        drop(r);
         let (ab, _) = watchdog(10, "relay", hop.relay).await.unwrap();
         // DATAGRAM capsules complete as datagram payload, the unknown
         // capsule's Value as reliable bytes; no header counts.

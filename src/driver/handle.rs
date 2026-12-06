@@ -2578,7 +2578,10 @@ impl<D: Driver> Session<D> {
     }
 
     #[cfg(all(feature = "test-hooks", feature = "tokio"))]
-    pub(crate) fn fixture_splice_receive_state(&self, stream: u64) -> Option<(usize, usize, u64)> {
+    pub(crate) fn fixture_splice_receive_state(
+        &self,
+        stream: u64,
+    ) -> Option<crate::proto::session::SpliceReceiveState> {
         self.conn.lock().core.fixture_splice_receive_state(stream)
     }
 
@@ -3102,7 +3105,7 @@ impl<D: Driver> Session<D> {
                     return Err(PipeError::Deferred);
                 }
                 if let Some((submission, _)) = &submission {
-                    submission.check(st, now)?;
+                    submission.check(st, Some(now))?;
                 }
                 let admitted = match &mut submission {
                     Some((_, reservation)) => reservation.transfer(&c.attachment),

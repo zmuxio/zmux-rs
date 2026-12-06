@@ -1,6 +1,14 @@
 use super::*;
 
-struct DeclaredLimiter(Option<u64>);
+/// A limiter that only declares its burst; any use of it is a failure, and
+/// `calls` counts the uses (`acquire`, `try_acquire`) before it panics.
+struct DeclaredLimiter(Option<u64>, AtomicU64);
+
+impl DeclaredLimiter {
+    fn new(burst: Option<u64>) -> Self {
+        Self(burst, AtomicU64::new(0))
+    }
+}
 
 impl Limiter for DeclaredLimiter {
     fn max_burst_bytes(&self) -> Option<u64> {
@@ -13,10 +21,12 @@ impl Limiter for DeclaredLimiter {
         _: u64,
         _: u64,
     ) -> Poll<Result<u64, zmux::LimitError>> {
+        self.1.fetch_add(1, Ordering::Relaxed);
         panic!("invalid installation invoked acquire")
     }
 
     fn try_acquire(&self, _: u64, _: u64) -> u64 {
+        self.1.fetch_add(1, Ordering::Relaxed);
         panic!("invalid installation invoked try_acquire")
     }
 
@@ -31,7 +41,7 @@ fn installation_requires_a_declared_burst() {
         let hop = Hop::default().await;
         let (_a, ra, rb, _b) = prepared_hop(&hop).await;
         let mut options = ControlledSpliceOptions::default();
-        options.forwarding.a_to_b = Some(Arc::new(DeclaredLimiter(None)));
+        options.forwarding.a_to_b = Some(Arc::new(DeclaredLimiter::new(None)));
         assert_eq!(
             zmux::helpers::controlled_splice(ra, rb, options).err(),
             Some(SpliceError::InvalidOptions)
@@ -39,23 +49,36 @@ fn installation_requires_a_declared_burst() {
     });
 }
 
+/// A limiter whose first calls wait for the test, one hold per call in
+/// order; later calls grant at once. `pending` lists the requests waiting.
 struct HeldDatagramGrant {
     calls: AtomicU64,
     entered: tokio::sync::Notify,
-    release: Mutex<Option<tokio::sync::oneshot::Receiver<()>>>,
+    release: Mutex<std::collections::VecDeque<tokio::sync::oneshot::Receiver<()>>>,
+    pending: Mutex<Vec<u64>>,
     affected: AtomicU64,
     refunded: tokio::sync::Notify,
 }
 
 impl HeldDatagramGrant {
     fn new(hold: tokio::sync::oneshot::Receiver<()>) -> Self {
+        Self::holding([hold])
+    }
+
+    fn holding(holds: impl IntoIterator<Item = tokio::sync::oneshot::Receiver<()>>) -> Self {
         Self {
             calls: AtomicU64::new(0),
             entered: tokio::sync::Notify::new(),
-            release: Mutex::new(Some(hold)),
+            release: Mutex::new(holds.into_iter().collect()),
+            pending: Mutex::new(Vec::new()),
             affected: AtomicU64::new(0),
             refunded: tokio::sync::Notify::new(),
         }
+    }
+
+    #[cfg(zmux_dev_checkout)]
+    fn pending_requests(&self) -> Vec<u64> {
+        self.pending.lock().unwrap().clone()
     }
 }
 
@@ -76,9 +99,14 @@ impl Limiter for HeldDatagramGrant {
     fn try_acquire(&self, min: u64, max: u64) -> u64 {
         assert_eq!(min, max);
         self.calls.fetch_add(1, Ordering::Relaxed);
+        let hold = self.release.lock().unwrap().pop_front();
+        if hold.is_some() {
+            self.pending.lock().unwrap().push(max);
+        }
         self.entered.notify_one();
-        if let Some(release) = self.release.lock().unwrap().take() {
+        if let Some(release) = hold {
             let _ = release.blocking_recv();
+            self.pending.lock().unwrap().pop();
         }
         max
     }

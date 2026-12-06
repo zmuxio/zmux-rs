@@ -452,10 +452,7 @@ fn the_bootstrap_pipe_draws_its_first_wait_from_the_whole_interval() {
     assert!(draws.iter().any(|d| *d < k * 3 / 4), "{draws:?}");
 }
 
-fn install_probe_shaper(
-    core: &mut zmux::proto::session::SessionCore,
-    factory: Arc<dyn zmux::shaping::Factory>,
-) {
+fn install_probe_shaper(core: &mut SessionCore, factory: Arc<dyn zmux::shaping::Factory>) {
     use zmux::shaping::{Budget, ProfileLimits};
     core.set_shaper_budgeted(
         Some(factory),

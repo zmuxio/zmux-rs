@@ -81,6 +81,7 @@ fn candidate(id: &str, listener: &Listener, layout: &[Directions], dials: &Dials
 fn quota(id: &str, candidate: &str) -> MemberQuota {
     MemberQuota {
         affinity: None,
+        primary_percent: 0,
         id: id.into(),
         count: 1,
         directions: Directions::BOTH,
@@ -108,11 +109,7 @@ fn target(quotas: Vec<MemberQuota>, replace: Vec<ReplaceIntent>) -> SessionTarge
 /// Aborts every pipe of `session` and returns the instant of the outage.
 fn abort_all(session: &Session) -> Instant {
     let at = Instant::now();
-    for pipe in session.pipe_stats() {
-        if let Some(handle) = session.pipe(pipe.pipe) {
-            let _ = handle.abort();
-        }
-    }
+    zmux::test_hooks::abort_all_pipes(session);
     at
 }
 

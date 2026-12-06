@@ -859,7 +859,6 @@ fn next_batch_e3_adaptive_needs_attributed_evidence_or_urgency_and_independence(
         cfg.probation = None;
         cfg.epoch_policy = EpochPolicy::MANUAL;
         cfg.datagram_config_mut().replica_percent = rate;
-        cfg.datagram_config_mut().priority = zmux::Priority::new(0, true).unwrap();
         let mut net = mp_net::MpNet::<(), ()>::new(cfg.clone(), cfg, ());
         net.ends[mp_net::A].set_locator(b"a").unwrap();
         net.ends[mp_net::B].set_locator(b"b").unwrap();
@@ -924,11 +923,13 @@ fn next_batch_e3_adaptive_needs_attributed_evidence_or_urgency_and_independence(
                 .datagram_stats()
                 .replica_degradation
                 .budget,
-            if rate == 0 { 5 } else { 0 }
+            // Short of budget only Urgent sends count; nonurgent Adaptive
+            // is not evaluated.
+            if rate == 0 { 2 } else { 0 }
         );
 
         if rate != 0 {
-            // datagram.md clears the latch when an evaluation has no usable alternative.
+            // The latch clears when an evaluation has no usable alternative.
             // An unwritable native route excludes the only alternative without changing its identity.
             let originals = net.ends[mp_net::A].datagram_stats().record.originals;
             net.advance(1);
@@ -1407,7 +1408,9 @@ fn g4_a_native_replica_keeps_its_copy_queue_charge_until_completion() {
     use zmux::proto::session::NativeDatagramResult;
     use zmux::{Change, DatagramCopyPolicy, DatagramSendOptions, PipeId};
 
-    for (packet_limit, byte_limit) in [(1, 512), (64, 8)] {
+    // The native original holds one entry and 4 bytes while its copy is
+    // planned: room for exactly one copy beside it.
+    for (packet_limit, byte_limit) in [(2, 512), (64, 8)] {
         let mut cfg = Config::multipath(
             PipeAuth::psk(*b"0123456789abcdef0123456789abcdef").with_end_to_end(),
         );
@@ -1415,7 +1418,7 @@ fn g4_a_native_replica_keeps_its_copy_queue_charge_until_completion() {
         cfg.probation = None;
         cfg.epoch_policy = EpochPolicy::MANUAL;
         cfg.datagram_send_queue = packet_limit;
-        cfg.datagram_config_mut().send_bytes = byte_limit;
+        cfg.datagram_send_bytes = std::num::NonZeroUsize::new(byte_limit).unwrap();
 
         let mut net = mp_net::MpNet::<(), ()>::new(cfg.clone(), cfg, ());
         for (end, locator) in [(mp_net::A, b"a"), (mp_net::B, b"b")] {
@@ -1461,5 +1464,210 @@ fn g4_a_native_replica_keeps_its_copy_queue_charge_until_completion() {
         assert_eq!(core.datagram_stats().native.replicas, 2);
         let copy = replicas.pop().unwrap().outcome;
         core.channel_done(alternate, copy, NativeDatagramResult::Accepted, net.now);
+    }
+}
+
+/// API Section 5.6: one `datagram_send_bytes` bound for originals and the
+/// copies waiting for dispatch, not one each.
+#[test]
+fn g4_originals_and_copies_share_the_send_byte_bound() {
+    use std::num::NonZeroU8;
+    use zmux::{Change, DatagramCopyPolicy, DatagramSendOptions};
+
+    let mut cfg =
+        Config::multipath(PipeAuth::psk(*b"0123456789abcdef0123456789abcdef").with_end_to_end());
+    cfg.enable_datagrams = true;
+    cfg.probation = None;
+    cfg.epoch_policy = EpochPolicy::MANUAL;
+    cfg.datagram_send_bytes = std::num::NonZeroUsize::new(8).unwrap();
+
+    let mut net = mp_net::MpNet::<(), ()>::new(cfg.clone(), cfg, ());
+    for (end, locator) in [(mp_net::A, b"a"), (mp_net::B, b"b")] {
+        net.ends[end].set_locator(locator).unwrap();
+    }
+    net.step(usize::MAX);
+    let mut options = PipeOptions::new();
+    options.send_priority = Change::Set(3);
+    let alternate = net.add_pipe(&options).unwrap();
+    net.strict_joins = true;
+    for _ in 0..16 {
+        net.step(usize::MAX);
+    }
+    assert!(net.links[&alternate].attached());
+    let alternate = zmux::PipeId::new(alternate);
+    let core = &mut net.ends[mp_net::A];
+    for pipe in [P0, alternate] {
+        core.set_pipe_channel(pipe, None, 1200, 1200);
+    }
+    let options = DatagramSendOptions {
+        copies: Some(DatagramCopyPolicy::Duplicate(NonZeroU8::new(2).unwrap())),
+        ..Default::default()
+    };
+    // An original submitted natively and its copy waiting for dispatch: 8
+    // bytes held, the whole bound.
+    core.send_datagram_with(Bytes::from_static(b"four"), options, true, net.now)
+        .unwrap();
+    let mut originals = Vec::new();
+    assert!(core.poll_channel(P0, &mut originals, net.now));
+    assert_eq!(originals.len(), 1);
+    assert_eq!(core.datagram_stats().replica_degradation.budget, 0);
+    // The copy's bytes count: a further original does not fit, and no
+    // queued original can make room for it.
+    assert_eq!(
+        core.send_datagram_with(Bytes::from_static(b"five"), options, true, net.now),
+        Err(zmux::proto::session::DatagramError::Dropped(
+            zmux::proto::session::DatagramDrop::QueueOverflow
+        ))
+    );
+    // The copy dispatched natively still holds its bytes until its outcome.
+    let mut replicas = Vec::new();
+    assert!(core.poll_channel(alternate, &mut replicas, net.now));
+    assert_eq!(replicas.len(), 1);
+    let original = originals.pop().unwrap().outcome;
+    core.channel_done(
+        P0,
+        original,
+        zmux::proto::session::NativeDatagramResult::Accepted,
+        net.now,
+    );
+    // 4 bytes free: an original fits, its copy (another 4) does not.
+    core.send_datagram_with(Bytes::from_static(b"six!"), options, true, net.now)
+        .unwrap();
+    assert!(core.poll_channel(P0, &mut originals, net.now));
+    assert_eq!(core.datagram_stats().replica_degradation.budget, 1);
+}
+
+/// A record-path original already written is no longer held: its copy
+/// fits a send byte bound of one datagram.
+#[test]
+fn a_written_record_original_is_not_held_while_its_copy_is_planned() {
+    use std::num::NonZeroU8;
+    use zmux::{Change, DatagramCopyPolicy, DatagramSendOptions};
+
+    let mut cfg =
+        Config::multipath(PipeAuth::psk(*b"0123456789abcdef0123456789abcdef").with_end_to_end());
+    cfg.enable_datagrams = true;
+    cfg.probation = None;
+    cfg.epoch_policy = EpochPolicy::MANUAL;
+    cfg.datagram_send_bytes = std::num::NonZeroUsize::new(4).unwrap();
+
+    let mut net = mp_net::MpNet::<(), ()>::new(cfg.clone(), cfg, ());
+    for (end, locator) in [(mp_net::A, b"a"), (mp_net::B, b"b")] {
+        net.ends[end].set_locator(locator).unwrap();
+    }
+    net.step(usize::MAX);
+    let mut options = PipeOptions::new();
+    options.send_priority = Change::Set(3);
+    let alternate = net.add_pipe(&options).unwrap();
+    net.strict_joins = true;
+    for _ in 0..16 {
+        net.step(usize::MAX);
+    }
+    assert!(net.links[&alternate].attached());
+    let options = DatagramSendOptions {
+        copies: Some(DatagramCopyPolicy::Duplicate(NonZeroU8::new(2).unwrap())),
+        ..Default::default()
+    };
+    net.ends[mp_net::A]
+        .send_datagram_with(Bytes::from_static(b"four"), options, true, net.now)
+        .unwrap();
+    for _ in 0..4 {
+        net.step(usize::MAX);
+    }
+    let stats = net.ends[mp_net::A].datagram_stats();
+    assert_eq!(stats.replica_degradation.budget, 0);
+    assert_eq!(stats.record.replicas, 1);
+}
+
+/// Copy degradation is counted in copies, per category. A
+/// planning that wanted two extra copies and had no other pipe for them
+/// counts two path drops.
+#[test]
+fn g4_copy_drops_count_copies_by_category() {
+    use std::num::NonZeroU8;
+    use zmux::{DatagramCopyPolicy, DatagramSendOptions};
+
+    let mut cfg =
+        Config::multipath(PipeAuth::psk(*b"0123456789abcdef0123456789abcdef").with_end_to_end());
+    cfg.enable_datagrams = true;
+    cfg.probation = None;
+    cfg.epoch_policy = EpochPolicy::MANUAL;
+    cfg.datagram_config_mut().copy_limit = NonZeroU8::new(3).unwrap();
+    let mut net = mp_net::MpNet::<(), ()>::new(cfg.clone(), cfg, ());
+    for (end, locator) in [(mp_net::A, b"a"), (mp_net::B, b"b")] {
+        net.ends[end].set_locator(locator).unwrap();
+    }
+    net.step(usize::MAX);
+    let core = &mut net.ends[mp_net::A];
+    core.set_pipe_channel(P0, None, 1200, 1200);
+    let options = DatagramSendOptions {
+        copies: Some(DatagramCopyPolicy::Duplicate(NonZeroU8::new(3).unwrap())),
+        ..Default::default()
+    };
+    core.send_datagram_with(Bytes::from_static(b"four"), options, true, net.now)
+        .unwrap();
+    let mut originals = Vec::new();
+    assert!(core.poll_channel(P0, &mut originals, net.now));
+    let stats = core.stats();
+    assert_eq!(stats.datagram_copy_path_dropped, 2);
+    assert_eq!(stats.datagram_copy_budget_dropped, 0);
+    assert_eq!(stats.datagram_copy_independence_dropped, 0);
+}
+
+/// A copy dispatched to a carrier that then refuses or
+/// cancels it was not delivered, so it counts as a path drop.
+#[test]
+fn g4_a_dispatched_copy_the_carrier_refuses_is_a_path_drop() {
+    use std::num::NonZeroU8;
+    use zmux::proto::session::NativeDatagramResult;
+    use zmux::{Change, DatagramCopyPolicy, DatagramSendOptions};
+
+    let mut cfg =
+        Config::multipath(PipeAuth::psk(*b"0123456789abcdef0123456789abcdef").with_end_to_end());
+    cfg.enable_datagrams = true;
+    cfg.probation = None;
+    cfg.epoch_policy = EpochPolicy::MANUAL;
+    let mut net = mp_net::MpNet::<(), ()>::new(cfg.clone(), cfg, ());
+    for (end, locator) in [(mp_net::A, b"a"), (mp_net::B, b"b")] {
+        net.ends[end].set_locator(locator).unwrap();
+    }
+    net.step(usize::MAX);
+    let mut options = PipeOptions::new();
+    options.send_priority = Change::Set(3);
+    let alternate = net.add_pipe(&options).unwrap();
+    net.strict_joins = true;
+    for _ in 0..16 {
+        net.step(usize::MAX);
+    }
+    assert!(net.links[&alternate].attached());
+    let alternate = zmux::PipeId::new(alternate);
+    let core = &mut net.ends[mp_net::A];
+    for pipe in [P0, alternate] {
+        core.set_pipe_channel(pipe, None, 1200, 1200);
+    }
+    let options = DatagramSendOptions {
+        copies: Some(DatagramCopyPolicy::Duplicate(NonZeroU8::new(2).unwrap())),
+        ..Default::default()
+    };
+    for (i, result) in [
+        NativeDatagramResult::Rejected,
+        NativeDatagramResult::Cancelled,
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        core.send_datagram_with(Bytes::from_static(b"four"), options, true, net.now)
+            .unwrap();
+        let mut originals = Vec::new();
+        assert!(core.poll_channel(P0, &mut originals, net.now));
+        let original = originals.pop().unwrap().outcome;
+        core.channel_done(P0, original, NativeDatagramResult::Accepted, net.now);
+        let mut replicas = Vec::new();
+        assert!(core.poll_channel(alternate, &mut replicas, net.now));
+        assert_eq!(replicas.len(), 1);
+        assert_eq!(core.stats().datagram_copy_path_dropped, i as u64);
+        let copy = replicas.pop().unwrap().outcome;
+        core.channel_done(alternate, copy, result, net.now);
+        assert_eq!(core.stats().datagram_copy_path_dropped, i as u64 + 1);
     }
 }

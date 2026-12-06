@@ -64,6 +64,36 @@ async fn peek_timeout_replays_the_partial_prefix_to_fallback() {
     .expect("peek timeout test watchdog");
 }
 
+/// Without a peek timeout a partial prefix waits as long as the carrier
+/// stays open: no clock advance ends it.
+#[tokio::test]
+async fn without_a_peek_timeout_a_partial_prefix_waits() {
+    tokio::time::timeout(Duration::from_secs(30), async {
+        let (clock, domain) = ManualClock::domain(Duration::from_secs(120));
+        let admission = Admission::new(4, |_, _| -> AdmissionVerdict {
+            panic!("a partial prefix must not reach the decider")
+        })
+        .without_peek_timeout();
+        let mut limits = ListenerConfig::default();
+        limits.admission = Some(admission);
+        let mut config = Config::default();
+        config.clock_domain = domain;
+        let listener = Listener::new(config, limits).unwrap();
+        let (mut peer, carrier) = duplex(64);
+        peer.write_all(b"ab").await.unwrap();
+        let mut setup = pin!(listener.handle_pipe(PipeIo::new(carrier), PipeHint::default()));
+        assert!(poll_fn(|cx| Poll::Ready(setup.as_mut().poll(cx).is_pending())).await);
+        clock.advance(zmux::PEEK_TIMEOUT_DRAWN.1 * 10);
+        for _ in 0..64 {
+            tokio::task::yield_now().await;
+            assert!(poll_fn(|cx| Poll::Ready(setup.as_mut().poll(cx).is_pending())).await);
+        }
+        assert_eq!(listener.stats().admission.peek_timed_out, 0);
+    })
+    .await
+    .expect("peek timeout test watchdog");
+}
+
 #[cfg(unix)]
 #[tokio::test]
 async fn blocking_listener_interrupts_carrier_io_on_its_clock() {

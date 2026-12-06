@@ -354,6 +354,14 @@ impl Attachment {
         matches!(self.mp().peer, PeerAttachment::Attached)
     }
 
+    /// The peer's attachment of our join was discarded: its local
+    /// confirmation failed before the peer showed it attached.
+    pub(crate) fn peer_discarded(&self) -> bool {
+        self.mp
+            .as_deref()
+            .is_some_and(|m| matches!(m.peer, PeerAttachment::Ended))
+    }
+
     pub(crate) fn confirm_peer(&mut self) -> bool {
         if !matches!(self.mp().peer, PeerAttachment::Pending(_)) {
             return false;

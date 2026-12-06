@@ -60,31 +60,20 @@ pub enum AffinityCause {
     Removed,
 }
 
-/// Why an anchor was unavailable when its quota failed over.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
-#[non_exhaustive]
-pub enum AffinityBlocker {
-    /// Ordinary cooldown after a fault.
-    OrdinaryCooling,
-    /// An authenticated peer retry or protocol refusal backoff.
-    RetryAfter,
-    /// Topology or authorization excludes the candidate.
-    Excluded,
-    /// Its layout no longer covers the quota's directions.
-    Coverage,
-}
-
-impl AffinityBlocker {
-    /// The class of an unavailability admission result; waits have none.
-    #[must_use]
-    pub const fn from_admission(reason: RetryAdmission) -> Option<Self> {
-        match reason {
-            RetryAdmission::Cooling => Some(Self::OrdinaryCooling),
-            RetryAdmission::RetryAfter => Some(Self::RetryAfter),
-            RetryAdmission::Unauthorized => Some(Self::Excluded),
-            RetryAdmission::Coverage => Some(Self::Coverage),
-            _ => None,
-        }
+/// The blocking reason reported for an anchor that was unavailable when its
+/// quota failed over; waits have none. Names come from
+/// [`ControllerBlock::name`](super::ControllerBlock::name). Unlike a start
+/// suppression, a layout that no longer covers the quota's directions reports
+/// [`ControllerBlock::Coverage`](super::ControllerBlock::Coverage).
+pub(super) const fn failover_blocker(reason: RetryAdmission) -> Option<super::ControllerBlock> {
+    use super::ControllerBlock;
+    match reason {
+        RetryAdmission::Coverage => Some(ControllerBlock::Coverage),
+        RetryAdmission::Cooling
+        | RetryAdmission::PeerRetry
+        | RetryAdmission::RefusalBackoff
+        | RetryAdmission::Unauthorized => Some(ControllerBlock::from_admission(reason)),
+        _ => None,
     }
 }
 
@@ -137,7 +126,7 @@ pub struct QuotaAffinityView {
     /// Owner time at which the return candidate satisfies the hold, when known.
     pub return_eligible_at: Option<Instant>,
     /// Why starts on the anchor are currently held back, if they are.
-    pub blocked: Option<RetryAdmission>,
+    pub blocked: Option<super::ControllerBlock>,
 }
 
 /// One committed anchor change.
@@ -148,7 +137,7 @@ pub(super) struct Change {
     pub(super) from: Option<CandidateId>,
     pub(super) to: Option<CandidateId>,
     pub(super) cause: AffinityCause,
-    pub(super) blocker: Option<AffinityBlocker>,
+    pub(super) blocker: Option<super::ControllerBlock>,
 }
 
 /// The members a quota with affinity currently holds.
@@ -287,7 +276,7 @@ impl Anchors {
                     from,
                     to,
                     cause,
-                    blocker: blocker.and_then(AffinityBlocker::from_admission),
+                    blocker: blocker.and_then(failover_blocker),
                 });
             };
             if fresh || rederive {

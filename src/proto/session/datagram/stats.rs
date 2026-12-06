@@ -107,8 +107,6 @@ pub struct DatagramReplicaDegradation {
     pub no_eligible_pipe: u64,
     /// Required independence could not be proved.
     pub fate: u64,
-    /// The stream OPEN was still unconfirmed.
-    pub open_fence: u64,
     /// Candidate paths could not carry the copy's encoded size.
     pub size: u64,
     /// A copy expired or could not be delivered by its deadline.
@@ -126,7 +124,6 @@ pub(in crate::proto::session) enum ReplicaDegradation {
     Fate,
     Size,
     Deadline,
-    OpenFence,
     Budget,
     CarrierRejected,
     CarrierCancelled,
@@ -137,7 +134,6 @@ impl DatagramReplicaDegradation {
         budget: 0,
         no_eligible_pipe: 0,
         fate: 0,
-        open_fence: 0,
         size: 0,
         deadline: 0,
         carrier_rejected: 0,
@@ -149,7 +145,6 @@ impl DatagramReplicaDegradation {
             ReplicaDegradation::Budget => &mut self.budget,
             ReplicaDegradation::NoEligiblePipe => &mut self.no_eligible_pipe,
             ReplicaDegradation::Fate => &mut self.fate,
-            ReplicaDegradation::OpenFence => &mut self.open_fence,
             ReplicaDegradation::Size => &mut self.size,
             ReplicaDegradation::Deadline => &mut self.deadline,
             ReplicaDegradation::CarrierRejected => &mut self.carrier_rejected,

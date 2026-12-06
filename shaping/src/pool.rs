@@ -215,6 +215,7 @@ impl PoolSpec {
             id,
             quotas: vec![MemberQuota {
                 affinity: None,
+                primary_percent: 0,
                 id: "members".into(),
                 count: crate::value::to_usize(count),
                 directions: Directions::BOTH,

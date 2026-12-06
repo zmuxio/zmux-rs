@@ -1,6 +1,6 @@
 //! Scoped transformations and group bounds.
 
-use super::SpliceEnd;
+use super::{SpliceEnd, probe::Probe};
 use crate::{Preamble, StreamId, VarInt, proto::session::Backing};
 use std::{
     collections::HashSet,
@@ -391,6 +391,12 @@ impl Roots {
         Ok(())
     }
 
+    /// The distinct root bytes charged so far.
+    #[cfg(feature = "test-hooks")]
+    pub(super) fn bytes(&self) -> usize {
+        self.bytes
+    }
+
     pub(super) fn remaining(&self, limit: usize) -> usize {
         limit.saturating_sub(self.bytes)
     }
@@ -714,6 +720,7 @@ pub(super) struct HookInput {
     pub(super) label: Option<Arc<str>>,
     pub(super) payload: Payload,
     pub(super) header: Option<Backing>,
+    pub(super) probe: Probe,
 }
 
 impl HookInput {
@@ -738,6 +745,7 @@ impl HookInput {
             cap,
             vec![self.payload],
             self.header,
+            &self.probe,
         )
     }
 }
@@ -749,6 +757,7 @@ fn transform(
     cap: usize,
     mut payloads: Vec<Payload>,
     header: Option<Backing>,
+    probe: &Probe,
 ) -> Verdict {
     let mut readiness = Readiness::default();
     let mut replacements = 0;
@@ -769,7 +778,10 @@ fn transform(
             meta,
             payloads: SplicePayloads::new(payloads, cap, meta.kind, limits, roots),
         };
+        probe.hook_called();
         let decision = catch_unwind(AssertUnwindSafe(|| hook(&mut unit)));
+        #[cfg(feature = "test-hooks")]
+        probe.group_roots(unit.payloads.roots.bytes());
         if let Some(failure) = unit.payloads.failure {
             return Err(failure);
         }
@@ -795,6 +807,7 @@ fn transform(
             Err(_) => return Err(HookFailure::End(SpliceEnd::HookFailed)),
         }
     }
+    probe.descriptors(payloads.iter().map(|p| p.pieces.len().max(1)).sum());
     Ok((payloads, readiness, replacements))
 }
 

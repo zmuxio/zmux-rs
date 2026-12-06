@@ -831,10 +831,9 @@ fn g4_native_original_keeps_session_and_flow_queue_charges() {
         [(1, 64, 64, false), (64, 4, 64, false), (64, 64, 4, true)]
     {
         let mut config = dgram_config();
-        let datagram = config.datagram_config_mut();
-        datagram.send_flow_queue = slots;
-        datagram.stream_receive_bytes = Some(flow_bytes);
-        datagram.send_bytes = session_bytes;
+        config.datagram_stream_queue = Some(slots);
+        config.datagram_config_mut().stream_receive_bytes = Some(flow_bytes);
+        config.datagram_send_bytes = std::num::NonZeroUsize::new(session_bytes).unwrap();
         let mut p = Pair::attached(config, dgram_config());
         p.a.set_pipe_channel(P0, Some(ID), MAX, MAX);
         p.b.set_pipe_channel(P0, Some(ID), MAX, MAX);
@@ -907,4 +906,69 @@ fn g4_native_delay_suspends_when_the_channel_has_no_room() {
     let unit = out.pop().unwrap();
     p.a.channel_done(P0, unit.outcome, NativeDatagramResult::Accepted, p.now);
     assert_eq!(p.a.shaping_stats().stall_spent, Duration::from_millis(2));
+}
+
+/// An original that expires while it holds a native plan withdraws the
+/// plan at once, recorded as `ApplicationExpired`, and frees the channel
+/// for the next datagram.
+#[test]
+fn an_expired_original_withdraws_its_native_plan() {
+    use zmux::proto::session::shaping::RuntimeReason;
+
+    let mut p = pair(Some(MAX), Some(MAX));
+    p.a.set_pipe_shaper(P0, Some(Box::new(FlowDelay)));
+    let options = zmux::DatagramSendOptions {
+        deadline: Some(zmux::DatagramDeadline::At(p.now + Duration::from_millis(1))),
+        ..Default::default()
+    };
+    p.a.send_datagram_with(Bytes::from_static(b"late"), options, true, p.now)
+        .unwrap();
+    let mut out = Vec::new();
+    p.a.poll_channel(P0, &mut out, p.now);
+    assert!(out.is_empty());
+
+    p.now += Duration::from_millis(1);
+    p.a.handle_timeout(p.now);
+    p.a.send_datagram(Bytes::from_static(b"next"), true, p.now)
+        .unwrap();
+    p.a.poll_channel(P0, &mut out, p.now);
+    let expired = RuntimeReason::ApplicationExpired as usize;
+    assert_eq!(p.a.shaping_stats().runtime_reasons[expired], 1);
+    // The next datagram's own 2 ms plan, not the withdrawn one's end.
+    p.now += Duration::from_micros(1999);
+    p.a.poll_channel(P0, &mut out, p.now);
+    assert!(out.is_empty());
+    p.now += Duration::from_micros(1);
+    p.a.poll_channel(P0, &mut out, p.now);
+    assert_eq!(out.len(), 1);
+}
+
+/// A datagram larger than the send byte bound, beside an unsettled native
+/// submission that leaves too little room, is refused at once as a queue
+/// overflow; no queued original is dropped for it.
+#[test]
+fn an_oversized_datagram_beside_a_native_submission_evicts_nothing() {
+    use zmux::proto::session::{DatagramDrop, DatagramError};
+
+    let mut config = dgram_config();
+    config.datagram_send_bytes = std::num::NonZeroUsize::new(100).unwrap();
+    let mut p = Pair::attached(config, dgram_config());
+    p.a.set_pipe_channel(P0, Some(ID), MAX, MAX);
+    p.b.set_pipe_channel(P0, Some(ID), MAX, MAX);
+    p.pump();
+    p.a.send_datagram(Bytes::from(vec![1; 50]), true, p.now)
+        .unwrap();
+    let mut out = Vec::new();
+    assert!(p.a.poll_channel(P0, &mut out, p.now));
+    assert_eq!(out.len(), 1);
+    p.a.send_datagram(Bytes::from(vec![2; 40]), true, p.now)
+        .unwrap();
+    assert_eq!(
+        p.a.send_datagram(Bytes::from(vec![3; 120]), true, p.now),
+        Err(DatagramError::Dropped(DatagramDrop::QueueOverflow))
+    );
+    assert_eq!(p.a.datagram_stats().drops.queue_overflow, 1);
+    assert!(p.a.poll_channel(P0, &mut out, p.now));
+    assert_eq!(out.len(), 2);
+    assert!(out[1].bytes.ends_with(&[2; 40]));
 }

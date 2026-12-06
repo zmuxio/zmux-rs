@@ -63,8 +63,7 @@ pub const DEFAULT_FIRST_RECORD_TIMEOUT: Duration = Duration::from_secs(2);
 /// [`ListenerConfig::limits`] gives the initial values.
 ///
 /// The rest of [`ListenerConfig`] is fixed for the listener's life: the
-/// source prefixes, the instance id, the hooks and
-/// the handshake timeout. The bounds of a session itself are its
+/// instance id, the hooks and the handshake timeout. The bounds of a session itself are its
 /// [`crate::Config`]: [`ListenerConfig::session_config`], called for every
 /// new session, answers the configuration current at the time.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -84,8 +83,8 @@ pub struct ListenerLimits {
     /// it at once, as `stall_overflow`).
     pub max_pending: Option<usize>,
     /// Carriers before a session per source (default 8; a source counted
-    /// by its prefix, [`ListenerConfig::source_prefix_v4`] and
-    /// [`ListenerConfig::source_prefix_v6`]), held as
+    /// by its prefix, [`ListenerLimits::source_prefix_v4`] and
+    /// [`ListenerLimits::source_prefix_v6`]), held as
     /// [`ListenerLimits::max_pending`] says. A source stalls at most one
     /// fewer, so that it always keeps a slot for a new attempt. At least 2,
     /// since a split bootstrap holds two slots and an exchange carrier's
@@ -110,7 +109,34 @@ pub struct ListenerLimits {
     /// grants, and the listener's shared budget still applies. Under
     /// pressure the listener favors smaller receive-position grants.
     pub session_receive_growth_limit: i64,
+    /// The prefix an IPv4 source is counted by: its first this many bits
+    /// (`None`: [`DEFAULT_SOURCE_PREFIX_V4`], the address on its own; 0 to
+    /// 32, 0 counting every IPv4 client as one source; another value is
+    /// the configuration error). An IPv4-mapped IPv6 address counts as
+    /// IPv4, and ports are ignored. This one aggregation serves everything
+    /// the listener keeps per source, and nothing else: the per-source
+    /// bound, the count of a source's stalled carriers, the stall duration
+    /// and so the limit on failed join verifications, which hold source
+    /// slots. A shorter prefix groups more clients into one share, which
+    /// tightens the bound against one network and also lets its clients
+    /// crowd each other out; the defaults suit public listeners.
+    ///
+    /// A change applies to carriers that arrive after it: a carrier's
+    /// source is aggregated once, on arrival, and keeps that key until it
+    /// leaves. Read back, an unset prefix is its default.
+    pub source_prefix_v4: Option<u8>,
+    /// The prefix an IPv6 source is counted by: its first this many bits
+    /// (`None`: [`DEFAULT_SOURCE_PREFIX_V6`]; 0 to 128, another value
+    /// being the configuration error), as
+    /// [`ListenerLimits::source_prefix_v4`] says.
+    pub source_prefix_v6: Option<u8>,
 }
+
+/// The default of [`ListenerLimits::source_prefix_v4`].
+pub const DEFAULT_SOURCE_PREFIX_V4: u8 = 32;
+
+/// The default of [`ListenerLimits::source_prefix_v6`].
+pub const DEFAULT_SOURCE_PREFIX_V6: u8 = 64;
 
 impl Default for ListenerLimits {
     fn default() -> Self {
@@ -121,6 +147,8 @@ impl Default for ListenerLimits {
             first_record_timeout: DEFAULT_FIRST_RECORD_TIMEOUT,
             memory_budget: Some(super::session::DEFAULT_MEMORY_BUDGET),
             session_receive_growth_limit: 0,
+            source_prefix_v4: None,
+            source_prefix_v6: None,
         }
     }
 }
@@ -138,7 +166,50 @@ impl ListenerLimits {
                 "at least 2: a split bootstrap holds two slots",
             ));
         }
+        if self.source_prefix_v4.is_some_and(|p| p > 32) {
+            return Err(e("ListenerLimits::source_prefix_v4", "outside 0..=32"));
+        }
+        if self.source_prefix_v6.is_some_and(|p| p > 128) {
+            return Err(e("ListenerLimits::source_prefix_v6", "outside 0..=128"));
+        }
         Ok(())
+    }
+
+    /// The limits with every unset source prefix at its default.
+    fn resolved(mut self) -> Self {
+        self.source_prefix_v4
+            .get_or_insert(DEFAULT_SOURCE_PREFIX_V4);
+        self.source_prefix_v6
+            .get_or_insert(DEFAULT_SOURCE_PREFIX_V6);
+        self
+    }
+
+    /// The key the listener counts `addr` under, the one aggregation of
+    /// every per-source limit ([`ListenerLimits::source_prefix_v4`]): its
+    /// prefix, an IPv4-mapped IPv6 address (a dual-stack socket's IPv4
+    /// client) as its IPv4 address. The key [`ListenerCore::enter`] takes.
+    #[cfg(any(test, all(any(feature = "tokio", feature = "blocking"), not(loom))))]
+    pub(crate) fn source_key(&self, addr: std::net::IpAddr) -> u64 {
+        let mut h = std::collections::hash_map::DefaultHasher::new();
+        match addr.to_canonical() {
+            std::net::IpAddr::V4(a) => {
+                let bits = self
+                    .source_prefix_v4
+                    .unwrap_or(DEFAULT_SOURCE_PREFIX_V4)
+                    .min(32);
+                let mask = u32::MAX.checked_shl(32 - u32::from(bits));
+                (4u8, u32::from(a) & mask.unwrap_or(0)).hash(&mut h);
+            }
+            std::net::IpAddr::V6(a) => {
+                let bits = self
+                    .source_prefix_v6
+                    .unwrap_or(DEFAULT_SOURCE_PREFIX_V6)
+                    .min(128);
+                let mask = u128::MAX.checked_shl(128 - u32::from(bits));
+                (6u8, u128::from(a) & mask.unwrap_or(0)).hash(&mut h);
+            }
+        }
+        h.finish()
     }
 }
 
@@ -149,21 +220,6 @@ pub struct ListenerConfig {
     /// The bounds the listener's `set_limits` changes while it runs: their
     /// initial values, the listener holding the live ones from then on.
     pub limits: ListenerLimits,
-    /// The prefix an IPv4 source is counted by: its first this many bits
-    /// (default 32, the address on its own; 1 to 32, another value being
-    /// the configuration error). An IPv4-mapped IPv6 address counts as
-    /// IPv4, and ports are ignored. This one aggregation serves everything
-    /// the listener keeps per source, and nothing else: the per-source
-    /// bound, the count of a source's stalled carriers, the stall duration
-    /// and so the limit on failed join verifications, which hold source
-    /// slots. A shorter prefix groups more clients into one share, which
-    /// tightens the bound against one network and also lets its clients
-    /// crowd each other out; the defaults suit public listeners.
-    pub source_prefix_v4: u8,
-    /// The prefix an IPv6 source is counted by: its first this many bits
-    /// (default 64; 1 to 128, another value being the configuration
-    /// error), as [`ListenerConfig::source_prefix_v4`] says.
-    pub source_prefix_v6: u8,
     /// A pending carrier is closed after this (default 10 s).
     pub handshake_timeout: Duration,
     /// The listener's own `max_record_size` (default 65535).
@@ -606,8 +662,6 @@ impl Default for ListenerConfig {
     fn default() -> Self {
         Self {
             limits: ListenerLimits::default(),
-            source_prefix_v4: 32,
-            source_prefix_v6: 64,
             handshake_timeout: Duration::from_secs(10),
             max_record_size: 65535,
             accept_sessions: true,
@@ -848,36 +902,10 @@ impl ListenerConfig {
             ));
         }
         self.limits.validate()?;
-        if !(1..=32).contains(&self.source_prefix_v4) {
-            return Err(e("ListenerConfig::source_prefix_v4", "outside 1..=32"));
-        }
-        if !(1..=128).contains(&self.source_prefix_v6) {
-            return Err(e("ListenerConfig::source_prefix_v6", "outside 1..=128"));
-        }
         if let Some(a) = &self.admission {
             a.validate()?;
         }
         Ok(())
-    }
-
-    /// The key the listener counts `addr` under, the one aggregation of
-    /// every per-source limit ([`ListenerConfig::source_prefix_v4`]): its
-    /// prefix, an IPv4-mapped IPv6 address (a dual-stack socket's IPv4
-    /// client) as its IPv4 address. The key [`ListenerCore::enter`] takes.
-    #[cfg(any(test, all(any(feature = "tokio", feature = "blocking"), not(loom))))]
-    pub(crate) fn source_key(&self, addr: std::net::IpAddr) -> u64 {
-        let mut h = std::collections::hash_map::DefaultHasher::new();
-        match addr.to_canonical() {
-            std::net::IpAddr::V4(a) => {
-                let mask = u32::MAX.checked_shl(32 - u32::from(self.source_prefix_v4.min(32)));
-                (4u8, u32::from(a) & mask.unwrap_or(0)).hash(&mut h);
-            }
-            std::net::IpAddr::V6(a) => {
-                let mask = u128::MAX.checked_shl(128 - u32::from(self.source_prefix_v6.min(128)));
-                (6u8, u128::from(a) & mask.unwrap_or(0)).hash(&mut h);
-            }
-        }
-        h.finish()
     }
 }
 
@@ -892,7 +920,8 @@ pub fn source_name(name: &str) -> u64 {
 impl ListenerCore {
     /// A listener with these limits.
     #[must_use]
-    pub fn new(config: ListenerConfig) -> Self {
+    pub fn new(mut config: ListenerConfig) -> Self {
+        config.limits = config.limits.resolved();
         Self {
             config,
             next: 1,
@@ -996,7 +1025,7 @@ impl ListenerCore {
     /// `max_suspended` is the driver's to enforce.
     pub fn set_limits(&mut self, limits: ListenerLimits) -> Result<(), crate::InvalidConfig> {
         limits.validate()?;
-        self.config.limits = limits;
+        self.config.limits = limits.resolved();
         Ok(())
     }
 
@@ -1842,10 +1871,10 @@ mod tests {
         let (slot, _) = taken(l.enter(a));
         let old = l.open(Some(slot), Framing::ByteStream, now);
         let mut lim = l.config().limits;
-        assert_eq!(lim, ListenerLimits::default());
+        assert_eq!(lim, ListenerLimits::default().resolved());
         lim.max_pending_per_source = 1;
         assert!(l.set_limits(lim).is_err());
-        assert_eq!(l.config().limits, ListenerLimits::default());
+        assert_eq!(l.config().limits, ListenerLimits::default().resolved());
         lim.max_pending_per_source = 2;
         lim.max_pending = None;
         lim.first_record_timeout = Duration::MAX;
@@ -1975,17 +2004,17 @@ mod tests {
 
     #[test]
     fn source_keys() {
-        let c = ListenerConfig::default();
+        let c = ListenerLimits::default();
         let ip = |s: &str| c.source_key(s.parse().unwrap());
         assert_eq!(ip("2001:db8:1:2::1"), ip("2001:db8:1:2:ffff::9"));
         assert_ne!(ip("2001:db8:1:2::1"), ip("2001:db8:1:3::1"));
         assert_eq!(ip("::ffff:192.0.2.1"), ip("192.0.2.1"));
         assert_ne!(ip("::ffff:192.0.2.1"), ip("::ffff:192.0.2.2"));
         // Shorter prefixes: one /24, one /56.
-        let mut c = ListenerConfig {
-            source_prefix_v4: 24,
-            source_prefix_v6: 56,
-            ..ListenerConfig::default()
+        let mut c = ListenerLimits {
+            source_prefix_v4: Some(24),
+            source_prefix_v6: Some(56),
+            ..ListenerLimits::default()
         };
         let ip = |s: &str| c.source_key(s.parse().unwrap());
         assert_eq!(ip("192.0.2.1"), ip("192.0.2.200"));
@@ -1994,11 +2023,11 @@ mod tests {
         assert_eq!(ip("2001:db8:0:a1::1"), ip("2001:db8:0:a2::1"));
         assert_ne!(ip("2001:db8:0:a1::1"), ip("2001:db8:0:1a1::1"));
         // The extremes: one address, every address of a family.
-        c.source_prefix_v4 = 1;
-        c.source_prefix_v6 = 128;
+        c.source_prefix_v4 = Some(0);
+        c.source_prefix_v6 = Some(128);
         let ip = |s: &str| c.source_key(s.parse().unwrap());
-        assert_eq!(ip("1.0.0.0"), ip("127.255.0.1"));
-        assert_ne!(ip("1.0.0.0"), ip("128.0.0.1"));
+        assert_eq!(ip("1.0.0.0"), ip("255.255.0.1"));
+        assert_eq!(ip("::ffff:10.0.0.1"), ip("192.0.2.1"));
         assert_ne!(ip("2001:db8::1"), ip("2001:db8::2"));
         // Families never share.
         assert_ne!(ip("0.0.0.0"), ip("::"));
@@ -2006,18 +2035,117 @@ mod tests {
 
     #[test]
     fn source_prefixes_are_checked() {
-        let with = |v4: u8, v6: u8| {
-            ListenerConfig {
+        let with = |v4: Option<u8>, v6: Option<u8>| {
+            ListenerLimits {
                 source_prefix_v4: v4,
                 source_prefix_v6: v6,
-                ..ListenerConfig::default()
+                ..ListenerLimits::default()
             }
             .validate()
         };
-        assert!(with(32, 64).is_ok() && with(1, 1).is_ok() && with(32, 128).is_ok());
-        for (v4, v6) in [(0, 64), (33, 64), (32, 0), (32, 129)] {
-            assert!(with(v4, v6).is_err(), "{v4} {v6}");
+        for (v4, v6) in [(None, None), (Some(0), Some(0)), (Some(32), Some(128))] {
+            assert!(with(v4, v6).is_ok(), "{v4:?} {v6:?}");
         }
+        for (v4, v6) in [(Some(33), None), (None, Some(129))] {
+            assert!(with(v4, v6).is_err(), "{v4:?} {v6:?}");
+        }
+    }
+
+    /// A prefix changed while slots are held: new arrivals are counted
+    /// under the new prefix, and every held slot releases, stalls and
+    /// unstalls under the key it took on arrival. Invalid prefixes change
+    /// nothing, and the limits read back carry the defaults.
+    #[test]
+    fn source_prefixes_hot() {
+        let limits = ListenerLimits {
+            max_pending_per_source: 3,
+            ..ListenerLimits::default()
+        };
+        let mut l = ListenerCore::new(ListenerConfig {
+            limits,
+            ..ListenerConfig::default()
+        });
+        assert_eq!(l.config().limits.source_prefix_v4, Some(32));
+        assert_eq!(l.config().limits.source_prefix_v6, Some(64));
+        let addr = |s: &str| -> std::net::IpAddr { s.parse().unwrap() };
+        let (a, b, mapped) = (
+            addr("192.0.2.1"),
+            addr("192.0.2.2"),
+            addr("::ffff:192.0.2.3"),
+        );
+        let key = |l: &ListenerCore, ip| l.config().limits.source_key(ip);
+        let taken = |e: Entered| match e {
+            Entered::Taken {
+                slot,
+                evicted: None,
+            } => slot,
+            _ => panic!("not taken"),
+        };
+        // Per address: each its own source.
+        let old_a = key(&l, a);
+        let s1 = taken(l.enter(old_a));
+        let s2 = taken(l.enter(old_a));
+        assert!(l.stall(s2));
+        assert_eq!(l.held_by(key(&l, b)), 0);
+        // One /24 from now on: the three addresses share a key, the held
+        // slots stay under theirs.
+        l.set_limits(ListenerLimits {
+            source_prefix_v4: Some(24),
+            ..limits
+        })
+        .unwrap();
+        let new = key(&l, a);
+        assert_ne!(new, old_a);
+        assert_eq!(new, key(&l, b));
+        assert_eq!(new, key(&l, mapped));
+        assert_eq!(l.held_by(new), 0);
+        let s3 = taken(l.enter(key(&l, b)));
+        let s4 = taken(l.enter(key(&l, mapped)));
+        let s5 = taken(l.enter(key(&l, a)));
+        assert!(matches!(l.enter(key(&l, b)), Entered::SourceFull));
+        assert_eq!((l.held_by(old_a), l.held_by(new)), (2, 3));
+        assert_eq!(l.stalled_by.get(&old_a), Some(&1));
+        // Old slots, the stalled one too, release under the old key, new
+        // ones under the new.
+        l.release(s1);
+        l.release(s2);
+        assert_eq!((l.held_by(old_a), l.held_by(new)), (0, 3));
+        for s in [s3, s4, s5] {
+            l.release(s);
+        }
+        assert_eq!(l.held_by(new), 0);
+        assert!(l.stalled_by.is_empty() && l.by_source.is_empty());
+        // 0 is one source for the whole family.
+        l.set_limits(ListenerLimits {
+            source_prefix_v4: Some(0),
+            ..limits
+        })
+        .unwrap();
+        assert_eq!(
+            key(&l, addr("10.0.0.1")),
+            key(&l, addr("::ffff:203.0.113.9"))
+        );
+        // Out of range: rejected, nothing changed.
+        let before = l.config().limits;
+        for bad in [
+            ListenerLimits {
+                source_prefix_v4: Some(33),
+                max_pending_per_source: 5,
+                ..limits
+            },
+            ListenerLimits {
+                source_prefix_v6: Some(129),
+                max_pending_per_source: 5,
+                ..limits
+            },
+        ] {
+            assert!(l.set_limits(bad).is_err());
+            assert_eq!(l.config().limits, before);
+        }
+        // Unset again: the defaults read back.
+        l.set_limits(limits).unwrap();
+        assert_eq!(l.config().limits.source_prefix_v4, Some(32));
+        assert_eq!(l.config().limits.source_prefix_v6, Some(64));
     }
 
     #[test]

@@ -22,8 +22,8 @@ pub use server::{
 };
 pub use trust::{
     Admission, AppData, AppDataRequest, AppDataSource, BoxFuture, ConfigError, Credential, Gate,
-    KeySigner, PinVerifier, Principal, RefusalError, Resolution, Signer, Verifier, VerifyError,
-    VerifyInput, VerifyVerdict, static_key_id,
+    InvalidResolution, KeySigner, PinVerifier, Principal, RefusalError, Resolution, Signer,
+    Verifier, VerifyError, VerifyInput, VerifyVerdict, static_key_id,
 };
 pub use zmux_seal_proto::{
     DEFAULT_MAX_APP_DATA, Error, HandlePsk, KEYALG_MLDSA44, KEYALG_X25519, KeyAlg, KeyId, KeyUse,

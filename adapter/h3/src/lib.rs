@@ -119,7 +119,7 @@ pub type ServerSend = h3::server::RequestStream<SendStream<ChunkBuf>, ChunkBuf>;
 pub type ServerRecv = h3::server::RequestStream<RecvStream, ChunkBuf>;
 
 #[cfg(feature = "test-hooks")]
-type PipeTapFuture = std::pin::Pin<Box<dyn Future<Output = io::Result<PipeIo>> + Send>>;
+type PipeTapFuture = Pin<Box<dyn Future<Output = io::Result<PipeIo>> + Send>>;
 
 #[cfg(feature = "test-hooks")]
 #[derive(Clone)]

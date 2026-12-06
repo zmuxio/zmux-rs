@@ -2,10 +2,12 @@
 
 use std::io;
 use std::net::SocketAddr;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 
 use zmux::proto::listener::RejectError;
 use zmux::proto::seal::{Dispatch, Framing, RecordMode, Secret, dispatch};
+use zmux::proto::session::CLOSE_HANDOFF_LIMIT;
 use zmux::shaping::{HandshakeShaper, Limits, message_len};
 use zmux::{Decision, InboundTransform};
 use zmux_seal_proto::{Error, Hello, Profile, Responder, ResponderKeys};
@@ -380,10 +382,20 @@ impl ServerConfig {
         presenter: Option<C::Presenter>,
     ) -> io::Result<C> {
         let mut slot = Some(p);
+        // The handshake deadline bounds everything before `Gate::commit`; once
+        // the commit runs only its own work bounds it, and a value it returns
+        // accepts the carrier.
+        let committing = AtomicBool::new(false);
+        let expiry = async {
+            clock.sleep_until(deadline).await;
+            if committing.load(Ordering::Acquire) {
+                std::future::pending::<()>().await;
+            }
+        };
         let result = tokio::select! {
             biased;
-            result = self.accept_in(&mut slot, source, clock, deadline, presenter) => result,
-            () = clock.sleep_until(deadline) => Err(reject(None, None, "handshake_timeout")),
+            result = self.accept_in(&mut slot, (source, &committing), clock, deadline, presenter) => result,
+            () = expiry => Err(reject(None, None, "handshake_timeout")),
         };
         match result {
             Ok(p) => Ok(p),
@@ -403,7 +415,7 @@ impl ServerConfig {
     async fn accept_in<C: Carrier>(
         &self,
         slot: &mut Option<C>,
-        source: Option<SocketAddr>,
+        (source, committing): (Option<SocketAddr>, &AtomicBool),
         clock: &zmux::ClockDomain,
         deadline: Option<std::time::Instant>,
         mut presenter: Option<C::Presenter>,
@@ -463,14 +475,16 @@ impl ServerConfig {
         let (psk, chosen) = if with_psk {
             let resolution = guarded(|| self.gate.resolve(&handle, source), host_panicked)
                 .await
-                .map_err(|e| gate_error("unknown_handle", e))?;
-            if resolution
-                .static_key
-                .as_ref()
-                .is_some_and(|key| *key.scalar() == [0; 32])
-            {
-                return Err(refuse("gate_error"));
-            }
+                .map_err(|e| match e {
+                    VerifyError::UnknownHandle => gate_error("unknown_handle", e),
+                    e => gate_error("gate_error", e),
+                })?;
+            resolution.check(profile).map_err(|e| {
+                io::Error::other(
+                    RejectError::establish(Some(profile.value()), Some(mode), "gate_error")
+                        .with_source(e),
+                )
+            })?;
             // Held as a Secret from here: cleared when the handshake ends.
             (Secret::from(resolution.psk), resolution.static_key)
         } else {
@@ -615,6 +629,12 @@ impl ServerConfig {
         {
             Err(("record_mode", None))
         } else {
+            // Every check and the deadline before the commit: once it returns
+            // a value, nothing refuses the carrier.
+            if deadline.is_some_and(|at| clock.now() >= at) {
+                return Err(refuse("handshake_timeout"));
+            }
+            committing.store(true, Ordering::Release);
             guarded(
                 || {
                     self.gate.commit(
@@ -630,9 +650,6 @@ impl ServerConfig {
             .await
             .map_err(|e| ("commit", Some(e)))
         };
-        if deadline.is_some_and(|at| clock.now() >= at) {
-            return Err(refuse("handshake_timeout"));
-        }
         let value = match value {
             Ok(value) => value,
             Err((reason, cause)) => {
@@ -642,13 +659,7 @@ impl ServerConfig {
                         Some(VerifyError::Refused(app)) => Some(app),
                         _ => None,
                     };
-                    if carrier
-                        .write(&refusal_record(carrier.framing(), app))
-                        .await
-                        .is_ok()
-                    {
-                        carrier.shutdown_write().await;
-                    }
+                    write_refusal(&mut carrier, presenter.as_mut(), app, clock).await;
                 }
                 return Err(cause.map_or_else(|| refuse(reason), |e| gate_error(reason, e)));
             }
@@ -726,38 +737,6 @@ impl ServerConfig {
             pq_authenticated,
         })
     }
-}
-
-fn refusal_record(framing: Framing, refusal: Option<&crate::RefusalError>) -> Vec<u8> {
-    use zmux::proto::frame::{ConnectionClose, Frame};
-    use zmux::proto::varint;
-    let (code, reason) =
-        refusal.map_or((zmux::TransportErrorCode::CONNECTION_REFUSED.0, ""), |r| {
-            (
-                r.code.into_inner(),
-                &r.reason[..r.reason.floor_char_boundary(1024)],
-            )
-        });
-    let frame = Frame::ConnectionClose(ConnectionClose {
-        application: refusal.is_some(),
-        error_code: code,
-        frame_type: 0,
-        reason: reason.as_bytes(),
-    });
-    let len = frame.encoded_len();
-    let width = if framing == Framing::ByteStream {
-        varint::len(len as u64)
-    } else {
-        0
-    };
-    let mut record = vec![0; width + len];
-    if width != 0 {
-        varint::encode(len as u64, &mut record).expect("record header fits");
-    }
-    frame
-        .encode(&mut record[width..])
-        .expect("close frame fits");
-    record
 }
 
 /// The carrier first bytes of a message 2 in Profiles 1 and 3: the first flight of the
@@ -872,6 +851,26 @@ fn lane_first(buf: &[u8], framing: Framing) -> bool {
     }
 }
 
+/// The unstarted session's close after a commit refusal, by the presented
+/// session's core, within the close hand-off bound.
+async fn write_refusal<C: Carrier>(
+    carrier: &mut C,
+    presenter: Option<&mut C::Presenter>,
+    app: Option<&crate::RefusalError>,
+    clock: &zmux::ClockDomain,
+) {
+    let units = presenter.map_or_else(Vec::new, |p| C::refusal(p, app));
+    let write = async {
+        for unit in &units {
+            carrier.write(unit).await?;
+        }
+        carrier.shutdown_write().await;
+        Ok::<(), io::Error>(())
+    };
+    let limit = clock.now().checked_add(CLOSE_HANDOFF_LIMIT);
+    let _ = zmux::adapter::while_open(clock.sleep_until(limit), write).await;
+}
+
 #[cfg(test)]
 mod tests {
     use std::time::Duration;
@@ -884,7 +883,8 @@ mod tests {
     use crate::establish::run_client;
     use crate::key_id;
     use crate::trust::{
-        Admission, BoxFuture, Credential, PinVerifier, Resolution, Verifier, VerifyVerdict,
+        Admission, BoxFuture, Credential, InvalidResolution, PinVerifier, Resolution, Verifier,
+        VerifyVerdict,
     };
     use crate::{ClientConfig, ServerOptions, derive_handle_psk};
 
@@ -1270,5 +1270,248 @@ mod tests {
         })
         .await
         .expect("handshake completes");
+    }
+
+    /// A Gate whose `resolve` returns the given outcome.
+    struct ScriptedResolve(Result<Resolution, VerifyError>);
+
+    impl Gate for ScriptedResolve {
+        fn resolve<'a>(
+            &'a self,
+            _: &'a [u8],
+            _: Option<SocketAddr>,
+        ) -> BoxFuture<'a, Result<Resolution, VerifyError>> {
+            let outcome = self.0.clone();
+            Box::pin(async move { outcome })
+        }
+        fn credential<'a>(
+            &'a self,
+            _: &'a [u8],
+            _: Profile,
+            _: &'a [u8],
+            _: Option<SocketAddr>,
+            _: zmux_seal_proto::KeyId,
+        ) -> BoxFuture<'a, Result<Option<Credential>, VerifyError>> {
+            Box::pin(async { Ok(None) })
+        }
+        fn commit<'a>(
+            &'a self,
+            _: Admission<'a>,
+            _: Option<SocketAddr>,
+        ) -> BoxFuture<'a, Result<AdmittedValue, VerifyError>> {
+            Box::pin(async { Ok(Arc::new(()) as AdmittedValue) })
+        }
+    }
+
+    /// `Gate.Resolve`: only `UnknownHandle` is `unknown_handle`; any
+    /// other error of `resolve` is `gate_error`.
+    #[tokio::test]
+    async fn resolve_errors_are_classified() {
+        for (error, reason) in [
+            (VerifyError::UnknownHandle, "unknown_handle"),
+            (VerifyError::unavailable("store offline"), "gate_error"),
+            (VerifyError::rejected("no"), "gate_error"),
+        ] {
+            let refused = refused_by_resolve(Err(error)).await;
+            assert_eq!(refused.reason, reason);
+        }
+    }
+
+    /// A resolved pre-shared key of the wrong length and an all-zero static
+    /// key are each `gate_error`, keeping a cause that tells them apart.
+    #[tokio::test]
+    async fn an_unusable_resolution_is_a_gate_error_with_its_cause() {
+        let psk = derive_handle_psk(&[9; 32], b"tests", b"").unwrap().psk;
+        for (resolution, cause) in [
+            (
+                Resolution::new(vec![7; 31]),
+                InvalidResolution::PskLength {
+                    expected: 32,
+                    actual: 31,
+                },
+            ),
+            (
+                Resolution::new(psk.to_vec()).with_static_key(StaticKey::from_scalar([0; 32])),
+                InvalidResolution::ZeroStaticKey,
+            ),
+        ] {
+            let refused = refused_by_resolve(Ok(resolution)).await;
+            assert_eq!(refused.reason, "gate_error");
+            assert_eq!(
+                std::error::Error::source(&refused)
+                    .and_then(|e| e.downcast_ref::<InvalidResolution>()),
+                Some(&cause)
+            );
+        }
+    }
+
+    /// The refusal of a server whose Gate resolves to `outcome`.
+    async fn refused_by_resolve(outcome: Result<Resolution, VerifyError>) -> RejectError {
+        {
+            let node = StaticKey::from_scalar([0x11; 32]);
+            let k = derive_handle_psk(&[9; 32], b"tests", b"").unwrap();
+            let cfg = ClientConfig {
+                verifier: Some(Arc::new(PinVerifier::new(key_id(1, &node.public_key())))),
+                handle: k.handle,
+                psk: k.psk,
+                ..Default::default()
+            };
+            let server = ServerConfig::new(
+                Arc::new(ScriptedResolve(outcome)),
+                node,
+                ServerOptions::default(),
+            )
+            .unwrap();
+            let (c, s) = pair();
+            let client = tokio::spawn(async move { run_client(c, &cfg).await.map(|_| ()) });
+            let e = tokio::time::timeout(
+                Duration::from_secs(5),
+                server.accept(s, None, &zmux::ClockDomain::default(), None),
+            )
+            .await
+            .expect("in time")
+            .err()
+            .expect("refused");
+            let refused = e
+                .get_ref()
+                .and_then(|e| e.downcast_ref::<Refused<Chan>>())
+                .expect("a refusal");
+            client.abort();
+            refused.error.clone()
+        }
+    }
+
+    /// A clock the test moves.
+    #[derive(Clone, Default)]
+    struct ManualClock(Arc<ManualInner>);
+
+    #[derive(Default)]
+    struct ManualInner {
+        offset: std::sync::atomic::AtomicU64,
+        moved: tokio::sync::Notify,
+        base: std::sync::OnceLock<std::time::Instant>,
+    }
+
+    impl std::ops::Deref for ManualClock {
+        type Target = ManualInner;
+        fn deref(&self) -> &ManualInner {
+            &self.0
+        }
+    }
+
+    impl ManualClock {
+        fn advance(&self, by: Duration) {
+            self.offset
+                .fetch_add(u64::try_from(by.as_nanos()).unwrap(), Ordering::SeqCst);
+            self.moved.notify_waiters();
+        }
+    }
+
+    impl zmux::MonotonicClock for ManualClock {
+        fn now(&self) -> std::time::Instant {
+            *self.base.get_or_init(std::time::Instant::now)
+                + Duration::from_nanos(self.offset.load(Ordering::SeqCst))
+        }
+        fn sleep_until(
+            &self,
+            deadline: std::time::Instant,
+        ) -> std::pin::Pin<Box<dyn Future<Output = ()> + Send + '_>> {
+            Box::pin(async move {
+                loop {
+                    let moved = self.moved.notified();
+                    if self.now() >= deadline {
+                        return;
+                    }
+                    moved.await;
+                }
+            })
+        }
+    }
+
+    /// A Gate whose `commit` returns only once released.
+    struct SlowCommit {
+        key: Vec<u8>,
+        entered: tokio::sync::Notify,
+        release: tokio::sync::Notify,
+    }
+
+    impl Gate for Arc<SlowCommit> {
+        fn resolve<'a>(
+            &'a self,
+            _: &'a [u8],
+            _: Option<SocketAddr>,
+        ) -> BoxFuture<'a, Result<Resolution, VerifyError>> {
+            Box::pin(async { Ok(Resolution::new(self.key.clone())) })
+        }
+        fn credential<'a>(
+            &'a self,
+            _: &'a [u8],
+            _: Profile,
+            _: &'a [u8],
+            _: Option<SocketAddr>,
+            _: zmux_seal_proto::KeyId,
+        ) -> BoxFuture<'a, Result<Option<Credential>, VerifyError>> {
+            Box::pin(async { Ok(None) })
+        }
+        fn commit<'a>(
+            &'a self,
+            _: Admission<'a>,
+            _: Option<SocketAddr>,
+        ) -> BoxFuture<'a, Result<AdmittedValue, VerifyError>> {
+            Box::pin(async {
+                let released = self.release.notified();
+                self.entered.notify_one();
+                released.await;
+                Ok(Arc::new(()) as AdmittedValue)
+            })
+        }
+    }
+
+    /// `Gate.Commit`: the handshake deadline is judged before the
+    /// commit; one that passes while it runs does not refuse the carrier it
+    /// accepts.
+    #[tokio::test]
+    async fn a_commit_that_outlives_the_deadline_accepts() {
+        let node = StaticKey::from_scalar([0x11; 32]);
+        let k = derive_handle_psk(&[9; 32], b"tests", b"").unwrap();
+        let gate = Arc::new(SlowCommit {
+            key: k.psk.to_vec(),
+            entered: tokio::sync::Notify::new(),
+            release: tokio::sync::Notify::new(),
+        });
+        let cfg = ClientConfig {
+            verifier: Some(Arc::new(PinVerifier::new(key_id(1, &node.public_key())))),
+            handle: k.handle,
+            psk: k.psk,
+            ..Default::default()
+        };
+        let server =
+            ServerConfig::new(Arc::new(gate.clone()), node, ServerOptions::default()).unwrap();
+        let manual = ManualClock::default();
+        let clock = zmux::ClockDomain::with_source(manual.clone());
+        let deadline = clock.now().checked_add(Duration::from_secs(10));
+        let (c, s) = pair();
+        let client = tokio::spawn(async move { run_client(c, &cfg).await.map(|_| ()) });
+        let accept = server.accept(s, None, &clock, deadline);
+        let drive = async {
+            gate.entered.notified().await;
+            // The deadline passes while the commit runs.
+            manual.advance(Duration::from_secs(60));
+            for _ in 0..16 {
+                tokio::task::yield_now().await;
+            }
+            gate.release.notify_one();
+        };
+        let (accepted, ()) = tokio::time::timeout(Duration::from_secs(5), async {
+            tokio::join!(accept, drive)
+        })
+        .await
+        .expect("in time");
+        assert!(
+            accepted.is_ok(),
+            "refused after its commit: {:?}",
+            accepted.err()
+        );
+        client.abort();
     }
 }

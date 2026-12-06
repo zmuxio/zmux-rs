@@ -793,8 +793,8 @@ async fn cancellation_after_handoff_delivers_the_sessions_close() {
         .adapter()
         .cancellable_setup(PipeIo::new(b), peer, None);
     // HS-02a. Hold the result after the publication closure has returned.
-    let (published, ready) = tokio::sync::oneshot::channel();
-    let (release, deliver) = tokio::sync::oneshot::channel();
+    let (published, ready) = oneshot::channel();
+    let (release, deliver) = oneshot::channel();
     let caller = tokio::spawn(async move {
         let result = setup.await;
         published.send(()).unwrap();

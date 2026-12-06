@@ -405,7 +405,7 @@ fn stream_events_map_to_pipe_events() {
             // between zmux endpoints (a session with acknowledgement)
             // without CONNECTION_CLOSE, a carrier failure.
             let (x, _y, send, _recv) = single_raw(&oc, &os).await;
-            send.with(zmux::SendStream::finish).unwrap();
+            send.with(SendStream::finish).unwrap();
             let e = watchdog(10, "closed", x.closing()).await;
             assert!(matches!(e, zmux::SessionError::PipesLost { .. }), "{e:?}");
 

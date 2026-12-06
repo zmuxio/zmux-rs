@@ -67,6 +67,7 @@ fn target(count: usize, replace: Vec<ReplaceIntent>) -> SessionTarget {
             id: "main".into(),
             quotas: vec![MemberQuota {
                 affinity: None,
+                primary_percent: 0,
                 id: "member".into(),
                 count,
                 directions: Directions::BOTH,
