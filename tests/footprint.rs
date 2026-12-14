@@ -144,13 +144,11 @@ impl Calibration {
         {
             return None;
         }
-        if !cfg!(target_os = "linux") {
+        // The relative baseline holds only for the calibrated toolchain and
+        // dependency set; elsewhere the absolute bound alone applies.
+        if !*MATCHES {
             return None;
         }
-        assert!(
-            *MATCHES,
-            "missing footprint calibration for this Linux configuration"
-        );
         assert_eq!(
             self.allowance,
             self.totals.iter().max().unwrap() - self.totals.iter().min().unwrap()

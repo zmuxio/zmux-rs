@@ -65,6 +65,7 @@ pub(crate) mod cache;
     not(loom)
 ))]
 #[macro_use]
+#[rustfmt::skip]
 mod contracts;
 #[cfg(all(
     test,
