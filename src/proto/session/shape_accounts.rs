@@ -2134,4 +2134,5 @@ fn settle(instance: &mut Instance, scope: &ScopeState, kind: Option<AccountKind>
 }
 
 #[cfg(all(test, zmux_dev_checkout))]
+#[rustfmt::skip]
 mod tests;
