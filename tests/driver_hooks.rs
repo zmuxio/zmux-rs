@@ -7,6 +7,9 @@
     reason = "short conventional names in scenario code"
 )]
 
+#[path = "common/clock.rs"]
+mod clock;
+
 use std::net::SocketAddr;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
@@ -15,7 +18,10 @@ use std::time::Duration;
 use tokio::net::{TcpListener, TcpStream};
 use zmux::proto::session::{FrameInfo, Pick, PickAnswer, PipeSnapshot, WindowIncrease};
 use zmux::sched::Scheduler;
-use zmux::{Config, Listener, ListenerConfig, PipeAuth, PipeHint, PipeIo, PipeOptions, Session};
+use zmux::{
+    ClockDomain, Config, Listener, ListenerConfig, MonotonicClock, PipeAuth, PipeHint, PipeIo,
+    PipeOptions, Session,
+};
 
 /// What a test policy does besides answering.
 #[derive(Clone, Copy, PartialEq)]
@@ -242,8 +248,7 @@ fn predicate(
     })
 }
 
-/// One stream of `len` bytes into a receiver whose session window growth
-/// goes through the predicate; the receiver's window growth.
+/// Session window growth and predicate calls over a 32 MiB transfer.
 async fn window_transfer(approve: bool, panic: bool) -> (u64, u64) {
     let calls = Arc::new(AtomicU64::new(0));
     // Cleared at the end: the session's own predicate holds a handle.
@@ -253,8 +258,10 @@ async fn window_transfer(approve: bool, panic: bool) -> (u64, u64) {
     let mut config = Config::default();
     config.allow_connection_window_increase =
         Some(predicate(approve, panic, calls.clone(), slot.clone()));
-    // A long RTT for auto-tuning, so that the windows want to grow.
-    config.test_hooks().rtt = Some(Duration::from_millis(5));
+    let rtt = Duration::from_millis(5);
+    let (clock, domain) = clock::ManualClock::domain(Duration::ZERO);
+    config.clock_domain = domain;
+    config.test_hooks().rtt = Some(rtt);
     let receiver = tokio::spawn(async move {
         let (c, _) = tcp.accept().await.unwrap();
         Session::accept(PipeIo::from_tcp(c), config).await.unwrap()
@@ -270,16 +277,39 @@ async fn window_transfer(approve: bool, panic: bool) -> (u64, u64) {
     // Bidirectional: a unidirectional opener would wait for the credit
     // that the receiver's first accept grants.
     let (mut send, _r) = sender.open_bi().await.unwrap();
+    // Deliver half the initial connection window in one RTT. The next
+    // chunk closes the rate interval and triggers a credit update.
+    let chunk = vec![1u8; 256 * 1024];
+    send.write_all(&chunk).await.unwrap();
+    send.write_all(&chunk).await.unwrap();
+    let (_s, mut recv) = receiver.accept_bi().await.unwrap();
+    let mut buf = vec![0u8; 1 << 20];
+    recv.read_exact(&mut buf[..2 * chunk.len()]).await.unwrap();
+    clock.advance(rtt);
+    send.write_all(&chunk).await.unwrap();
+    recv.read_exact(&mut buf[..chunk.len()]).await.unwrap();
+
+    // A new MAX_DATA crossing can invalidate even a synchronous approval
+    // before the hook task commits it. Stay below the initial limit and
+    // keep the sample current until the driver has applied the increase.
+    tokio::time::timeout(Duration::from_secs(10), async {
+        let mut revisions = zmux::test_hooks::session_revisions(&receiver);
+        while calls.load(Ordering::SeqCst) == 0
+            || (approve && !panic && receiver.adapter().window_growth() == 0)
+        {
+            revisions.changed().await.unwrap();
+        }
+    })
+    .await
+    .expect("the hook runs and a fresh approval grows the window");
+
+    let mut got = 3 * chunk.len();
     let writer = tokio::spawn(async move {
-        let chunk = vec![1u8; 256 * 1024];
-        for _ in 0..128 {
+        for _ in 3..128 {
             send.write_all(&chunk).await.unwrap();
         }
         send.finish().unwrap();
     });
-    let (_s, mut recv) = receiver.accept_bi().await.unwrap();
-    let mut buf = vec![0u8; 1 << 20];
-    let mut got = 0;
     while let Some(n) = recv.read(&mut buf).await.unwrap() {
         got += n;
     }

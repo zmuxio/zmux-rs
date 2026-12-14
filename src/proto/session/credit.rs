@@ -199,11 +199,11 @@ impl SessionCore {
         Some(p)
     }
 
-    /// The predicate's answer to the proposal of `generation`: an approval
-    /// raises the session window by the approved increase (within the
-    /// caps and the memory allowance) unless the session has closed; then,
-    /// if the wanted window has moved on, the rest is proposed. A refusal
-    /// leaves the window until the next growth decision.
+    /// Applies the predicate's answer for `generation`. An approval permits
+    /// growth only while the session is open, the tuning evidence is current
+    /// and the increase still fits the caps and memory allowance. Crossing a
+    /// previous credit limit can invalidate an approval even on the same tick.
+    /// A refusal leaves the window until the next growth decision.
     pub fn answer_window_increase(&mut self, generation: u64, approved: bool) {
         let class = self.inbound_generation();
         let base = self.autotune_rtt(None);
@@ -510,6 +510,33 @@ mod tests {
     fn session(c: super::super::Config) -> SessionCore {
         let role = super::super::Role::Client;
         SessionCore::new(c, role, None, Instant::now()).unwrap()
+    }
+
+    #[test]
+    fn crossing_a_credit_limit_invalidates_an_approval_on_the_same_tick() {
+        let mut core = session(super::super::Config {
+            allow_connection_window_increase: Some(super::super::WindowIncrease::new(|_| true)),
+            ..Default::default()
+        });
+        let key = core.open(super::super::Dir::Bidi).unwrap();
+        let initial = core.streams.recv_flow().window;
+        let now = core.now;
+        core.streams.count_received(initial);
+        core.credit_received(0, 0, initial);
+        core.streams.max_data_written(2 * initial, now);
+        core.grow_session_window(2 * initial);
+        let (stale, _) = core.take_window_increase().unwrap();
+
+        // The first byte beyond the old MAX_DATA replaces the evidence.
+        core.streams.count_received(1);
+        core.autotune_data(key, 1, now);
+        core.answer_window_increase(stale, true);
+        assert_eq!(core.window_growth(), 0);
+
+        core.grow_session_window(2 * initial);
+        let (fresh, delta) = core.take_window_increase().unwrap();
+        core.answer_window_increase(fresh, true);
+        assert_eq!(core.window_growth(), delta);
     }
 
     #[test]

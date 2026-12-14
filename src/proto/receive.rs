@@ -428,7 +428,7 @@ pub(crate) struct ReceiveBuffer {
 impl ReceiveBuffer {
     pub(crate) fn take(len: usize) -> Self {
         #[cfg(test)]
-        RECORD_BALANCE.with(|v| v.set(v.get() + 1));
+        RECORD_BALANCE.set(RECORD_BALANCE.get() + 1);
         let mut storage = take_streaming(len);
         // The callback receives an initialized slice. Initialize only the
         // exact range it can observe, leaving the spare capacity private.
@@ -446,7 +446,7 @@ impl ReceiveBuffer {
     pub(crate) fn from_vec(storage: Vec<u8>) -> Self {
         #[cfg(test)]
         if storage.capacity() != 0 {
-            RECORD_BALANCE.with(|v| v.set(v.get() + 1));
+            RECORD_BALANCE.set(RECORD_BALANCE.get() + 1);
         }
         Self {
             storage: Bytes::from(storage).into(),
@@ -481,7 +481,7 @@ impl Drop for ReceiveBuffer {
     fn drop(&mut self) {
         #[cfg(test)]
         if self.storage.capacity() != 0 {
-            RECORD_BALANCE.with(|v| v.set(v.get() - 1));
+            RECORD_BALANCE.set(RECORD_BALANCE.get() - 1);
         }
         let capacity = self.storage.capacity();
         if capacity != 0 {
@@ -556,7 +556,7 @@ impl ReceivedRecord {
         }
         let bytes = storage.split().freeze();
         #[cfg(test)]
-        RECORD_BALANCE.with(|v| v.set(v.get() - 1));
+        RECORD_BALANCE.set(RECORD_BALANCE.get() - 1);
         *storage = BytesMut::new();
         bytes.slice(self.start..)
     }
