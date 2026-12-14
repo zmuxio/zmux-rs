@@ -134,8 +134,7 @@ impl Records<'_> {
             && let Some(t) = &mut self.shape
         {
             self.pending_flush = false;
-            t.account_splits(1, t.split_write_overhead(), accept);
-            if accept {
+            if t.account_splits(1, t.split_write_overhead(), accept, false) {
                 self.out.mark_write_boundary();
                 self.split_write = true;
             }
@@ -269,7 +268,7 @@ impl Records<'_> {
         );
         let splits = layout.len().saturating_sub(1);
         if ok && splits > 0 {
-            t.account_splits(splits, price, accepted);
+            accepted = t.account_splits(splits, price, accepted, true);
         }
         if !ok || !accepted || splits == 0 {
             for f in &frames {
@@ -344,7 +343,7 @@ impl Records<'_> {
                     let extra = header.saturating_sub(header_credit);
                     if extra != 0 {
                         self.stream_extra = (
-                            u32::try_from(self.out.record_len() + header - extra).unwrap(),
+                            u32::try_from(self.out.record_len()).unwrap(),
                             u32::try_from(extra).unwrap(),
                         );
                     }

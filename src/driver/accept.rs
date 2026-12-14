@@ -217,10 +217,8 @@ impl<D: Driver> JoinAccept<D> {
         JoinHello::parse(framing, hello).ok().map(|h| h.mode())
     }
 
-    /// The first step: the Hello parsed and opened. `pressure`: the
-    /// listener is over its memory budget, which only joins that let a
-    /// suspended session resume pass.
-    pub(crate) fn start(&mut self, pressure: bool) -> AcceptStep {
+    /// Classify the Hello. The session funds the net cost of a Join.
+    pub(crate) fn start(&mut self) -> AcceptStep {
         let Ok(parsed) = JoinHello::parse(self.carrier.framing, &self.hello) else {
             return AcceptStep::Reject("malformed", None);
         };
@@ -232,19 +230,19 @@ impl<D: Driver> JoinAccept<D> {
             session.hello_without_binding();
             return AcceptStep::Reject("auth", self.mode);
         }
-        self.open(pressure)
+        self.open()
     }
 
     /// After [`AcceptStep::WaitKeys`]: whether the session became ready.
-    pub(crate) fn keys_ready(&mut self, ready: bool, pressure: bool) -> AcceptStep {
+    pub(crate) fn keys_ready(&mut self, ready: bool) -> AcceptStep {
         if ready {
-            self.open(pressure)
+            self.open()
         } else {
             AcceptStep::End(HandleError::Refused)
         }
     }
 
-    fn open(&mut self, pressure: bool) -> AcceptStep {
+    fn open(&mut self) -> AcceptStep {
         let session = self.session.clone().expect("named");
         let Ok(parsed) = JoinHello::parse(self.carrier.framing, &self.hello) else {
             return AcceptStep::Reject("malformed", None);
@@ -255,10 +253,7 @@ impl<D: Driver> JoinAccept<D> {
         } else {
             &[]
         };
-        let Some(opened) = session.open_hello(&parsed, binding, |suspended| suspended || !pressure)
-        else {
-            return AcceptStep::Reject("memory_pressure", self.mode);
-        };
+        let opened = session.open_hello(&parsed, binding);
         match opened {
             OpenedHello::Verified(join) => {
                 if !session

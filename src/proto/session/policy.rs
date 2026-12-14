@@ -224,9 +224,9 @@ pub struct PipeSnapshot {
     /// Its state.
     pub state: OutboundState,
     /// Smoothed RTT.
-    pub srtt: Duration,
+    pub srtt: Option<Duration>,
     /// RTT variation.
-    pub rttvar: Duration,
+    pub rttvar: Option<Duration>,
     /// Delivery rate in bytes per second.
     pub rate: u64,
     /// `Q_p`: bytes committed to the pipe and not yet transmitted, those of

@@ -395,7 +395,12 @@ pub async fn admit(
     let window = options.windows.established_receive_window()?;
     let Ok(charge) = listener.adapter().reserve_memory(window) else {
         entry.release();
-        return refuse(request, http::StatusCode::SERVICE_UNAVAILABLE, listener).await;
+        return Box::pin(refuse(
+            request,
+            http::StatusCode::SERVICE_UNAVAILABLE,
+            listener,
+        ))
+        .await;
     };
     admit_reserved(request, entry, listener, options, charge).await
 }
@@ -429,7 +434,7 @@ async fn admit_reserved(
         let info = info.with_request_head(Arc::new(connect.clone()), |c, each| {
             zmux::adapter::visit_fields(&c.headers, each);
         });
-        zmux::adapter::while_open(request.cancelled(), entry.decide_upgrade(info)).await
+        zmux::adapter::while_open(request.cancelled(), Box::pin(entry.decide_upgrade(info))).await
     };
     let Some(decided) = decided else {
         return Ok(());
@@ -458,7 +463,7 @@ async fn admit_reserved(
         Admit::Fallback(_) => {
             entry.complete_request_fallback(false);
             drop(entry);
-            return refuse(request, http::StatusCode::NOT_FOUND, listener).await;
+            return Box::pin(refuse(request, http::StatusCode::NOT_FOUND, listener)).await;
         }
         Admit::Stall => {
             let stall = entry.stall(None::<&mut tokio::io::Empty>);
@@ -553,12 +558,14 @@ fn source_of(
 /// Rejects a request whose setup slot has already been released.
 async fn refuse(request: Request, status: http::StatusCode, listener: &Listener) -> io::Result<()> {
     let adapter = listener.adapter();
+    let clock = adapter.clock_domain();
+    let deadline = clock.now().checked_add(adapter.handshake_timeout());
     zmux::adapter::while_open(
         adapter.closed(),
-        tokio::time::timeout(adapter.handshake_timeout(), request.reject(status)),
+        zmux::adapter::while_open(clock.sleep_until(deadline), request.reject(status)),
     )
     .await
-    .and_then(Result::ok)
+    .flatten()
     .unwrap_or(Ok(()))
 }
 

@@ -372,7 +372,12 @@ fn net(setup: &Setup) -> Net {
         // An automatic cap grows within the memory budget.
         let window = match c.max_connection_receive_window {
             zmux::Cap::Fixed(w) => w,
-            zmux::Cap::Auto => c.memory_budget.unwrap_or(u64::MAX),
+            zmux::Cap::Auto => c
+                .memory_budget
+                .as_ref()
+                .map_or(zmux::DEFAULT_MEMORY_BUDGET, |budget| {
+                    budget.limit().unwrap_or(u64::MAX)
+                }),
         };
         (c.send_buffer, window)
     });
@@ -822,7 +827,12 @@ impl Net {
         streams
             && self.ends.iter().all(|s| {
                 let st = s.stats();
-                st.retained == 0 && st.send_buffered == 0 && st.recv_buffered == 0
+                // An ACK on the faster pipe can cover all payload before
+                // the preamble. Its gap still pins the acknowledged prefix.
+                st.memory.flight_bytes == 0
+                    && st.retained == 0
+                    && st.send_buffered == 0
+                    && st.recv_buffered == 0
             })
     }
 
@@ -1546,7 +1556,10 @@ fn run_case(setup: &Setup, ops: &[Op]) {
         for side in [A, B] {
             let st = n.ends[side].stats();
             assert!(
-                st.retained == 0 && st.send_buffered == 0 && st.recv_buffered == 0,
+                st.memory.flight_bytes == 0
+                    && st.retained == 0
+                    && st.send_buffered == 0
+                    && st.recv_buffered == 0,
                 "end {side}: data left after settling: {st:?}"
             );
             assert_eq!(n.ends[side].held_bytes(), 0, "end {side}: held bytes");

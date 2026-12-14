@@ -312,7 +312,14 @@ async fn g4_native_receipts_are_settled_on_adapter_failure_and_shutdown() {
                     None,
                 )
                 .unwrap();
-            let before = client.shaping_stats().ledger;
+            let ongoing = |client: &Session| {
+                client
+                    .shaping_stats()
+                    .account("ongoing")
+                    .cloned()
+                    .expect("the built-in window")
+            };
+            let before = ongoing(&client);
             client
                 .send_datagram(Bytes::from_static(b"native receipt"))
                 .unwrap();
@@ -322,23 +329,24 @@ async fn g4_native_receipts_are_settled_on_adapter_failure_and_shutdown() {
             }
             unregistered.await.unwrap();
             let stats = client.datagram_stats().native;
-            let ledger = client.shaping_stats().ledger;
+            let ledger = ongoing(&client);
             assert_eq!(stats.originals, 1);
             match end {
                 End::CapacityPanic => {
                     assert_eq!(stats.originals_accepted, 1);
-                    assert_eq!(ledger.measured_bytes - before.measured_bytes, 16);
-                    assert_eq!(ledger.policy.unwrap().reserved_bytes, 0);
+                    assert_eq!(ledger.consumed_bytes - before.consumed_bytes, 16);
+                    assert_eq!(ledger.reserved_bytes, 0);
                 }
                 End::SendPanic => {
                     assert_eq!(stats.originals_failed, 1);
-                    assert_eq!(ledger.measured_bytes, before.measured_bytes);
-                    assert_eq!(ledger.policy.unwrap().reserved_bytes, 16);
+                    assert_eq!(ledger.consumed_bytes, before.consumed_bytes);
+                    assert_eq!(ledger.reserved_bytes, 0);
+                    assert_eq!(ledger.unresolved_bytes, 16);
                 }
                 End::Shutdown => {
                     assert_eq!(stats.originals_failed, 1);
-                    assert_eq!(ledger.measured_bytes, before.measured_bytes);
-                    assert_eq!(ledger.policy.unwrap().reserved_bytes, 0);
+                    assert_eq!(ledger.consumed_bytes, before.consumed_bytes);
+                    assert_eq!(ledger.reserved_bytes, 0);
                 }
             }
         }

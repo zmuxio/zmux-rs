@@ -19,10 +19,10 @@ pub(crate) mod duplicate;
 
 /// Packet streams live in the driver: they read and write with its
 /// low-level stream operations.
-#[cfg(feature = "tokio")]
+#[cfg(all(feature = "tokio", not(loom)))]
 pub use crate::driver::packet::{
-    DEFAULT_MAX_PACKET, Packet, PacketError, PacketOptions, PacketReceiver, PacketSender,
-    PacketStats, PacketStream, SendPolicy, Sent,
+    DEFAULT_MAX_PACKET, Packet, PacketOptions, PacketReceiver, PacketSender, PacketStats,
+    PacketStream, SendPolicy, Sent,
 };
 /// What a host-contract fixture reads of a running direction.
 #[cfg(all(feature = "tokio", feature = "test-hooks"))]

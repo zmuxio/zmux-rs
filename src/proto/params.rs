@@ -60,10 +60,8 @@ pub mod id {
     pub const ZMUX_PREAMBLE: u64 = 0x0439_e07a;
     /// `zmux_priority`.
     pub const ZMUX_PRIORITY: u64 = 0x31e7_139d;
-    /// Retired `zmux_datagram_flows` parameter.
-    pub const RETIRED_ZMUX_DATAGRAM_FLOWS: u64 = 0x0af3_91ed;
-    /// `zmux_datagram_family`.
-    pub const ZMUX_DATAGRAM_FAMILY: u64 = 0x27e7_a042;
+    /// `zmux_family`.
+    pub const ZMUX_FAMILY: u64 = 0x27e7_a042;
     /// `zmux_carrier_datagrams`.
     pub const ZMUX_CARRIER_DATAGRAMS: u64 = 0x3d27_4c5f;
     /// `zmux_carrier_datagram_padding`.
@@ -76,8 +74,6 @@ pub mod id {
     pub const ZMUX_ACK_THRESHOLD: u64 = 0x2762_c7e5;
     /// `zmux_pipe_ack`.
     pub const ZMUX_PIPE_ACK: u64 = 0x34b4_7621;
-    /// `zmux_pipe_hold`.
-    pub const ZMUX_PIPE_HOLD: u64 = 0x023f_6bbd;
     /// `zmux_ack_time`.
     pub const ZMUX_ACK_TIME: u64 = 0x3746_be20;
     /// `zmux_peer_quality`.
@@ -423,8 +419,8 @@ pub struct TransportParameters {
     pub zmux_preamble: Option<u64>,
     /// `zmux_priority`.
     pub zmux_priority: bool,
-    /// `zmux_datagram_family`.
-    pub zmux_datagram_family: bool,
+    /// `zmux_family`.
+    pub zmux_family: bool,
     /// `zmux_carrier_datagrams`: the sender accepts DATAGRAM frames on the
     /// datagram channels of its pipes' carriers.
     pub zmux_carrier_datagrams: bool,
@@ -457,13 +453,6 @@ pub struct TransportParameters {
     /// order; not a zmux parameter, sent only when the application
     /// configures `protocols`.
     pub application_protocols: Option<Vec<Vec<u8>>>,
-    /// Decoding only: an earlier zmux endpoint that sent zmux evidence
-    /// but no `zmux_datagram_family`, with or without the retired
-    /// `zmux_datagram_flows`. It is the same family, but its datagrams
-    /// cannot be interpreted, so the decoder also clears
-    /// `max_datagram_frame_size` and neither end uses datagrams. Never
-    /// encoded.
-    pub legacy_datagrams: bool,
 }
 
 /// A parameter value in the canonical encoding order.
@@ -543,7 +532,7 @@ impl TransportParameters {
             && !self.zmux_goaway
             && self.zmux_preamble.is_none()
             && !self.zmux_priority
-            && !self.zmux_datagram_family
+            && !self.zmux_family
             && !self.zmux_carrier_datagrams
             && !self.zmux_carrier_datagram_padding
             && self.zmux_multipath.is_none()
@@ -597,8 +586,8 @@ impl TransportParameters {
         if let Some(v) = self.max_datagram_frame_size {
             f(id::MAX_DATAGRAM_FRAME_SIZE, Value::Varint(v))?;
         }
-        if self.zmux_datagram_family {
-            f(id::ZMUX_DATAGRAM_FAMILY, Value::Empty)?;
+        if self.zmux_family {
+            f(id::ZMUX_FAMILY, Value::Empty)?;
         }
         if let Some(r) = self.zmux_role {
             f(id::ZMUX_ROLE, Value::Role(r))?;
@@ -694,34 +683,6 @@ impl TransportParameters {
         })
     }
 
-    /// Length of a `QX_TRANSPORT_PARAMETERS` frame carrying these parameters
-    /// and the empty-valued parameters `flags` (such as
-    /// [`id::ZMUX_PIPE_HOLD`]), which have no field here.
-    #[must_use]
-    pub fn frame_len_with(&self, grease: Option<Grease<'_>>, flags: &[u64]) -> usize {
-        let block = self.encoded_len(grease) + flags_len(flags);
-        vlen(FrameType::QX_TRANSPORT_PARAMETERS.0) + vlen(block as u64) + block
-    }
-
-    /// Writes a `QX_TRANSPORT_PARAMETERS` frame carrying these parameters
-    /// and, after them, the empty-valued parameters `flags`.
-    pub fn encode_frame_with(
-        &self,
-        grease: Option<Grease<'_>>,
-        flags: &[u64],
-        buf: &mut [u8],
-    ) -> Result<usize, EncodeError> {
-        let mut w = Writer::new(buf);
-        w.varint(FrameType::QX_TRANSPORT_PARAMETERS.0)?;
-        w.varint((self.encoded_len(grease) + flags_len(flags)) as u64)?;
-        self.write(grease, &mut w)?;
-        for &f in flags {
-            w.varint(f)?;
-            w.varint(0)?;
-        }
-        Ok(w.pos())
-    }
-
     /// Length of a `QX_TRANSPORT_PARAMETERS` frame carrying these parameters.
     #[must_use]
     pub fn frame_len(&self, grease: Option<Grease<'_>>) -> usize {
@@ -757,13 +718,6 @@ impl TransportParameters {
         }
         if has_duplicates(RawParameters::new(block).map(|p| p.map_or(0, |(pid, _)| pid))) {
             return Err(Error::transport_parameter("duplicate transport parameter"));
-        }
-        if tp.legacy_datagrams || (!tp.zmux_datagram_family && !tp.is_plain_qmux()) {
-            // An earlier endpoint of the same family with a different
-            // datagram encoding: no datagram is sent to this peer.
-            tp.legacy_datagrams = true;
-            tp.zmux_datagram_family = true;
-            tp.max_datagram_frame_size = None;
         }
         tp.validate()?;
         Ok(tp)
@@ -807,8 +761,7 @@ impl TransportParameters {
             id::ZMUX_GOAWAY => self.zmux_goaway = empty()?,
             id::ZMUX_PREAMBLE => self.zmux_preamble = Some(varint()?),
             id::ZMUX_PRIORITY => self.zmux_priority = empty()?,
-            id::ZMUX_DATAGRAM_FAMILY => self.zmux_datagram_family = empty()?,
-            id::RETIRED_ZMUX_DATAGRAM_FLOWS => self.legacy_datagrams = empty()?,
+            id::ZMUX_FAMILY => self.zmux_family = empty()?,
             id::ZMUX_CARRIER_DATAGRAMS => self.zmux_carrier_datagrams = empty()?,
             id::ZMUX_CARRIER_DATAGRAM_PADDING => {
                 self.zmux_carrier_datagram_padding = empty()?;
@@ -1013,13 +966,9 @@ pub struct Features {
     pub preamble: bool,
     /// `PRIORITY_UPDATE`.
     pub priority: bool,
-    /// Both endpoints advertised the current zmux family (off for an
-    /// earlier endpoint without it, `legacy_datagrams`).
+    /// Both endpoints sent `zmux_family`; otherwise the peer is plain
+    /// QMux and no zmux feature is in use.
     pub same_family: bool,
-    /// The peer is an earlier endpoint of the family without the current
-    /// datagram encoding: its datagrams are dropped unparsed and none is
-    /// sent to it.
-    pub legacy_datagrams: bool,
     /// DATAGRAM frames may go on the datagram channels of pipe carriers:
     /// both endpoints sent `zmux_carrier_datagrams` and this one
     /// announced datagram support.
@@ -1030,12 +979,6 @@ pub struct Features {
     pub multipath: bool,
     /// Pipe acknowledgement without multipath.
     pub pipe_ack: bool,
-    /// Held attachments (MULTIPATH Section 9.1): multipath is in use and
-    /// both endpoints sent `zmux_pipe_hold`. [`Features::negotiate`] leaves
-    /// it false, since [`TransportParameters`] has no field for the
-    /// parameter: the receiver reads it from the block with
-    /// [`pipe_hold_in`] and sets it with [`Features::with_pipe_hold`].
-    pub pipe_hold: bool,
     /// `PIPE_ACK` carries ACK Time: both endpoints sent `zmux_ack_time`
     /// while multipath or pipe acknowledgement is in use.
     pub ack_time: bool,
@@ -1051,51 +994,11 @@ pub struct Features {
     pub lanes_in: bool,
 }
 
-fn flags_len(flags: &[u64]) -> usize {
-    flags.iter().map(|&f| vlen(f) + 1).sum()
-}
-
-/// Whether the parameter block `block` holds `zmux_pipe_hold`
-/// (MULTIPATH Section 9.1), which [`TransportParameters`] does not keep:
-/// an empty value. A receiver ignores it without `zmux_multipath`, which
-/// [`Features::with_pipe_hold`] applies.
-///
-/// # Errors
-///
-/// `TRANSPORT_PARAMETER_ERROR` for a non-empty value or a block that does
-/// not parse.
-pub fn pipe_hold_in(block: &[u8]) -> Result<bool, Error> {
-    let mut found = false;
-    for p in RawParameters::new(block) {
-        let (pid, value) =
-            p.map_err(|e| Error::new(e.code(), FrameType::QX_TRANSPORT_PARAMETERS.0, e.reason()))?;
-        if pid == id::ZMUX_PIPE_HOLD {
-            if !value.is_empty() {
-                return Err(Error::new(
-                    TransportErrorCode::TRANSPORT_PARAMETER_ERROR,
-                    FrameType::QX_TRANSPORT_PARAMETERS.0,
-                    "zmux_pipe_hold with a value",
-                ));
-            }
-            found = true;
-        }
-    }
-    Ok(found)
-}
-
 impl Features {
-    /// These features with held attachments in use when multipath is and
-    /// both endpoints sent `zmux_pipe_hold` ([`pipe_hold_in`]).
-    #[must_use]
-    pub const fn with_pipe_hold(mut self, local: bool, peer: bool) -> Self {
-        self.pipe_hold = self.multipath && local && peer;
-        self
-    }
-
     /// Computes the features in use from both endpoints' parameters.
     #[must_use]
     pub fn negotiate(local: &TransportParameters, peer: &TransportParameters) -> Self {
-        if !local.zmux_datagram_family || !peer.zmux_datagram_family {
+        if !local.zmux_family || !peer.zmux_family {
             return Self::default();
         }
         let multipath = match (&local.zmux_multipath, &peer.zmux_multipath) {
@@ -1117,8 +1020,7 @@ impl Features {
         // while multipath or pipe acknowledgement is in use.
         let lanes =
             |tp: &TransportParameters| (multipath || pipe_ack) && tp.max_lanes_or_default() > 1;
-        let carrier_datagrams = !peer.legacy_datagrams
-            && local.zmux_carrier_datagrams
+        let carrier_datagrams = local.zmux_carrier_datagrams
             && peer.zmux_carrier_datagrams
             && local.max_datagram_frame_size.is_some_and(|m| m > 0);
         Self {
@@ -1126,8 +1028,7 @@ impl Features {
             goaway: local.zmux_goaway && peer.zmux_goaway,
             preamble: local.zmux_preamble.is_some() && peer.zmux_preamble.is_some(),
             priority: local.zmux_priority && peer.zmux_priority,
-            same_family: !peer.legacy_datagrams,
-            legacy_datagrams: peer.legacy_datagrams,
+            same_family: true,
             carrier_datagrams,
             carrier_datagram_padding: carrier_datagrams
                 && local.zmux_carrier_datagram_padding
@@ -1135,9 +1036,6 @@ impl Features {
                 && peer.max_datagram_frame_size.is_some_and(|m| m > 0),
             multipath,
             pipe_ack,
-            // Set by the receiver of the parameter block
-            // ([`pipe_hold_in`]): no field of the parameters holds it.
-            pipe_hold: false,
             peer_quality: (multipath || pipe_ack)
                 && local.zmux_peer_quality
                 && peer.zmux_peer_quality,
@@ -1183,7 +1081,7 @@ mod tests {
             initial_max_streams_bidi: Some(256),
             initial_max_streams_uni: Some(256),
             reset_stream_at: true,
-            zmux_datagram_family: true,
+            zmux_family: true,
             zmux_goaway: true,
             zmux_preamble: Some(4096),
             zmux_priority: true,
@@ -1296,7 +1194,7 @@ mod tests {
         let tp = TransportParameters {
             max_datagram_frame_size: Some(65535),
             zmux_carrier_datagrams: true,
-            zmux_datagram_family: true,
+            zmux_family: true,
             ..Default::default()
         };
         let mut buf = [0u8; 64];
@@ -1316,7 +1214,7 @@ mod tests {
         assert!(!Features::negotiate(&tp, &none).carrier_datagrams);
         let no_dgram = TransportParameters {
             zmux_carrier_datagrams: true,
-            zmux_datagram_family: true,
+            zmux_family: true,
             ..Default::default()
         };
         assert!(!Features::negotiate(&no_dgram, &tp).carrier_datagrams);
@@ -1326,7 +1224,7 @@ mod tests {
     fn carrier_datagram_padding_requires_both_declarations_and_companions() {
         let mut legacy = TransportParameters {
             max_datagram_frame_size: Some(65535),
-            zmux_datagram_family: true,
+            zmux_family: true,
             zmux_carrier_datagrams: true,
             ..TransportParameters::default()
         };
@@ -1373,79 +1271,39 @@ mod tests {
         block.extend_from_slice(value);
     }
 
-    /// A peer of the retired datagram encoding is the same family without
-    /// datagrams.
+    /// The retired 0x0af391ed (once `zmux_datagram_flows`) is an unknown
+    /// parameter: ignored whatever its value, and not zmux evidence.
     #[test]
-    fn retired_datagram_flows_parameter() {
+    fn retired_datagram_flows_id_is_unknown() {
         let mut block = Vec::new();
-        param(&mut block, id::ZMUX_GOAWAY, &[]);
-        param(&mut block, id::RETIRED_ZMUX_DATAGRAM_FLOWS, &[]);
+        param(&mut block, id::ZMUX_FAMILY, &[]);
+        param(&mut block, 0x0af3_91ed, &[1]);
         param(&mut block, id::MAX_DATAGRAM_FRAME_SIZE, &[0x44, 0xb0]);
         let tp = TransportParameters::decode(&block).unwrap();
-        assert!(tp.legacy_datagrams && tp.zmux_datagram_family);
-        assert_eq!(tp.max_datagram_frame_size, None);
-        let local = zmux_default();
-        let features = Features::negotiate(&local, &tp);
-        assert!(features.goaway && features.legacy_datagrams && !features.same_family);
-        // Never encoded.
-        let mut buf = [0u8; 64];
-        let n = tp.encode(None, &mut buf).unwrap();
-        assert!(
-            !TransportParameters::decode(&buf[..n])
-                .unwrap()
-                .legacy_datagrams
-        );
-
-        let mut twice = block.clone();
-        param(&mut twice, id::RETIRED_ZMUX_DATAGRAM_FLOWS, &[]);
-        assert!(TransportParameters::decode(&twice).is_err());
-        let mut valued = Vec::new();
-        param(&mut valued, id::RETIRED_ZMUX_DATAGRAM_FLOWS, &[0]);
-        assert!(TransportParameters::decode(&valued).is_err());
+        assert!(tp.zmux_family);
+        assert_eq!(tp.max_datagram_frame_size, Some(1200));
+        let mut alone = Vec::new();
+        param(&mut alone, 0x0af3_91ed, &[]);
+        let tp = TransportParameters::decode(&alone).unwrap();
+        assert!(tp.is_plain_qmux());
     }
 
-    /// A zmux peer without the family parameter is an earlier endpoint
-    /// with datagrams disabled: the same family without datagrams.
+    /// Without `zmux_family` the peer is plain QMux, whatever other zmux
+    /// parameters it sent: no feature is in use and its parameters stay as
+    /// sent. The retired 0x023f6bbd (once `zmux_pipe_hold`) is unknown.
     #[test]
-    fn zmux_evidence_without_family_parameter() {
+    fn zmux_parameters_without_family_are_plain_qmux() {
         let mut block = Vec::new();
         param(&mut block, id::ZMUX_GOAWAY, &[]);
         param(&mut block, id::ZMUX_PIPE_ACK, &[]);
+        param(&mut block, 0x023f_6bbd, &[7]);
         param(&mut block, id::MAX_DATAGRAM_FRAME_SIZE, &[0x44, 0xb0]);
         let tp = TransportParameters::decode(&block).unwrap();
-        assert!(tp.legacy_datagrams && tp.zmux_datagram_family);
-        assert_eq!(tp.max_datagram_frame_size, None);
-        let features = Features::negotiate(&zmux_default(), &tp);
-        assert!(features.goaway && features.legacy_datagrams && !features.same_family);
-        assert!(!features.carrier_datagrams);
-
-        // A block without zmux evidence stays a plain QMux peer.
-        let mut plain = Vec::new();
-        param(&mut plain, id::MAX_DATAGRAM_FRAME_SIZE, &[0x44, 0xb0]);
-        let tp = TransportParameters::decode(&plain).unwrap();
-        assert!(tp.is_plain_qmux() && !tp.legacy_datagrams);
+        assert!(!tp.zmux_family && tp.zmux_goaway);
         assert_eq!(tp.max_datagram_frame_size, Some(1200));
-    }
-
-    /// `zmux_pipe_hold`: empty, read from the block, sent after the other
-    /// parameters, and in use only with multipath at both ends.
-    #[test]
-    fn pipe_hold_parameter() {
-        let mut valued = Vec::new();
-        param(&mut valued, id::ZMUX_PIPE_HOLD, &[0]);
-        assert!(pipe_hold_in(&valued).is_err());
-        let mut block = Vec::new();
-        param(&mut block, id::ZMUX_PIPE_HOLD, &[]);
-        assert!(pipe_hold_in(&block).unwrap());
-        assert!(!pipe_hold_in(&[]).unwrap());
-        let tp = zmux_default();
-        let mut buf = [0u8; 512];
-        let n = tp
-            .encode_frame_with(None, &[id::ZMUX_PIPE_HOLD], &mut buf)
-            .unwrap();
-        assert_eq!(n, tp.frame_len_with(None, &[id::ZMUX_PIPE_HOLD]));
-        let local = zmux_default();
-        let f = Features::negotiate(&local, &local);
-        assert!(!f.with_pipe_hold(true, true).pipe_hold, "no multipath");
+        assert_eq!(
+            Features::negotiate(&zmux_default(), &tp),
+            Features::default()
+        );
     }
 }

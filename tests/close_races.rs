@@ -102,7 +102,6 @@ fn config() -> Config {
     let mut c = small_windows(Config::default());
     // Writes wait for room (cancellable) well before the transfer ends.
     c.send_buffer = 64 * 1024;
-    c.send_buffer_max = zmux::Cap::Fixed(64 * 1024);
     c.enable_datagrams = true;
     c.max_incoming_streams = 4;
     c.max_incoming_uni_streams = zmux::UniCredit::Limit(1);

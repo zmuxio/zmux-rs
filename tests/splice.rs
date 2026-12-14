@@ -22,7 +22,7 @@ use std::task::{Context, Poll, Waker};
 use std::time::Duration;
 
 use bytes::Bytes;
-use common::{connect, duplex, eventually, multi_thread, settle, snapshot, watchdog};
+use common::{Ctl, connect, duplex, eventually, multi_thread, settle, snapshot, watchdog};
 use tokio::task::JoinHandle;
 use zmux::helpers::{
     ControlledSpliceOptions, SpliceAbort, SpliceEnd, SpliceError, SpliceOptions, SpliceResult,
@@ -45,6 +45,8 @@ struct Hop {
     ra: Session,
     rb: Session,
     b: Session,
+    /// The carrier of R's session with A, at R.
+    ra_ctl: Arc<Ctl>,
 }
 
 impl Hop {
@@ -55,11 +57,17 @@ impl Hop {
 
     /// [`Hop::new`] with an R–B carrier that buffers `buffer` bytes.
     async fn with_carrier(a_r: Config, r_out: Config, b: Config, buffer: usize) -> Self {
-        let ((x, _), (y, _)) = duplex(1 << 20);
+        let ((x, _), (y, ra_ctl)) = duplex(1 << 20);
         let (a, ra) = connect(x, y, a_r.clone(), a_r).await;
         let ((x, _), (y, _)) = duplex(buffer);
         let (rb, b) = connect(x, y, r_out, b).await;
-        Self { a, ra, rb, b }
+        Self {
+            a,
+            ra,
+            rb,
+            b,
+            ra_ctl,
+        }
     }
 
     async fn default() -> Self {
@@ -314,15 +322,15 @@ fn stops_resets_and_rejections_travel_with_their_codes() {
 }
 
 #[test]
-fn a_lost_session_resets_and_stops_the_other_side_with_carrier_failed() {
+fn a_lost_carrier_resets_and_stops_the_other_side_with_carrier_failed() {
     multi_thread(async {
         let base = snapshot();
         {
             let hop = Hop::default().await;
             let relay = hop.relay(SpliceOptions::default());
             let ((_s, _r), (fs, mut fr)) = hop.stream(b"x").await;
-            // A's session goes away under the relay.
-            hop.a.abort(VarInt::from_u32(5), b"");
+            // R's carrier with A fails: no application code to pass on.
+            hop.ra_ctl.fail();
             let (_, e) = watchdog(10, "B reads", read_until_end(&mut fr)).await;
             assert!(matches!(e, Some(StreamError::Reset { code, .. }) if code == carrier_failed()));
             assert_eq!(
@@ -330,11 +338,37 @@ fn a_lost_session_resets_and_stops_the_other_side_with_carrier_failed() {
                 Some(carrier_failed())
             );
             let done = watchdog(10, "splice", relay).await.unwrap().unwrap();
-            assert_eq!(done.a_to_b.end, SpliceEnd::UpstreamLost);
-            assert_eq!(done.b_to_a.end, SpliceEnd::DownstreamLost);
+            assert_eq!(done.a_to_b.end, SpliceEnd::UpstreamLost(carrier_failed()));
+            assert_eq!(done.b_to_a.end, SpliceEnd::DownstreamLost(carrier_failed()));
             hop.close();
         }
-        settle(base, 10, "session lost").await;
+        settle(base, 10, "carrier lost").await;
+    });
+}
+
+#[test]
+fn an_application_close_resets_and_stops_the_other_side_with_its_code() {
+    multi_thread(async {
+        let base = snapshot();
+        {
+            let hop = Hop::default().await;
+            let relay = hop.relay(SpliceOptions::default());
+            let ((_s, _r), (fs, mut fr)) = hop.stream(b"x").await;
+            // A closes its session with an application code (a drain, say).
+            let drain = VarInt::from_u32(5);
+            hop.a.abort(drain, b"");
+            let (_, e) = watchdog(10, "B reads", read_until_end(&mut fr)).await;
+            assert!(matches!(e, Some(StreamError::Reset { code, .. }) if code == drain));
+            assert_eq!(
+                watchdog(10, "B stopped", fs.stopped()).await.unwrap(),
+                Some(drain)
+            );
+            let done = watchdog(10, "splice", relay).await.unwrap().unwrap();
+            assert_eq!(done.a_to_b.end, SpliceEnd::UpstreamLost(drain));
+            assert_eq!(done.b_to_a.end, SpliceEnd::DownstreamLost(drain));
+            hop.close();
+        }
+        settle(base, 10, "session closed").await;
     });
 }
 
@@ -511,7 +545,8 @@ fn limiters_are_charged_exactly_what_was_forwarded_and_datagrams_follow() {
             let relay = hop.relay(opts);
             let ((mut s, mut r), (mut fs, mut fr)) = hop.stream(b"x").await;
             // Stream datagrams go to the other stream with their context.
-            s.send_datagram(3, Bytes::from_static(b"datagram")).unwrap();
+            s.try_send_datagram(3, Bytes::from_static(b"datagram"))
+                .unwrap();
             let d = watchdog(10, "datagram", fr.read_datagram()).await.unwrap();
             assert_eq!((d.context, &d.payload[..]), (3, &b"datagram"[..]));
             // From B: the budget allows 16 KiB; a datagram larger than
@@ -526,7 +561,7 @@ fn limiters_are_charged_exactly_what_was_forwarded_and_datagrams_follow() {
             )
             .await;
             assert_eq!(budget.charged.load(Ordering::Relaxed), 16 * 1024);
-            fs.send_datagram(1, Bytes::from_static(b"x")).unwrap();
+            fs.try_send_datagram(1, Bytes::from_static(b"x")).unwrap();
             watchdog(30, "datagram refused", budget.refused.notified()).await;
             budget.add(64 << 10);
             let back = watchdog(10, "A reads", read_all(&mut r, 64 << 10))

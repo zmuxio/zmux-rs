@@ -580,3 +580,119 @@ fn relative_stall_repair_uses_the_frozen_source_confirmation_deadline() {
 mod vectors {
     include!("relative_stall_vectors.rs");
 }
+
+// Hand the recovery probe to the writer but let each test control when
+// the write returns and when the ACK comes back on the backup.
+fn recovery_probe() -> (Replay, PipeId, u64) {
+    let mut replay = Replay::new(&slow_prefix_setup());
+    let (p, q) = (replay.ids["p"], replay.ids["q"]);
+    open_prefix(&mut replay);
+    probe(&mut replay, "q", "q1");
+    replay.advance(replay.start + MS * 80);
+    replay.ack(q, "q1", false);
+    replay.quiesce();
+    replay.advance(replay.start + MS * 200);
+    probe(&mut replay, "q", "q2");
+    replay.advance(replay.start + MS * 280);
+    replay.ack(q, "q2", false);
+    replay.quiesce();
+    replay.advance(replay.start + MS * 360);
+    let now = replay.now;
+    replay.core.handle_timeout(now);
+    assert_eq!(
+        replay.core.pipe_health(p).unwrap().send.reason,
+        PipeHealthReason::AckStall
+    );
+    let prior = replay.core.out_ref(p.get()).unwrap().pings_sent();
+    let mut tx = TransmitBuf::default();
+    replay.core.poll_transmit(p, now, &mut tx);
+    let out = replay.core.out_ref(p.get()).unwrap();
+    assert_eq!(out.pings_sent(), prior + 1);
+    assert!(out.acked() < out.sent());
+    replay.positions.insert("probe".into(), (p, out.sent()));
+    (replay, p, tx.stream_len())
+}
+
+impl Replay {
+    fn ack_probe_on_backup(&mut self) {
+        let (p, end) = self.positions["probe"];
+        self.core.rx = self.ids["q"].get();
+        self.core
+            .process_ack(p.get(), 0, end, Duration::ZERO, None, self.now);
+        assert_eq!(self.core.out_ref(p.get()).unwrap().acked(), end);
+    }
+
+    fn writer_ready(&mut self, p: PipeId, ready: bool) {
+        self.core.pipe_write(
+            p,
+            PipeWrite::returned(self.now, self.now, 0, 0, !ready),
+            self.now,
+        );
+    }
+
+    fn expect_outbound(&self, p: PipeId, state: OutboundState) {
+        assert_eq!(
+            self.core.pipe_state(p, PipeHalf::Outbound),
+            Some(DirectionState::Outbound(state))
+        );
+    }
+}
+
+#[test]
+fn recovery_probe_ack_before_write_completion() {
+    let (mut replay, p, bytes) = recovery_probe();
+    let now = replay.now;
+    replay
+        .core
+        .pipe_write(p, PipeWrite::started(now, bytes), now);
+    replay.ack_probe_on_backup();
+    replay.expect_outbound(p, OutboundState::Suspect);
+    replay
+        .core
+        .pipe_write(p, PipeWrite::returned(now, now, bytes, 0, false), now);
+    replay.core.pipe_written(p, bytes, now);
+    replay.expect_outbound(p, OutboundState::Active);
+}
+
+#[test]
+fn recovery_probe_ack_before_writer_release() {
+    let (mut replay, p, bytes) = recovery_probe();
+    replay.core.pipe_written(p, bytes, replay.now);
+    assert!(!replay.core.bytes_wait_for(p.get()));
+    replay.writer_ready(p, false);
+    replay.ack_probe_on_backup();
+    let out = replay.core.out_ref(p.get()).unwrap();
+    assert!(out.write_idle());
+    assert_eq!(out.write_stall_from(|| None), None);
+    assert!(!replay.core.pipe_health(p).unwrap().send.can_carry);
+    replay.expect_outbound(p, OutboundState::Suspect);
+    replay.writer_ready(p, true);
+    replay.expect_outbound(p, OutboundState::Active);
+}
+
+#[test]
+fn recovery_writer_release_before_probe_ack() {
+    let (mut replay, p, bytes) = recovery_probe();
+    replay.core.pipe_written(p, bytes, replay.now);
+    replay.writer_ready(p, false);
+    replay.writer_ready(p, true);
+    replay.expect_outbound(p, OutboundState::Suspect);
+    replay.ack_probe_on_backup();
+    replay.expect_outbound(p, OutboundState::Active);
+}
+
+#[test]
+fn recovery_duplicate_ack_cannot_restore_a_new_suspicion() {
+    let (mut replay, p, bytes) = recovery_probe();
+    replay.core.pipe_written(p, bytes, replay.now);
+    replay.ack_probe_on_backup();
+    replay.expect_outbound(p, OutboundState::Active);
+
+    // Re-enter at the same instant. Neither the old progress nor the
+    // repeated ACK counts toward the new suspicion.
+    replay.core.suspect(p.get(), replay.now);
+    replay.writer_ready(p, false);
+    replay.ack_probe_on_backup();
+    replay.writer_ready(p, true);
+    replay.expect_outbound(p, OutboundState::Suspect);
+}

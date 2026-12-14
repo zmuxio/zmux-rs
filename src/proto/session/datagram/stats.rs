@@ -227,6 +227,8 @@ impl DatagramDispatchStats {
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 #[non_exhaustive]
 pub struct DatagramStats {
+    /// Inbound drops by reason.
+    pub receive_drops: DatagramDrops,
     /// Inbound datagrams already received on this or another path.
     pub duplicates_dropped: u64,
     /// Inbound datagrams older than the sequence window.
@@ -251,6 +253,7 @@ pub struct DatagramStats {
 
 impl DatagramStats {
     pub(in crate::proto::session) const EMPTY: Self = Self {
+        receive_drops: DatagramDrops::EMPTY,
         duplicates_dropped: 0,
         stale_dropped: 0,
         drops: DatagramDrops::EMPTY,

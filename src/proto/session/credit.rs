@@ -16,6 +16,10 @@ const MAX_WINDOW: u64 = crate::proto::varint::MAX / 2;
 pub(super) struct IncreaseState {
     /// The outstanding proposal: generation and increase.
     pub(super) proposal: Option<(u64, u64)>,
+    evidence: (u64, u64),
+    class: u64,
+    base: Option<std::time::Duration>,
+    submitted: Option<Instant>,
     /// Handed to the driver.
     pub(super) offered: bool,
     pub(super) generation: u64,
@@ -28,7 +32,7 @@ pub(super) struct IncreaseState {
 impl SessionCore {
     /// The session receive buffer cap.
     pub(super) fn buffer_cap(&self) -> u64 {
-        let [local, remote, uni] = self.config.local_stream_windows();
+        let [_, remote, uni] = self.config.local_stream_windows();
         // The stream counts the peer may have open (constant once granted;
         // unidirectional credit may be granted lazily).
         let s = self
@@ -42,10 +46,14 @@ impl SessionCore {
                     .initial
                     .saturating_mul(uni),
             )
-            .saturating_add(self.streams.local_recv_open().saturating_mul(local));
+            .saturating_add(self.streams.local_recv_window());
         let window = match self.config.max_connection_receive_window {
             Cap::Fixed(cap) => cap,
-            Cap::Auto => self.streams.recv_flow().window,
+            Cap::Auto => self
+                .streams
+                .recv_flow()
+                .window
+                .max(STREAM_WINDOW_FLOOR * 3 / 2),
         };
         s.max(window)
     }
@@ -63,6 +71,7 @@ impl SessionCore {
         let cap = self.buffer_cap();
         self.streams
             .credit_received(cap, buffered, fresh_buffered, fresh_consumed);
+        self.settle_with_cap(cap);
     }
 
     /// Bytes left stream buffers (read, or discarded by a stop or release).
@@ -75,21 +84,24 @@ impl SessionCore {
         let cap = self.buffer_cap();
         self.streams.credit_consumed(cap, n);
         if self.streams.memory_pressure() {
+            // Consumption under pressure may shrink the window and cap.
+            self.settle_receive();
             self.reclaim_receive_space(false);
+        } else {
+            self.settle_with_cap(cap);
         }
     }
 
     /// The `MAX_DATA` value to send now, after auto-tuning.
     pub(super) fn session_credit_value(&mut self, now: Instant) -> u64 {
         let paused = self.streams.growth_paused();
-        if !paused {
-            let rtt = self.autotune_rtt(None);
-            let b = self.config.latency_budget;
-            let flow = self.streams.recv_flow();
-            if let Some(target) = flow.tuner.target(rtt, b) {
-                self.grow_session_window(growth_step(target, flow.window));
-            }
-            if rtt.is_none() && self.streams.recv_flow().tuner.rate().is_some() {
+        let rtt = self.autotune_rtt(None);
+        if let Some(target) = self
+            .streams
+            .session_proposal(rtt, self.config.latency_budget, paused)
+        {
+            self.grow_session_window(target);
+            if rtt.is_none() {
                 self.probe_rtt(now);
             }
         }
@@ -100,41 +112,49 @@ impl SessionCore {
     fn session_allowance(&self) -> u64 {
         self.receive_credit
             .as_ref()
-            .map_or(u64::MAX, super::memory::ReceiveCredit::possible)
+            .map_or(u64::MAX, |c| c.possible(self.window_plan()))
     }
 
-    fn session_window_limit(&self) -> u64 {
-        let allowance = self
-            .session_allowance()
-            .min(super::recv_store::ReceiveStore::MAX_POSITIONS);
-        match self.config.max_connection_receive_window {
-            Cap::Fixed(value) => value.min(allowance),
-            Cap::Auto => allowance.min(MAX_WINDOW),
-        }
+    fn session_candidate(&self, target: u64) -> u64 {
+        let cap = match self.config.max_connection_receive_window {
+            Cap::Fixed(value) => value,
+            Cap::Auto => MAX_WINDOW,
+        };
+        growth_step(target, self.streams.recv_flow().window)
+            .min(cap)
+            .min(super::recv_store::ReceiveStore::MAX_POSITIONS)
     }
 
-    fn stream_window_limit(&self, automatic_cap: bool) -> u64 {
-        let allowance = self.session_allowance();
-        if automatic_cap {
-            STREAM_WINDOW_FLOOR.max(allowance).min(MAX_WINDOW)
-        } else {
-            allowance
-        }
+    // Optional growth takes a whole step or waits for new evidence. Repeated
+    // partial steps can consume all the room needed for sends and ACKs.
+    fn can_propose(&mut self, target: u64) -> bool {
+        self.settle_receive();
+        !self.streams.growth_paused()
+            && !self.memory_opener
+            && self.streams.recv_flow().held == 0
+            && target > self.streams.recv_flow().window
+            && target <= self.session_allowance()
     }
 
     /// Raises the session window toward `target`, within its cap and the
     /// memory allowance; through `allow_connection_window_increase` when
     /// set (one proposal outstanding at a time).
     pub(super) fn grow_session_window(&mut self, target: u64) {
-        let target = target.min(self.session_window_limit());
-        if target <= self.streams.recv_flow().window {
+        let target = self.session_candidate(target);
+        if !self.can_propose(target) {
             return;
         }
         if self.config.allow_connection_window_increase.is_some() {
+            let class = self.inbound_generation();
+            let base = self.autotune_rtt(None);
             let w = self.window_increase.get_or_insert_with(Box::default);
             w.wanted = w.wanted.max(target);
             if w.proposal.is_none() {
                 let delta = target - self.streams.recv_flow().window;
+                w.class = class;
+                w.base = base;
+                w.evidence = self.streams.recv_flow().tuner.evidence();
+                w.submitted = Some(self.now);
                 w.generation += 1;
                 w.proposal = Some((w.generation, delta));
                 w.offered = false;
@@ -142,25 +162,51 @@ impl SessionCore {
             }
             return;
         }
-        self.streams.set_session_window(target);
+        self.fund_session_window(target);
+    }
+
+    /// Reserve the actual unsettled positions before publishing a larger W.
+    /// Held data and outstanding holes compete for the same grant.
+    fn fund_session_window(&mut self, target: u64) {
+        if self.streams.growth_paused() || self.memory_opener {
+            return;
+        }
+        let plan = self.window_plan();
+        if let Some(window) = self
+            .receive_credit
+            .as_mut()
+            .map_or(Some(target), |c| c.grow(plan, target))
+        {
+            self.streams.set_session_window(window);
+        }
     }
 
     /// The proposed session window increase the driver should put to
     /// `allow_connection_window_increase` (outside every lock): its
     /// generation and the increase. Each proposal is handed out once.
     pub fn take_window_increase(&mut self) -> Option<(u64, u64)> {
-        let w = self.window_increase.as_deref_mut()?;
+        let w = self.window_increase.as_deref()?;
         let p = w.proposal.filter(|_| !w.offered)?;
+        let target = self.streams.recv_flow().window + p.1;
+        let eligible = self.can_propose(target);
+        let w = self.window_increase.as_deref_mut()?;
+        if !eligible {
+            w.proposal = None;
+            w.wanted = 0;
+            return None;
+        }
         w.offered = true;
         Some(p)
     }
 
     /// The predicate's answer to the proposal of `generation`: an approval
-    /// raises the session window by up to the approved increase (within the
+    /// raises the session window by the approved increase (within the
     /// caps and the memory allowance) unless the session has closed; then,
     /// if the wanted window has moved on, the rest is proposed. A refusal
     /// leaves the window until the next growth decision.
     pub fn answer_window_increase(&mut self, generation: u64, approved: bool) {
+        let class = self.inbound_generation();
+        let base = self.autotune_rtt(None);
         let Some(w) = self.window_increase.as_deref_mut() else {
             return;
         };
@@ -181,20 +227,31 @@ impl SessionCore {
             return;
         }
         let wanted = std::mem::take(&mut w.wanted);
-        let target = (self.streams.recv_flow().window + delta).min(self.session_window_limit());
-        if target > self.streams.recv_flow().window {
-            self.streams.set_session_window(target);
+        let (evidence, interval) = self.streams.recv_flow().tuner.evidence();
+        let lifetime = base
+            .unwrap_or_default()
+            .max(std::time::Duration::from_millis(1))
+            .saturating_mul(4);
+        if w.class != class
+            || w.base != base
+            || w.evidence.0 != evidence
+            || interval.wrapping_sub(w.evidence.1) >= 4
+            || w.submitted
+                .is_none_or(|at| self.now.saturating_duration_since(at) >= lifetime)
+            || self.streams.growth_paused()
+        {
+            return;
+        }
+        self.settle_receive();
+        if self.streams.recv_flow().held != 0 {
+            return;
+        }
+        let target = self.streams.recv_flow().window + delta;
+        if target == self.session_candidate(target) {
+            self.fund_session_window(target);
         }
         if wanted > self.streams.recv_flow().window {
             self.grow_session_window(wanted);
-        }
-    }
-
-    /// The per-session cap on send buffering and retransmit retention.
-    pub(super) fn send_buffer_limit(&self) -> u64 {
-        match self.config.send_buffer_max {
-            Cap::Fixed(v) => v,
-            Cap::Auto => u64::MAX,
         }
     }
 
@@ -208,34 +265,35 @@ impl SessionCore {
     /// auto-tuning; a grown stream window raises the session
     /// window to 1.5 times it.
     pub(super) fn stream_credit_value(&mut self, key: StreamKey, now: Instant) -> Option<u64> {
-        let paused = self.streams.growth_paused();
+        self.settle_receive();
+        let paused = self.streams.growth_paused() || self.memory_opener;
         let rtt = self.autotune_rtt(Some(key));
         let b = self.config.latency_budget;
-        // A stream window is bounded through the session window by the
-        // memory allowance as well.
-        let automatic_cap = self.streams.recv(key)?.automatic_cap();
-        let allowance = self.stream_window_limit(automatic_cap);
+        // Stream positions are shared within the already funded session.
+        // Only the accompanying session proposal can buy more positions.
+        let allowance = self.streams.recv_flow().window;
         let r = self.streams.recv_mut(key)?;
         let mut grew = None;
         let mut no_rtt = false;
-        if !paused && let Some(target) = r.tuner.target(rtt, b) {
+        if let Some(target) = r.tuner.proposal(rtt, b, r.window, paused) {
             no_rtt = rtt.is_none();
             if target > r.window {
-                let w = growth_step(target, r.window)
-                    .min(r.max_window)
-                    .min(allowance)
-                    .max(r.window);
-                if w > r.window {
-                    r.window = w;
+                // The stream uses already funded positions. Truncating
+                // its step to that allowance would manufacture a new
+                // session proposal of 1.5 times the current session window.
+                // Decline a partial step here as well as at session grant.
+                let w = growth_step(target, r.window).min(r.max_window);
+                if w > r.window && w <= allowance {
                     grew = Some(w);
                 }
             }
         }
-        let value = r.read_offset + r.window;
+        let value = r.read_offset + grew.unwrap_or(r.window);
         if no_rtt {
             self.probe_rtt(now);
         }
         if let Some(w) = grew {
+            self.streams.grow_stream_window(key, w);
             self.grow_session_window(w.saturating_add(w / 2));
         }
         Some(value)
@@ -274,23 +332,23 @@ mod tests {
         let ms = std::time::Duration::from_millis;
         let t0 = Instant::now();
         let mut t = Tuner::default();
-        t.on_data(0, t0, Some(ms(10)), None);
-        t.on_data(10 << 20, t0 + ms(100), Some(ms(10)), None);
-        t.sent(10 << 20, 10 << 20, t0 + ms(100));
-        let stalled = t0 + ms(100) + std::time::Duration::from_secs(30);
-        assert!(
-            t.on_data((10 << 20) + 1, stalled, Some(ms(10)), None)
-                .is_some()
-        );
-        let rtt = Some(ms(10)).max(t.loop_rtt());
-        let target = t
-            .target(rtt, std::time::Duration::from_micros(100))
-            .unwrap();
         let window = 8 << 20;
-        assert!(target > 100 * window, "the stall's target {target}");
+        let base = Some(ms(10));
+        let b = std::time::Duration::from_micros(100);
+        t.window(window, 0, t0);
+        for i in 0..=10 {
+            t.on_data(i << 20, t0 + ms(i * 10), base, None);
+        }
+        t.sent(10 << 20, 10 << 20, None, t0 + ms(100));
+        let stalled = t0 + ms(30100);
+        assert!(t.on_data((10 << 20) + 1, stalled, base, None).is_some());
+        let target = t.proposal(base, b, window, false).unwrap();
+        assert!(target > 100 * window);
         assert_eq!(growth_step(target, window), 2 * window);
+        assert!(t.proposal(base, b, window, false).unwrap() < window);
         assert_eq!(growth_step(window + 1, window), window + 1);
     }
+    use super::super::stream::RecvPart;
     use crate::StreamError;
 
     /// Every reset releases the session credit of
@@ -300,31 +358,35 @@ mod tests {
     /// released on arrival or when the part is discarded.
     #[test]
     fn resets_release_lost_bytes_once() {
-        use super::super::stream::RecvPart;
+        let mut store = super::super::recv_store::ReceiveStore::default();
         let part = || RecvPart::new(2048, 2048);
         // 2 bytes arrived; RESET_STREAM_AT(1500) then RESET_STREAM.
         let mut r = part();
-        assert_eq!(r.arrive(0, 2), 2);
+        assert_eq!(r.arrive(&mut store, 0, 2), 2);
         r.final_size = Some(2048);
         assert_eq!(r.credit_reset(1500, 2048), 548);
         assert_eq!(r.credit_reset(1500, 2048), 0, "a repeat releases nothing");
         // Bytes below the Reliable Size still arrive and release on arrival;
         // a late copy at or above it releases nothing.
-        assert_eq!(r.arrive(2, 1000), 998);
-        assert_eq!(r.arrive(1000, 2048), 500);
-        assert_eq!(r.arrive(0, 2048), 0);
+        assert_eq!(r.arrive(&mut store, 2, 1000), 998);
+        assert_eq!(r.arrive(&mut store, 1000, 2048), 500);
+        assert_eq!(r.arrive(&mut store, 0, 2048), 0);
         assert_eq!(r.credit_owed(), 0);
         // Lowering to 0 releases what lies between, once.
         let mut r = part();
-        assert_eq!(r.arrive(0, 2), 2);
+        assert_eq!(r.arrive(&mut store, 0, 2), 2);
         r.final_size = Some(2048);
         assert_eq!(r.credit_reset(1500, 2048), 548);
         assert_eq!(r.credit_reset(0, 2048), 1498);
         assert_eq!(r.credit_reset(0, 2048), 0);
-        assert_eq!(r.arrive(0, 2048), 0, "late copies release nothing");
+        assert_eq!(
+            r.arrive(&mut store, 0, 2048),
+            0,
+            "late copies release nothing"
+        );
         // After a FIN every byte arrived.
         let mut r = part();
-        assert_eq!(r.arrive(0, 2048), 2048);
+        assert_eq!(r.arrive(&mut store, 0, 2048), 2048);
         r.final_size = Some(2048);
         assert_eq!(r.credit_reset(0, 2048), 0);
         // Discarding a part owes the bytes below the Reliable Size that
@@ -341,79 +403,87 @@ mod tests {
     /// Reliable Size that never arrived.
     #[test]
     fn gaps_release_credit_on_arrival_only() {
-        use super::super::stream::RecvPart;
+        let mut store = super::super::recv_store::ReceiveStore::default();
         let mut r = RecvPart::new(4096, 4096);
-        assert_eq!(r.arrive(1000, 1100), 100, "only the frame's own bytes");
-        assert_eq!(r.arrive(1050, 1200), 100);
-        assert_eq!(r.arrive(0, 500), 500);
+        assert_eq!(
+            r.arrive(&mut store, 1000, 1100),
+            100,
+            "only the frame's own bytes"
+        );
+        assert_eq!(r.arrive(&mut store, 1050, 1200), 100);
+        assert_eq!(r.arrive(&mut store, 0, 500), 500);
         assert_eq!(r.arrived_in(0, 4096), 700);
-        assert_eq!(r.arrive(400, 1000), 500, "the gap's bytes, once");
+        assert_eq!(
+            r.arrive(&mut store, 400, 1000),
+            500,
+            "the gap's bytes, once"
+        );
         assert_eq!(r.arrived_to, 1200);
         assert_eq!(r.arrived_in(0, u64::MAX), r.arrived_to);
         // A gap at a reset: [1300, 1400) arrived, the rest of [1200, 2000)
         // did not; RESET_STREAM releases those 700 bytes.
-        assert_eq!(r.arrive(1300, 1400), 100);
+        assert_eq!(r.arrive(&mut store, 1300, 1400), 100);
         r.final_size = Some(2000);
         assert_eq!(r.credit_reset(0, 2000), 700);
-        assert_eq!(r.arrive(1200, 2000), 0);
+        assert_eq!(r.arrive(&mut store, 1200, 2000), 0);
         assert_eq!(r.credit_owed(), 0);
     }
 
     #[test]
     fn discard_keeps_only_missing_offsets_and_reset_preserves_statistics() {
-        use super::super::stream::RecvPart;
+        let mut store = super::super::recv_store::ReceiveStore::default();
 
         let mut r = RecvPart::new(8192, 8192);
         for offset in (1..8192).step_by(2) {
-            assert_eq!(r.arrive(offset, offset + 1), 1);
+            assert_eq!(r.arrive(&mut store, offset, offset + 1), 1);
         }
-        assert_eq!(r.arrive(2, 8192), 4095);
+        assert_eq!(r.arrive(&mut store, 2, 8192), 4095);
         r.received = 8192;
         assert!(r.memory() >= 1024);
         r.discard_arrival_data();
         assert!(r.memory() < 256);
         assert_eq!(r.arrived_from(0), 8191);
-        assert_eq!(r.arrive(0, 3), 1);
+        assert_eq!(r.arrive(&mut store, 0, 3), 1);
         assert_eq!(r.arrived_from(0), 8192);
 
         let mut r = RecvPart::new(8192, 8192);
-        assert_eq!(r.arrive(16, 64), 48);
+        assert_eq!(r.arrive(&mut store, 16, 64), 48);
         assert_eq!(r.credit_reset(32, 128), 64);
         assert_eq!(r.credit_reset(8, 128), 8);
         assert_eq!(r.arrived_from(0), 48);
-        assert_eq!(r.arrive(0, 128), 8);
+        assert_eq!(r.arrive(&mut store, 0, 128), 8);
         assert_eq!(r.arrived_from(0), 56);
     }
 
     #[test]
     fn stop_then_out_of_order_arrival_extends_the_known_extent_without_filling_holes() {
-        use super::super::stream::RecvPart;
+        let mut store = super::super::recv_store::ReceiveStore::default();
 
         let mut r = RecvPart::new(8192, 8192);
-        assert_eq!(r.arrive(0, 10), 10);
-        assert_eq!(r.arrive(20, 30), 10);
+        assert_eq!(r.arrive(&mut store, 0, 10), 10);
+        assert_eq!(r.arrive(&mut store, 20, 30), 10);
         r.received = 30;
         r.cold_mut().stopped = Some(0);
         r.discard_arrival_data();
-        assert_eq!(r.arrive(40, 50), 10);
+        assert_eq!(r.arrive(&mut store, 40, 50), 10);
         assert_eq!(r.arrived_to, 10);
         assert_eq!(r.arrived_in(10, 20), 0);
         assert_eq!(r.arrived_in(30, 40), 0);
-        assert_eq!(r.arrive(40, 50), 0);
-        assert_eq!(r.arrive(35, 45), 5);
-        assert_eq!(r.arrive(10, 35), 15);
+        assert_eq!(r.arrive(&mut store, 40, 50), 0);
+        assert_eq!(r.arrive(&mut store, 35, 45), 5);
+        assert_eq!(r.arrive(&mut store, 10, 35), 15);
         assert_eq!(r.arrived_to, 50);
         assert_eq!(r.arrived_from(0), 50);
     }
 
     #[test]
     fn stop_and_reliable_reset_settle_only_their_own_offsets() {
-        use super::super::stream::RecvPart;
+        let mut store = super::super::recv_store::ReceiveStore::default();
 
         for stop_first in [false, true] {
             let mut r = RecvPart::new(8192, 8192);
-            assert_eq!(r.arrive(0, 10), 10);
-            assert_eq!(r.arrive(25, 30), 5);
+            assert_eq!(r.arrive(&mut store, 0, 10), 10);
+            assert_eq!(r.arrive(&mut store, 25, 30), 5);
             r.received = 30;
             r.final_size = Some(60);
             let stop = |r: &mut RecvPart| {
@@ -427,12 +497,12 @@ mod tests {
             if !stop_first {
                 stop(&mut r);
             }
-            assert_eq!(r.arrive(35, 50), 5);
+            assert_eq!(r.arrive(&mut store, 35, 50), 5);
             assert_eq!(r.credit_owed(), 20);
             assert_eq!(r.credit_reset(20, 60), 10);
             assert_eq!(r.arrived_from(0), 20);
             assert_eq!(r.credit_owed(), 10);
-            assert_eq!(r.arrive(10, 60), 10);
+            assert_eq!(r.arrive(&mut store, 10, 60), 10);
             assert_eq!(r.credit_owed(), 0);
         }
     }
@@ -443,26 +513,97 @@ mod tests {
     }
 
     #[test]
+    fn z19_window_approval_expires_and_growth_spends_before_publication() {
+        let budget = crate::MemoryBudget::new(Some(24 << 20));
+        let mut core = session(super::super::Config {
+            memory_budget: Some(budget.clone()),
+            allow_connection_window_increase: Some(super::super::WindowIncrease::new(|_| true)),
+            ..Default::default()
+        });
+        let initial = core.streams.recv_flow().window;
+        let before = budget.used();
+        core.grow_session_window(initial * 2);
+        let (stale, _) = core.take_window_increase().unwrap();
+        core.tick(core.now + std::time::Duration::from_millis(5));
+        core.answer_window_increase(stale, true);
+        assert_eq!(core.window_growth(), 0);
+        assert_eq!(budget.used(), before);
+        core.grow_session_window(initial * 2);
+        let (current, _) = core.take_window_increase().unwrap();
+        core.answer_window_increase(current, true);
+        assert_eq!(core.window_growth(), initial);
+        let funded = budget.used();
+        assert_eq!(
+            funded - before,
+            super::super::recv_store::ReceiveStore::cost(initial)
+        );
+        budget.set_limit(Some(funded)).unwrap();
+        assert_eq!(core.reserve_receive_credit(initial * 2), initial * 2);
+        assert_eq!(budget.used(), funded);
+    }
+
+    #[test]
     fn automatic_connection_window_cannot_exceed_its_committable_positions() {
         const MIB: u64 = 1 << 20;
         let mut config = super::super::Config {
-            memory_budget: Some(256 * MIB),
+            memory_budget: Some(crate::MemoryBudget::new(Some(256 * MIB))),
             ..Default::default()
         };
         let mut core = session(config.clone());
         let affordable = core.session_allowance();
         assert!(affordable >= 8 * MIB, "{affordable} bytes can be committed");
+        let initial = core.streams.recv_flow().window;
         core.grow_session_window(1 << 40);
+        assert_eq!(core.streams.recv_flow().window, initial * 2);
+        for _ in 0..8 {
+            core.grow_session_window(1 << 40);
+        }
+        let whole = core.streams.recv_flow().window;
+        assert!(whole < affordable && 2 * whole > affordable);
+        core.grow_session_window(affordable);
         assert_eq!(core.streams.recv_flow().window, affordable);
         assert!(core.buffer_cap() >= affordable);
-        config.memory_budget = None;
+        config.memory_budget = Some(crate::MemoryBudget::new(None));
         config.max_connection_receive_window = Cap::Fixed(8 * MIB);
-        config.send_buffer_max = Cap::Fixed(2 * MIB);
         config.send_buffer = 2 * MIB;
         let mut core = session(config);
-        core.grow_session_window(1 << 40);
+        for _ in 0..4 {
+            core.grow_session_window(1 << 40);
+        }
         assert_eq!(core.streams.recv_flow().window, 8 * MIB);
-        assert_eq!(core.send_buffer_limit(), 2 * MIB);
+    }
+
+    #[test]
+    fn partial_stream_step_cannot_trigger_a_session_increase() {
+        let mut core = session(super::super::Config::default());
+        let key = core.open(super::super::Dir::Bidi).unwrap();
+        let window = core.streams.recv_flow().window;
+        let initial = window * 3 / 4;
+        core.set_receive_window(key, initial, 0).unwrap();
+        let now = core.now;
+        core.autotune_data(key, 1, now);
+        let later = now + std::time::Duration::from_millis(2);
+        core.autotune_data(key, 1 << 30, later);
+        assert_eq!(core.stream_credit_value(key, later), Some(initial));
+        assert_eq!(core.window_growth(), 0);
+        // Once the session can fund the full step, apply both increases.
+        core.grow_session_window(2 * window);
+        assert_eq!(core.stream_credit_value(key, later), Some(2 * initial));
+        assert_eq!(core.streams.recv_flow().window, 3 * initial);
+    }
+
+    #[test]
+    fn automatic_stream_growth_stays_within_the_funded_session() {
+        let mut core = session(super::super::Config::default());
+        let key = core.open(super::super::Dir::Bidi).unwrap();
+        let window = core.streams.recv_flow().window;
+        core.set_receive_window(key, window, 0).unwrap();
+        let now = core.now;
+        core.autotune_data(key, 1, now);
+        let later = now + std::time::Duration::from_millis(2);
+        core.autotune_data(key, 1 << 30, later);
+        assert_eq!(core.stream_credit_value(key, later), Some(window));
+        assert_eq!(core.window_growth(), 0);
     }
 
     #[test]
@@ -524,31 +665,6 @@ mod tests {
         assert_eq!(s.receive_window(k), Some((2 * initial, 2 * initial)));
     }
 
-    /// A stream made automatic with a `max` of 0 under a session that fixes
-    /// the cap gets the automatic cap's 64 MiB floor, not the session's cap;
-    /// a stream with a fixed cap does not.
-    #[test]
-    fn a_stream_automatic_under_a_fixed_session_cap_gets_the_floor() {
-        let initial = super::super::Config::default().initial_stream_receive_window;
-        let c = super::super::Config {
-            max_stream_receive_window: Cap::Fixed(4 * initial),
-            memory_budget: Some(32 << 20),
-            ..Default::default()
-        };
-        let mut s = session(c);
-        let k = s.open(super::super::Dir::Bidi).unwrap();
-        let limit = |s: &SessionCore| {
-            let auto = s.streams.recv(k).unwrap().automatic_cap();
-            s.stream_window_limit(auto)
-        };
-        assert!(s.stream_window_limit(false) < STREAM_WINDOW_FLOOR);
-        assert_eq!(limit(&s), s.stream_window_limit(false));
-        s.set_receive_window(k, initial, 0).unwrap();
-        assert_eq!(limit(&s), STREAM_WINDOW_FLOOR);
-        s.set_receive_window(k, initial, 2 * initial).unwrap();
-        assert_eq!(limit(&s), s.stream_window_limit(false));
-    }
-
     /// A window above the largest varint is refused, not cut to it.
     #[test]
     fn set_receive_window_rejects_values_above_the_largest_varint() {
@@ -601,7 +717,7 @@ mod tests {
         // Above the window in force: raised at once.
         s.set_receive_window(k, 8 * initial, 0).unwrap();
         assert_eq!(s.streams.recv(k).unwrap().window, 8 * initial);
-        // Below it: only the setting read back changes; the floor is 16 KiB.
+        // Below it: only the setting read back changes.
         s.set_receive_window(k, 2 * initial, 4 * initial).unwrap();
         assert_eq!(s.streams.recv(k).unwrap().window, 8 * initial);
         assert_eq!(s.receive_window(k), Some((2 * initial, 4 * initial)));
@@ -611,23 +727,21 @@ mod tests {
     }
 
     #[test]
-    fn set_receive_window_rejects_an_initial_below_4_kib() {
+    fn set_receive_window_rejects_a_zero_initial() {
         let initial = super::super::Config::default().initial_stream_receive_window;
         let mut s = session(super::super::Config::default());
         let k = s.open(super::super::Dir::Bidi).unwrap();
         s.set_receive_window(k, 2 * initial, 4 * initial).unwrap();
         let window = s.streams.recv(k).unwrap().window;
-        for i in [0, 1, 4095] {
-            assert_eq!(
-                s.set_receive_window(k, i, 0),
-                Err(StreamError::InvalidArgument)
-            );
-        }
+        assert_eq!(
+            s.set_receive_window(k, 0, 0),
+            Err(StreamError::InvalidArgument)
+        );
         assert_eq!(s.receive_window(k), Some((2 * initial, 4 * initial)));
         assert_eq!(s.streams.recv(k).unwrap().window, window);
-        s.set_receive_window(k, 4096, 0).unwrap();
-        assert_eq!(s.receive_window(k), Some((4096, 0)));
-        s.set_receive_window(k, 4096, 4096).unwrap();
-        assert_eq!(s.receive_window(k), Some((4096, 4096)));
+        s.set_receive_window(k, 1, 0).unwrap();
+        assert_eq!(s.receive_window(k), Some((1, 0)));
+        s.set_receive_window(k, 1, 1).unwrap();
+        assert_eq!(s.receive_window(k), Some((1, 1)));
     }
 }

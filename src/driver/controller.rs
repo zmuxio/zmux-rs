@@ -453,18 +453,6 @@ impl ControllerBlock {
         }
     }
 
-    /// Whether the reason is a timed gate whose next retry is known.
-    pub(crate) const fn is_timed(self) -> bool {
-        matches!(
-            self,
-            Self::Cooling
-                | Self::RecoveryWait
-                | Self::PeerRetry
-                | Self::RefusalBackoff
-                | Self::DialAfter
-        )
-    }
-
     /// Why work planned for target `revision` can no longer be applied:
     /// the binding stopped, or a newer target superseded it.
     const fn superseded(stopped: bool, current: u64, revision: u64) -> Option<Self> {
@@ -1880,9 +1868,9 @@ impl<D: Driver> Controller<D> {
     }
 
     /// A candidate's place in one start opportunity: stage (ready, then
-    /// ordinarily cooling in recovery, then standby), registered tier, the
-    /// ordinary retry in recovery's cooling stage, anchors first, score
-    /// where it ranks, registration order.
+    /// ordinarily cooling in recovery, then standby), registered tier,
+    /// directional degradation, ordinary retry in recovery's cooling
+    /// stage, anchors first, score where it ranks, registration order.
     fn rank(
         &self,
         index: usize,
@@ -1939,10 +1927,11 @@ impl<D: Driver> Controller<D> {
         need: Directions,
         recovery: bool,
         at: Instant,
-        anchors: &BTreeSet<usize>,
+        (anchors, avoided): (&BTreeSet<usize>, &BTreeMap<&CandidateId, Option<Instant>>),
     ) -> CandidateSelection {
         let mut selection = CandidateSelection::default();
         let policy = session.session_policy();
+        let refusal = session.capacity().peer_retry_at.filter(|&end| at < end);
         let cutoff = recovery
             .then(|| recovery_cutoff(session, self.timeout))
             .flatten();
@@ -1962,7 +1951,9 @@ impl<D: Driver> Controller<D> {
                 } else {
                     need
                 };
-                let degraded = schedule.degraded_until(self.id(index), needed);
+                let degraded = schedule
+                    .degraded_until(self.id(index), needed)
+                    .filter(|&end| at < end);
                 covers_need.then(|| {
                     let rank = self.rank(index, (recovery, degraded.is_some()), at, anchors);
                     (rank, index, expected, degraded)
@@ -1976,26 +1967,23 @@ impl<D: Driver> Controller<D> {
                 || self
                     .cache
                     .recovery_due(candidate.key(), candidate, at, cutoff);
-            if !policy.allows_candidate(self.id(index), expected) {
-                if recovery_due {
-                    selection.suppressed.push(BlockedStart {
-                        index,
-                        reason: RetryAdmission::Unauthorized,
-                    });
-                }
-                continue;
-            }
             // Gate 4 for an ordinary start counts the degradation as
             // cooling, its end one of the timed gates.
             let host = super::cache::HostGates {
-                degraded: degraded.filter(|&end| !recovery && at < end),
-                refusal: None,
+                degraded: degraded.filter(|_| !recovery),
+                refusal,
                 dial_after: schedule.blocked(self.id(index), at),
             };
-            match self
-                .cache
-                .candidate_admission(candidate.key(), candidate, recovery, cutoff, host)
-            {
+            let avoided_until = avoided.get(self.id(index));
+            let admission = if !policy.allows_candidate(self.id(index), expected) {
+                Err(RetryAdmission::Unauthorized)
+            } else if avoided_until.is_some() {
+                Err(RetryAdmission::CandidateAvoided)
+            } else {
+                self.cache
+                    .candidate_admission(candidate.key(), candidate, recovery, cutoff, host)
+            };
+            match admission {
                 Ok(_) => {
                     selection.dial = Some(index);
                     break;
@@ -2003,15 +1991,19 @@ impl<D: Driver> Controller<D> {
                 Err(reason) => {
                     // The next start is the latest over every timed gate
                     // that fails.
-                    let timed = Some(ControllerBlock::from_admission(reason))
-                        .filter(|block| block.is_timed());
                     let next = self
                         .cache
                         .next_candidate_retry(candidate.key(), candidate, recovery, cutoff)
                         .max(host.dial_after)
-                        .max(host.degraded);
-                    if let (Some(block), Some(next)) = (timed, next) {
-                        note_retry(&mut selection.retry, next, block);
+                        .max(host.degraded)
+                        .max(host.refusal)
+                        .max(avoided_until.copied().flatten());
+                    if let Some(next) = next {
+                        note_retry(
+                            &mut selection.retry,
+                            next,
+                            ControllerBlock::from_admission(reason),
+                        );
                     }
                     if recovery_due {
                         selection.suppressed.push(BlockedStart { index, reason });
@@ -2058,7 +2050,7 @@ impl<D: Driver> Controller<D> {
             quota.directions,
             false,
             at,
-            &BTreeSet::new(),
+            (&BTreeSet::new(), &BTreeMap::new()),
         )
     }
 
@@ -2078,7 +2070,7 @@ impl<D: Driver> Controller<D> {
             directions,
             false,
             at,
-            &BTreeSet::new(),
+            (&BTreeSet::new(), &BTreeMap::new()),
         );
         if selection.dial.is_some() {
             return (selection, None);
@@ -2120,32 +2112,63 @@ impl<D: Driver> Controller<D> {
         group: &str,
         rule: &MemberQuota,
         at: Instant,
+        avoided: &BTreeMap<&CandidateId, Option<Instant>>,
     ) -> CandidateSelection {
-        if rule.affinity.is_some() {
-            self.affine_start(anchors, (schedule, session), group, rule, at)
-        } else {
-            self.choose(
+        if rule.affinity.is_none() {
+            return self.choose(
                 (schedule, session),
                 &rule.candidates,
                 rule.directions,
                 false,
                 at,
-                &BTreeSet::new(),
-            )
+                (&BTreeSet::new(), avoided),
+            );
         }
+        if avoided.is_empty() {
+            return self.affine_start(anchors, (schedule, session), group, rule, at);
+        }
+        let (filtered, mut suppressed) = self.replacement_quota(session, rule, avoided);
+        let mut selection = self.affine_start(anchors, (schedule, session), group, &filtered, at);
+        if let Some(dial) = selection.dial {
+            // Avoided candidates ranked after the starter were not due.
+            let rank = |index| self.ordinary_rank(schedule, index, rule, at);
+            let started = rank(dial);
+            suppressed.retain(|blocked| rank(blocked.index) < started);
+        } else {
+            for blocked in &suppressed {
+                let candidate = [TargetCandidate {
+                    id: self.id(blocked.index).clone(),
+                    send: None,
+                    receive: None,
+                }];
+                let result = self.choose(
+                    (schedule, session),
+                    &candidate,
+                    rule.directions,
+                    false,
+                    at,
+                    (&BTreeSet::new(), avoided),
+                );
+                if let Some((due, reason)) = result.retry {
+                    note_retry(&mut selection.retry, due, reason);
+                }
+            }
+        }
+        selection.suppressed.extend(suppressed);
+        selection
     }
 
     fn replacement_quota(
         &self,
         session: &Session<D>,
         rule: &MemberQuota,
-        avoided: &BTreeSet<&CandidateId>,
+        avoided: &BTreeMap<&CandidateId, Option<Instant>>,
     ) -> (MemberQuota, Vec<BlockedStart>) {
         let policy = session.session_policy();
         let mut filtered = rule.clone();
         let mut suppressed = Vec::new();
         filtered.candidates.retain(|path| {
-            if !avoided.contains(&path.id) {
+            if !avoided.contains_key(&path.id) {
                 return true;
             }
             let index = self.by_id[&path.id];
@@ -2180,7 +2203,7 @@ impl<D: Driver> Controller<D> {
                 rule.directions,
                 false,
                 at,
-                &none,
+                (&none, &BTreeMap::new()),
             );
         };
         let (selection, unavailable) =
@@ -2200,7 +2223,7 @@ impl<D: Driver> Controller<D> {
             rule.directions,
             false,
             at,
-            &none,
+            (&none, &BTreeMap::new()),
         );
         if let Some(index) = next.dial {
             lock(anchors).start_failover(group, &rule.id, self.id(index).clone(), blocker);
@@ -2530,12 +2553,9 @@ pub(crate) const CONTROLLER_STAGGER: Duration = Duration::from_millis(250);
 
 struct ReplacementPlan<'a> {
     retiring: BTreeSet<MemberId>,
-    avoided: BTreeSet<&'a CandidateId>,
+    avoided: BTreeMap<&'a CandidateId, Option<Instant>>,
     epoch: u64,
     next: Option<Instant>,
-    /// The timed gate behind `next` when the peer's Join refusal backoff
-    /// set it.
-    retry: Option<ControllerBlock>,
     stale: bool,
 }
 
@@ -2545,13 +2565,12 @@ impl<'a> ReplacementPlan<'a> {
         session: &Session<D>,
         target: &'a SessionTarget,
         (members, stats): (&[MemberSnapshot], &[crate::PipeStats]),
-        (capacity, at, need): (CapacitySnapshot, Instant, Directions),
+        (capacity, at): (CapacitySnapshot, Instant),
     ) -> Self {
         let mut epoch = 0;
         let mut stale = false;
-        let mut next = capacity.peer_retry_at.filter(|&retry| retry > at);
-        let retry = next.map(|_| ControllerBlock::RefusalBackoff);
-        let mut avoided = BTreeSet::new();
+        let mut next = None;
+        let mut avoided = BTreeMap::new();
         let mut retiring = BTreeSet::new();
         let serving = |id: MemberId| {
             members.iter().any(|m| {
@@ -2587,12 +2606,14 @@ impl<'a> ReplacementPlan<'a> {
                 retiring.insert(member);
                 epoch = epoch.max(intent.min_epoch);
             }
-            if need == Directions::NONE {
-                for avoid in &intent.avoid {
-                    if avoid.until.is_none_or(|until| at < until) {
-                        avoided.insert(&avoid.candidate);
-                        next = earliest(next, avoid.until);
-                    }
+            for avoid in &intent.avoid {
+                if avoid.until.is_none_or(|until| at < until) {
+                    avoided
+                        .entry(&avoid.candidate)
+                        .and_modify(|end: &mut Option<Instant>| {
+                            *end = end.zip(avoid.until).map(|(a, b)| a.max(b));
+                        })
+                        .or_insert(avoid.until);
                 }
             }
         }
@@ -2601,7 +2622,6 @@ impl<'a> ReplacementPlan<'a> {
             avoided,
             epoch,
             next,
-            retry,
             stale,
         }
     }
@@ -2673,11 +2693,14 @@ impl Plan {
     /// Applies one start opportunity's result: the only place a choice's
     /// suppressions, retry and block reach the plan.
     fn consider(&mut self, selection: CandidateSelection) -> Option<usize> {
-        if selection.dial.is_none()
-            && selection
-                .suppressed
-                .iter()
-                .any(|s| s.reason == RetryAdmission::AlreadyInFlight)
+        if selection.dial.is_some() {
+            self.suppressed.extend(selection.suppressed);
+            return selection.dial;
+        }
+        if selection
+            .suppressed
+            .iter()
+            .any(|s| s.reason == RetryAdmission::AlreadyInFlight)
         {
             self.blocked = Some(ControllerBlock::InFlight);
         }
@@ -2779,12 +2802,7 @@ impl Plan {
         revision: u64,
         stagger: Option<Instant>,
     ) {
-        let due = || {
-            self.suppressed.iter().filter(|start| {
-                self.dial.is_none() || start.reason == RetryAdmission::CandidateAvoided
-            })
-        };
-        if due().next().is_none() {
+        if self.suppressed.is_empty() {
             return;
         }
         let recovery = if self.needed == Directions::NONE {
@@ -2797,7 +2815,7 @@ impl Plan {
         };
         session.command(|state| {
             if state.controller_current((binding.generation, revision)) {
-                for start in due() {
+                for start in &self.suppressed {
                     binding.controller.source.suppress_due(
                         &binding.owner,
                         &binding.controller.candidate(start.index),
@@ -2923,15 +2941,8 @@ impl Plan {
             avoided,
             epoch,
             mut next,
-            retry,
             stale,
-        } = ReplacementPlan::new(
-            binding,
-            session,
-            target,
-            (members, stats),
-            (capacity, at, need),
-        );
+        } = ReplacementPlan::new(binding, session, target, (members, stats), (capacity, at));
         let mut excluded = retiring.clone();
         let slots = QuotaMatching::match_target(controller, target, members, &excluded);
         Self::mark_rotation(
@@ -2954,7 +2965,7 @@ impl Plan {
             replace_limit: 1,
             epoch,
             next,
-            retry,
+            retry: None,
             blocked: stale.then_some(ControllerBlock::StaleDecision),
             suppressed: Vec::new(),
             affinity: Vec::new(),
@@ -2982,7 +2993,7 @@ impl Plan {
                 need,
                 true,
                 at,
-                &anchored,
+                (&anchored, &avoided),
             )) {
                 let expected = controller.member_spec(index).expected();
                 plan.dial = Some((index, AttemptCause::Recovery, Directions::NONE));
@@ -3043,24 +3054,20 @@ impl Plan {
             }
             let (group, rule) = slots.quotas[slots.quota_slots[i]];
             let unrelated_growth = before_replace.is_some_and(|before| before.members[i].is_none());
-            let filtered = (!avoided.is_empty() && !unrelated_growth)
-                .then(|| controller.replacement_quota(session, rule, &avoided));
-            let mut selection = controller.grow(
+            let no_avoidance = BTreeMap::new();
+            let active_avoidance = if unrelated_growth {
+                &no_avoidance
+            } else {
+                &avoided
+            };
+            let selection = controller.grow(
                 &binding.affinity,
                 (schedule, session),
                 &group.id,
-                filtered.as_ref().map_or(rule, |(filtered, _)| filtered),
+                rule,
                 at,
+                active_avoidance,
             );
-            if let Some((_, mut suppressed)) = filtered {
-                // Avoided candidates ranked after the starter were not due.
-                if let Some(dial) = selection.dial {
-                    let rank = |index| controller.ordinary_rank(schedule, index, rule, at);
-                    let started = rank(dial);
-                    suppressed.retain(|blocked| rank(blocked.index) < started);
-                }
-                selection.suppressed.extend(suppressed);
-            }
             if selection.dial.is_none() {
                 plan.note_in_flight(group, rule, &selection);
             }
@@ -3753,7 +3760,7 @@ impl Drop for BindingCount<'_> {
 
 async fn reconcile<D: Driver>(binding: Arc<Binding<D>>) {
     let _bound = BindingCount(&binding.controller.bindings);
-    let live = super::resources::Live::new(super::resources::Kind::Maintainer);
+    let live = super::resources::Live::<{ super::resources::Kind::Maintainer as usize }>::new();
     let controller = &binding.controller;
     let mut domain_changes = controller.domain.subscribe();
     let mut target_changes = binding.target.subscribe();
@@ -3853,7 +3860,7 @@ async fn reconcile<D: Driver>(binding: Arc<Binding<D>>) {
             // A direction can become eligible while an ordinary rotation is pending.
             in_progress = None;
             if let Some(due) = recovery.stagger.filter(|&due| due > at) {
-                plan.next = earliest(plan.next, Some(due));
+                plan.next = plan.next.filter(|_| plan.dial.is_none()).max(Some(due));
             } else if recovery.awaiting_start.is_none() {
                 plan.count_due_starts(&binding, &session, target.revision, recovery.stagger);
                 if plan.dial.is_some() {

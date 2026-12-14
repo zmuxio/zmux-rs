@@ -1,6 +1,7 @@
 //! A pipe's estimates: the RTT and delivery-rate
 //! estimator, the sample state of the write batches in flight, and the
 //! samples an acknowledgement gives.
+use crate::util::Reclaim;
 
 use std::cell::Cell;
 use std::collections::VecDeque;
@@ -21,6 +22,11 @@ pub(crate) struct Batch {
     /// Position after the batch.
     pub(crate) end: u64,
     pub(crate) time: Instant,
+    /// The positions of the bytes that went at `time`, within the batch:
+    /// all of them unless later batches joined it or it took over an
+    /// earlier entry's start. Byte `pos - 1` outside them has no known
+    /// send time and gives no RTT sample.
+    pub(crate) timed: (u64, u64),
     /// The batch holds an ack-eliciting frame.
     pub(crate) eliciting: bool,
     /// Its acknowledgement is waited for by failure detection: false for
@@ -45,7 +51,7 @@ pub(crate) struct Batch {
     pub(crate) unsent_ahead: u64,
     /// `queue_p`, min(1 s, `unsent_ahead` / `R_p`),
     /// with `R_p` taken with `unsent_ahead`, when the batch was handed over.
-    pub(crate) queue: Duration,
+    pub(crate) queue_ns: u32,
     /// The lane of the pipe it went on; its
     /// positions are the pipe's send order.
     pub(crate) lane: u32,
@@ -72,7 +78,7 @@ pub(crate) const INITIAL_RTT: Duration = Duration::from_millis(333);
 /// The initial delivery rate, 1 MB/s.
 pub(crate) const INITIAL_RATE: u64 = 1_000_000;
 pub(super) const RATE_WINDOW: Duration = Duration::from_secs(10);
-const RATE_ROUNDS: u64 = 10;
+const RATE_ROUNDS: usize = 10;
 pub(super) const RTT_EVIDENCE_WINDOW: Duration = Duration::from_secs(30);
 
 /// Scripted path estimates of the outbound-stall replay fixtures: they
@@ -155,7 +161,14 @@ pub(crate) struct Estimator {
 }
 
 impl Estimator {
-    #[cfg(feature = "tokio")]
+    // One maximum per round plus the new observation before expiry.
+    // A geometric resize can overlap the previous allocation.
+    pub(super) const RATE_COST: usize = 3 * (RATE_ROUNDS + 2) * size_of::<(Instant, u64, u64)>();
+
+    pub(super) fn rate_bytes(&self) -> usize {
+        self.rate_window.capacity() * size_of::<(Instant, u64, u64)>()
+    }
+
     pub(crate) fn release_idle(&mut self) {
         self.rate_window.shrink_to_fit();
     }
@@ -226,6 +239,27 @@ impl Estimator {
         adjusted
     }
 
+    pub(crate) fn inflated(&self) -> bool {
+        self.min_rtt
+            .get()
+            .is_some_and(|m| !m.is_zero() && self.srtt.saturating_sub(m) >= m.saturating_mul(4))
+    }
+
+    /// A probe or an idle bubble cannot renew a stale peak. Only a
+    /// qualifying data ACK can disprove it. This is never a limiter sample.
+    pub(crate) fn reject_inflated(&mut self, rate: u64, data_delay: Option<Duration>) -> bool {
+        if !self.inflated() {
+            return false;
+        }
+        let minimum = self.min_rtt.get().expect("positive measured minimum");
+        if data_delay.is_some_and(|d| d.saturating_sub(minimum) >= minimum.saturating_mul(4)) {
+            self.rate_window.clear();
+            self.peak = self.rate.min(rate);
+            self.bound();
+        }
+        true
+    }
+
     /// A delivery-rate sample in bytes per second.
     pub(crate) fn rate_sample(&mut self, rate: u64, app_limited: bool, now: Instant) {
         self.rate_measured |= !app_limited;
@@ -269,9 +303,10 @@ impl Estimator {
     pub(crate) fn expire_rates(&mut self, now: Instant) {
         let round = self.round;
         while self.rate_window.front().is_some_and(|&(t, rd, _)| {
-            rd + RATE_ROUNDS < round || now.saturating_duration_since(t) > RATE_WINDOW
+            rd + (RATE_ROUNDS as u64) < round || now.saturating_duration_since(t) > RATE_WINDOW
         }) {
             self.rate_window.pop_front();
+            self.rate_window.reclaim();
         }
         if !self.rate_sampled {
             return;
@@ -375,6 +410,7 @@ mod tests {
             est.rate_sample(mb * 1_000_000, false, t0 + Duration::from_millis(ms));
             assert_eq!(est.rate, want * 1_000_000, "step {i}");
             assert!(est.rate_window.len() <= 11, "step {i}");
+            assert!(est.rate_bytes() <= Estimator::RATE_COST);
         }
     }
 

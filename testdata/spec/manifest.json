@@ -1,27 +1,27 @@
 {
   "protocol": "zmux",
   "counts": {
-    "traces": 429,
-    "trace_steps": 7593,
+    "traces": 437,
+    "trace_steps": 7654,
     "traces_by_group": {
-      "compat": 14,
-      "core": 164,
+      "compat": 19,
+      "core": 165,
       "ext": 71,
       "findings": 3,
-      "multipath": 159,
+      "multipath": 161,
       "resume": 18
     },
-    "wire_valid": 96,
-    "wire_invalid": 139
+    "wire_valid": 110,
+    "wire_invalid": 137
   },
   "sha256": {
-    "assets/registry.json": "90302a54aa3c86b0238e3ba5bb52bc4bc0eb73be70f0fff574dac12c4138ef7a",
-    "fixtures/profiles.json": "f5edcf7f5f91be00572f8bd42d6b480f6140057cc4bb6bd6647f747c5d6bd92c",
-    "fixtures/wire/valid.ndjson": "7b9f411de8a08870a623ffe245a9b57aa2bf1d024a25942f0b6715308a97f6a8",
-    "fixtures/wire/invalid.ndjson": "d2d3b228485dab664c64111bace10ef5422f5313e01d1f72f687f89a28b061f8",
-    "fixtures/traces/index.json": "ea35f1ba460185562c91d209f964f3c2d8b8f03e061dcf0e982b4b3e968063cd",
+    "assets/registry.json": "7652c152a087adf4697c89616760e326ead91351e9640cbd607e0ded54339fde",
+    "fixtures/profiles.json": "a460bdf62e7ef00b98a81c4ee5ed4484e87dda188210b57efe10651029bca811",
+    "fixtures/wire/valid.ndjson": "37582846b72cb3964295ef040c66b6ac11cf91789ced15cb74854445d24aa337",
+    "fixtures/wire/invalid.ndjson": "a5d6aaecc0800d000881961e3e11424efd24bca19a5b8d32ab1cd60a7a6bc7cd",
+    "fixtures/traces/index.json": "8d89b5596b391a6666d1a383258e1fc56e764f66401ebc945c65175e4f073228",
     "fixtures/capsules.json": "eb1e8eae3c52ce610344cb440c4eaf6c6cda74671c72f1edcc682ea92d3a5fa6",
-    "WIRE_EXAMPLES.md": "947af6421d423244964d1fc78aa683cd88c254dc87b94d58da305380d787410c"
+    "WIRE_EXAMPLES.md": "27a7ef5748902bd58026f053808c64503372b5b96dbacdfa8916865d1c1e8784"
   },
-  "traces_sha256": "f93fb02c357ee0e3b565eccee5751c9b6baf9971c6bf268ce833d5d8ed15c1e9"
+  "traces_sha256": "506eb0ad4429bb2c59d0e6d3f78cbc9f84327c7aa359f2f6907ddaf43890d27f"
 }

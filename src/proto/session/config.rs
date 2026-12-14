@@ -696,14 +696,23 @@ pub enum Cap<T = u64> {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
 pub enum UniCredit {
     /// Staged credit (the default): `initial_max_streams_uni` is 16. The
-    /// first accept raises the target to 256. A shared listener grants as
+    /// first accept raises the target to 256. Each session grants as
     /// many slots as its memory budget backs and retries a short grant
     /// when memory is returned.
     #[default]
     Staged,
     /// This many concurrently (0: none; at most [`MAX_STREAM_CREDIT`]).
-    /// A finite shared listener may grant that concurrency in batches.
+    /// A finite budget funds that concurrency in batches.
     Limit(u64),
+}
+
+impl UniCredit {
+    pub(super) fn initial(self) -> u64 {
+        match self {
+            Self::Staged => STAGED_UNI_STREAMS.0,
+            Self::Limit(n) => n,
+        }
+    }
 }
 
 /// The `initial_max_streams_uni` of an unset `max_incoming_uni_streams`,
@@ -822,7 +831,7 @@ pub struct Config {
     pub peer_quality_max_age: Option<Duration>,
     /// Lifetime of minimum protocol RTT evidence, defaulting to 300 seconds.
     pub min_rtt_evidence_validity: Option<Duration>,
-    /// Initial stream receive window (default 256 KiB).
+    /// Initial stream receive window (default 256 KiB, at least 1).
     pub initial_stream_receive_window: u64,
     /// Cap of auto-tuned stream windows (default [`Cap::Auto`]: at least
     /// [`STREAM_WINDOW_FLOOR`], 64 MiB, K x the BDP of the 1 Gbit/s x
@@ -833,22 +842,23 @@ pub struct Config {
     /// `max_stream_receive_window` (default 100 us): each window is the
     /// arrival rate times max(4 x `RTT_min`, B).
     pub latency_budget: Duration,
-    /// Initial session receive window (default 1 MiB, minimum 16 KiB).
+    /// Initial session receive window (default 1 MiB, at least 1).
     pub initial_connection_receive_window: u64,
     /// Cap of the auto-tuned session window. The default [`Cap::Auto`]
     /// grows within the space the session can reserve for receive credit.
     pub max_connection_receive_window: Cap,
     /// Memory budget of a standalone session (default [`DEFAULT_MEMORY_BUDGET`],
-    /// 1 GiB, and `None` for unlimited). Accepted sessions share the
+    /// 1 GiB per session when omitted). Clone a handle to share commitments,
+    /// or use `Some(MemoryBudget::new(None))` for unlimited. Accepted sessions share the
     /// listener's budget. Admission reserves receive credit before sending
     /// transport parameters. It reduces the initial connection credit to
-    /// what fits and refuses the session if it cannot reserve 16 KiB of
-    /// connection credit and carrier working space.
-    pub memory_budget: Option<u64>,
+    /// what fits and refuses the session if it cannot reserve 16 KiB (or the
+    /// configured initial window when smaller) of connection credit and carrier working space.
+    pub memory_budget: Option<crate::MemoryBudget>,
     /// Concurrent bidirectional streams the peer may open (default 256),
     /// up to [`MAX_STREAM_CREDIT`]. An application that never accepts peer
-    /// streams sets 0. A listener with a finite shared budget may grant
-    /// this concurrency in batches as the peer needs it.
+    /// streams sets 0. A finite budget funds this concurrency in batches
+    /// as the peer needs it.
     pub max_incoming_streams: u64,
     /// Concurrent unidirectional streams the peer may open. The default,
     /// [`UniCredit::Staged`], funds more slots on the first accept call.
@@ -864,13 +874,13 @@ pub struct Config {
     pub datagram_send_queue: usize,
     /// Payload bytes the session holds for sending datagrams (default
     /// [`DEFAULT_DATAGRAM_SEND_BYTES`], 1 MiB): the session queue, every
-    /// stream's send queue, extra copies waiting for dispatch and native
+    /// stream's send queue, queued and committed unsent capsules, copies and native
     /// submissions whose carrier outcome is not settled yet, one bound for
-    /// originals and copies together. An original that does not fit drops
-    /// the oldest queued originals; a copy that does not fit is not made
-    /// (counted as a copy degraded by budget). A single datagram larger
-    /// than the bound is kept alone. It has no unlimited setting: it is a
-    /// memory bound.
+    /// originals and copies together. A session datagram cannot evict
+    /// protected entries and leaves all queues intact on refusal. Packet
+    /// streams evict the oldest eligible entries and then admit even if
+    /// protected entries prevent fitting. Copies never evict originals.
+    /// A single oversized datagram may be held alone.
     pub datagram_send_bytes: std::num::NonZeroUsize,
     /// Additional datagram limits and defaults. An unset value uses [`super::DatagramConfig::default`].
     pub datagram: Option<Arc<super::DatagramConfig>>,
@@ -883,15 +893,10 @@ pub struct Config {
     /// natively submitted datagrams and its queued capsules together. The
     /// stream's oldest evictable entries make room. Without this bound,
     /// sending is still bound by the session's send limits
-    /// (`datagram_send_queue`, `datagram_send_bytes`), while received stream
-    /// datagrams never count against `datagram_receive_bytes`: with
-    /// [`DatagramConfig::stream_receive_bytes`](super::DatagramConfig::stream_receive_bytes)
-    /// also `None`, only the queueing delay and the receive lifetime drop
-    /// from a stream's receive queue.
+    /// (`datagram_send_queue`, `datagram_send_bytes`) and receiving by the session total.
     pub datagram_stream_queue: Option<usize>,
-    /// Payload bytes of the received session datagrams and of those held
-    /// for streams not opened yet, together (default 1 MiB, at least 1);
-    /// stream queues are bounded by their own limits and do not count.
+    /// Total payload across stream, session, unopened and receive-limiter queues
+    /// (default 1 MiB, at least 1). The largest queue sheds its oldest packet first.
     pub datagram_receive_bytes: usize,
     /// The target queueing delay of every datagram queue: the send queue,
     /// the session receive queue and each stream's (default `Some(20 ms)`;
@@ -904,16 +909,9 @@ pub struct Config {
     /// near the delay its traffic tolerates (20 to 50 ms for interactive
     /// traffic).
     pub datagram_queue_delay: Option<Duration>,
-    /// Written-but-unreleased bytes per session before writes wait
-    /// (default 4 MiB): unsent on a single pipe, unacknowledged in a
-    /// multipath session. Shared fairly between stream directions, each of
-    /// which can always hold 64 KiB.
+    /// Unsent stream bytes shared fairly across directions (default 4 MiB).
+    /// Each direction has a 64 KiB floor subject to its own limit and backing.
     pub send_buffer: u64,
-    /// Maximum buffered and retained stream bytes in the session. The
-    /// [`Cap::Auto`] default relies on live backing reservations from the
-    /// session memory domain.
-    /// A fixed value below `send_buffer` is a configuration error.
-    pub send_buffer_max: Cap,
     /// The largest Frames field of the records this endpoint sends, before
     /// the peer's `max_record_size` caps it (default 16382, one TLS record; at least
     /// 8192, the carrier record floor, and no upper bound: a cap that the peer's limit
@@ -1333,7 +1331,7 @@ impl Default for Config {
             latency_budget: DEFAULT_LATENCY_BUDGET,
             initial_connection_receive_window: 1024 * 1024,
             max_connection_receive_window: Cap::Auto,
-            memory_budget: Some(DEFAULT_MEMORY_BUDGET),
+            memory_budget: None,
             max_incoming_streams: 256,
             max_incoming_uni_streams: UniCredit::Staged,
             enable_datagrams: false,
@@ -1345,7 +1343,6 @@ impl Default for Config {
             datagram_receive_bytes: 1024 * 1024,
             datagram_queue_delay: Some(super::codel::DEFAULT_DATAGRAM_QUEUE_DELAY),
             send_buffer: 4 * 1024 * 1024,
-            send_buffer_max: Cap::Auto,
             max_send_record: crate::util::usize_sat(crate::proto::params::DEFAULT_MAX_RECORD_SIZE),
             session_policy: SessionPolicy::default(),
             clock_domain: super::ClockDomain::default(),
@@ -1537,7 +1534,7 @@ impl Config {
     /// The Maximum Preamble Size this endpoint announces: 4096, or its
     /// smallest initial stream window when that is smaller.
     pub(super) fn preamble_limit(&self) -> u64 {
-        self.initial_stream_receive_window.clamp(1, 4096)
+        self.initial_stream_receive_window.min(4096)
     }
 
     /// A stream's own cap of auto-tuning: a fixed cap, or none (the
@@ -1561,8 +1558,9 @@ impl Config {
             .unwrap_or(self.session_policy.limits)
     }
 
-    /// The initial transport parameters a session of this configuration
-    /// sends, nonces and keys aside (zero).
+    /// Requested transport parameters before memory admission, with zero
+    /// nonces and keys. Admission can reduce the initial connection window
+    /// and advertise a first batch of the requested stream concurrency.
     #[must_use]
     pub fn initial_parameters(&self) -> TransportParameters {
         self.transport_parameters(None, [0; 16], [0; 16])
@@ -1597,10 +1595,7 @@ impl Config {
             initial_max_stream_data_bidi_remote: Some(window),
             initial_max_stream_data_uni: Some(window),
             initial_max_streams_bidi: Some(self.max_incoming_streams),
-            initial_max_streams_uni: Some(match self.max_incoming_uni_streams {
-                UniCredit::Limit(n) => n,
-                UniCredit::Staged => STAGED_UNI_STREAMS.0,
-            }),
+            initial_max_streams_uni: Some(self.max_incoming_uni_streams.initial()),
             reset_stream_at: true,
             max_datagram_frame_size: self.enable_datagrams.then_some(ZMUX_MAX_RECORD_SIZE),
             max_record_size: Some(ZMUX_MAX_RECORD_SIZE),
@@ -1615,7 +1610,7 @@ impl Config {
                 max_lanes: self.max_lanes,
                 lane_key,
             }),
-            zmux_datagram_family: true,
+            zmux_family: true,
             // A pipe that a multipath session joins may have a datagram
             // channel; a single-pipe session announces it only when its
             // bootstrap carrier has one ([`super::SessionCore::set_pipe_channel`]).
@@ -1641,7 +1636,8 @@ impl Config {
         (id, value)
     }
 
-    /// Resolves this session's shaping limits before a secure Establish writes.
+    /// Resolves this session's shaping budget and local limits before a secure Establish
+    /// writes.
     ///
     /// The budget source is sampled once. Use this same configuration for
     /// the resulting session so its receipt checks use the sampled budget.
@@ -1652,16 +1648,17 @@ impl Config {
     pub fn prepare_establish_shaping(
         &mut self,
         role: crate::Role,
-    ) -> Result<super::shaping::Limits, crate::InvalidConfig> {
-        let limits = self.shaping_limits.as_deref().copied().unwrap_or_default();
+    ) -> Result<(super::shaping::Budget, super::shaping::Limits), crate::InvalidConfig> {
+        let limits = self.shaping_limits.as_deref().cloned().unwrap_or_default();
         limits.validate()?;
         if self.shaper.is_none() {
-            return Ok(limits);
+            return Ok((super::shaping::Budget::lightweight(), limits));
         }
         let budget = self.ask_shaping_budget(role)?;
         budget.validate_under(&limits)?;
-        self.shaping_budget = Some(super::shaping::ShapingBudget::new(move || budget));
-        Ok(limits.under(&budget))
+        let sampled = budget.clone();
+        self.shaping_budget = Some(super::shaping::ShapingBudget::new(move || sampled.clone()));
+        Ok((budget, limits))
     }
 
     /// One session's budget for an end of `role`: [`Config::shaping_budget`]
@@ -1710,11 +1707,6 @@ impl Config {
     /// The keep-alive period in effect; `None` when off.
     pub(crate) fn keep_alive(&self) -> Option<Duration> {
         self.liveness.keep_alive_period
-    }
-
-    /// The memory budget in effect; `None` when unlimited.
-    pub(crate) fn memory_budget(&self) -> Option<u64> {
-        self.memory_budget
     }
 
     /// The standby probe interval in effect; `None` when off.
@@ -1795,16 +1787,22 @@ impl Config {
             Cap::Auto => u64::MAX,
             Cap::Fixed(v) => v,
         };
+        if self.initial_stream_receive_window == 0 {
+            return Err(crate::InvalidConfig::new(
+                "initial_stream_receive_window",
+                "zero",
+            ));
+        }
         if self.initial_stream_receive_window > fixed(self.max_stream_receive_window) {
             return Err(crate::InvalidConfig::new(
                 "initial_stream_receive_window",
                 "above max_stream_receive_window",
             ));
         }
-        if self.initial_connection_receive_window < super::memory::MIN_INITIAL {
+        if self.initial_connection_receive_window == 0 {
             return Err(crate::InvalidConfig::new(
                 "initial_connection_receive_window",
-                "below 16 KiB",
+                "zero",
             ));
         }
         if self.initial_connection_receive_window > fixed(self.max_connection_receive_window) {
@@ -1946,14 +1944,6 @@ impl Config {
             return Err(crate::InvalidConfig::new(
                 "join_timeout",
                 "above the maximum join deadline of 60 s",
-            ));
-        }
-        if let (Cap::Fixed(max), b) = (self.send_buffer_max, self.send_buffer)
-            && max < b
-        {
-            return Err(crate::InvalidConfig::new(
-                "send_buffer_max",
-                "below send_buffer",
             ));
         }
         self.redial_backoff

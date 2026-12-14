@@ -35,7 +35,7 @@ impl Pins {
 /// Why an entry leaves the table.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(super) enum Removal {
-    /// Bound eviction or age/weight pruning: counted.
+    /// Bound eviction: counted.
     Evict,
     /// An empty entry after an attempt: indistinguishable from absence.
     Empty,

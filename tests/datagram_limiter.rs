@@ -134,7 +134,7 @@ async fn datagram_limiters_run_outside_the_session_lock() {
     assert_eq!(server.read_datagram().await.unwrap(), &b"one"[..]);
     let (mut tx, _rx) = client.open_bi().await.unwrap();
     tx.write_all(b"open").await.unwrap();
-    tx.send_datagram(1, Bytes::from_static(b"two")).unwrap();
+    tx.try_send_datagram(1, Bytes::from_static(b"two")).unwrap();
     let (_stx, srx) = server.accept_bi().await.unwrap();
     let d = srx.read_datagram().await.unwrap();
     assert_eq!((d.context, d.payload), (1, Bytes::from_static(b"two")));
@@ -179,7 +179,7 @@ fn blocking_datagram_limiters_run_outside_the_session_lock() {
     assert_eq!(server.read_datagram().unwrap(), &b"one"[..]);
     let (mut tx, _rx) = client.open_bi().unwrap();
     tx.write_all(b"open").unwrap();
-    tx.send_datagram(1, Bytes::from_static(b"two")).unwrap();
+    tx.try_send_datagram(1, Bytes::from_static(b"two")).unwrap();
     let (_stx, srx) = server.accept_bi().unwrap();
     let d = srx.read_datagram().unwrap();
     assert_eq!((d.context, d.payload), (1, Bytes::from_static(b"two")));

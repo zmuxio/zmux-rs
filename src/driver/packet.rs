@@ -3,7 +3,6 @@
 //! RFC 9297 DATAGRAM capsule in the stream's bytes. A helper over the
 //! stream and datagram operations: the session keeps no state for it.
 
-use std::fmt;
 use std::future::poll_fn;
 use std::pin::pin;
 use std::task::{Context, Poll};
@@ -78,70 +77,7 @@ pub enum Sent {
     CapsuleQueued,
 }
 
-/// Why a packet operation failed.
-#[derive(Debug, Clone, PartialEq, Eq)]
-#[non_exhaustive]
-pub enum PacketError {
-    /// The payload is larger than `max`: the stream's packet bound, or for
-    /// [`SendPolicy::DatagramOnly`] the stream's largest datagram now.
-    TooLarge {
-        /// The largest payload.
-        max: usize,
-    },
-    /// The Context ID is not below 2^62.
-    InvalidContext,
-    /// [`SendPolicy::DatagramOnly`] without datagrams on the session.
-    NotNegotiated,
-    /// The peer's bytes were malformed (a capsule above the bound, or the
-    /// stream ended inside one): the stream was reset and stopped with
-    /// `ZMUX_PACKET_ERROR`.
-    Malformed,
-    /// The stream failed.
-    Stream(StreamError),
-    /// The stream's datagram could not be sent.
-    Datagram(DatagramError),
-}
-
-impl fmt::Display for PacketError {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        match self {
-            Self::TooLarge { max } => write!(f, "packet larger than {max} bytes"),
-            Self::InvalidContext => f.write_str("context ID out of range"),
-            Self::NotNegotiated => f.write_str("datagrams not in use on the session"),
-            Self::Malformed => f.write_str("malformed packet stream"),
-            Self::Stream(e) => write!(f, "stream: {e}"),
-            Self::Datagram(e) => write!(f, "datagram: {e}"),
-        }
-    }
-}
-
-impl std::error::Error for PacketError {
-    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
-        match self {
-            Self::Stream(e) => Some(e),
-            Self::Datagram(e) => Some(e),
-            _ => None,
-        }
-    }
-}
-
-impl From<StreamError> for PacketError {
-    fn from(e: StreamError) -> Self {
-        Self::Stream(e)
-    }
-}
-
-impl From<PacketError> for std::io::Error {
-    fn from(e: PacketError) -> Self {
-        match e {
-            PacketError::Stream(s) => s.into(),
-            PacketError::Datagram(d) => d.into(),
-            PacketError::Malformed => Self::new(std::io::ErrorKind::InvalidData, e),
-            PacketError::NotNegotiated => Self::new(std::io::ErrorKind::Unsupported, e),
-            _ => Self::new(std::io::ErrorKind::InvalidInput, e),
-        }
-    }
-}
+use crate::PacketError;
 
 /// The counters of a packet stream or of one of its halves. The sending
 /// counters are the session's, per stream; the receiving ones the
@@ -530,7 +466,7 @@ impl PacketSender {
             Ok(sent) => Ok(sent),
             Err(DatagramError::TooLarge { max }) => Err(PacketError::TooLarge { max }),
             Err(DatagramError::NotNegotiated) => Err(PacketError::NotNegotiated),
-            Err(error) => Err(PacketError::Datagram(error)),
+            Err(error) => Err(error.into()),
         }
     }
 

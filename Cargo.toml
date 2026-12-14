@@ -1,6 +1,6 @@
 [package]
 name = "zmux"
-version = "1.4.4"
+version = "1.4.5"
 edition = "2024"
 rust-version = "1.95"
 license = "Apache-2.0"
@@ -58,15 +58,15 @@ chacha20poly1305 = { version = "0.11", default-features = false, features = ["al
 # The tokio driver's single-waker slots (a pipe's read waker, a maintainer's stop).
 atomic-waker = { version = "1.1.2", optional = true }
 bytes = "1.12.2"
-getrandom = "0.4.3"
+getrandom = "0.4.4"
 hmac = { version = "0.13", features = ["zeroize"] }
 # The ML-KEM-768 of Group 2 (Join and session epochs) and of the Establish Profiles.
-libcrux-ml-kem = { version = "=0.0.12", default-features = false, features = ["mlkem768", "std"] }
+libcrux-ml-kem = { version = "=0.0.13", default-features = false, features = ["mlkem768", "std"] }
 sha2 = { version = "0.11.3", features = ["zeroize"] }
-serde = { version = "1.0.229", features = ["derive"], optional = true }
-serde_json = { version = "1.0.154", optional = true }
+serde = { version = "1.0.230", features = ["derive"], optional = true }
+serde_json = { version = "1.0.157", optional = true }
 time = { version = "0.3.55", features = ["serde-well-known"], optional = true }
-tokio = { version = "1.54.1", optional = true, features = ["sync", "macros"] }
+tokio = { version = "1.54.2", optional = true, features = ["sync", "macros"] }
 # The X25519 of Groups 1 and 2 and of the Establish Profiles.
 x25519-dalek = { version = "3", features = ["static_secrets"] }
 
@@ -77,18 +77,18 @@ libc = { version = "0.2.191", optional = true }
 [dev-dependencies]
 criterion = { version = "0.8.2", default-features = false, features = ["cargo_bench_support"] }
 proptest = { version = "1.12.0", default-features = false, features = ["std"] }
-serde = { version = "1.0.229", features = ["derive"] }
-serde_json = "1.0.154"
-tokio = { version = "1.54.1", features = ["full", "test-util"] }
+serde = { version = "1.0.230", features = ["derive"] }
+serde_json = "1.0.157"
+tokio = { version = "1.54.2", features = ["full", "test-util"] }
 zmux = { path = ".", features = ["test-hooks", "blocking", "seal-chacha"] }
 # TLS-over-TCP carrier of the benches only; the library has no TLS dependency.
 zmux-testcert = { path = "testcert" }
-rustls = { version = "0.23.48", default-features = false, features = ["ring", "std"] }
+rustls = { version = "0.23.49", default-features = false, features = ["ring", "std"] }
 tokio-rustls = { version = "0.26.6", default-features = false, features = ["ring"] }
 
 [target.'cfg(windows)'.dev-dependencies]
 # Queue an overlapped receive before exercising the blocking TCP closer.
-windows-sys = { version = "0.101.0", features = ["Win32_Foundation", "Win32_Networking_WinSock", "Win32_System_IO"] }
+windows-sys = { version = "0.101.0", features = ["Win32_Foundation", "Win32_Networking_WinSock", "Win32_System_IO", "Win32_System_Threading"] }
 
 # Model checking of the drivers' synchronization units (src/driver/loom.rs):
 # LOOM_MAX_PREEMPTIONS=2 RUSTFLAGS="--cfg loom" CARGO_TARGET_DIR=target/loom \
@@ -101,7 +101,7 @@ loom = { version = "0.7.3", features = ["futures"] }
 # RUSTFLAGS="--cfg shuttle" CARGO_TARGET_DIR=target/shuttle \
 #     cargo test --lib --release --features blocking shuttle
 [target.'cfg(shuttle)'.dev-dependencies]
-shuttle = "0.9.11"
+shuttle = "0.9.12"
 
 [[bench]]
 name = "codec"
@@ -109,6 +109,10 @@ harness = false
 
 [[bench]]
 name = "mpsched"
+harness = false
+
+[[bench]]
+name = "z19"
 harness = false
 
 [workspace.lints.rust]

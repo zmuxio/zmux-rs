@@ -80,6 +80,14 @@ pub(crate) trait Carrier: Sized + Send {
         let _ = identity;
         presenter
     }
+    /// The configuration selected for the Establish, retained by the presenter.
+    fn configure_establish(
+        presenter: &mut Self::Presenter,
+        mode: RecordMode,
+    ) -> impl Future<Output = Option<&mut zmux::Config>> + Send {
+        let _ = (presenter, mode);
+        std::future::ready(None)
+    }
     /// The first flight of the session the listener presents on this carrier, for the
     /// carrier its Establish in `mode` gives: one unit per carrier write, empty when none is
     /// presented.
@@ -90,6 +98,10 @@ pub(crate) trait Carrier: Sized + Send {
     ) -> impl Future<Output = Vec<Vec<u8>>> + Send + 'a {
         let _ = (presenter, mode);
         std::future::ready(Vec::new())
+    }
+    /// Drops the first flight without dropping its configuration if it cannot be embedded.
+    fn discard_first_flight(presenter: &mut Self::Presenter) {
+        let _ = presenter;
     }
     /// The finished carrier with the PSK identity of its Establish, if any.
     fn psk_identity(self, identity: Option<Vec<u8>>) -> Self {
@@ -168,13 +180,21 @@ impl Carrier for zmux::PipeIo {
     fn identify(presenter: Self::Presenter, identity: Vec<u8>) -> Self::Presenter {
         presenter.with_psk_identity(identity)
     }
+    async fn configure_establish(
+        presenter: &mut Self::Presenter,
+        mode: RecordMode,
+    ) -> Option<&mut zmux::Config> {
+        presenter.configure_establish(mode).await
+    }
     fn first_flight<'a>(
         &self,
         presenter: &'a mut Self::Presenter,
         mode: RecordMode,
     ) -> impl Future<Output = Vec<Vec<u8>>> + Send + 'a {
-        let flight = presenter.established_first_flight(self, mode);
-        async move { flight.await.to_vec() }
+        std::future::ready(presenter.configured_establish_flight(self, mode).to_vec())
+    }
+    fn discard_first_flight(presenter: &mut Self::Presenter) {
+        presenter.discard_establish_flight();
     }
     fn psk_identity(self, identity: Option<Vec<u8>>) -> Self {
         match identity {
@@ -274,12 +294,21 @@ impl Carrier for zmux::blocking::PipeIo {
     fn identify(presenter: Self::Presenter, identity: Vec<u8>) -> Self::Presenter {
         presenter.with_psk_identity(identity)
     }
+    async fn configure_establish(
+        presenter: &mut Self::Presenter,
+        _: RecordMode,
+    ) -> Option<&mut zmux::Config> {
+        presenter.configure_establish()
+    }
     fn first_flight<'a>(
         &self,
         presenter: &'a mut Self::Presenter,
         mode: RecordMode,
     ) -> impl Future<Output = Vec<Vec<u8>>> + Send + 'a {
-        std::future::ready(presenter.established_first_flight(self, mode).to_vec())
+        std::future::ready(presenter.configured_establish_flight(self, mode).to_vec())
+    }
+    fn discard_first_flight(presenter: &mut Self::Presenter) {
+        presenter.discard_establish_flight();
     }
     fn psk_identity(self, identity: Option<Vec<u8>>) -> Self {
         match identity {

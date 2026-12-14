@@ -8,7 +8,7 @@ use std::sync::{Arc, Mutex};
 use zmux::proto::listener::RejectError;
 use zmux::proto::seal::{Dispatch, Framing, RecordMode, Secret, dispatch};
 use zmux::proto::session::CLOSE_HANDOFF_LIMIT;
-use zmux::shaping::{HandshakeShaper, Limits, message_len};
+use zmux::shaping::{Budget, HandshakeShaper, Limits, message_len};
 use zmux::{Decision, InboundTransform};
 use zmux_seal_proto::{Error, Hello, Profile, Responder, ResponderKeys};
 
@@ -143,8 +143,11 @@ pub struct ServerOptions {
     /// The check of a Hello's mode; unset passes only Sealed. Joins have their own,
     /// `Config::allow_record_mode`.
     pub allow_record_mode: Option<ModeCheck>,
-    /// Plans the handshake's messages; unset: none.
+    /// Plans the handshake's messages; unset: the selected session's handshake shaper, if any.
     pub shaper: Option<HandshakeShaper>,
+    /// The budget the handshake's optional bytes pay under; unset: the selected
+    /// session's budget, or the built-in one without a session configuration.
+    pub shaping_budget: Option<Budget>,
     /// Bounds each outbound handshake plan before it is written.
     pub shaping_limits: Option<Limits>,
     /// Verifies clients from message 3; unset: clients are not verified, and only
@@ -175,6 +178,7 @@ impl Default for ServerOptions {
             handshake_limits: HandshakeLimits::default(),
             allow_record_mode: None,
             shaper: None,
+            shaping_budget: None,
             shaping_limits: None,
             client_verifier: None,
             local_context: Vec::new(),
@@ -187,7 +191,15 @@ impl Default for ServerOptions {
 }
 
 impl ServerOptions {
-    /// Uses a preselected session configuration's shaping limits for Reply.
+    fn shaping(&self) -> crate::establish::Shaping<'_> {
+        crate::establish::Shaping {
+            budget: self.shaping_budget.as_ref(),
+            limits: self.shaping_limits.as_ref(),
+        }
+    }
+
+    /// Uses a preselected session configuration's shaping budget and limits for Reply,
+    /// the local [`Self::shaping_limits`] tightening them.
     /// Use that configuration (or a clone) for sessions admitted by this transform.
     /// Select these limits before the reply, even if admission chooses other
     /// session settings after authenticating the client.
@@ -199,11 +211,13 @@ impl ServerOptions {
         &mut self,
         session: &mut zmux::Config,
     ) -> Result<(), zmux::InvalidConfig> {
-        self.shaping_limits = Some(crate::establish::session_shaping_limits(
+        let (budget, limits) = crate::establish::session_shaping(
             session,
             zmux::Role::Server,
-            self.shaping_limits,
-        )?);
+            self.shaping_limits.as_ref(),
+        )?;
+        self.shaping_budget = Some(budget);
+        self.shaping_limits = Some(limits);
         Ok(())
     }
 }
@@ -215,6 +229,7 @@ impl std::fmt::Debug for ServerOptions {
             .field("handshake_limits", &self.handshake_limits)
             .field("allow_record_mode", &self.allow_record_mode.is_some())
             .field("shaper", &self.shaper.is_some())
+            .field("shaping_budget", &self.shaping_budget)
             .field("shaping_limits", &self.shaping_limits.is_some())
             .field("client_verifier", &self.client_verifier.is_some())
             .field("local_context", &self.local_context)
@@ -320,11 +335,12 @@ impl ServerConfig {
     /// In Profiles 1 and 3, message 2 carries the parameters of the session the carrier
     /// would start as its carrier first bytes (secure-carrier/SPEC.md Section 6.3), when the
     /// listener would start one and they fit within the message's 8192 bytes; otherwise,
-    /// and in Profiles 4 and 5, they follow once message 3 verified. The session is then
+    /// and in Profiles 4 and 5, they follow once message 3 verified. The session is
     /// configured ([`zmux::ListenerConfig::session_config`]) before message 2, with what
     /// the carrier is known to be by then: its source, the admission's value, and the TLS
     /// below unless the records are Sealed, not the value the gate commits. Its Locator is
-    /// registered, and the session started, only once message 3 verified.
+    /// registered, and the session started, only once message 3 verified. The reply
+    /// uses the session's sampled shaping budget unless an explicit one was supplied.
     #[must_use]
     pub fn transform(self) -> InboundTransform {
         let this = Arc::new(self);
@@ -560,25 +576,20 @@ impl ServerConfig {
             proof_placeholder(self.options.signer.as_ref())
         }))
         .map_err(|_| refuse("signer_error"))?;
-        let plan = plan_of::<C>(
-            &p.wait(clock),
-            p.kind(),
-            (self.options.shaper.as_ref(), profile),
-            self.options.shaping_limits.as_ref(),
-            "reply",
-        )
-        .await;
-        // Embed parameters only when the PSK client offered to receive them.
-        let (payload, mut receipt, presented_parameters) = reply_payload(
-            p,
-            &mut presenter,
-            &plan,
-            (profile, with_psk.then_some(&handle[..]), mode),
-            with_psk && first.accepts_first_bytes(),
-            [&value, &own, &proof],
-        )
-        .await
-        .map_err(|e| refuse(e.class()))?;
+        if with_psk && let Some(presenting) = presenter.take() {
+            presenter = Some(C::identify(presenting, handle.clone()));
+        }
+        // Profiles 1 and 3 carry the first bytes in message 2 when they fit (Section 6.3).
+        let (payload, mut receipt, presented_parameters) = self
+            .reply_payload(
+                p,
+                &mut presenter,
+                clock,
+                (profile, mode),
+                with_psk,
+                [&value, &own, &proof],
+            )
+            .await?;
         let (msg, wait) = match &self.options.signer {
             None => reply.write_reply(&payload).map_err(|e| refuse(e.class()))?,
             Some(signer) => {
@@ -674,6 +685,82 @@ impl ServerConfig {
             .presented(presenter))
     }
 
+    /// Selects the Reply shaping and builds the message 2 payload and receipt.
+    /// The payload includes carrier first bytes when the presenter can supply them.
+    async fn reply_payload<C: Carrier>(
+        &self,
+        p: &mut C,
+        presenter: &mut Option<C::Presenter>,
+        clock: &zmux::ClockDomain,
+        (profile, mode): (Profile, RecordMode),
+        carries_first_bytes: bool,
+        [credential, app_data, proof]: [&[u8]; 3],
+    ) -> io::Result<(Vec<u8>, zmux::shaping::EstablishReceipt, bool)> {
+        let mut shaper = self.options.shaper.clone();
+        let mut policy = None;
+        if let Some(presenting) = presenter.as_mut()
+            && let Some(session) = C::configure_establish(presenting, mode).await
+        {
+            if shaper.is_none() {
+                shaper.clone_from(&session.handshake_shaper);
+            }
+            if self.options.shaping_budget.is_none() {
+                policy = Some(
+                    crate::establish::session_shaping(
+                        session,
+                        zmux::Role::Server,
+                        self.options.shaping_limits.as_ref(),
+                    )
+                    .map_err(|e| {
+                        io::Error::other(
+                            RejectError::establish(
+                                Some(profile.value()),
+                                Some(mode),
+                                Error::InvalidConfig.class(),
+                            )
+                            .with_source(e),
+                        )
+                    })?,
+                );
+            }
+        }
+        let shaping = policy.as_ref().map_or_else(
+            || self.options.shaping(),
+            |(budget, limits)| crate::establish::Shaping {
+                budget: Some(budget),
+                limits: Some(limits),
+            },
+        );
+        let plan = plan_of::<C>(
+            &p.wait(clock),
+            p.kind(),
+            (shaper.as_ref(), profile),
+            shaping,
+            "reply",
+        )
+        .await;
+        let framing = p.framing();
+        let stream = framing == Framing::ByteStream;
+        let over = usize::from(p.overhead());
+        let fits = |first: &[u8]| {
+            let items = message_items(credential, app_data, first, proof);
+            let noise =
+                profile.empty_message_len(1) + zmux::proto::seal::encode_payload(&items).len();
+            message_len(stream, noise, over).saturating_sub(over)
+                <= zmux::proto::seal::HANDSHAKE_MESSAGE_FLOOR
+        };
+        let first = first_bytes(p, presenter, (carries_first_bytes, mode), fits).await;
+        let (payload, receipt) = shaped_payload(
+            &plan,
+            (1, profile),
+            &message_items(credential, app_data, &first, proof),
+            (|noise| message_len(stream, noise, over), over),
+            (shaping, &[]),
+        )
+        .map_err(|e| reject(Some(profile.value()), Some(mode), e.class()))?;
+        Ok((payload, receipt, !first.is_empty()))
+    }
+
     async fn verify_finish(
         &self,
         complete: &zmux_seal_proto::Complete,
@@ -741,60 +828,26 @@ impl ServerConfig {
 
 /// The carrier first bytes of a message 2 in Profiles 1 and 3: the first flight of the
 /// session the listener presents on the carrier (Section 6.3), whole, when it `fits` in the
-/// message. Otherwise none, and the presenter is dropped: the listener writes the
-/// parameters after the handshake. A carrier with Sealed records, or one of messages, takes
-/// them as its first record.
+/// message. Otherwise none, and the presenter keeps only the configuration: the listener
+/// writes the parameters after the handshake. A carrier with Sealed records, or one of
+/// messages, takes them as its first record.
 async fn first_bytes<C: Carrier>(
     p: &mut C,
     presenter: &mut Option<C::Presenter>,
-    (accepts_first_bytes, mode): (bool, RecordMode),
+    (carries_first_bytes, mode): (bool, RecordMode),
     fits: impl Fn(&[u8]) -> bool,
 ) -> Vec<u8> {
-    let Some(presenting) = presenter.as_mut().filter(|_| accepts_first_bytes) else {
-        *presenter = None;
+    let Some(presenting) = presenter.as_mut().filter(|_| carries_first_bytes) else {
         return Vec::new();
     };
     let units = p.first_flight(presenting, mode).await;
     let mut units = units.into_iter();
     let first = units.next().unwrap_or_default();
     if units.next().is_some() || !fits(&first) {
-        *presenter = None;
+        C::discard_first_flight(presenting);
         return Vec::new();
     }
     first
-}
-
-/// The payload of message 2 with its items `[credential, application data, proof]`, the
-/// carrier first bytes ([`first_bytes`]) among them, and its receipt.
-async fn reply_payload<C: Carrier>(
-    p: &mut C,
-    presenter: &mut Option<C::Presenter>,
-    plan: &zmux::shaping::UnitPlan,
-    (profile, identity, mode): (Profile, Option<&[u8]>, RecordMode),
-    accepts_first_bytes: bool,
-    [credential, app_data, proof]: [&[u8]; 3],
-) -> Result<(Vec<u8>, zmux::shaping::EstablishReceipt, bool), Error> {
-    let framing = p.framing();
-    let stream = framing == Framing::ByteStream;
-    let over = usize::from(p.overhead());
-    let fits = |first: &[u8]| {
-        let items = message_items(credential, app_data, first, proof);
-        let noise = profile.empty_message_len(1) + zmux::proto::seal::encode_payload(&items).len();
-        message_len(stream, noise, over).saturating_sub(over)
-            <= zmux::proto::seal::HANDSHAKE_MESSAGE_FLOOR
-    };
-    // The session is configured with what message 1 told: its PSK identity.
-    if let (Some(id), Some(presenting)) = (identity, presenter.take()) {
-        *presenter = Some(C::identify(presenting, id.to_vec()));
-    }
-    let first = first_bytes(p, presenter, (accepts_first_bytes, mode), fits).await;
-    let (payload, receipt) = shaped_payload(
-        plan,
-        (1, profile),
-        &message_items(credential, app_data, &first, proof),
-        (|noise| message_len(stream, noise, over), over),
-    )?;
-    Ok((payload, receipt, !first.is_empty()))
 }
 
 async fn sign_reply(

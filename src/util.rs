@@ -13,6 +13,49 @@ use std::time::{Duration, Instant};
 use hmac::{Hmac, KeyInit, Mac};
 use sha2::Sha256;
 
+/// One reusable page of scratch entries across adjacent ACK or write rounds.
+pub(crate) const SCRATCH_PAGE: usize = 4096;
+
+/// Keep small allocations warm. A quarter-full container can give back
+/// half its capacity and still double its occupancy before it grows again.
+pub(crate) fn spare_target(mut capacity: usize, len: usize) -> usize {
+    while capacity > 8 && len <= capacity / 4 {
+        capacity = (capacity / 2).max(8);
+    }
+    capacity
+}
+
+pub(crate) trait Reclaim {
+    fn reclaim(&mut self);
+}
+
+macro_rules! reclaim {
+    ($ty:ty) => {
+        impl<T> Reclaim for $ty {
+            fn reclaim(&mut self) {
+                let target = spare_target(self.capacity(), self.len());
+                if target < self.capacity() {
+                    self.shrink_to(target);
+                }
+            }
+        }
+    };
+}
+
+reclaim!(Vec<T>);
+reclaim!(std::collections::VecDeque<T>);
+
+impl<K: Eq + std::hash::Hash, V, S: std::hash::BuildHasher> Reclaim
+    for std::collections::HashMap<K, V, S>
+{
+    fn reclaim(&mut self) {
+        let target = spare_target(self.capacity(), self.len());
+        if target < self.capacity() {
+            self.shrink_to(target);
+        }
+    }
+}
+
 /// A multiplicative hasher for integer identifiers.
 #[derive(Default, Clone, Copy)]
 pub(crate) struct IdHasher(u64);
@@ -38,6 +81,7 @@ pub(crate) struct CapacityPool<T> {
     entries: Vec<(usize, T)>,
     weight: usize,
     limit: usize,
+    pressured: bool,
 }
 
 impl<T> CapacityPool<T> {
@@ -46,6 +90,40 @@ impl<T> CapacityPool<T> {
             entries: Vec::new(),
             weight: 0,
             limit,
+            pressured: false,
+        }
+    }
+
+    /// Flush idle storage on the first pressure edge. The limit stays
+    /// local to its pool and is available again after the last domain exits.
+    pub(crate) fn pressure(pool: &std::sync::Mutex<Self>, active: bool) {
+        let mut pool = pool
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        pool.pressured = active;
+        if active {
+            pool.clear();
+        }
+    }
+
+    /// Drop idle allocations without changing the shared pressure gate.
+    pub(crate) fn clear(&mut self) {
+        self.entries = Vec::new();
+        self.weight = 0;
+    }
+
+    /// Fixed-size pages have a bounded directory. Reserve it on the first
+    /// rent, so even a late burst of returns cannot grow it during an ACK.
+    pub(crate) fn take_page(&mut self, bytes: usize) -> Option<T> {
+        self.prepare_pages(bytes);
+        self.take(bytes..=bytes)
+    }
+
+    /// Variable-size directories also need at most one slot per page.
+    /// Reserve the slots at rent time even when the directory sizes vary.
+    pub(crate) fn prepare_pages(&mut self, page_bytes: usize) {
+        if !self.pressured && self.entries.capacity() == 0 {
+            self.entries.reserve_exact(self.limit / page_bytes);
         }
     }
 
@@ -59,8 +137,16 @@ impl<T> CapacityPool<T> {
         Some(value)
     }
 
+    /// A pressure flush can retire the directory while pages are on loan.
+    /// Leave rebuilding it to the next rent, never the returning ACK.
+    pub(crate) fn give_page(&mut self, bytes: usize, page: T) {
+        if self.entries.len() < self.entries.capacity() {
+            self.give(bytes, page);
+        }
+    }
+
     pub(crate) fn give(&mut self, weight: usize, value: T) {
-        if weight != 0 && weight <= self.limit - self.weight {
+        if !self.pressured && weight != 0 && weight <= self.limit - self.weight {
             self.weight += weight;
             self.entries.push((weight, value));
         }
@@ -211,6 +297,38 @@ pub fn wipe(bytes: &mut [u8]) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn page_returns_after_pressure_do_not_rebuild_the_directory() {
+        let pool = std::sync::Mutex::new(CapacityPool::new(64));
+        assert!(pool.lock().unwrap().take_page(8).is_none());
+        CapacityPool::pressure(&pool, true);
+        CapacityPool::pressure(&pool, false);
+        let mut pool = pool.lock().unwrap();
+        pool.give_page(8, 1);
+        assert_eq!(pool.entries.capacity(), 0);
+        assert!(pool.take_page(8).is_none());
+        let capacity = pool.entries.capacity();
+        for i in 0..8 {
+            pool.give_page(8, i);
+        }
+        assert_eq!(pool.weight, 64);
+        assert_eq!(pool.entries.capacity(), capacity);
+        assert_eq!(pool.take_page(8), Some(7));
+    }
+
+    #[test]
+    fn pressure_empties_capacity_pools_and_prevents_refill() {
+        let pool = std::sync::Mutex::new(CapacityPool::new(7));
+        pool.lock().unwrap().give(7, 1);
+        CapacityPool::pressure(&pool, true);
+        pool.lock().unwrap().give(7, 2);
+        CapacityPool::pressure(&pool, false);
+        let mut pool = pool.lock().unwrap();
+        assert!(pool.take(7..=7).is_none());
+        pool.give(7, 3);
+        assert_eq!(pool.take(7..=7), Some(3));
+    }
 
     #[test]
     fn wipe_zeroes_every_byte() {

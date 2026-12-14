@@ -198,7 +198,7 @@ async fn handle_sends_a_stream_datagram_while_a_write_is_in_flight() {
             assert_eq!(handle.path_datagram_size(7), path.payload);
             assert_eq!(handle.datagram_path(1 << 62), zmux::DatagramPath::default());
             handle
-                .send_datagram(7, bytes::Bytes::from_static(b"while writing"))
+                .try_send_datagram(7, bytes::Bytes::from_static(b"while writing"))
                 .unwrap();
             let got = srecv.read_datagram().await.unwrap();
             assert_eq!((got.context, &got.payload[..]), (7, &b"while writing"[..]));
@@ -210,7 +210,7 @@ async fn handle_sends_a_stream_datagram_while_a_write_is_in_flight() {
             handle.send_datagram(1 << 62, bytes::Bytes::new()),
             Err(zmux::DatagramError::InvalidOptions(error)) if error.field() == "datagram_context"
         ));
-        send.send_datagram(7, bytes::Bytes::from_static(b"part"))
+        send.try_send_datagram(7, bytes::Bytes::from_static(b"part"))
             .unwrap();
         assert_eq!(&srecv.read_datagram().await.unwrap().payload[..], b"part");
         drop(send);

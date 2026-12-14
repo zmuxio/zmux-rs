@@ -38,6 +38,23 @@ fn received(core: &mut SessionCore, now: Instant) -> Vec<Bytes> {
 }
 
 #[test]
+fn a_datagram_from_opaque_bytes_uses_a_funded_private_root() {
+    let mut p = pair(config(|_| {}), config(|_| {}));
+    // The view cannot prove its backing capacity. Keeping it would pin
+    // the entire allocation while charging only the visible prefix.
+    let storage = Bytes::from(vec![42; 128 * 1024]);
+    let body = storage.slice(..16 * 1024);
+    let original = body.as_ptr();
+    p.a.send_datagram(body, true, p.now).unwrap();
+    assert!(storage.is_unique());
+    assert_eq!(p.a.stats().memory.datagram_backing, 16 * 1024);
+    p.a.poll_transmit(core_pair::P0, p.now, &mut p.out);
+    let payload = p.out.chunks().find(|b| b.len() == 16 * 1024).unwrap();
+    assert_ne!(payload.as_ptr(), original);
+    assert!(payload.iter().all(|&b| b == 42));
+}
+
+#[test]
 fn the_send_queue_keeps_the_newest() {
     let mut p = pair(config(|c| c.datagram_send_queue = 2), config(|_| {}));
     for i in 0..3u8 {
@@ -163,8 +180,7 @@ fn to_an_unread_stream(b: Config, n: u8, len: usize) -> (Vec<(u64, Bytes)>, u64)
             .unwrap();
     }
     p.pump();
-    // A session datagram as large as B's whole receive bytes still fits:
-    // the stream queue holds none of them.
+    // Mix both queue types within the same session budget.
     let whole = p.b.config().datagram_receive_bytes.min(1000);
     p.a.send_datagram(Bytes::from(vec![0xee; whole]), true, p.now)
         .unwrap();
@@ -176,14 +192,14 @@ fn to_an_unread_stream(b: Config, n: u8, len: usize) -> (Vec<(u64, Bytes)>, u64)
 
 /// N18: a stream's datagram queue is bounded by its own bytes as well as
 /// its count, the oldest making room, each drop counted; unlimited bytes
-/// leave the count alone; the session's receive bytes do not count them.
+/// leave the count and session limit in force.
 #[test]
 fn the_stream_bytes_bound_each_stream_queue() {
     let kib4 = 4 * 1024;
     let (got, dropped) = to_an_unread_stream(
         config(|c| {
             c.datagram_config_mut().stream_receive_bytes = Some(16 * 1024);
-            c.datagram_receive_bytes = 1000;
+            c.datagram_receive_bytes = 64 * 1024;
         }),
         10,
         kib4,
@@ -195,7 +211,7 @@ fn the_stream_bytes_bound_each_stream_queue() {
     let (got, dropped) = to_an_unread_stream(
         config(|c| {
             c.datagram_config_mut().stream_receive_bytes = None;
-            c.datagram_receive_bytes = 1000;
+            c.datagram_receive_bytes = 64 * 1024;
         }),
         10,
         kib4,

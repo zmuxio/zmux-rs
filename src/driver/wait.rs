@@ -269,6 +269,10 @@ impl<K> List<K> {
     }
 }
 
+#[cfg(all(any(feature = "tokio", feature = "blocking"), not(loom)))]
+type WriteOffers =
+    std::collections::BTreeMap<Ticket, std::sync::Arc<crate::proto::memory::BudgetWait>>;
+
 /// The blocked operations of a session, woken by the core's events. Every
 /// wait, a stream's reads and writes included, may be shared: it waits in
 /// a list in arrival order under its own [`Ticket`] and leaves it when it
@@ -276,11 +280,12 @@ impl<K> List<K> {
 /// waits (`&self` calls from several tasks, a cancelled call next to a
 /// live one) without one taking another's wake-up. Openers wait their turn
 /// ([`OpenQueue`]). Lists exist from their first wait on: a session nobody
-/// waits on holds none, a stream's lists go with its handle, and a list of
+/// waits on holds none, a stream's lists go with the last wait, and a list of
 /// rare events goes again once it is empty ([`List::transient`]).
 pub(crate) struct Waiters<K> {
-    /// The lists of a stream ([`List::of_stream`]), kept until its handle
-    /// is gone, so that its waits do not allocate again.
+    #[cfg(all(any(feature = "tokio", feature = "blocking"), not(loom)))]
+    offers: Option<Box<WriteOffers>>,
+    /// Keep at most four small, empty lists between repeated wakes.
     streams: HashMap<List<K>, WaitList>,
     /// The session's other lists.
     session: Vec<(List<K>, WaitList)>,
@@ -290,6 +295,8 @@ pub(crate) struct Waiters<K> {
 impl<K> Default for Waiters<K> {
     fn default() -> Self {
         Self {
+            #[cfg(all(any(feature = "tokio", feature = "blocking"), not(loom)))]
+            offers: None,
             streams: HashMap::new(),
             session: Vec::new(),
             open: Default::default(),
@@ -335,8 +342,33 @@ impl<K: Copy + Eq + Hash> Waiters<K> {
         self.list(list).register(ticket, waker);
     }
 
+    #[cfg(all(any(feature = "tokio", feature = "blocking"), not(loom)))]
+    pub(crate) fn take_offer(
+        &mut self,
+        ticket: Ticket,
+    ) -> Option<std::sync::Arc<crate::proto::memory::BudgetWait>> {
+        let map = self.offers.as_mut()?;
+        let offer = map.remove(&ticket);
+        if map.is_empty() {
+            self.offers = None;
+        }
+        offer
+    }
+    #[cfg(all(any(feature = "tokio", feature = "blocking"), not(loom)))]
+    pub(crate) fn park_offer(
+        &mut self,
+        ticket: Ticket,
+        offer: std::sync::Arc<crate::proto::memory::BudgetWait>,
+    ) {
+        self.offers
+            .get_or_insert_with(Box::default)
+            .insert(ticket, offer);
+    }
+
     /// A wait leaves `list`.
     pub(crate) fn remove(&mut self, list: List<K>, ticket: Ticket) {
+        #[cfg(all(any(feature = "tokio", feature = "blocking"), not(loom)))]
+        self.take_offer(ticket);
         if let Some(l) = self.existing(list) {
             l.remove(ticket);
         }
@@ -346,6 +378,19 @@ impl<K: Copy + Eq + Hash> Waiters<K> {
     /// Drops a transient session list nobody waits in, and the session's
     /// list storage with the last list.
     fn drop_if_empty(&mut self, list: List<K>) {
+        if list.of_stream() {
+            if self.streams.get(&list).is_some_and(|wait| {
+                wait.is_empty() && (self.streams.len() > 4 || wait.waiters.capacity() > 4)
+            }) {
+                self.streams.remove(&list);
+                if self.streams.is_empty() {
+                    self.streams = HashMap::new();
+                } else if self.streams.len() < self.streams.capacity() / 4 {
+                    self.streams.shrink_to_fit();
+                }
+            }
+            return;
+        }
         if !list.transient() {
             return;
         }
@@ -358,6 +403,14 @@ impl<K: Copy + Eq + Hash> Waiters<K> {
             if self.session.is_empty() {
                 self.session = Vec::new();
             }
+        }
+    }
+
+    #[cfg(feature = "tokio")]
+    pub(crate) fn release_idle(&mut self) {
+        self.streams.retain(|_, list| !list.is_empty());
+        if self.streams.is_empty() {
+            self.streams = HashMap::new();
         }
     }
 
@@ -416,20 +469,20 @@ impl<K: Copy + Eq + Hash> Waiters<K> {
         for l in self.lists() {
             l.wake_all(wakes);
         }
+        self.streams = HashMap::new();
+        #[cfg(all(any(feature = "tokio", feature = "blocking"), not(loom)))]
+        {
+            self.offers = None;
+        }
         self.fail_opens(wakes);
     }
 
-    /// Entries held (registered waits, and the `stopped` and datagram lists
-    /// of a stream even when empty), for the leak tests ([`super::resources::Tables`]).
+    /// Registered waits, for the leak tests.
     #[cfg(feature = "test-hooks")]
     pub(crate) fn entries(&self) -> usize {
         self.streams
-            .iter()
-            .map(|(k, l)| match k {
-                // Kept for the stream's next read or write.
-                List::Readable(_) | List::Writable(_) => l.waiters.len(),
-                _ => l.waiters.len().max(1),
-            })
+            .values()
+            .map(|l| l.waiters.len())
             .sum::<usize>()
             + self
                 .session
@@ -494,9 +547,21 @@ impl<T: Waiting, R, F: FnMut(&mut T) -> Option<R> + Unpin> Future for Wait<'_, T
     type Output = R;
 
     fn poll(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<R> {
-        let this = self.get_mut();
+        self.get_mut().poll_with(cx, |step, state, _| step(state))
+    }
+}
+
+impl<T: Waiting, F> Wait<'_, T, F> {
+    /// Register the same task with an external admission source while
+    /// retaining the session ticket for close and cancellation.
+    pub(crate) fn poll_with<R>(
+        &mut self,
+        cx: &Context<'_>,
+        poll: impl FnOnce(&mut F, &mut T, &Waker) -> Option<R>,
+    ) -> Poll<R> {
+        let this = self;
         let mut state = Locked::lock(this.mutex);
-        let r = (this.step)(&mut *state);
+        let r = poll(&mut this.step, &mut *state, cx.waker());
         let (waiters, _) = state.waits();
         if let Some(r) = r {
             if let Some(t) = this.ticket.take() {
@@ -548,7 +613,7 @@ impl<'a, T: Waiting, F, A> Open<'a, T, F, A> {
 impl<T, K, E, F, A> Future for Open<'_, T, F, A>
 where
     T: Waiting,
-    F: FnMut(&mut T) -> Attempt<K, E> + Unpin,
+    F: FnMut(&mut T, &Waker) -> Attempt<K, E> + Unpin,
     A: FnMut(&mut T, bool) + Unpin,
 {
     type Output = Result<K, E>;
@@ -557,7 +622,7 @@ where
         let this = self.get_mut();
         let mut state = Locked::lock(this.mutex);
         let turn = state.waits().0.open[this.dir].turn(this.ticket);
-        let attempt = turn.then(|| (this.attempt)(&mut *state));
+        let attempt = turn.then(|| (this.attempt)(&mut *state, cx.waker()));
         let queued = this.ticket.is_some();
         let (waiters, wakes) = state.waits();
         let r = waiters.open[this.dir].settle(&mut this.ticket, attempt, cx.waker(), wakes);

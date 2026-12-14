@@ -369,12 +369,14 @@ fn relay_events_at_random_points_of_a_bulk_transfer() {
                         );
                     }
                     Event::UpstreamLost => {
-                        relay.rx.abort(VarInt::from_u32(1), b"");
+                        // An application close: its code travels on.
+                        let closed = VarInt::from_u32(1);
+                        relay.rx.abort(closed, b"");
                         let s = relay.last().await.expect("a result");
                         ends(
                             &s,
-                            [SpliceEnd::UpstreamLost, SpliceEnd::Stopped(cf)],
-                            [SpliceEnd::DownstreamLost, SpliceEnd::Reset(cf)],
+                            [SpliceEnd::UpstreamLost(closed), SpliceEnd::Stopped(cf)],
+                            [SpliceEnd::DownstreamLost(closed), SpliceEnd::Reset(cf)],
                         );
                     }
                     Event::DownstreamLost => {
@@ -382,8 +384,8 @@ fn relay_events_at_random_points_of_a_bulk_transfer() {
                         let s = relay.last().await.expect("a result");
                         ends(
                             &s,
-                            [SpliceEnd::DownstreamLost, SpliceEnd::Reset(cf)],
-                            [SpliceEnd::UpstreamLost, SpliceEnd::Stopped(cf)],
+                            [SpliceEnd::DownstreamLost(cf), SpliceEnd::Reset(cf)],
+                            [SpliceEnd::UpstreamLost(cf), SpliceEnd::Stopped(cf)],
                         );
                     }
                     Event::Cancelled => {

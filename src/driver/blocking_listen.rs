@@ -160,12 +160,7 @@ impl Inner {
     ) -> Option<Result<Presented, HandleError>> {
         {
             let st = self.lock();
-            if !present::presents(
-                &st.core,
-                st.closed,
-                self.account.pressure(),
-                st.accept.len(),
-            ) {
+            if !present::presents(&st.core, st.closed, st.accept.len()) {
                 return None;
             }
         }
@@ -178,7 +173,6 @@ impl Inner {
             core: None,
             config,
             locator,
-            pressure: false,
             flight: None,
             pending: None,
         }))
@@ -194,8 +188,6 @@ impl Inner {
             presented,
             bootstrap,
             (self.account.ledger.clone(), &self.locators.pending),
-            self.account.pressure(),
-            self.config.clock_domain.now_with(Blocking::now),
         )
     }
 
@@ -380,18 +372,7 @@ impl Listener {
         let config = config.into();
         config.validate().map_err(InvalidConfig)?;
         let instance_id = limits.instance_id.clone();
-        let account = super::account::Account::new(
-            limits.limits,
-            crate::proto::session::minimum_listener_admission(&config),
-            limits.on_memory_pressure.clone(),
-            super::account::HookContext::Thread,
-        )
-        .ok_or_else(|| {
-            InvalidConfig(crate::InvalidConfig::new(
-                "ListenerConfig::on_memory_pressure",
-                "its hook thread could not be started",
-            ))
-        })?;
+        let account = super::account::Account::new(limits.limits, limits.memory_budget.clone());
         let inner = Arc::new(Inner {
             locators: Arc::default(),
             config,
@@ -470,6 +451,7 @@ impl Listener {
         let closer = interrupt.closer();
         // Its slots first, before anything is read: none, and it is closed at once.
         let mut wakes = super::wake::WakeList::default();
+        let arrived = clock.now_with(Blocking::now);
         let (limits, id) = held.reserve(&self.inner, || {
             let mut st = inner.lock();
             let key = hint
@@ -496,11 +478,7 @@ impl Listener {
                 Entered::Full => return Err(HandleError::Rejected),
             };
             let limits = st.core.config().clone();
-            let id = st.core.open(
-                None,
-                pipe.handshake_framing(),
-                clock.now_with(Blocking::now),
-            );
+            let id = st.core.open(None, pipe.handshake_framing(), arrived);
             st.carriers.insert(id, closer.clone());
             Ok((slot, (limits, id)))
         })?;
@@ -514,9 +492,9 @@ impl Listener {
         });
         // Without its watchdog a silent carrier would hold its slot and
         // thread for good: it is not taken.
-        let deadline = clock
-            .now_with(Blocking::now)
-            .checked_add(limits.handshake_timeout);
+        let first_by = arrived.checked_add(limits.limits.first_record_timeout);
+        let deadline =
+            super::deadline::earlier(first_by, arrived.checked_add(limits.handshake_timeout));
         let watchdog =
             Watchdog::new(closer, clock, deadline).map_err(|_| HandleError::SetupFailed)?;
         pipe.set_handshake_deadline(clock, deadline);
@@ -541,7 +519,7 @@ impl Listener {
                 pipe.attachment = Some(attachment.clone());
                 Ok(pipe)
             };
-            incoming = incoming.prepare_blocking(|held, pipe| {
+            let transformed = incoming.prepare_blocking(|held, pipe| {
                 self.transform(
                     t,
                     (pipe, &pending),
@@ -550,7 +528,11 @@ impl Listener {
                     held,
                     adopt,
                 )
-            })?;
+            });
+            if first_by.is_some_and(|at| clock.now_with(Blocking::now) >= at) {
+                return Err(HandleError::TimedOut);
+            }
+            incoming = transformed?;
             let (_, pipe) = incoming.parts();
             inner.lock().core.set_framing(id, pipe.handshake_framing());
         }
@@ -574,10 +556,10 @@ impl Listener {
                 return Err(HandleError::Refused);
             }
         }
-        if watchdog.expired() {
+        if watchdog.expired() || deadline.is_some_and(|at| clock.now_with(Blocking::now) >= at) {
             return Err(HandleError::TimedOut);
         }
-        watchdog.reset(limits.limits.first_record_timeout);
+        watchdog.reset_at(clock, first_by);
         // The parameters of the session the carrier would start go out while
         // its first record is read (SPEC.md Section 6.1, carrier handshake
         // completion, rule 4, and Section 13.2 rule 7), on a thread of their
@@ -597,11 +579,7 @@ impl Listener {
             {
                 // Marked before the write starts: a close from then on has
                 // the writer end the carrier with the close.
-                let end = Arc::new(PresentEnd::new(
-                    watchdog.bound(),
-                    p.core.take(),
-                    clock.clone(),
-                ));
+                let end = Arc::new(PresentEnd::new(watchdog.bound(), p.core.take()));
                 inner.lock().presenting.insert(id, end.clone());
                 match PresentWrite::spawn(pipe.take_writer(), units, &end, &inner.writers) {
                     Ok(w) => writing = Some((w, end)),
@@ -667,11 +645,10 @@ impl Listener {
                 if let Some(Ok(p)) = &mut presented
                     && let Some(core) = p.core.as_mut()
                 {
-                    let close = present::unstarted_close(
+                    let close = present::unstarted_close::<Blocking>(
                         core,
                         crate::proto::TransportErrorCode::NO_ERROR,
                         None,
-                        clock.now_with(Blocking::now),
                     );
                     for unit in &close {
                         if pipe.write_handshake(unit).is_err() {
@@ -682,7 +659,11 @@ impl Listener {
                 return Err(HandleError::TimedOut);
             }
             if let Some(Ok(p)) = &mut presented {
-                present::first_flight_written(p, written, clock.now_with(Blocking::now));
+                present::first_flight_written(
+                    p,
+                    written,
+                    p.config.clock_domain.now_with(Blocking::now),
+                );
             }
         }
         if watchdog.expired() {
@@ -919,7 +900,7 @@ impl Listener {
                 p.core = None;
                 return Ok(Some(session));
             }
-            let now = self.inner.config.clock_domain.now_with(Blocking::now);
+            let now = p.config.clock_domain.now_with(Blocking::now);
             if written != 0 {
                 present::first_flight_written(p, written as u64, now);
             }
@@ -946,21 +927,18 @@ impl Listener {
         id: CarrierId,
     ) -> Result<(), HandleError> {
         let inner = &*self.inner;
-        // A session presented before classification holds its memory
-        // already: the pressure is the one it found.
         let presented_core = matches!(&presented, Some(Ok(p)) if p.core.is_some());
         let admission = {
             let st = inner.lock();
             let closed = st.closed;
-            if let Some(Ok(p)) = presented.as_ref().filter(|_| presented_core) {
+            if presented_core {
                 // Its parameters went out while the listener took new
                 // sessions: a later drain does not refuse it.
                 st.core
-                    .admit_session(closed, p.pressure)
+                    .admit_session(closed)
                     .map_err(crate::proto::listener::BootstrapRefusal::Capacity)
             } else {
-                st.core
-                    .bootstrap_admission(closed, inner.account.pressure())
+                st.core.bootstrap_admission(closed)
             }
         };
         let setup = setup.prepare_blocking(|_, pipe| {
@@ -1013,9 +991,6 @@ impl Listener {
             let session = match session {
                 Ok(session) => session,
                 Err(super::blocking::WaitError::Failed(crate::ConnectError::MemoryBudget)) => {
-                    for session in inner.account.evict_under_pressure() {
-                        session.close_suspended();
-                    }
                     let mut carrier = pipe.take().expect("refused bootstrap carrier");
                     let mut bytes = [0; 128];
                     let record = super::setup::bootstrap_refusal_record(
@@ -1156,10 +1131,9 @@ impl Listener {
                 if gone {
                     return AcceptStep::End(HandleError::Refused);
                 }
-                let pressure = inner.account.pressure();
                 match ready {
-                    None => acc.start(pressure),
-                    Some(r) => acc.keys_ready(r, pressure),
+                    None => acc.start(),
+                    Some(r) => acc.keys_ready(r),
                 }
             };
             let mut step = open(&mut acc, None);
@@ -1383,6 +1357,7 @@ impl Listener {
         &self,
         timeout: Duration,
     ) -> Result<Option<Session>, super::blocking::WaitError<std::convert::Infallible>> {
+        // Host call bounds (accept and shutdown) use elapsed host time.
         self.accept_until(Instant::now().checked_add(timeout))
             .map_err(|()| super::blocking::WaitError::TimedOut)
     }
@@ -1618,7 +1593,7 @@ impl Listener {
     /// count is below them but close no carrier already held. A lowered `max_suspended` closes the longest-suspended sessions beyond
     /// it (`ZMUX_RESUME_TIMEOUT`), a changed `first_record_timeout`
     /// applies to carriers that arrive after the call, and a changed
-    /// `memory_budget` immediately applies to new reservations.
+    /// The shared budget is changed through [`crate::MemoryBudget::set_limit`].
     ///
     /// # Errors
     ///
@@ -1700,14 +1675,6 @@ impl ListenerAdapter<'_> {
     }
 }
 
-use crate::ClockDomain;
-#[cfg(test)]
-use crate::MonotonicClock;
-
-#[cfg(test)]
-#[path = "../../tests/common/clock.rs"]
-mod test_clock;
-
 /// The session a carrier would start, which the listener presents through
 /// its inbound transform before the transform's handshake ends: the secure
 /// carrier's message 2 carries its first flight (secure-carrier/SPEC.md
@@ -1751,14 +1718,12 @@ impl Presenter {
     /// plan, as the units to write. Empty when no core was presented.
     #[doc(hidden)]
     pub fn refusal(&mut self, application: Option<(VarInt, &[u8])>) -> Vec<Vec<u8>> {
-        let now = self.inner.config.clock_domain.now_with(Blocking::now);
         match self.presented.as_deref_mut() {
             Some(Ok(p)) => p.core.as_mut().map_or_else(Vec::new, |core| {
-                present::unstarted_close(
+                present::unstarted_close::<Blocking>(
                     core,
                     crate::proto::TransportErrorCode::CONNECTION_REFUSED,
                     application,
-                    now,
                 )
             }),
             _ => Vec::new(),
@@ -1776,6 +1741,13 @@ impl Presenter {
         before: &PipeIo,
         mode: crate::proto::seal::RecordMode,
     ) -> &[Vec<u8>] {
+        self.configure_establish();
+        self.configured_establish_flight(before, mode)
+    }
+
+    /// Selects the session once, before writing an Establish Reply.
+    #[doc(hidden)]
+    pub fn configure_establish(&mut self) -> Option<&mut Config> {
         self.units.clear();
         self.bootstrap = None;
         let carrier = crate::SessionCarrier {
@@ -1786,6 +1758,19 @@ impl Presenter {
             psk_identity: self.psk_identity.clone(),
         };
         self.presented = self.inner.presentable(&carrier).map(Box::new);
+        match self.presented.as_deref_mut() {
+            Some(Ok(p)) => Some(Arc::make_mut(&mut p.config)),
+            _ => None,
+        }
+    }
+
+    /// The first flight of the already configured Establish session.
+    #[doc(hidden)]
+    pub fn configured_establish_flight(
+        &mut self,
+        before: &PipeIo,
+        mode: crate::proto::seal::RecordMode,
+    ) -> &[Vec<u8>] {
         let bootstrap = before.bootstrap_pipe().established(mode, 0);
         if let Some(Ok(p)) = self.presented.as_deref_mut()
             && let Some(units) = self.inner.present_core(p, &bootstrap)
@@ -1794,6 +1779,16 @@ impl Presenter {
             self.bootstrap = Some(Box::new(bootstrap));
         }
         &self.units
+    }
+
+    /// Leaves an unembedded first flight to the session, keeping its configuration.
+    #[doc(hidden)]
+    pub fn discard_establish_flight(&mut self) {
+        self.units.clear();
+        self.bootstrap = None;
+        if let Some(Ok(p)) = self.presented.as_deref_mut() {
+            p.discard_flight();
+        }
     }
 }
 
@@ -1831,7 +1826,6 @@ struct PresentEnd {
     state: Mutex<PresentState>,
     changed: Condvar,
     bound: WatchdogBound,
-    clock: ClockDomain,
 }
 
 #[derive(Default)]
@@ -1848,11 +1842,7 @@ struct PresentState {
 }
 
 impl PresentEnd {
-    fn new(
-        bound: WatchdogBound,
-        core: Option<crate::proto::session::SessionCore>,
-        clock: ClockDomain,
-    ) -> Self {
+    fn new(bound: WatchdogBound, core: Option<crate::proto::session::SessionCore>) -> Self {
         Self {
             state: Mutex::new(PresentState {
                 core,
@@ -1860,7 +1850,6 @@ impl PresentEnd {
             }),
             changed: Condvar::new(),
             bound,
-            clock,
         }
     }
 
@@ -1903,11 +1892,10 @@ impl PresentEnd {
             if closing {
                 // The core's own close of a session that never started.
                 if let Some(mut core) = st.core.take() {
-                    st.close = present::unstarted_close(
+                    st.close = present::unstarted_close::<Blocking>(
                         &mut core,
                         crate::proto::TransportErrorCode::NO_ERROR,
                         None,
-                        self.clock.now_with(Blocking::now),
                     );
                 }
                 self.bound.reset(crate::proto::session::CLOSE_HANDOFF_LIMIT);
@@ -2165,7 +2153,7 @@ mod tests {
         let short = Duration::from_secs(20);
         let long = Duration::from_secs(90);
         for (timeout, stall_max) in [(short, long), (long, short)] {
-            let (clock, domain) = super::test_clock::ManualClock::domain(long);
+            let (clock, domain) = crate::test_clock::ManualClock::domain(long);
             let mut timers = clock.registrations();
             let deadline = domain.now() + short;
             let config = Config {

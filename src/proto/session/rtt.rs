@@ -29,9 +29,10 @@ pub(super) const MP_WRITE_CALL_SPAN: Duration = Duration::from_millis(50);
 impl SessionCore {
     /// Gives the core the carrier's own RTT estimate (for example the
     /// kernel's from `TCP_INFO`), which receive-window auto-tuning prefers to
-    /// `QX_PING` samples; `None` when unknown.
+    /// `QX_PING` samples; `None` when unknown. A reported zero is a sample:
+    /// the adapter maps a platform's no-sample value to `None`.
     pub fn set_carrier_rtt(&mut self, rtt: Option<Duration>) {
-        self.carrier_rtt = rtt.filter(|r| !r.is_zero());
+        self.carrier_rtt = rtt;
         self.session_rtt_sampled(self.now);
     }
 
@@ -45,30 +46,53 @@ impl SessionCore {
         }
     }
 
-    /// `pipe_min_rtt` of an attachment: its
-    /// carrier minimum when the carrier reports one, else the 300 s minimum
-    /// of its `PIPE_ACK` samples; an attachment without a local outbound
-    /// direction takes the largest of the other attachments of its fate
-    /// group, or without one the largest in the session. Never the
-    /// credit-loop minimum.
+    /// Local measurements only. A one-way attachment can use a live
+    /// return partner in its joiner's fate group, never an unrelated RTT.
     pub(super) fn pipe_min_rtt(&self, id: u64) -> Option<Duration> {
-        let own = |a: &super::pipes::Attachment| a.out()?.min_rtt();
         let a = self.att(id)?;
-        if a.out().is_some() {
-            return own(a);
+        if let Some(out) = a.out() {
+            return out.min_rtt();
         }
-        if a.fate_group() != 0 {
-            let g = self
-                .atts
-                .iter()
-                .filter(|b| b.id() != id && b.fate() == a.fate())
-                .filter_map(own)
-                .max();
-            if g.is_some() {
-                return g;
-            }
+        if a.fate_group() == 0 {
+            return None;
         }
-        self.atts.iter().filter_map(own).max()
+        self.atts
+            .iter()
+            .filter(|b| b.id() != id && b.fate() == a.fate())
+            .filter_map(|b| b.out().filter(|o| o.is_live())?.min_rtt())
+            .max()
+    }
+
+    /// A first arrival on any available member activates its inbound class.
+    pub(super) fn class_rtt(&self, id: u64) -> Option<Duration> {
+        let a = self.att(id)?;
+        a.inp().filter(|i| i.is_live())?;
+        let available = |a: &super::pipes::Attachment| {
+            a.tier().requested_status() == super::pipes::RequestStatus::Available
+                && !a.tier().receive_standby()
+        };
+        let own = self.pipe_min_rtt(id);
+        if !available(a) {
+            return own;
+        }
+        let tier = a.tier().receive_priority();
+        self.atts
+            .iter()
+            .filter(|b| {
+                b.id() != id
+                    && b.inp().is_some_and(super::pipes::InPipe::is_live)
+                    && available(b)
+                    && b.tier().receive_priority() == tier
+            })
+            .filter_map(|b| self.pipe_min_rtt(b.id()))
+            .max()
+            .max(own)
+    }
+
+    pub(super) fn inbound_generation(&self) -> u64 {
+        self.mp
+            .as_deref()
+            .map_or(0, |mp| mp.tiers().inbound_generation)
     }
 }
 
@@ -101,6 +125,20 @@ mod tests {
     use std::time::Instant;
 
     use super::*;
+
+    #[test]
+    fn a_zero_smoothed_rtt_replaces_the_initial_estimate() {
+        let mut session = SessionCore::new(
+            super::super::Config::default(),
+            super::super::Role::Client,
+            None,
+            Instant::now(),
+        )
+        .unwrap();
+        assert_eq!(session.rtt_or_default(), Duration::from_millis(333));
+        session.srtt = Some(Duration::ZERO);
+        assert_eq!(session.rtt_or_default(), Duration::ZERO);
+    }
 
     #[test]
     fn write_calls_are_bounded_only_while_latency_sensitive_work_waits() {

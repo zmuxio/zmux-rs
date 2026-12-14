@@ -2,9 +2,9 @@
 
 use std::sync::Arc;
 
+use zmux::shaping::Budget;
 use zmux::shaping::{
-    Budget, Caps, DatagramPlan, DatagramView, Factory, ProfileLimits, ShapedPipe, Shaper, UnitKind,
-    UnitPlan,
+    Caps, DatagramPlan, DatagramView, Factory, ShapedPipe, Shaper, UnitKind, UnitPlan,
 };
 
 use crate::{Error, error::err};
@@ -63,16 +63,10 @@ impl SegmentProfile {
         })
     }
 
-    /// Effective profile for this policy without a local cap.
-    #[must_use]
-    pub fn limits(&self) -> ProfileLimits {
-        self.budget.profile.unwrap_or(ProfileLimits::LIGHTWEIGHT)
-    }
-
     /// The budget to publish together with this factory.
     #[must_use]
-    pub fn budget(&self) -> Budget {
-        self.budget
+    pub fn budget(&self) -> &Budget {
+        &self.budget
     }
 
     /// The compiled plan for one encoded native size, or baseline in a gap.

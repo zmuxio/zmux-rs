@@ -88,10 +88,10 @@ impl MinFilter {
         self.best
     }
 
-    /// Adds an RTT sample (at least 1 ns) taken at `now`, for a minimum
+    /// Adds an RTT sample taken at `now`, for a minimum
     /// over `span`.
     pub(crate) fn sample(&mut self, now: Instant, rtt: Duration, span: Duration) {
-        self.update(now, rtt.max(Duration::from_nanos(1)), span);
+        self.update(now, rtt, span);
     }
 }
 

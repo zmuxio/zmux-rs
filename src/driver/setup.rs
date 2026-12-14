@@ -56,10 +56,9 @@ pub(super) fn update_listener_limits<S>(
     limits: ListenerLimits,
 ) -> Result<Vec<Arc<S>>, crate::InvalidConfig> {
     limits.validate()?;
-    let mut excess = account.set_memory_limits(limits)?;
+    account.set_growth_limit(limits.session_receive_growth_limit);
     core.set_limits(limits)?;
-    excess.extend(account.trim_to(limits.max_suspended));
-    Ok(excess)
+    Ok(account.trim_to(limits.max_suspended))
 }
 
 /// A native listener critical section. Like the session lock, this marks the
@@ -875,7 +874,7 @@ pub(super) fn bootstrap_refusal_record(
     let mut block = [0; 16];
     let parameters = TransportParameters {
         zmux_role: Some(RoleParameter::Responder),
-        zmux_datagram_family: true,
+        zmux_family: true,
         ..TransportParameters::default()
     };
     let n = parameters

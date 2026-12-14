@@ -28,6 +28,20 @@
       ]
     },
     {
+      "name": "zero-rtt-is-a-measurement",
+      "steps": [
+        {"op": "score", "expect": {"score": 0.125}},
+        {"op": "report", "outcome": "performance", "rtt_ns": 0},
+        {"op": "score", "expect": {"score": 0.1767766952966369}},
+        {"op": "save", "as": "measured"},
+        {"op": "restart"},
+        {"op": "import", "from": "measured"},
+        {"op": "score", "expect": {"score": 0.1767766952966369}},
+        {"op": "advance", "ns": 60000000000},
+        {"op": "score", "expect": {"score": 0.125}}
+      ]
+    },
+    {
       "name": "snapshot-import-errors-are-atomic",
       "steps": [
         {"op": "report", "outcome": "usable"},

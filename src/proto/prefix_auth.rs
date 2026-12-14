@@ -1,4 +1,4 @@
-//! First-message carrier admission under secure-carrier §3.4.
+//! First-message carrier admission under secure-carrier Section 3.4.
 
 mod store;
 

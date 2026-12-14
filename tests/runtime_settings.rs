@@ -189,6 +189,8 @@ fn blocking_stream_getters_after_the_session_closed_return_the_last_value() {
     let want = Priority::new(0, false).unwrap();
     send.set_priority(want).unwrap();
     send.set_send_buffer(1 << 19).unwrap();
+    send.set_scheduler(Some(Scheduler::SpreadEta)).unwrap();
+    send.set_redundant(Some(false)).unwrap();
     let (initial, _) = recv.receive_window();
     recv.set_receive_window(initial + 1024, initial + 2048)
         .unwrap();
@@ -196,6 +198,8 @@ fn blocking_stream_getters_after_the_session_closed_return_the_last_value() {
     let _ = client.closed();
     assert_eq!(send.priority(), want);
     assert_eq!(send.send_buffer(), 1 << 19);
+    assert!(matches!(send.scheduler(), Some(Scheduler::SpreadEta)));
+    assert_eq!(send.redundant(), Some(false));
     assert_eq!(recv.receive_window(), (initial + 1024, initial + 2048));
 }
 

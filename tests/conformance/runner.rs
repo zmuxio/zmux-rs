@@ -106,7 +106,9 @@ struct PipeIo {
     /// handshake completion), with the peer's bytes the adapter buffers
     /// meanwhile (and how they were chunked).
     handshake: Option<CarrierHandshake>,
-    early_in: Vec<(Vec<u8>, Option<Vec<usize>>)>,
+    /// Bytes waiting for the carrier's handshake, and whether they are
+    /// carrier early data.
+    early_in: Vec<(Vec<u8>, Option<Vec<usize>>, bool)>,
     /// The local initiator's first bytes went as the carrier's early data.
     early_out: bool,
 }
@@ -1163,11 +1165,9 @@ impl Runner {
             self.drain_events();
             self.flush()?;
         }
-        if !buffered.is_empty() {
-            self.session.set_carrier_early_data(true);
-            for (bytes, chunks) in buffered {
-                self.deliver(id, &bytes, chunks.as_deref());
-            }
+        for (bytes, chunks, early) in buffered {
+            self.session.set_carrier_early_data(early);
+            self.deliver(id, &bytes, chunks.as_deref());
             self.session.set_carrier_early_data(false);
         }
         self.flush()
@@ -1853,6 +1853,11 @@ impl Runner {
                         self.pipe_mut(pipe).conn.clone_from(conn);
                     }
                     if let Some(kind) = handshake {
+                        if pipe == 0 && *kind == CarrierHandshake::Seal {
+                            // A first pipe over the secure carrier.
+                            self.session
+                                .debug_secure_first_pipe(zmux::proto::seal::RecordMode::Sealed);
+                        }
                         let p = self.pipe_mut(pipe);
                         p.handshake = Some(*kind);
                         // A local initiator may write its first bytes as
@@ -2268,8 +2273,13 @@ impl Runner {
                 messages_hex,
                 chunks,
                 carrier_early,
+                early_context,
                 ..
             } => {
+                if *carrier_early {
+                    self.session
+                        .set_carrier_early_context(early_context.as_deref() == Some("plain_qmux"));
+                }
                 let sent: BTreeMap<(u64, u64), u64> = self
                     .pipes
                     .iter()
@@ -2332,7 +2342,9 @@ impl Runner {
                 match (target, carrier) {
                     (Some(p), _) if self.pipes.get(&p).is_some_and(|x| x.handshake.is_some()) => {
                         // Carrier early data: the adapter buffers it.
-                        self.pipe_mut(p).early_in.push((bytes, chunks.clone()));
+                        self.pipe_mut(p)
+                            .early_in
+                            .push((bytes, chunks.clone(), *carrier_early));
                     }
                     (Some(p), _) => self.deliver(p, &bytes, chunks.as_deref()),
                     (None, Some(c))
@@ -3109,7 +3121,6 @@ fn session_fields(e: &SessionError) -> (ErrorSpace, Value, bool) {
         SessionError::IdleTimeout { remote } => (ErrorSpace::Local, json!("IDLE_TIMEOUT"), *remote),
         SessionError::HandshakeTimeout => (ErrorSpace::Local, json!("HANDSHAKE_TIMEOUT"), false),
         SessionError::HandshakeFailed => (ErrorSpace::Local, json!("HANDSHAKE_FAILED"), false),
-        SessionError::EarlyDataRejected => (ErrorSpace::Local, json!("EARLY_DATA_REJECTED"), false),
         SessionError::PipesLost { .. } => (ErrorSpace::Local, json!("PIPES_LOST"), false),
         // Locally, CONNECTION_CLOSE(ZMUX_RESUME_TIMEOUT) (the resume deadline passed).
         SessionError::ResumeTimeout { .. } => (

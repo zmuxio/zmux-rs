@@ -1,9 +1,10 @@
 //! Session-direction Datagram sequence spaces, shared by records and native channels.
+use crate::util::Reclaim;
 
 use crate::proto::frame::{DatagramChannelKind, DatagramPrefix};
 use crate::proto::varint;
 
-use super::SessionCore;
+use super::{Chunk, SessionCore};
 use std::collections::BTreeMap;
 use std::time::Duration;
 
@@ -381,14 +382,6 @@ impl Default for DatagramConfig {
 }
 
 impl super::DatagramState {
-    /// Payload bytes of the extra copies waiting for dispatch, native
-    /// submissions included.
-    pub(super) fn copy_bytes(&self) -> usize {
-        self.copies
-            .as_deref()
-            .map_or(0, PendingCopies::occupied_bytes)
-    }
-
     /// The extra copies' share of the session send bounds, `(entries,
     /// payload bytes)`: waiting for dispatch or natively submitted.
     pub(super) fn copy_charge(&self) -> (usize, usize) {
@@ -397,16 +390,21 @@ impl super::DatagramState {
             .map_or((0, 0), |c| (c.occupied(), c.occupied_bytes()))
     }
 
+    pub(super) fn reserved_charge(&self) -> (usize, usize) {
+        let (items, bytes) = self.copy_charge();
+        (items + self.capsules.items, bytes + self.capsules.bytes)
+    }
+
     /// Everything [`super::Config::datagram_send_queue`] bounds: queued and
-    /// natively submitted originals and copies.
+    /// natively submitted originals, copies and unsent capsules.
     pub(super) fn held_send_items(&self) -> usize {
-        self.send.occupied() + self.copy_charge().0
+        self.send.occupied() + self.reserved_charge().0
     }
 
     /// Everything [`super::Config::datagram_send_bytes`] bounds: queued and
-    /// natively submitted originals and copies.
+    /// natively submitted originals, copies and unsent capsules.
     pub(super) fn held_send_bytes(&self) -> usize {
-        self.send.occupied_bytes() + self.copy_bytes()
+        self.send.occupied_bytes() + self.reserved_charge().1
     }
 }
 
@@ -481,14 +479,17 @@ impl WaitingDatagrams {
     }
 
     pub(super) fn push(&mut self, packet: super::WaitingDatagram, until: Instant) {
-        let tag = self
-            .arrivals
-            .last_key_value()
-            .map_or(0, |(&tag, _)| tag + 1);
+        let tag = packet.order;
         self.arrivals.insert(tag, packet);
         self.expires.set(tag, Some(until));
     }
 
+    pub(super) fn remove(&mut self, tag: u64) -> super::WaitingDatagram {
+        self.expires.set(tag, None);
+        self.arrivals.remove(&tag).unwrap()
+    }
+
+    #[cfg(test)]
     pub(super) fn pop_front(&mut self) -> Option<super::WaitingDatagram> {
         let (tag, packet) = self.arrivals.pop_first()?;
         self.expires.set(tag, None);
@@ -529,10 +530,35 @@ impl WaitingDatagrams {
 mod send_bound_tests {
     use super::*;
 
+    #[test]
+    fn idle_queries_leave_datagrams_and_replicas_lazy() {
+        let mut core = SessionCore::new(
+            super::super::Config::default(),
+            super::super::Role::Client,
+            None,
+            Instant::now(),
+        )
+        .unwrap();
+        let _ = core.stats();
+        let _ = core.datagram_stats();
+        assert!(core.dgram.is_none());
+        let ledger = core.write_domain().unwrap().clone();
+        let state = core.dgram_mut();
+        assert!(std::sync::Arc::ptr_eq(
+            &ledger,
+            state.send.ledger.as_ref().unwrap()
+        ));
+        assert!(std::sync::Arc::ptr_eq(
+            &ledger,
+            state.index.ledger.as_ref().unwrap()
+        ));
+        assert!(state.copies.is_none());
+    }
+
     fn original(at: Instant) -> OutDatagram {
         OutDatagram {
             flow: None,
-            data: bytes::Bytes::from_static(b"x"),
+            data: Chunk::from_static(b"x"),
             at,
             deadline: None,
             require_native: false,
@@ -550,27 +576,18 @@ mod send_bound_tests {
     /// bound: an original makes room by dropping older originals, and is
     /// refused when copies alone fill the bound.
     #[test]
-    fn copies_share_the_entry_bound_with_originals() {
+    fn send_admission_evicts_the_oldest_original() {
         let config = super::super::Config {
             datagram_send_queue: 2,
             ..Default::default()
         };
         let now = Instant::now();
-        let mut send = SendDatagrams::new();
-        assert_eq!(
-            send.queue(original(now), &config, 0, (1, 1)),
-            (true, vec![])
-        );
-        assert_eq!(
-            send.queue(original(now), &config, 0, (1, 1)),
-            (true, vec![1])
-        );
-        assert_eq!(send.occupied(), 1);
-        assert_eq!(
-            send.queue(original(now), &config, 0, (2, 2)),
-            (false, vec![])
-        );
-        assert_eq!(send.occupied(), 1);
+        let mut core = SessionCore::new(config, super::super::Role::Client, None, now).unwrap();
+        core.dgram_mut().send.queue(original(now), 0);
+        core.dgram_mut().send.queue(original(now), 0);
+        assert!(core.make_packet_room(None, 1, false));
+        assert_eq!(core.dgram().send.occupied(), 1);
+        assert_eq!(core.dgram().send.get(0).unwrap().tag, 2);
     }
 
     /// Copies fill the send queue for a waiting sender as they do for
@@ -593,7 +610,7 @@ mod send_bound_tests {
                     sequence,
                     flow: crate::proto::payload::Flow::Session,
                 },
-                data: bytes::Bytes::from_static(b"x"),
+                data: Chunk::from_static(b"x"),
                 turn: 0,
                 deadline: Some(now),
                 require_native: false,
@@ -605,6 +622,7 @@ mod send_bound_tests {
             });
         }
         assert!(core.datagram_queue_full(), "copies alone fill the queue");
+        assert!(!core.make_packet_room(None, 1, false));
         core.expire_send_datagrams();
         assert!(!core.datagram_queue_full());
         assert!(
@@ -618,13 +636,12 @@ mod send_bound_tests {
     /// place.
     #[test]
     fn only_a_take_rotates_the_flow() {
-        let config = super::super::Config::default();
         let now = Instant::now();
         let mut send = SendDatagrams::new();
         for stream in [4, 4, 4, 8] {
             let mut packet = original(now);
             packet.flow = Some((stream, 0));
-            assert!(send.queue(packet, &config, 0, (0, 0)).0);
+            send.queue(packet, 0);
         }
         let first = |send: &SendDatagrams| send.get(0).and_then(|p| p.flow).map(|f| f.0);
         assert_eq!(first(&send), Some(4));
@@ -649,10 +666,12 @@ mod waiting_tests {
         let medium = now + Duration::from_millis(9);
         let long = now + Duration::from_millis(15);
         let packet = |stream_id, context| super::super::WaitingDatagram {
+            at: now,
+            order: context,
             sequence: Some(context),
             stream_id,
             context,
-            data: crate::Chunk::new(),
+            data: Chunk::new(),
             channel: false,
         };
         waiting.push(packet(4, 1), long);
@@ -688,20 +707,20 @@ struct FlowQueue {
 }
 
 #[derive(Clone, Copy, Debug, Default)]
-struct QueueCharge {
-    items: usize,
-    bytes: usize,
+pub(super) struct QueueCharge {
+    pub(super) items: usize,
+    pub(super) bytes: usize,
 }
 
 impl QueueCharge {
-    const EMPTY: Self = Self { items: 0, bytes: 0 };
+    pub(super) const EMPTY: Self = Self { items: 0, bytes: 0 };
 
-    fn add(&mut self, bytes: usize) {
+    pub(super) fn add(&mut self, bytes: usize) {
         self.items += 1;
         self.bytes += bytes;
     }
 
-    fn remove(&mut self, bytes: usize) {
+    pub(super) fn remove(&mut self, bytes: usize) {
         self.items -= 1;
         self.bytes -= bytes;
     }
@@ -711,49 +730,82 @@ impl QueueCharge {
 /// CoDel tracks each flow's standing delay independently.
 #[derive(Debug, Default)]
 pub(super) struct SendDatagrams {
+    pub(super) ledger: Option<std::sync::Arc<crate::proto::memory::Ledger>>,
     flows: VecDeque<FlowQueue>,
     spare: VecDeque<OutDatagram>,
     packets: usize,
     bytes: usize,
     deadline: Option<Instant>,
     next_tag: u64,
-    native: QueueCharge,
-    native_flows: BTreeMap<Option<u64>, QueueCharge>,
+    protected: QueueCharge,
+    protected_flows: BTreeMap<Option<u64>, QueueCharge>,
+}
+
+impl crate::proto::memory::Ledger {
+    pub(super) fn packet_change(&self, added: bool, items: usize, bytes: usize, capsules: usize) {
+        self.update(|g| {
+            let change = |n: &mut u64, amount: usize| {
+                if added {
+                    *n += amount as u64;
+                } else {
+                    *n -= amount as u64;
+                }
+            };
+            change(&mut g.datagram_send_bytes, bytes);
+            change(&mut g.datagram_metadata, items * size_of::<OutDatagram>());
+            change(&mut g.capsule_backing, capsules);
+        });
+    }
+}
+
+impl Drop for SendDatagrams {
+    fn drop(&mut self) {
+        if let Some(d) = &self.ledger {
+            d.packet_change(false, self.occupied(), self.occupied_bytes(), 0);
+        }
+    }
 }
 
 impl SendDatagrams {
     pub(super) const fn new() -> Self {
         Self {
+            ledger: None,
             flows: VecDeque::new(),
             spare: VecDeque::new(),
             packets: 0,
             bytes: 0,
             deadline: None,
             next_tag: 0,
-            native: QueueCharge::EMPTY,
-            native_flows: BTreeMap::new(),
+            protected: QueueCharge::EMPTY,
+            protected_flows: BTreeMap::new(),
         }
     }
 
     pub(super) fn occupied(&self) -> usize {
-        self.packets + self.native.items
+        self.packets + self.protected.items
     }
 
     fn occupied_bytes(&self) -> usize {
-        self.bytes + self.native.bytes
+        self.bytes + self.protected.bytes
     }
 
-    pub(super) fn begin_native(&mut self, stream: Option<u64>, bytes: usize) {
-        self.native.add(bytes);
-        self.native_flows.entry(stream).or_default().add(bytes);
+    pub(super) fn protect(&mut self, stream: Option<u64>, bytes: usize) {
+        if let Some(d) = &self.ledger {
+            d.packet_change(true, 1, bytes, 0);
+        }
+        self.protected.add(bytes);
+        self.protected_flows.entry(stream).or_default().add(bytes);
     }
 
-    pub(super) fn finish_native(&mut self, stream: Option<u64>, bytes: usize) {
-        self.native.remove(bytes);
+    pub(super) fn unprotect(&mut self, stream: Option<u64>, bytes: usize) {
+        if let Some(d) = &self.ledger {
+            d.packet_change(false, 1, bytes, 0);
+        }
+        self.protected.remove(bytes);
         let std::collections::btree_map::Entry::Occupied(mut flow) =
-            self.native_flows.entry(stream)
+            self.protected_flows.entry(stream)
         else {
-            unreachable!("native original has a charged Flow");
+            unreachable!("protected original has a charged Flow");
         };
         flow.get_mut().remove(bytes);
         if flow.get().items == 0 {
@@ -761,18 +813,25 @@ impl SendDatagrams {
         }
     }
 
-    fn native_flow(&self, stream: Option<u64>) -> QueueCharge {
-        self.native_flows.get(&stream).copied().unwrap_or_default()
+    pub(super) fn protected(&self) -> QueueCharge {
+        self.protected
+    }
+
+    pub(super) fn protected_flow(&self, stream: Option<u64>) -> QueueCharge {
+        self.protected_flows
+            .get(&stream)
+            .copied()
+            .unwrap_or_default()
     }
 
     /// Items and payload bytes a stream's datagrams hold: queued, and
-    /// submitted to a native channel awaiting their outcome.
+    /// protected by an outstanding grant or a native submission.
     pub(super) fn stream_charge(&self, stream: u64) -> (usize, usize) {
-        let native = self.native_flow(Some(stream));
+        let protected = self.protected_flow(Some(stream));
         let flow = self.flows.iter().find(|q| q.stream == Some(stream));
         (
-            native.items + flow.map_or(0, |q| q.packets.len()),
-            native.bytes + flow.map_or(0, |q| q.bytes),
+            protected.items + flow.map_or(0, |q| q.packets.len()),
+            protected.bytes + flow.map_or(0, |q| q.bytes),
         )
     }
 
@@ -783,7 +842,6 @@ impl SendDatagrams {
     }
 
     /// The next admission tag, shared with a stream's queued capsules.
-    #[cfg(all(feature = "tokio", not(loom)))]
     pub(super) fn next_admission(&mut self) -> u64 {
         self.next_tag = self.next_tag.wrapping_add(1);
         self.next_tag
@@ -799,7 +857,7 @@ impl SendDatagrams {
 
     pub(super) fn heap_bytes(&self) -> usize {
         self.occupied_bytes()
-            + self.native_flows.len() * size_of::<(Option<u64>, QueueCharge)>()
+            + self.protected_flows.len() * size_of::<(Option<u64>, QueueCharge)>()
             + self.flows.capacity() * size_of::<FlowQueue>()
             + (self.spare.capacity()
                 + self
@@ -830,11 +888,16 @@ impl SendDatagrams {
     pub(super) fn remove(&mut self, flow: usize) -> Option<OutDatagram> {
         let q = self.flows.get_mut(flow)?;
         let packet = q.packets.pop_front().expect("nonempty flow");
+        q.packets.reclaim();
         q.bytes -= packet.data.len();
+        if let Some(d) = &self.ledger {
+            d.packet_change(false, 1, packet.data.len(), 0);
+        }
         self.bytes -= packet.data.len();
         self.packets -= 1;
         if q.packets.is_empty() {
             self.spare = self.flows.remove(flow).expect("present flow").packets;
+            self.flows.reclaim();
         }
         if packet.deadline.is_some() && packet.deadline == self.deadline {
             self.refresh_deadline();
@@ -886,47 +949,15 @@ impl SendDatagrams {
         sizes.len() <= slots && sizes.try_fold(room, usize::checked_sub).is_some()
     }
 
-    /// Queues an original. `(copy_items, copy_bytes)`: the extra copies
-    /// waiting for dispatch, which share
-    /// [`super::Config::datagram_send_queue`] and
-    /// [`super::Config::datagram_send_bytes`] with the originals but are
-    /// never dropped for one.
-    /// Returns whether it was admitted and the tags of the originals
-    /// dropped to make room.
-    pub(super) fn queue(
-        &mut self,
-        mut packet: OutDatagram,
-        config: &super::Config,
-        turn: u64,
-        (copy_items, copy_bytes): (usize, usize),
-    ) -> (bool, Vec<u64>) {
-        // The per-stream budget made room before (`make_stream_room`):
-        // only the session limits apply here.
+    /// Append an already admitted packet. All evictions happen in
+    /// `SessionCore::make_packet_room`, shared with capsule admission.
+    pub(super) fn queue(&mut self, mut packet: OutDatagram, turn: u64) {
         let len = packet.data.len();
         let stream = packet.flow.map(|(stream, _)| stream);
-        let total_room = config
-            .datagram_send_bytes
-            .get()
-            .saturating_sub(self.native.bytes + copy_bytes);
-        // A datagram larger than the bound is kept alone: only when nothing
-        // else is held for sending.
-        if self.native.items + copy_items >= config.datagram_send_queue
-            || len > total_room && self.native.bytes + copy_bytes > 0
-        {
-            return (false, Vec::new());
+        if let Some(d) = &self.ledger {
+            d.packet_change(true, 1, len, 0);
         }
-        let mut dropped = Vec::new();
-        while self.occupied() + copy_items >= config.datagram_send_queue
-            || self.bytes > 0 && len > total_room.saturating_sub(self.bytes)
-        {
-            let oldest = self
-                .iter()
-                .enumerate()
-                .min_by_key(|(_, o)| o.at)
-                .expect("nonempty send queue")
-                .0;
-            dropped.extend(self.remove(oldest).map(|p| p.tag));
-        }
+        packet.tag = self.next_admission();
         let q = if let Some(index) = self.flows.iter().position(|q| q.stream == stream) {
             &mut self.flows[index]
         } else {
@@ -944,13 +975,10 @@ impl SendDatagrams {
                 .deadline
                 .map_or(Some(deadline), |current| Some(current.min(deadline)));
         }
-        self.next_tag = self.next_tag.wrapping_add(1);
-        packet.tag = self.next_tag;
         q.packets.push_back(packet);
         q.bytes += len;
         self.packets += 1;
         self.bytes += len;
-        (true, dropped)
     }
 
     fn refresh_deadline(&mut self) {
@@ -967,6 +995,7 @@ impl SendDatagrams {
         if self.deadline.is_none_or(|deadline| deadline > now) {
             return expired;
         }
+        let before = self.bytes;
         self.flows.retain_mut(|q| {
             q.packets.retain(|p| {
                 if p.deadline.is_some_and(|due| due <= now) {
@@ -981,6 +1010,9 @@ impl SendDatagrams {
             });
             !q.packets.is_empty()
         });
+        if let Some(domain) = &self.ledger {
+            domain.packet_change(false, expired.len(), before - self.bytes, 0);
+        }
         self.refresh_deadline();
         expired
     }
@@ -1025,7 +1057,7 @@ pub(super) struct DatagramReplica {
     original: u64,
     target: u64,
     pub(super) prefix: DatagramPrefix,
-    pub(super) data: bytes::Bytes,
+    pub(super) data: Chunk,
     turn: u64,
     pub(crate) deadline: Option<Instant>,
     require_native: bool,
@@ -1079,10 +1111,19 @@ pub(super) struct ReadyDatagram {
 
 #[derive(Debug, Default)]
 pub(super) struct PendingCopies {
+    ledger: Option<std::sync::Arc<crate::proto::memory::Ledger>>,
     queue: VecDeque<DatagramReplica>,
     bytes: usize,
     native: QueueCharge,
     deadline: Option<Instant>,
+}
+
+impl Drop for PendingCopies {
+    fn drop(&mut self) {
+        if let Some(d) = &self.ledger {
+            d.packet_change(false, self.occupied(), self.occupied_bytes(), 0);
+        }
+    }
 }
 
 impl PendingCopies {
@@ -1099,6 +1140,9 @@ impl PendingCopies {
     }
 
     pub(super) fn finish_native(&mut self, bytes: usize) {
+        if let Some(d) = &self.ledger {
+            d.packet_change(false, 1, bytes, 0);
+        }
         self.native.remove(bytes);
     }
 
@@ -1109,6 +1153,9 @@ impl PendingCopies {
     }
 
     fn insert(&mut self, packet: DatagramReplica) {
+        if let Some(d) = &self.ledger {
+            d.packet_change(true, 1, packet.data.len(), 0);
+        }
         self.bytes += packet.data.len();
         if let Some(deadline) = packet.deadline {
             self.deadline = self
@@ -1120,6 +1167,9 @@ impl PendingCopies {
 
     fn remove(&mut self, i: usize) -> DatagramReplica {
         let packet = self.queue.remove(i).expect("queued replica");
+        if let Some(d) = &self.ledger {
+            d.packet_change(false, 1, packet.data.len(), 0);
+        }
         self.bytes -= packet.data.len();
         if self.deadline.is_some() && self.deadline == packet.deadline {
             self.deadline = self.queue.iter().filter_map(|copy| copy.deadline).min();
@@ -1463,23 +1513,25 @@ impl SessionCore {
             let adaptive = adaptive.then(|| {
                 self.bind_adaptive_pair(route.feedback_path(), target.feedback_path(), urgent)
             });
-            self.dgram_mut()
-                .copies
-                .get_or_insert_with(Box::default)
-                .insert(DatagramReplica {
-                    original: route.pipe(),
-                    target: target.pipe(),
-                    prefix,
-                    data: packet.data.clone(),
-                    #[cfg(all(feature = "tokio", not(loom)))]
-                    handoff: packet.handoff.clone(),
-                    turn,
-                    deadline: packet.deadline,
-                    require_native: packet.require_native,
-                    independent,
-                    adaptive,
-                    shape_held: Duration::ZERO,
-                });
+            let d = self.dgram_mut();
+            let copies = d.copies.get_or_insert_with(Box::default);
+            if copies.ledger.is_none() {
+                copies.ledger.clone_from(&d.send.ledger);
+            }
+            copies.insert(DatagramReplica {
+                original: route.pipe(),
+                target: target.pipe(),
+                prefix,
+                data: packet.data.clone(),
+                #[cfg(all(feature = "tokio", not(loom)))]
+                handoff: packet.handoff.clone(),
+                turn,
+                deadline: packet.deadline,
+                require_native: packet.require_native,
+                independent,
+                adaptive,
+                shape_held: Duration::ZERO,
+            });
         }
         if queued {
             self.channel_kick();
@@ -1797,6 +1849,9 @@ impl SessionCore {
         let copies = state.copies.as_deref_mut().expect("queued replica");
         let copy = copies.remove(i);
         if matches!(route, DatagramRoute::Native(_)) {
+            if let Some(d) = &copies.ledger {
+                d.packet_change(true, 1, copy.data.len(), 0);
+            }
             copies.native.add(copy.data.len());
         }
         let DatagramPrefix::Sequenced { sequence, .. } = copy.prefix else {
@@ -1859,10 +1914,7 @@ impl SessionCore {
     }
 
     fn datagram_wait_left(&self, spent: Duration, deadline: Option<Instant>) -> Duration {
-        let left = self
-            .shaping_limits_in_force()
-            .max_added_delay()
-            .saturating_sub(spent);
+        let left = self.shaping_rules().max_added_delay.saturating_sub(spent);
         deadline.map_or(left, |at| left.min(at.saturating_duration_since(self.now)))
     }
 
@@ -1926,7 +1978,7 @@ impl SessionCore {
             return;
         }
         let now = self.now;
-        let limit = self.shaping_limits_in_force().max_added_delay();
+        let limit = self.shaping_rules().max_added_delay;
         let gate = self.path_gate();
         let mut originals = Vec::new();
         for (flow, queue) in self.dgram().send.flows.iter().enumerate() {
@@ -2068,7 +2120,7 @@ impl SessionCore {
                 let dgram = self.dgram();
                 dgram
                     .send
-                    .splice_group_fits(charge, sizes, &self.config, dgram.copy_charge())
+                    .splice_group_fits(charge, sizes, &self.config, dgram.reserved_charge())
             }
         {
             return Err(super::DatagramError::Dropped(DatagramDrop::QueueOverflow));
@@ -2097,22 +2149,20 @@ impl SessionCore {
             _ => super::DatagramError::ClosedStream,
         })?;
         debug_assert_eq!(stream_id, id);
-        for child in data {
-            let mut packet = self.outgoing_datagram(Some((id, context)), child.clone(), options);
+        let children = data
+            .iter()
+            .map(|child| self.back_datagram(child.clone()))
+            .collect::<Result<Vec<_>, _>>()?;
+        for child in children {
+            let mut packet = self.outgoing_datagram(Some((id, context)), child, options);
             if let Some(payment) = payment.as_mut() {
-                let handoff = payment.prepare(child.len());
+                let handoff = payment.prepare(packet.data.len());
                 payment.accept(&handoff);
                 packet.handoff = Some(handoff);
             }
             let turn = self.streams.next_send_turn();
-            let dgram = self.dgram.get_or_insert_with(Box::default);
-            let copies = dgram.copy_charge();
-            let (accepted, evicted) = dgram.send.queue(packet, &self.config, turn, copies);
-            let dropped = self.send_datagrams_evicted(evicted, accepted);
-            debug_assert!(
-                accepted && dropped == 0,
-                "the complete splice group was reserved"
-            );
+            let dgram = self.dgram_mut();
+            dgram.send.queue(packet, turn);
         }
         self.constrain_native_flows();
         self.prepare_datagram_dispatch();
@@ -2123,7 +2173,7 @@ impl SessionCore {
     pub(super) fn outgoing_datagram(
         &self,
         flow: Flow,
-        data: bytes::Bytes,
+        data: Chunk,
         options: ResolvedDatagramOptions,
     ) -> OutDatagram {
         OutDatagram {

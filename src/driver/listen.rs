@@ -422,7 +422,7 @@ pub(super) struct ListenShared {
     stall_max: Duration,
     /// [`ListenerConfig::logger`].
     logger: Option<crate::Logger>,
-    _live: Live,
+    _live: Live<{ Kind::Listener as usize }>,
 }
 
 impl ListenShared {
@@ -488,11 +488,14 @@ pub struct Entry {
     /// or once it went to the fallback.
     setup: Authority<ListenShared>,
     setup_deadline: Option<Instant>,
+    first: Option<FirstRecord>,
     source: SocketAddr,
     peer: SocketAddr,
     admitted: bool,
     handshaken: bool,
     admission_settled: bool,
+    /// The stall interval starts at the decision, before task dispatch.
+    stall_deadline: Option<Instant>,
     /// The end of the peek timeout, from the end of the outer handshake.
     deadline: Option<PeekDeadline>,
     /// The metadata of the decision an upgrade's head deferred to its
@@ -707,11 +710,51 @@ impl RequestFallback {
     }
 }
 
+#[derive(Clone, Copy)]
+struct FirstRecord {
+    opened: Instant,
+    deadline: Option<Instant>,
+    prepare_by: Option<Instant>,
+}
+
+impl FirstRecord {
+    fn new(opened: Instant, limits: &ListenerConfig) -> Self {
+        let deadline = opened.checked_add(limits.limits.first_record_timeout);
+        Self {
+            opened,
+            deadline,
+            prepare_by: earlier(deadline, opened.checked_add(limits.handshake_timeout)),
+        }
+    }
+}
+
 impl Entry {
+    fn begin_record(&mut self, opened: Instant) -> FirstRecord {
+        *self
+            .first
+            .get_or_insert_with(|| FirstRecord::new(opened, self.shared.lock().core.config()))
+    }
+
+    /// The outer handshake bound for a connection delivering early streams.
+    #[doc(hidden)]
+    #[must_use]
+    pub fn setup_deadline(&self) -> Option<Instant> {
+        self.setup_deadline
+    }
+
+    /// Starts admission (or the first record) before dispatch to another task.
+    #[doc(hidden)]
+    pub fn handshake_complete(&mut self) {
+        if self.start().is_none() {
+            self.begin_record(self.shared.config.clock_domain.now());
+        }
+    }
+
     fn new(shared: Arc<ListenShared>, source: SocketAddr, peer: SocketAddr) -> Self {
         let limit = shared.lock().core.config().handshake_timeout;
         Self {
             setup_deadline: super::handshake_deadline(shared.config.clock_domain.now(), limit),
+            first: None,
             setup: Authority::listener(&shared),
             shared,
             key: 0,
@@ -721,6 +764,7 @@ impl Entry {
             admitted: false,
             handshaken: true,
             admission_settled: false,
+            stall_deadline: None,
             deadline: None,
             deferred: None,
             admission_evidence: None,
@@ -854,6 +898,7 @@ impl Entry {
             Some((adm, deadline)) if !self.admitted => (adm, deadline),
             _ => {
                 self.admitted = true;
+                self.begin_record(self.shared.config.clock_domain.now());
                 let given = io.given_back();
                 return self
                     .make_pipe(io, given)
@@ -1000,9 +1045,9 @@ impl Entry {
     /// An intervening listener close or outer handshake failure ends the
     /// attempt. An available carrier passes the admission as with
     /// [`Entry::admit`], `info` its metadata unless the head deferred the
-    /// decision. When the head was accepted, `first` runs until the
-    /// listener closes and its carrier is returned as it comes; a failure
-    /// then counts as a setup failure. On `None` the adapter closes what it
+    /// decision. Once accepted, the wait for the first carrier uses
+    /// the remaining first-record budget. A carrier failure counts as
+    /// a setup failure. On `None` the adapter closes what it
     /// upgraded.
     pub async fn admit_first<F>(&mut self, info: CarrierInfo, first: F) -> Option<PipeIo>
     where
@@ -1020,10 +1065,10 @@ impl Entry {
     {
         let use_peek = !self.admitted && self.shared.admission.is_some();
         let deadline = if use_peek {
-            let (_, peek) = self.start()?;
-            earlier(self.setup_deadline, peek)
+            self.start()?.1
         } else {
-            self.setup_deadline
+            self.first
+                .map_or(self.setup_deadline, |first| first.deadline)
         };
         let result = {
             let listener = self.listener();
@@ -1049,6 +1094,10 @@ impl Entry {
             }
             Some(_) if use_peek && ticket.is_none() && self.elapsed(deadline) => {
                 Outcome::PeekTimedOut
+            }
+            Some(None) if !use_peek && self.first.is_some() => {
+                self.shared.counts.commit(|counts| &counts.timed_out);
+                return None;
             }
             _ if !use_peek => {
                 self.handshaken = true;
@@ -1091,6 +1140,7 @@ impl Entry {
         R: AsyncRead + Unpin + Send,
     {
         let Some((adm, deadline)) = self.start() else {
+            self.begin_record(self.shared.config.clock_domain.now());
             self.admitted = true;
             return Admit::Accept(Vec::new());
         };
@@ -1162,10 +1212,10 @@ impl Entry {
     /// Waits for a takeover response head to be written before committing the handoff.
     #[doc(hidden)]
     pub async fn takeover_head(&mut self, written: impl Future<Output = bool>) -> bool {
-        let deadline = earlier(
-            self.deadline.as_ref().and_then(|peek| peek.0),
-            self.setup_deadline,
-        );
+        let deadline = self
+            .deadline
+            .as_ref()
+            .map_or(self.setup_deadline, |peek| peek.0);
         let listener = self.listener();
         let write = super::setup::while_open(
             sleep::<Tokio>(&self.shared.config.clock_domain, deadline),
@@ -1190,8 +1240,7 @@ impl Entry {
         if self.admitted || self.shared.admission.is_none() {
             return self.setup_step(work).await;
         }
-        let (_, peek) = self.start()?;
-        let deadline = earlier(self.setup_deadline, peek);
+        let (_, deadline) = self.start()?;
         let listener = self.listener();
         let response = super::setup::while_open(
             sleep::<Tokio>(&self.shared.config.clock_domain, deadline),
@@ -1345,6 +1394,7 @@ impl Entry {
         R: AsyncRead + Unpin + Send + ?Sized,
     {
         let Some((adm, deadline)) = self.start() else {
+            self.begin_record(self.shared.config.clock_domain.now());
             self.admitted = true;
             return Admit::Accept(prefix);
         };
@@ -1504,6 +1554,7 @@ impl Entry {
     ) -> Admit {
         match verdict {
             AdmissionVerdict::Accept { skip, value } => {
+                self.begin_record(self.shared.config.clock_domain.now());
                 self.settle_admission(Outcome::Accepted, variant.as_ref());
                 self.admitted = true;
                 if value.is_some() {
@@ -1681,14 +1732,14 @@ impl Entry {
             && let Some(mut stall) = self.setup.stalled(io)
         {
             let shared = self.shared.clone();
-            let key = self.key;
+            let deadline = self.stall_deadline;
             AdmissionEnd::Stalled(tokio::spawn(async move {
                 let records = stall.carrier_mut().framing() == Framing::Records;
                 let slot = stall.slot();
                 if let Some(closed) = stall.carrier_mut().stall_until.take() {
                     super::setup::while_open(
                         closed,
-                        Self::stall_reading(&shared, key, slot, None, false),
+                        Self::stall_reading(&shared, deadline, slot, None, false),
                     )
                     .await;
                 } else {
@@ -1697,7 +1748,7 @@ impl Entry {
                     } else {
                         None
                     };
-                    Self::stall_reading(&shared, key, slot, reader, records).await;
+                    Self::stall_reading(&shared, deadline, slot, reader, records).await;
                 }
                 let _ =
                     tokio::time::timeout(super::tokio::DRAIN_LIMIT, stall.carrier_mut().shutdown())
@@ -1720,7 +1771,24 @@ impl Entry {
             let mut st = self.shared.lock();
             !st.closed && self.setup.slot().is_some_and(|s| st.core.stall(s))
         };
-        admitted && self.setup.stall().is_ok()
+        if !admitted || self.setup.stall().is_err() {
+            return false;
+        }
+        self.stall_deadline = self.stall_limit();
+        true
+    }
+
+    fn stall_limit(&self) -> Option<Instant> {
+        let started = self.shared.config.clock_domain.now();
+        let adm = self.shared.admission.as_ref()?;
+        let (min, max) = adm.stall_interval();
+        let mac = self.shared.stall_key.mac(&[&self.key.to_be_bytes()]);
+        let mut v = [0u8; 16];
+        v.copy_from_slice(&mac[..16]);
+        let span = max.saturating_sub(min).as_nanos() + 1;
+        let off = u64::try_from(u128::from_be_bytes(v) % span).unwrap_or(u64::MAX);
+        let duration = min.saturating_add(Duration::from_nanos(off));
+        started.checked_add(duration)
     }
 
     fn stall_end(shared: &ListenShared, slot: Slot) -> Closing<'_> {
@@ -1754,7 +1822,7 @@ impl Entry {
         if self.start_stall()
             && let Some(stall) = self.setup.stalled(carrier)
         {
-            Self::stall_reading(&self.shared, self.key, stall.slot(), None, false).await;
+            Self::stall_reading(&self.shared, self.stall_deadline, stall.slot(), None, false).await;
             drop(stall);
         }
     }
@@ -1777,7 +1845,7 @@ impl Entry {
             && let Some(mut stall) = self.setup.stalled(reader)
         {
             let shared = self.shared.clone();
-            let key = self.key;
+            let deadline = self.stall_deadline;
             tokio::spawn(async move {
                 let slot = stall.slot();
                 let reader = stall
@@ -1786,7 +1854,7 @@ impl Entry {
                     .map(|r| r as &mut (dyn AsyncRead + Unpin + Send));
                 super::setup::while_open(
                     result.closed(),
-                    Self::stall_reading(&shared, key, slot, reader, false),
+                    Self::stall_reading(&shared, deadline, slot, reader, false),
                 )
                 .await;
                 let end = stall.carrier_mut().take();
@@ -1833,7 +1901,7 @@ impl Entry {
         };
         Self::stall_reading(
             &self.shared,
-            self.key,
+            self.stall_deadline,
             slot,
             reader.map(|r| r as &mut (dyn AsyncRead + Unpin + Send)),
             false,
@@ -1845,23 +1913,12 @@ impl Entry {
     /// (`records`), which discards message by message.
     async fn stall_reading(
         shared: &ListenShared,
-        key: u64,
+        deadline: Option<Instant>,
         slot: Slot,
         reader: Option<&mut (dyn AsyncRead + Unpin + Send)>,
         records: bool,
     ) {
-        let Some(adm) = shared.admission.clone() else {
-            return;
-        };
-        let (min, max) = adm.stall_interval();
-        let mac = shared.stall_key.mac(&[&key.to_be_bytes()]);
-        let mut v = [0u8; 16];
-        v.copy_from_slice(&mac[..16]);
-        let span = max.saturating_sub(min).as_nanos() + 1;
-        let off = u64::try_from(u128::from_be_bytes(v) % span).unwrap_or(u64::MAX);
-        let duration = min.saturating_add(Duration::from_nanos(off));
         let clock = &shared.config.clock_domain;
-        let deadline = clock.now().checked_add(duration);
         let wait = async {
             if let Some(r) = reader {
                 discard(r, records).await;
@@ -1922,7 +1979,7 @@ impl Drop for Entry {
             } else if self
                 .deadline
                 .as_ref()
-                .is_some_and(|peek| self.elapsed(earlier(peek.0, self.setup_deadline)))
+                .is_some_and(|peek| self.elapsed(peek.0))
             {
                 Outcome::PeekTimedOut
             } else if self.deadline.is_some() {
@@ -2251,9 +2308,6 @@ impl<'a> ListenerAdapter<'a> {
     pub fn reserve_memory(&self, bytes: u64) -> io::Result<MemoryCharge> {
         let account = &self.listener.shared.account;
         let reservation = account.ledger.reserve(bytes);
-        for session in account.evict_under_pressure() {
-            session.close_suspended();
-        }
         reservation
             .map(MemoryCharge)
             .ok_or_else(|| io::Error::other("listener memory budget exhausted"))
@@ -2306,18 +2360,7 @@ impl Listener {
         let on_reject = limits.on_reject.clone();
         let on_pipe_attached = limits.on_pipe_attached.clone();
         let logger = limits.logger.clone();
-        let account = Account::new(
-            limits.limits,
-            crate::proto::session::minimum_listener_admission(&config),
-            limits.on_memory_pressure.clone(),
-            super::account::HookContext::Task,
-        )
-        .ok_or_else(|| {
-            crate::ConnectError::InvalidConfig(crate::InvalidConfig::new(
-                "ListenerConfig::on_memory_pressure",
-                "its hook runs on a tokio runtime: create the listener inside one",
-            ))
-        })?;
+        let account = Account::new(limits.limits, limits.memory_budget.clone());
         let mut stall_key = [0u8; 32];
         for c in stall_key.as_chunks_mut::<8>().0 {
             *c = random_u64().to_le_bytes();
@@ -2348,7 +2391,7 @@ impl Listener {
             on_pipe_attached,
             stall_max,
             logger,
-            _live: Live::new(Kind::Listener),
+            _live: Live::new(),
         });
         let weak = Arc::downgrade(&shared);
         shared.account.bind_max_suspended(Box::new(move || {
@@ -2558,7 +2601,7 @@ impl Listener {
     /// count is below them but close no carrier already held. A lowered `max_suspended` closes the longest-suspended sessions beyond
     /// it (`ZMUX_RESUME_TIMEOUT`), a changed `first_record_timeout`
     /// applies to carriers that arrive after the call, and a changed
-    /// `memory_budget` immediately applies to new reservations.
+    /// The shared budget is changed through [`crate::MemoryBudget::set_limit`].
     ///
     /// # Errors
     ///
@@ -2660,9 +2703,10 @@ impl Listener {
                         l.adapter().count_setup_failure();
                         return Err(());
                     };
-                    let entry = l.adapter().enter(peer, Some(source)).ok_or(())?;
+                    let mut entry = l.adapter().enter(peer, Some(source)).ok_or(())?;
                     // A failed handshake counts with the entry dropped.
                     let conn = setup(conn).await.map_err(drop)?;
+                    entry.handshake_complete();
                     Ok((conn, entry))
                 }
             },
@@ -2739,6 +2783,7 @@ impl Listener {
                     continue;
                 }
             };
+            let deadline = self.shared.config.clock_domain.now().checked_add(limit);
             setups.make_room(self.limits().max_pending);
             let Some(made) = crate::proto::decision::host(|| setup(conn)) else {
                 continue;
@@ -2747,7 +2792,6 @@ impl Listener {
             let task = tokio::spawn(async move {
                 let work = crate::proto::decision::host_future(|| made);
                 let clock = &l.shared.config.clock_domain;
-                let deadline = clock.now().checked_add(limit);
                 if let Some(Some(Some(Ok(c)))) =
                     l.accept_or_close(timeout(clock, deadline, work)).await
                 {
@@ -2795,7 +2839,7 @@ impl Listener {
         &self,
         pipe: PipeIo,
         hint: PipeHint,
-    ) -> impl Future<Output = Result<(), HandleError>> + Send + '_ {
+    ) -> impl Future<Output = Result<(), HandleError>> + Send + use<> {
         self.incoming(pipe, hint, None)
     }
 
@@ -2804,20 +2848,26 @@ impl Listener {
         mut pipe: PipeIo,
         mut hint: PipeHint,
         withdrawal: Option<Arc<super::setup::Handoff>>,
-    ) -> impl Future<Output = Result<(), HandleError>> + Send + '_ {
+    ) -> impl Future<Output = Result<(), HandleError>> + Send + use<> {
         let mut entry = hint.entry.take().unwrap_or_else(|| {
             let peer = hint.peer.or(hint.source).unwrap_or(NO_ADDR);
             Entry::new(self.shared.clone(), hint.source.unwrap_or(peer), peer)
         });
+        if !pipe.carrier_pending()
+            && (entry.admitted || hint.connection.is_some() || self.shared.admission.is_none())
+        {
+            entry.begin_record(self.shared.config.clock_domain.now());
+        }
         if let Some(gate) = withdrawal {
             entry.setup.observe_withdrawal(gate);
         }
         entry.setup.bind(pipe.attachment());
-        let setup = Box::pin(self.handle(Setup::new(entry, pipe), hint));
+        let listener = self.clone();
+        let setup = Box::pin(self.clone().handle(Setup::new(entry, pipe), hint));
         async move {
             let r = setup.await;
             if let Err(e) = &r {
-                self.count(e);
+                listener.count(e);
             }
             r
         }
@@ -2872,7 +2922,7 @@ impl Listener {
 
     /// Owns the carrier during setup and transfers it at handoff.
     async fn handle(
-        &self,
+        self,
         mut incoming: Setup<Entry, PipeIo>,
         mut hint: PipeHint,
     ) -> Result<(), HandleError> {
@@ -2907,6 +2957,7 @@ impl Listener {
         // session: a write here would block classification on a peer that
         // does not read.
         let early_present = pipe.carrier_pending()
+            && pipe.writer.is_some()
             && !pipe.has_presenter()
             && hint.pair.is_none()
             && exempt.is_none()
@@ -2924,18 +2975,25 @@ impl Listener {
             let completed = self
                 .accept_or_close(timeout(
                     &shared.config.clock_domain,
-                    self.handshake_deadline(),
+                    entry.setup_deadline,
                     done,
                 ))
                 .await;
             match completed {
                 None => return Err(HandleError::Refused),
                 // Timed out or failed: a handshake failure, no session.
-                Some(None) => return Err(HandleError::SetupFailed),
-                Some(Some(())) if pipe.carrier_handshake_failed() => {
+                Some(None | Some(Err(_))) => return Err(HandleError::SetupFailed),
+                Some(Some(Ok(_))) if pipe.carrier_handshake_failed() => {
                     return Err(HandleError::SetupFailed);
                 }
-                Some(Some(())) => {}
+                Some(Some(Ok(completed))) => {
+                    entry.first = None;
+                    if let Some(at) = completed {
+                        entry.begin_record(at);
+                    } else {
+                        entry.handshake_complete();
+                    }
+                }
             }
         }
         if exempt.is_none() && !entry.admitted {
@@ -2976,6 +3034,7 @@ impl Listener {
         if let Some(token) = hint.pair.take() {
             return self.handle_paired(incoming, hint, &token).await;
         }
+        let first = entry.begin_record(shared.config.clock_domain.now());
         // A transform whose handshake carries the server's first bytes
         // presents the session there (the secure carrier's message 2).
         if exempt.is_none()
@@ -2991,7 +3050,7 @@ impl Listener {
             )));
         }
         let mut incoming = incoming
-            .prepare(async |entry, pipe| self.prepare(pipe, &mut hint, entry).await)
+            .prepare(async |entry, pipe| self.prepare(pipe, &mut hint, entry, first).await)
             .await?;
         hint.presenter = Mutex::default();
         let (_, pipe) = incoming.parts();
@@ -2999,19 +3058,16 @@ impl Listener {
             Some(p) => self.adopt(p, pipe, exempt.is_none())?,
             None => presented,
         };
-        let now = shared.config.clock_domain.now();
-        let (limits, id) = {
+        let id = {
             let mut st = shared.lock();
             if st.closed {
                 return Err(HandleError::Refused);
             }
-            let limits = st.core.config().clone();
-            let id = if exempt.is_none() {
-                st.core.open(None, pipe.framing, now)
+            if exempt.is_none() {
+                st.core.open(None, pipe.framing, first.opened)
             } else {
-                st.core.open_stream(pipe.framing, now)
-            };
-            (limits, id)
+                st.core.open_stream(pipe.framing, first.opened)
+            }
         };
         // Leaves the pending carriers and gives its slots back however this
         // ends, a dropped handler included.
@@ -3021,7 +3077,7 @@ impl Listener {
             incoming,
             hint,
             Origin::Single(exempt),
-            &limits,
+            first.deadline,
             presented,
             present,
         ))
@@ -3033,23 +3089,50 @@ impl Listener {
         mut pipe: PipeIo,
         hint: &mut PipeHint,
         entry: &mut Entry,
+        first: FirstRecord,
     ) -> Result<PipeIo, HandleError> {
+        if entry.elapsed(first.deadline) {
+            return Err(HandleError::TimedOut);
+        }
+        // A plain stream has no preparation phase to bound.
+        if self.shared.transform.is_none()
+            && pipe
+                .exporter
+                .as_ref()
+                .is_none_or(CarrierExporter::is_resolved)
+        {
+            return Ok(pipe);
+        }
+        hint.transform_deadline = first.prepare_by;
         if let Some(t) = self.shared.transform.clone() {
             let lease = pipe.attachment().clone();
-            pipe = self.transform(&t, pipe, hint, entry).await?;
+            let transformed = self.transform(&t, pipe, hint, entry).await;
+            if entry.elapsed(first.deadline) {
+                return Err(HandleError::TimedOut);
+            }
+            pipe = transformed?;
             pipe.adopt_attachment(lease);
         }
-        if self
+        let result = self
             .accept_or_close(timeout(
                 &self.shared.config.clock_domain,
-                self.handshake_deadline(),
+                first.prepare_by,
                 pipe.resolve_exporter(),
             ))
-            .await
-            .is_none()
-        {
-            entry.setup.stop()?;
-            return Err(HandleError::Refused);
+            .await;
+        if entry.elapsed(first.deadline) {
+            return Err(HandleError::TimedOut);
+        }
+        if entry.elapsed(first.prepare_by) {
+            return Err(HandleError::SetupFailed);
+        }
+        match result {
+            None => {
+                entry.setup.stop()?;
+                return Err(HandleError::Refused);
+            }
+            Some(None) => return Err(HandleError::SetupFailed),
+            Some(Some(())) => {}
         }
         Ok(pipe)
     }
@@ -3059,7 +3142,7 @@ impl Listener {
         mut setup: Setup<Pending, PipeIo>,
         hint: PipeHint,
         origin: Origin,
-        limits: &ListenerConfig,
+        first_by: Option<Instant>,
         presented: Option<Result<Presented, HandleError>>,
         present: bool,
     ) -> Result<(), HandleError> {
@@ -3089,7 +3172,7 @@ impl Listener {
             self.closed_or_evicted(Some(pending.registration.id)),
             timeout(
                 clock,
-                clock.now().checked_add(limits.limits.first_record_timeout),
+                first_by,
                 Self::first_record(shared, pending.registration.id, pipe),
             ),
         );
@@ -3263,7 +3346,6 @@ impl Listener {
         let original_evidence = pipe.admission_evidence.take();
         let sources = pipe.record_sources();
         let source = hint.source.or(hint.peer);
-        hint.transform_deadline = self.handshake_deadline();
         let timed = timeout(
             &self.shared.config.clock_domain,
             hint.transform_deadline,
@@ -3397,6 +3479,7 @@ impl Listener {
             (limits, id, pair)
         };
         if let Some((mut first, mut second)) = pair {
+            let record = FirstRecord::new(arrived, &limits);
             let principal = |pipe: &PipeIo| {
                 pipe.admission_evidence
                     .as_ref()
@@ -3433,7 +3516,7 @@ impl Listener {
                         first_result.closed().await;
                         second_result.closed().await;
                     };
-                    let setup = Box::pin(l.setup_pair(setup, first.hint, &limits));
+                    let setup = Box::pin(l.setup_pair(setup, first.hint, record));
                     super::setup::while_open(
                         l.adapter().closed(),
                         super::setup::while_open(withdrawn, setup),
@@ -3470,7 +3553,7 @@ impl Listener {
         &self,
         mut setup: Setup<Pending, PipeIo>,
         mut hint: PipeHint,
-        limits: &ListenerConfig,
+        first: FirstRecord,
     ) -> Result<(), HandleError> {
         let (_, io) = setup.parts();
         if let Some(taken) = io.taken.take() {
@@ -3478,7 +3561,9 @@ impl Listener {
         }
         hint.value = io.admitted_value().cloned();
         let mut setup = setup
-            .prepare(async |pending, io| self.prepare(io, &mut hint, &mut pending.entry).await)
+            .prepare(async |pending, io| {
+                self.prepare(io, &mut hint, &mut pending.entry, first).await
+            })
             .await?;
         let (pending, io) = setup.parts();
         // The record is read from what the transform returned.
@@ -3486,7 +3571,7 @@ impl Listener {
             .lock()
             .core
             .set_framing(pending.registration.id, io.framing);
-        Box::pin(self.classify(setup, hint, Origin::Pair, limits, None, false)).await
+        Box::pin(self.classify(setup, hint, Origin::Pair, first.deadline, None, false)).await
     }
 
     /// Reads until the listener classified the carrier.
@@ -3614,7 +3699,8 @@ impl Listener {
                     .await;
                 return Some(Err(HandleError::Refused));
             }
-            super::present::first_flight_written(&mut presented, total as u64, clock.now());
+            let written = presented.config.clock_domain.now();
+            super::present::first_flight_written(&mut presented, total as u64, written);
         }
         Some(Ok(presented))
     }
@@ -3633,11 +3719,10 @@ impl Listener {
             return;
         };
         let clock = &self.shared.config.clock_domain;
-        let units = super::present::unstarted_close(
+        let units = super::present::unstarted_close::<Tokio>(
             core,
             crate::proto::TransportErrorCode::NO_ERROR,
             None,
-            clock.now(),
         );
         let write = async {
             for unit in &units {
@@ -3661,12 +3746,7 @@ impl Listener {
             // A listener that would refuse a new session now writes its
             // refusal instead, once the carrier is classified.
             let st = self.shared.lock();
-            if !super::present::presents(
-                &st.core,
-                st.closed,
-                self.shared.account.pressure(),
-                st.accept.len(),
-            ) {
+            if !super::present::presents(&st.core, st.closed, st.accept.len()) {
                 return None;
             }
         }
@@ -3679,7 +3759,6 @@ impl Listener {
             core: None,
             config,
             locator,
-            pressure: false,
             flight: None,
             pending: None,
         }))
@@ -3698,8 +3777,6 @@ impl Listener {
                 self.shared.account.ledger.clone(),
                 &self.shared.locators.pending,
             ),
-            self.shared.account.pressure(),
-            self.shared.config.clock_domain.now(),
         )
     }
 
@@ -3743,7 +3820,7 @@ impl Listener {
                 p.core = None;
                 return Ok(Some(session));
             }
-            let now = self.shared.config.clock_domain.now();
+            let now = p.config.clock_domain.now();
             if written != 0 {
                 super::present::first_flight_written(p, written as u64, now);
             }
@@ -3795,12 +3872,6 @@ impl Listener {
         addrs: (Option<SocketAddr>, Option<SocketAddr>),
         presented: Option<Result<Presented, HandleError>>,
     ) -> Result<(), HandleError> {
-        // A session presented before classification holds its memory
-        // already: the pressure is the one it found.
-        let pressure = match &presented {
-            Some(Ok(p)) if p.core.is_some() => p.pressure,
-            _ => self.shared.account.pressure(),
-        };
         let presented_core = matches!(&presented, Some(Ok(p)) if p.core.is_some());
         let admission = {
             let st = self.shared.lock();
@@ -3810,10 +3881,10 @@ impl Listener {
                 // sessions: a later drain does not refuse it (the drain
                 // decision is taken once, as for any bootstrap).
                 st.core
-                    .admit_session(closed, pressure)
+                    .admit_session(closed)
                     .map_err(crate::proto::listener::BootstrapRefusal::Capacity)
             } else {
-                st.core.bootstrap_admission(closed, pressure)
+                st.core.bootstrap_admission(closed)
             }
         };
         let setup = setup
@@ -3854,9 +3925,6 @@ impl Listener {
                 let shared = match shared {
                     Ok(shared) => shared,
                     Err(crate::ConnectError::MemoryBudget) => {
-                        for session in self.shared.account.evict_under_pressure() {
-                            session.close_suspended();
-                        }
                         let mut carrier = pipe.take().expect("refused bootstrap carrier");
                         let mut bytes = [0; 128];
                         let record = super::setup::bootstrap_refusal_record(
@@ -4137,25 +4205,23 @@ impl Listener {
             Some(AcceptStep::Refuse(reply)) => {
                 let write =
                     super::accept::JoinWrite::new(acc.session().expect("named").clone(), reply);
-                let pipe = setup
+                let mut pipe = setup
                     .claim(Transfer::Reply)
                     .map_err(|e| acc.commit_failed(e))?;
+                // Delivering the refusal is still part of the Join handshake.
+                let end = earlier(deadline, clock.now().checked_add(super::tokio::DRAIN_LIMIT));
                 let clock = clock.clone();
-                super::tokio::spawn_drain(
-                    async move {
-                        let mut pipe = pipe;
-                        let work = async {
-                            if super::sealed::write_join_unit(&mut pipe, write)
-                                .await
-                                .is_ok()
-                            {
-                                pipe.end_unused(true, false).await;
-                            }
-                        };
-                        let _ = until(sleep::<Tokio>(&clock, deadline), work).await;
-                    },
-                    super::tokio::DRAIN_LIMIT,
-                );
+                tokio::spawn(async move {
+                    let reply = crate::proto::decision::host_future(|| async move {
+                        if super::sealed::write_join_unit(&mut pipe, write)
+                            .await
+                            .is_ok()
+                        {
+                            pipe.end_unused(true, false).await;
+                        }
+                    });
+                    let _ = timeout(&clock, end, reply).await;
+                });
                 return Err(HandleError::Refused);
             }
             Some(AcceptStep::Reply { bytes, evicted }) => (bytes, evicted),
@@ -4294,10 +4360,9 @@ impl Listener {
         if closed {
             return super::accept::AcceptStep::End(HandleError::Refused);
         }
-        let pressure = self.shared.account.pressure();
         match ready {
-            None => acc.start(pressure),
-            Some(r) => acc.keys_ready(r, pressure),
+            None => acc.start(),
+            Some(r) => acc.keys_ready(r),
         }
     }
 
@@ -4607,6 +4672,7 @@ impl Drop for SetupGuard {
 /// memory left) is retried after 100 ms, so that an accept loop does not
 /// spin.
 async fn accept_failed(e: &io::Error) {
+    // Host accept I/O backoff holds no protocol state.
     if super::accept_backs_off(e) {
         tokio::time::sleep(super::ACCEPT_BACKOFF).await;
     }
@@ -4661,8 +4727,10 @@ mod registration_tests {
         let config = Config::default();
         let cutoff = crate::proto::session::minimum_listener_admission(&config);
         for budget in [cutoff - 1, cutoff] {
-            let mut options = ListenerConfig::default();
-            options.limits.memory_budget = Some(budget);
+            let options = ListenerConfig {
+                memory_budget: Some(crate::MemoryBudget::new(Some(budget))),
+                ..Default::default()
+            };
             let listener = Listener::new(config.clone(), options).unwrap();
             let (a, b) = tokio::io::duplex(65_536);
             let (connect, setup) = tokio::time::timeout(Duration::from_secs(30), async {
@@ -4896,6 +4964,57 @@ mod refusal_tests {
 mod setup_bound_tests {
     use super::*;
     use std::sync::atomic::AtomicUsize;
+
+    #[tokio::test]
+    async fn presented_commit_uses_the_selected_sessions_clock() {
+        let (outer, listener_clock) = crate::test_clock::ManualClock::domain(Duration::ZERO);
+        let (inner, session_clock) = crate::test_clock::ManualClock::domain(Duration::ZERO);
+        outer.advance(Duration::from_hours(1));
+        let config = Config {
+            clock_domain: listener_clock,
+            ..Config::default()
+        };
+        let selected = session_clock.clone();
+        let wait = Duration::from_secs(1);
+        let limits = ListenerConfig {
+            session_config: Some(SessionConfigFn::new(move |_| {
+                Ok(Some(Config {
+                    clock_domain: selected.clone(),
+                    handshake_timeout: Some(wait),
+                    ..Config::default()
+                }))
+            })),
+            ..ListenerConfig::default()
+        };
+        let listener = Listener::new(config, limits).unwrap();
+        let mut presenter = Presenter::new(listener.clone(), None, None);
+        assert!(presenter.configure().await);
+        let (carrier, _peer) = tokio::io::duplex(4096);
+        let pipe = PipeIo::new(carrier);
+        assert!(
+            presenter
+                .first_flight(&pipe)
+                .iter()
+                .any(|unit| !unit.is_empty())
+        );
+        inner.advance(Duration::from_millis(100));
+        let adopted = listener
+            .adopt(presenter, &pipe, true)
+            .unwrap()
+            .unwrap()
+            .unwrap();
+        let mut core = adopted.core.unwrap();
+        // Other timers may precede the handshake. Check the transition itself.
+        inner.advance(wait.checked_sub(Duration::from_nanos(1)).unwrap());
+        core.handle_timeout(session_clock.now());
+        assert!(core.error().is_none());
+        inner.advance(Duration::from_nanos(1));
+        core.handle_timeout(session_clock.now());
+        assert!(matches!(
+            core.error(),
+            Some(crate::SessionError::HandshakeTimeout)
+        ));
+    }
 
     #[tokio::test(start_paused = true)]
     async fn takeover_head_settles_once() {
@@ -5149,14 +5268,12 @@ impl Presenter {
     /// plan, as the units to write. Empty when no core was presented.
     #[doc(hidden)]
     pub fn refusal(&mut self, application: Option<(VarInt, &[u8])>) -> Vec<Vec<u8>> {
-        let now = self.listener.shared.config.clock_domain.now();
         match self.presented.as_deref_mut() {
             Some(Ok(p)) => p.core.as_mut().map_or_else(Vec::new, |core| {
-                super::present::unstarted_close(
+                super::present::unstarted_close::<Tokio>(
                     core,
                     crate::proto::TransportErrorCode::CONNECTION_REFUSED,
                     application,
-                    now,
                 )
             }),
             _ => Vec::new(),
@@ -5186,6 +5303,48 @@ impl Presenter {
                 self.flight_for(bootstrap);
             }
             &*self.units
+        }
+    }
+
+    /// Selects the session once, before writing an Establish Reply. Any
+    /// sampled shaping budget stays in this configuration for the session.
+    #[doc(hidden)]
+    pub async fn configure_establish(
+        &mut self,
+        mode: crate::proto::seal::RecordMode,
+    ) -> Option<&mut Config> {
+        if mode == crate::proto::seal::RecordMode::Sealed {
+            self.tls = None;
+        }
+        self.configure().await;
+        match self.presented.as_deref_mut() {
+            Some(Ok(p)) => Some(Arc::make_mut(&mut p.config)),
+            _ => None,
+        }
+    }
+
+    /// The first flight of the already configured Establish session.
+    #[doc(hidden)]
+    pub fn configured_establish_flight(
+        &mut self,
+        before: &PipeIo,
+        mode: crate::proto::seal::RecordMode,
+    ) -> &[Vec<u8>] {
+        self.flight_for(
+            before
+                .bootstrap_pipe()
+                .established(mode, crate::proto::memory::WriteWorkspace::COST),
+        );
+        &self.units
+    }
+
+    /// Leaves an unembedded first flight to the session, keeping its configuration.
+    #[doc(hidden)]
+    pub fn discard_establish_flight(&mut self) {
+        self.units.clear();
+        self.bootstrap = None;
+        if let Some(Ok(p)) = self.presented.as_deref_mut() {
+            p.discard_flight();
         }
     }
 

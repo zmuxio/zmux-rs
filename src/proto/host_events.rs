@@ -1,5 +1,5 @@
 //! The observing hooks as a subscription: what the logger, the tracer and
-//! `on_memory_pressure` are told, queued for the host to read when it wants
+//! `MemoryBudget::on_pressure` are told, queued for the host to read when it wants
 //! ([`crate::Config::events`], [`crate::ListenerConfig::events`]) instead of
 //! a callback on the thread that produced it. Pushing never blocks and
 //! never waits for the host.
@@ -38,7 +38,7 @@ use std::pin::Pin;
 use std::sync::{Arc, Mutex, PoisonError};
 use std::task::{Context, Poll, Waker};
 
-use super::listener::MemoryPressure;
+use super::listener::PressureEvent;
 use super::session::{LogLevel, SessionId, TraceRecord};
 
 /// What a [`HostEvents`] subscription reads.
@@ -62,7 +62,7 @@ pub enum HostEvent {
         record: TraceRecord,
     },
     /// A listener's memory pressure started or ended.
-    MemoryPressure(MemoryPressure),
+    MemoryPressure(PressureEvent),
     /// The subscription's queue was full of log lines and memory pressure
     /// reports: this many that arrived were dropped, after the ones read
     /// before this and before the next one. Trace records are not among
@@ -91,6 +91,7 @@ struct Backlog {
 }
 
 struct Queue {
+    subscription: Option<super::memory::Subscription>,
     items: VecDeque<HostEvent>,
     /// Log lines and memory pressure reports queued, and the most there
     /// may be.
@@ -133,11 +134,16 @@ pub struct HostEvents(Arc<Chan>);
 pub(crate) struct Sender(Arc<Chan>);
 
 impl HostEvents {
+    pub(crate) fn set_subscription(&self, subscription: super::memory::Subscription) {
+        self.0.lock().subscription = Some(subscription);
+    }
+
     /// A subscription holding `capacity` log lines and memory pressure
     /// reports (at least 1), whatever the trace backlogs hold, and its
     /// writing end.
     pub(crate) fn channel(capacity: usize) -> (Self, Sender) {
         let chan = Arc::new(Chan(Mutex::new(Queue {
+            subscription: None,
             items: VecDeque::new(),
             others: 0,
             capacity: capacity.max(1),
@@ -173,7 +179,11 @@ impl HostEvents {
     /// nothing more is queued, and [`HostEvents::next`] returns `None`. The
     /// hooks stay set on the configuration and do nothing.
     pub fn close(&self) {
-        let waiters = close(&mut self.0.lock());
+        let mut q = self.0.lock();
+        let waiters = close(&mut q);
+        let sub = q.subscription.take();
+        drop(q);
+        drop(sub);
         for (_, w) in waiters {
             w.wake();
         }
@@ -202,6 +212,9 @@ impl Drop for HostEvents {
         q.readers -= 1;
         if q.readers == 0 {
             close(&mut q);
+            let sub = q.subscription.take();
+            drop(q);
+            drop(sub);
         }
     }
 }
@@ -287,7 +300,16 @@ impl Sender {
             if q.closed {
                 return;
             }
-            if q.others >= q.capacity {
+            if matches!(event, HostEvent::MemoryPressure(_)) {
+                if let Some(old) = q
+                    .items
+                    .iter_mut()
+                    .find(|v| matches!(v, HostEvent::MemoryPressure(_)))
+                {
+                    *old = event;
+                    return;
+                }
+            } else if q.others >= q.capacity {
                 q.dropped += 1;
                 return;
             }

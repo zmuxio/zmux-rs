@@ -333,6 +333,30 @@ async fn split_bootstrap_resolves_both_exporters_before_classification() {
     let server = listener.accept().await.unwrap();
     assert!(session.session_binding().is_some());
     assert_eq!(session.session_binding(), server.session_binding());
+
+    // Exercise the split client's echo path with distinct exporters.
+    // The SendBuf regression fixes the exact pre-ACK scheduling order.
+    let (mut request, mut response) = session.open_bi().await.unwrap();
+    let echo = async {
+        let (mut send, mut recv) = server.accept_bi().await.unwrap();
+        let mut buf = vec![0; 64 << 10];
+        while let Some(n) = recv.read(&mut buf).await.unwrap() {
+            send.write_all(&buf[..n]).await.unwrap();
+        }
+        send.finish().unwrap();
+    };
+    let client = async {
+        for len in [1, 2, 3, 4, 64 << 10] {
+            let data = vec![0x5a; len];
+            request.write_all(&data).await.unwrap();
+            let mut reply = vec![0; len];
+            response.read_exact(&mut reply).await.unwrap();
+            assert_eq!(reply, data);
+        }
+        request.finish().unwrap();
+        assert_eq!(response.read_to_end(1).await.unwrap(), b"");
+    };
+    tokio::join!(client, echo);
 }
 
 #[tokio::test(start_paused = true)]
@@ -475,4 +499,33 @@ async fn one_remaining_split_caller_can_publish_a_duplex_session() {
     tx.write_all(b"down").await.unwrap();
     tx.finish().unwrap();
     assert_eq!(rx.read_to_end(8).await.unwrap(), b"down");
+}
+
+#[tokio::test]
+async fn split_record_budget_begins_at_pairing_before_transform_dispatch() {
+    let (clock, domain) = ManualClock::domain(Duration::ZERO);
+    let mut timers = clock.registrations();
+    let mut config = Config::default();
+    config.clock_domain = domain.clone();
+    let mut limits = ListenerConfig::default();
+    let wait = limits.limits.first_record_timeout;
+    let pair_end = domain.now() + wait;
+    limits.inbound_transform = Some(zmux::InboundTransform::new(
+        move |_: PipeIo, hint: &PipeHint| {
+            assert_eq!(hint.transform_deadline(), Some(pair_end));
+            std::future::pending()
+        },
+    ));
+    let listener = Listener::new(config, limits).unwrap();
+    let (_client, up, down) = carriers();
+    let mut first = std::pin::pin!(listener.handle_pipe(PipeIo::reader(up), hint()));
+    let mut second = std::pin::pin!(listener.handle_pipe(PipeIo::writer(down), hint()));
+    let mut cx = Context::from_waker(Waker::noop());
+    assert!(first.as_mut().poll(&mut cx).is_pending());
+    assert!(second.as_mut().poll(&mut cx).is_pending());
+    clock.advance(wait / 2);
+    while timers.recv().await.unwrap() != pair_end {}
+    clock.advance(wait / 2);
+    assert_eq!(first.await, Err(HandleError::TimedOut));
+    assert_eq!(second.await, Err(HandleError::TimedOut));
 }

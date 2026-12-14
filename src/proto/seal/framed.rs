@@ -133,11 +133,7 @@ impl SealedReader {
                 && self.expected.is_none()
                 && self.head_len == self.head.len()
             {
-                let len = usize::from(u16::from_be_bytes(self.head));
-                if !(usize::from(SEALED_TAG)..=self.limit).contains(&len) {
-                    return Err(self.fail(Failure::Invalid));
-                }
-                self.expected = Some(len);
+                self.expected = Some(self.stream_length(self.head)?);
             }
             if self.expected == Some(self.filled) {
                 let buffer = std::mem::take(&mut self.buffer);
@@ -178,20 +174,92 @@ impl SealedReader {
         }
     }
 
-    fn open(&mut self, mut buffer: ReceiveBuffer, start: usize, n: usize) -> Result<Read, Failure> {
-        let ciphertext = &mut buffer.space()[start..start + n];
+    fn stream_length(&mut self, head: [u8; SEALED_LEN as usize]) -> Result<usize, Failure> {
+        let len = usize::from(u16::from_be_bytes(head));
+        if !(usize::from(SEALED_TAG)..=self.limit).contains(&len) {
+            return Err(self.fail(Failure::Invalid));
+        }
+        Ok(len)
+    }
+
+    fn authenticate(
+        &mut self,
+        ciphertext: &mut [u8],
+        head: usize,
+        pending: usize,
+    ) -> Result<usize, Failure> {
+        let total = head + ciphertext.len();
         let plain = self.opener.open_in_place(ciphertext);
         if let Some(accounting) = &self.accounting {
             accounting.sealed_receive_complete(
-                (self.head_len + n) as u64,
+                total as u64,
+                pending as u64,
                 matches!(plain, Err(Error::Auth)),
             );
         }
-        let valid = plain.map_err(|_| self.fail(Failure::Invalid))?.len();
+        plain
+            .map(<[u8]>::len)
+            .map_err(|_| self.fail(Failure::Invalid))
+    }
+
+    #[cfg(all(feature = "tokio", not(loom)))]
+    pub(crate) fn can_read_ahead(&self) -> bool {
+        self.framing == Framing::ByteStream
+            && self.at_boundary()
+            && !self.eof
+            && self.failed.is_none()
+    }
+
+    /// The driver owns the incomplete suffix. Split off only authenticated
+    /// plaintext, keeping the next record in the same allocation.
+    #[cfg(all(feature = "tokio", not(loom)))]
+    pub(crate) fn open_buffered(
+        &mut self,
+        input: &mut bytes::BytesMut,
+    ) -> Result<Option<bytes::Bytes>, Failure> {
+        const HEAD: usize = SEALED_LEN as usize;
+        if let Some(failure) = self.failed {
+            return Err(failure);
+        }
+        if let Some(&head) = input.first_chunk::<HEAD>() {
+            let len = self.stream_length(head).inspect_err(|_| {
+                if let Some(accounting) = &self.accounting {
+                    accounting.pending_read(0, input.len() as u64);
+                }
+            })?;
+            let end = HEAD + len;
+            if input.len() >= end {
+                let pending = input.len() - end;
+                let valid = self.authenticate(&mut input[HEAD..end], HEAD, pending)?;
+                return Ok(Some(input.split_to(end).freeze().slice(HEAD..HEAD + valid)));
+            }
+        }
+        if !input.is_empty()
+            && let Some(accounting) = &self.accounting
+        {
+            accounting.pending_read(0, input.len() as u64);
+        }
+        Ok(None)
+    }
+
+    fn open(&mut self, mut buffer: ReceiveBuffer, start: usize, n: usize) -> Result<Read, Failure> {
+        let valid = self.authenticate(&mut buffer.space()[start..start + n], self.head_len, 0)?;
         self.expected = None;
         self.head_len = 0;
         self.filled = 0;
         Ok(Read::Record(buffer.publish(start..start + valid)))
+    }
+
+    #[cfg(all(feature = "blocking", not(loom)))]
+    pub(crate) fn message_input(&self) -> bool {
+        self.framing == Framing::Records
+    }
+
+    #[cfg(all(feature = "blocking", not(loom)))]
+    pub(crate) fn supply_message(&mut self, record: ReceivedRecord) -> Result<(), Failure> {
+        let len = record.as_ref().len();
+        self.buffer = record.into_buffer();
+        self.filled(len)
     }
 
     /// Returns the destination for the next read after [`Read::More`].
@@ -242,6 +310,27 @@ impl SealedReader {
         self.eof = true;
     }
 
+    #[cfg(all(feature = "tokio", not(loom)))]
+    pub(crate) fn workspace(&self) -> usize {
+        self.buffer.capacity() + self.opener.key_bytes()
+    }
+
+    #[cfg(all(feature = "tokio", not(loom)))]
+    pub(crate) fn pending_read(
+        &mut self,
+        owner: Option<&std::sync::Arc<crate::proto::memory::Ledger>>,
+    ) {
+        if self.buffer.is_empty() {
+            return;
+        }
+        if let Some(owner) = owner {
+            self.buffer.attribute(owner);
+        }
+        if self.at_boundary() {
+            self.buffer = ReceiveBuffer::default();
+        }
+    }
+
     /// Drops any expanded key and unused read buffer at a record boundary.
     pub fn release_idle(&mut self) {
         if self.at_boundary() {
@@ -277,7 +366,7 @@ pub struct SealedWriter {
     /// Where records are built: once one is written and dropped, its
     /// allocation is taken back for the next.
     unit: crate::proto::session::ChunkBuffer,
-    /// The committed record's bytes still to write.
+    /// Committed bytes still to write, possibly several records on TCP.
     pending: crate::Chunk,
     held: bool,
 }
@@ -311,10 +400,10 @@ impl SealedWriter {
         self.unit.space.as_ref()
     }
 
-    pub(crate) fn prepare(&mut self, len: usize) -> bool {
+    pub(crate) fn prepare(&mut self, len: usize, count: usize) -> bool {
         self.unit.bytes.clear();
-        self.unit
-            .prepare(len.saturating_add(usize::from(sealed_overhead(self.framing))))
+        let overhead = usize::from(sealed_overhead(self.framing));
+        self.unit.prepare(len.saturating_add(count * overhead))
     }
 
     /// Seals `plain` as the next record: only when nothing is pending. A
@@ -326,13 +415,19 @@ impl SealedWriter {
     /// The plaintext is too large or the direction failed; it fails for good.
     pub fn seal(&mut self, plain: &[u8]) -> Result<(), Error> {
         assert!(
-            self.prepare(plain.len()),
+            self.prepare(plain.len(), 1),
             "unmanaged sealing has no shared memory budget"
         );
         self.seal_prepared(plain)
     }
 
     pub(crate) fn seal_prepared(&mut self, plain: &[u8]) -> Result<(), Error> {
+        self.append_record(|u| u.extend_from_slice(plain))?;
+        self.publish();
+        Ok(())
+    }
+
+    fn append_record(&mut self, fill: impl FnOnce(&mut bytes::BytesMut)) -> Result<(), Error> {
         debug_assert!(self.pending.is_empty());
         let pre = if self.framing == Framing::ByteStream {
             usize::from(SEALED_LEN)
@@ -340,24 +435,56 @@ impl SealedWriter {
             0
         };
         let u = &mut self.unit.bytes;
+        let start = u.len();
         u.put_bytes(0, pre);
-        u.extend_from_slice(plain);
+        fill(u);
         u.put_bytes(0, usize::from(SEALED_TAG));
-        let sealed = self.sealer.seal_in_place(&mut u[pre..]).and_then(|()| {
-            if pre == 0 {
-                return Ok(());
-            }
-            let n = u16::try_from(u.len() - pre).map_err(|_| Error::TooLarge)?;
-            u[..pre].copy_from_slice(&n.to_be_bytes());
-            Ok(())
-        });
+        let record = &mut u[start..];
+        let sealed = self
+            .sealer
+            .seal_in_place(&mut record[pre..])
+            .and_then(|()| {
+                if pre == 0 {
+                    return Ok(());
+                }
+                let n = u16::try_from(record.len() - pre).map_err(|_| Error::TooLarge)?;
+                record[..pre].copy_from_slice(&n.to_be_bytes());
+                Ok(())
+            });
         if let Err(e) = sealed {
             u.clear();
             self.sealer.fail();
             return Err(e);
         }
+        Ok(())
+    }
+
+    fn publish(&mut self) {
         self.pending = self.unit.publish();
         self.held = true;
+    }
+
+    #[cfg(all(feature = "tokio", not(loom)))]
+    pub(crate) fn byte_stream(&self) -> bool {
+        self.framing == Framing::ByteStream
+    }
+
+    /// Seal a funded prefix in place. Each message keeps its own length,
+    /// nonce and tag. Only the byte stream sees a single contiguous write.
+    #[cfg(all(feature = "tokio", not(loom)))]
+    pub(crate) fn seal_messages(
+        &mut self,
+        batch: &crate::proto::session::TransmitBuf,
+        cursor: &mut crate::proto::session::PieceCursor,
+        mut pos: usize,
+        lengths: &[usize],
+    ) -> Result<(), Error> {
+        debug_assert!(self.byte_stream());
+        for &len in lengths {
+            self.append_record(|dst| batch.copy_range(cursor, pos, len, dst))?;
+            pos += len;
+        }
+        self.publish();
         Ok(())
     }
 

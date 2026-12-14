@@ -12,6 +12,7 @@
 //! the aggregates and a read costs O(1), or O(log n), instead of a pass
 //! over the streams. Debug builds check them against a recount.
 
+use crate::util::Reclaim;
 use std::collections::{BTreeMap, BTreeSet};
 use std::time::{Duration, Instant};
 
@@ -66,7 +67,7 @@ pub(in crate::proto::session) struct Share {
     /// queued, whichever is first.
     wait: Option<Instant>,
     /// The pipe it is bound to (or moves to), and its expected bytes.
-    load: Option<(u64, Expected)>,
+    load: Option<(u64, u64)>,
     /// How a decision for a pipe treats it.
     pub(in crate::proto::session) tag: Tag,
 }
@@ -105,7 +106,7 @@ impl Share {
     ) -> Option<Self> {
         let level = send.queued?;
         let raw = send.buf.len() + send.preamble_left as u64;
-        let ready = raw.min(send.max_data.saturating_sub(send.offset));
+        let ready = send.demand().min(send.max_data.saturating_sub(send.offset));
         let losing = send.has_lost();
         let (mark, wait) = send.wait_starts(ready > 0);
         let m = send.mp();
@@ -119,7 +120,9 @@ impl Share {
                 Some(b) if b.move_to.is_none() && send.unacked() > 0 => Tag::Bound(b.pipe),
                 _ => Tag::Each,
             },
-            Scheduler::SpreadEta if ready >= chunk => Tag::Chunk(send.priority.urgency()),
+            Scheduler::SpreadEta if raw >= chunk && ready >= chunk => {
+                Tag::Chunk(send.priority.urgency())
+            }
             Scheduler::SessionAffinity => Tag::SessionAffinity,
             Scheduler::SpreadRoundRobin | Scheduler::SpreadRateWeighted
                 if m.scheduler.is_none() =>
@@ -139,40 +142,9 @@ impl Share {
             wait,
             load: m
                 .bound
-                .map(|b| (b.move_to.unwrap_or(b.pipe), Expected::of(send))),
+                .map(|b| (b.move_to.unwrap_or(b.pipe), send.demand())),
             tag,
         })
-    }
-}
-
-/// The expected bytes E of a stream direction:
-/// what the application has written and not yet committed to a pipe, and
-/// at least its stream send buffer limit while a write on it waits.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(in crate::proto::session) enum Expected {
-    Bytes(u64),
-    /// The ready bytes of a direction whose write waits and that has no
-    /// limit of its own: at least the session send buffer, which changes
-    /// with the estimates.
-    Session(u64),
-}
-
-impl Expected {
-    pub(in crate::proto::session) fn of(send: &SendPart) -> Self {
-        let ready = send.buf.len() + send.preamble_left as u64;
-        match (send.waits.waiting, send.cold().send_limit) {
-            (false, _) => Self::Bytes(ready),
-            (true, Some(limit)) => Self::Bytes(ready.max(limit)),
-            (true, None) => Self::Session(ready),
-        }
-    }
-
-    /// The bytes, with the session send buffer in force.
-    pub(in crate::proto::session) fn bytes(self, session_buffer: u64) -> u64 {
-        match self {
-            Self::Bytes(n) => n,
-            Self::Session(ready) => ready.max(session_buffer),
-        }
     }
 }
 
@@ -183,10 +155,6 @@ struct PipeLoad {
     streams: u64,
     /// The sum of the known expected bytes.
     bytes: u128,
-    /// The ready bytes of the directions at least at the session buffer,
-    /// as a multiset.
-    session: BTreeMap<u64, u64>,
-    session_streams: u64,
 }
 
 /// What a stream direction listed as held back by stream credit
@@ -219,7 +187,7 @@ impl Waiter {
             && !send.state.is_terminal();
         Some(if plain {
             Self::Holds {
-                held: send.held(true),
+                held: send.buf.len(),
                 at,
             }
         } else {
@@ -309,8 +277,12 @@ impl Ledger {
         self.amounts.as_deref().unwrap_or(&EMPTY_AMOUNTS)
     }
 
+    pub(in crate::proto::session) const SLOT: usize = 3 * size_of::<Option<Entry>>();
+
     pub(super) fn amounts_heap_bytes(&self) -> usize {
         self.amounts.as_deref().map_or(0, size_of_val)
+            + self.entries.capacity() * size_of::<Option<Entry>>()
+            + self.loads.capacity() * size_of::<PipeLoad>()
     }
 
     /// Brings the contributions of `key` up to date.
@@ -341,6 +313,12 @@ impl Ledger {
         // A removed stream's key goes first, so a different key here is a
         // stale one.
         self.entries[slot] = new;
+        if new.is_none() && slot + 1 == self.entries.len() {
+            while self.entries.last().is_some_and(Option::is_none) {
+                self.entries.pop();
+            }
+            self.entries.reclaim();
+        }
         self.count_tag(
             key,
             old.and_then(|e| e.share).map(|s| s.tag),
@@ -526,7 +504,7 @@ impl Ledger {
         }
     }
 
-    fn count_load(&mut self, pipe: u64, expected: Expected, add_it: bool) {
+    fn count_load(&mut self, pipe: u64, expected: u64, add_it: bool) {
         let i = if let Some(i) = self.loads.iter().position(|l| l.pipe == pipe) {
             i
         } else {
@@ -537,24 +515,15 @@ impl Ledger {
             self.loads.len() - 1
         };
         let l = &mut self.loads[i];
-        let sign = |a: u64| if add_it { a + 1 } else { a - 1 };
-        l.streams = sign(l.streams);
-        match expected {
-            Expected::Bytes(n) if add_it => l.bytes += u128::from(n),
-            Expected::Bytes(n) => l.bytes -= u128::from(n),
-            Expected::Session(r) => {
-                l.session_streams = sign(l.session_streams);
-                if add_it {
-                    *l.session.entry(r).or_default() += 1;
-                } else if let std::collections::btree_map::Entry::Occupied(mut e) =
-                    l.session.entry(r)
-                {
-                    *e.get_mut() -= 1;
-                    if *e.get() == 0 {
-                        e.remove();
-                    }
-                }
-            }
+        if add_it {
+            l.streams += 1;
+        } else {
+            l.streams -= 1;
+        }
+        if add_it {
+            l.bytes += u128::from(expected);
+        } else {
+            l.bytes -= u128::from(expected);
         }
         if l.streams == 0 {
             self.loads.swap_remove(i);
@@ -642,25 +611,16 @@ impl Ledger {
     }
 
     /// `A_p`: the expected bytes of the directions bound to `pipe`, but for
-    /// `except`'s, with the session send buffer in force.
-    pub(in crate::proto::session) fn load(
-        &self,
-        pipe: u64,
-        except: StreamKey,
-        session_buffer: u64,
-    ) -> u64 {
+    /// `except`'s.
+    pub(in crate::proto::session) fn load(&self, pipe: u64, except: StreamKey) -> u64 {
         let Some(l) = self.loads.iter().find(|l| l.pipe == pipe) else {
             return 0;
         };
-        let sb = u128::from(session_buffer);
-        let mut sum = l.bytes + u128::from(l.session_streams) * sb;
-        for (&r, &n) in l.session.range(session_buffer.saturating_add(1)..) {
-            sum += (u128::from(r) - sb) * u128::from(n);
-        }
+        let mut sum = l.bytes;
         if let Some((p, e)) = self.share(except).and_then(|s| s.load)
             && p == pipe
         {
-            sum -= u128::from(e.bytes(session_buffer));
+            sum -= u128::from(e);
         }
         u64::try_from(sum).unwrap_or(u64::MAX)
     }

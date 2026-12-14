@@ -161,7 +161,7 @@ fn open(s: &Session, id: usize, expiry: &Expiry) -> Option<Result<(), ()>> {
     let open = Open::new(
         &**s,
         0,
-        move |i: &mut Inner| {
+        move |i: &mut Inner, _: &std::task::Waker| {
             if i.closed {
                 Attempt::Failed(())
             } else if i.credit > 0 {

@@ -306,3 +306,10 @@ impl Options {
         self
     }
 }
+
+#[cfg(test)]
+use zmux::{ClockDomain, MonotonicClock};
+
+#[cfg(test)]
+#[path = "../../../tests/common/clock.rs"]
+mod test_clock;

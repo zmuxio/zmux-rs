@@ -1,5 +1,6 @@
 //! Absolute deadlines indexed by their owner. Each owner has at most one entry.
 
+use crate::util::Reclaim;
 use std::collections::HashMap;
 use std::hash::Hash;
 use std::time::Instant;
@@ -135,6 +136,8 @@ impl<K: Copy + Eq + Hash + Ord> Indexed<K> {
     fn remove(&mut self, i: usize) -> (Instant, K) {
         let old = self.heap.swap_remove(i);
         self.positions.remove(&old.1);
+        self.positions.reclaim();
+        self.heap.reclaim();
         if let Some(moved) = self.heap.get(i).copied() {
             self.positions.insert(moved.1, i);
             if moved < old {

@@ -563,8 +563,8 @@ async fn next_batch_h_attempt_completes_once_at_confirmation_or_cancellation() {
 }
 
 #[test]
-fn next_batch_e1_family_gate_accepts_legacy_peers_without_datagrams() {
-    use zmux::proto::params::{TransportParameters, id};
+fn next_batch_e1_family_gate_without_family_is_plain_qmux() {
+    use zmux::proto::params::TransportParameters;
     use zmux::proto::varint;
 
     let params = TransportParameters {
@@ -573,16 +573,23 @@ fn next_batch_e1_family_gate_accepts_legacy_peers_without_datagrams() {
     };
     let mut block = [0; 32];
     let n = params.encode(None, &mut block).unwrap();
-    let legacy = TransportParameters::decode(&block[..n]).unwrap();
-    assert!(legacy.legacy_datagrams && legacy.zmux_datagram_family);
-    let n = varint::encode(id::RETIRED_ZMUX_DATAGRAM_FLOWS, &mut block).unwrap();
+    // Other zmux parameters without `zmux_family`: decoded as sent, and the
+    // peer is plain QMux (no feature negotiates without the family).
+    let other = TransportParameters::decode(&block[..n]).unwrap();
+    assert_eq!(other, params);
+    assert!(!other.zmux_family);
+    // The retired 0x0af391ed is an unknown parameter, not zmux evidence.
+    let n = varint::encode(0x0af3_91ed, &mut block).unwrap();
     block[n] = 0;
-    let legacy = TransportParameters::decode(&block[..=n]).unwrap();
-    assert!(legacy.legacy_datagrams && legacy.zmux_datagram_family);
+    assert!(
+        TransportParameters::decode(&block[..=n])
+            .unwrap()
+            .is_plain_qmux()
+    );
     assert!(TransportParameters::decode(&[]).unwrap().is_plain_qmux());
 
     let same = TransportParameters {
-        zmux_datagram_family: true,
+        zmux_family: true,
         ..params
     };
     let n = same.encode(None, &mut block).unwrap();

@@ -80,6 +80,32 @@ impl rustls::client::danger::ServerCertVerifier for NoVerify {
     }
 }
 
+fn server_tls(
+    provider: Arc<rustls::crypto::CryptoProvider>,
+    certs: Vec<CertificateDer<'static>>,
+    key: PrivateKeyDer<'static>,
+) -> Result<rustls::ServerConfig, rustls::Error> {
+    let mut tls = rustls::ServerConfig::builder_with_provider(provider)
+        .with_protocol_versions(&[&rustls::version::TLS13])?
+        .with_no_client_auth()
+        .with_single_cert(certs, key)?;
+    tls.alpn_protocols = vec![ALPN.to_vec()];
+    Ok(tls)
+}
+
+#[test]
+fn server_rejects_a_key_from_another_peer() {
+    let identity = || zmux_testcert::self_signed(vec!["localhost".to_owned()]).unwrap();
+    let certs = vec![identity().cert.der().clone()];
+    let key =
+        PrivateKeyDer::from_pem_slice(identity().signing_key.serialize_pem().as_bytes()).unwrap();
+    let provider = Arc::new(rustls::crypto::aws_lc_rs::default_provider());
+    assert!(matches!(
+        server_tls(provider, certs, key),
+        Err(rustls::Error::InconsistentKeys(_))
+    ));
+}
+
 #[tokio::main]
 async fn main() {
     tokio::time::timeout(Duration::from_secs(60), run())
@@ -100,13 +126,7 @@ async fn run() {
                 .map(Result::unwrap)
                 .collect();
             let key = PrivateKeyDer::from_pem_file(&args[3]).unwrap();
-            let mut tls = rustls::ServerConfig::builder_with_provider(server_provider)
-                .with_protocol_versions(&[&rustls::version::TLS13])
-                .unwrap()
-                .with_no_client_auth()
-                .with_single_cert(certs, key)
-                .unwrap();
-            tls.alpn_protocols = vec![ALPN.to_vec()];
+            let tls = server_tls(server_provider, certs, key).unwrap();
             let sc = zmux_quinn::server_config(tls, &opts).unwrap();
             let ep = quinn::Endpoint::server(sc, "127.0.0.1:0".parse().unwrap()).unwrap();
             println!("LISTEN {}", ep.local_addr().unwrap());

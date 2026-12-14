@@ -358,24 +358,6 @@ impl<'a> Frame<'a> {
         }
     }
 
-    /// The negotiation check of a `PIPE_STATUS` with Status 2
-    /// ([`Frame::PipeHold`]): valid only when `zmux_pipe_hold` is negotiated
-    /// (`negotiated`), a `FRAME_ENCODING_ERROR` otherwise. Every other frame
-    /// passes. A receiver applies it to each decoded frame.
-    ///
-    /// # Errors
-    ///
-    /// `FRAME_ENCODING_ERROR` for a held status without the negotiation.
-    pub fn check_hold(&self, negotiated: bool) -> Result<(), Error> {
-        match self {
-            Self::PipeHold(_) if !negotiated => Err(Error::frame_encoding(
-                FrameType::PIPE_STATUS.0,
-                "PIPE_STATUS held without zmux_pipe_hold",
-            )),
-            _ => Ok(()),
-        }
-    }
-
     /// The frame type value this frame encodes with.
     #[must_use]
     pub fn frame_type(&self) -> FrameType {

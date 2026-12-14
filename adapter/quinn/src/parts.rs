@@ -364,6 +364,10 @@ pub trait StreamConn: Send + Sync + 'static {
 pub trait CarrierState<S: SendPart, R: RecvPart>: Send + Sync + 'static {
     /// The pipe carrier of a stream the peer opened.
     fn pipe(self: &Arc<Self>, send: QuicSend<S>, recv: QuicRecv<R>) -> PipeIo;
+    /// Builds a lane reader with the same connection handshake gate as a pipe.
+    fn lane_reader(&self, recv: QuicRecv<R>) -> PipeIo {
+        PipeIo::reader(recv).with_carrier_transport(self.kind(), self.conn_id())
+    }
     /// The connection's identity.
     fn conn_id(&self) -> zmux::adapter::CarrierConnId;
     /// The carrier's close responsibility.
@@ -637,8 +641,7 @@ async fn accept_pipes<C, I>(
     let mut setups = tokio::task::JoinSet::new();
     let mut stop = pin!(stop);
     if let (Some((pipe, hint)), Some(listener)) = (first, listener) {
-        let listener = listener.clone();
-        setups.spawn(async move { listener.handle_pipe(pipe, hint).await });
+        setups.spawn(listener.handle_pipe(pipe, hint));
     }
     loop {
         tokio::select! {
@@ -650,8 +653,7 @@ async fn accept_pipes<C, I>(
                 let (send, recv) = (QuicSend::new(send), QuicRecv::new(recv));
                 let Some(state) = state.upgrade() else { break };
                 if let Some(listener) = listener {
-                    let (listener, pipe, hint) = (listener.clone(), state.pipe(send, recv), hint());
-                    setups.spawn(async move { listener.handle_pipe(pipe, hint).await });
+                    setups.spawn(listener.handle_pipe(state.pipe(send, recv), hint()));
                 } else {
                     state.accepted().push((send, recv));
                 }
@@ -687,11 +689,9 @@ pub(crate) async fn accept_lanes<C, I>(
                 let Some(recv) = stream else { break };
                 let recv = QuicRecv::new(recv);
                 let Some(state) = state.upgrade() else { break };
-                let io = PipeIo::reader(recv)
-                    .with_carrier_transport(state.kind(), state.conn_id());
+                let io = state.lane_reader(recv);
                 if let Some(listener) = listener {
-                    let (listener, hint) = (listener.clone(), hint());
-                    setups.spawn(async move { listener.handle_pipe(io, hint).await });
+                    setups.spawn(listener.handle_pipe(io, hint()));
                 } else {
                     setups.spawn(zmux::adapter::handle_lane(io));
                 }

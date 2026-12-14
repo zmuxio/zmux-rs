@@ -14,9 +14,10 @@
 //! xorshift64 seeded with `i + 1`, so every implementation can produce and
 //! check them); the server echoes each stream back and the client compares.
 //! Each side prints `STATS wire_spent=<n> injected=<n> dropped=<n> clamped=<n>
-//! faults=<n> extra_bytes=<n>` from the session's shaping statistics and `OK`.
-//! A shaped side fails (exit status 1) when its byte ledger shows no overhead or it counted a
-//! fault. A 60-second deadline ends the process.
+//! faults=<n> extra_bytes=<n>` from the session's shaping statistics and `OK`: `wire_spent`
+//! is what the `cover` account paid, `extra_bytes` what the `ongoing` window paid. A shaped
+//! side fails (exit status 1) when the window paid nothing or it counted a fault. A
+//! 60-second deadline ends the process.
 
 use std::sync::Arc;
 use std::time::Duration;
@@ -54,11 +55,18 @@ fn shape(s: &Session) {
     let factory = zmux_shaping::MachineFactory::from_json(&json, zmux_shaping::Options::default())
         .unwrap_or_else(|e| die(&format!("definition: {e}")));
     let budget = zmux::shaping::ShapingBudget::new(|| {
-        zmux::shaping::Budget::new(
-            Some(zmux::shaping::Account::new(4096, 4096, 0, 0)),
-            None,
-            false,
-        )
+        use zmux::shaping::{Account, AccountKind, Balance, Budget, Charge, Scope, UnitClass};
+        // The built-in budget with a cover balance that cover also pays the window from.
+        let mut budget = Budget::lightweight();
+        let ongoing = budget.account("ongoing").expect("built-in window");
+        let cover = budget.add_account(Account::new(
+            "cover",
+            Scope::Direction,
+            AccountKind::Balance(Balance::new(4096, 4096)),
+        ));
+        let charge = budget.add_charge(Charge::new("cover", vec![vec![cover], vec![ongoing]]));
+        budget.defaults[UnitClass::Cover.index()] = Some(charge);
+        budget
     });
     s.set_shaper(Some(Arc::new(factory)), Some(budget))
         .unwrap_or_else(|e| die(&e.to_string()));
@@ -66,16 +74,20 @@ fn shape(s: &Session) {
 
 fn report(s: &Session) {
     let st = s.shaping_stats();
+    let consumed =
+        |name| zmux::shaping::AccountStats::of(&st.accounts, name).map_or(0, |a| a.consumed_bytes);
+    // The window pays every record increment and every cover.
+    let extra = consumed("ongoing");
     println!(
         "STATS wire_spent={} injected={} dropped={} clamped={} faults={} extra_bytes={}",
-        st.wire_spent,
+        consumed("cover"),
         st.injection_accepted_requests,
         st.injection_rejected_requests,
         st.clamped,
         st.faults,
-        st.ledger.measured_bytes
+        extra
     );
-    if definition().is_some() && (st.ledger.measured_bytes == 0 || st.faults != 0) {
+    if definition().is_some() && (extra == 0 || st.faults != 0) {
         die("not shaped");
     }
 }

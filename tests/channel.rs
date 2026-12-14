@@ -13,6 +13,8 @@ use zmux::proto::session::shaping::{
 };
 use zmux::proto::session::{Config, NativeDatagramResult, PipeId, SessionCore, State};
 
+#[path = "common/budgets.rs"]
+mod budgets;
 #[path = "common/core_pair.rs"]
 mod core_pair;
 
@@ -521,8 +523,8 @@ fn tiny_held_datagrams_are_bounded_by_their_entry_cost() {
     p.b.set_pipe_channel(P0, Some(ID), MAX, MAX);
     p.pump();
     let now = p.now;
-    // Empty datagrams for a stream whose opening frame is withheld: each costs its
-    // entry, so the 1 MiB holds 16384 of them at most.
+    // Before open, each empty datagram still occupies one of the
+    // destination's 32 entries, without consuming payload bytes.
     let k = p.a.open(Dir::Bidi).unwrap();
     p.a.write(k, b"o").unwrap();
     for _ in 0..20_000 {
@@ -530,7 +532,10 @@ fn tiny_held_datagrams_are_bounded_by_their_entry_cost() {
             .unwrap();
         move_channel(&mut p.a, &mut p.b, now);
     }
-    assert_eq!(p.b.stats().datagrams_dropped_recv, 20_000 - 16_384);
+    let stats = p.b.stats();
+    assert_eq!(stats.datagrams_dropped_recv, 20_000 - 32);
+    assert_eq!(stats.memory.datagram_receive_entries, 32);
+    assert_eq!(stats.memory.datagram_receive_bytes, 0);
 }
 
 #[test]
@@ -626,7 +631,8 @@ fn a_native_hold_spends_the_next_units_delay_on_the_same_flow() {
     let mut p = pair(Some(MAX), Some(MAX));
     let delay = Duration::from_micros(20);
     let mut limits = p.a.shaping_limits();
-    limits.profile = Some(zmux::shaping::ProfileLimits::new(10, 0, 540, delay));
+    limits.max_added_delay = Some(delay);
+    budgets::local_window(&mut limits, 10, 0, 540);
     p.a.set_shaping_limits(limits).unwrap();
     let events = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
     assert!(p.a.set_pipe_shaper(P0, Some(Box::new(NativeShaper(events)))));
@@ -651,8 +657,8 @@ fn a_native_hold_spends_the_next_units_delay_on_the_same_flow() {
     let stats = p.a.shaping_stats();
     assert_eq!(stats.max_added_delay, delay);
     assert_eq!(stats.stall_spent, 2 * delay);
-    assert!(stats.ledger.measured_bytes > 0);
-    assert_eq!(stats.wire_spent, 0);
+    assert!(budgets::consumed(&stats, "ongoing") > 0, "{stats:?}");
+    assert_eq!(budgets::consumed(&stats, "cover"), 0, "{stats:?}");
 }
 
 struct FlowDelay;
@@ -859,16 +865,12 @@ fn g4_native_original_keeps_session_and_flow_queue_charges() {
                 p.a.send_stream_datagram(stream, 1, Bytes::from_static(b"x"), true, p.now)
             }
         };
-        if other_flow {
-            assert!(matches!(
-                send(&mut p),
-                Err(DatagramError::Dropped(DatagramDrop::QueueOverflow))
-            ));
-        } else {
-            // A full stream budget with nothing evictable takes the new
-            // packet alone; the native charge stays.
-            send(&mut p).unwrap();
-        }
+        // Protected native submissions count at both scopes. Only
+        // PacketStream originals may exceed a fully protected budget.
+        assert!(matches!(
+            send(&mut p),
+            Err(DatagramError::Dropped(DatagramDrop::QueueOverflow))
+        ));
         let receipt = out.pop().unwrap().outcome;
         p.a.channel_done(P0, receipt, NativeDatagramResult::Rejected, p.now);
         send(&mut p).unwrap();
@@ -971,4 +973,78 @@ fn an_oversized_datagram_beside_a_native_submission_evicts_nothing() {
     assert!(p.a.poll_channel(P0, &mut out, p.now));
     assert_eq!(out.len(), 2);
     assert!(out[1].bytes.ends_with(&[2; 40]));
+}
+
+struct OpeningUnits(Option<zmux::shaping::ChargeId>);
+
+impl Shaper for OpeningUnits {
+    fn capabilities(&self) -> Caps {
+        Caps::DATAGRAM_PLAN
+    }
+
+    fn plan_datagram(&mut self, _: &DatagramView, plan: &mut DatagramPlan) {
+        plan.unit.pad = 40;
+        plan.unit.delay = Duration::from_micros(20);
+        plan.unit.charge = self.0;
+    }
+}
+
+/// A held native unit keeps its padding reserved in the pipe's account
+/// `head`; a withdrawn selection returns it, and a release pays what the
+/// balance covers while the window admits nothing.
+#[test]
+fn a_native_unit_reserves_and_returns_its_head_padding() {
+    use zmux::shaping::{Balance, ShapedPipe};
+
+    let mut p = pair(Some(MAX), Some(MAX));
+    let budget = budgets::with_head(
+        budgets::window(10, 0, 0, Duration::from_millis(1)),
+        Balance::new(64, 64),
+    );
+    let head = budget.charge("head");
+    p.a.set_shaper_budgeted(
+        Some(std::sync::Arc::new(move |_: &ShapedPipe| {
+            Some(Box::new(OpeningUnits(head)) as Box<dyn Shaper>)
+        })),
+        budget,
+    )
+    .unwrap();
+    let opening = |p: &Pair| {
+        let pipe = p.a.pipe_info(P0).unwrap();
+        let head = budgets::reading_of(&pipe.accounts, "head");
+        (head.left, head.reserved_bytes, head.consumed_bytes)
+    };
+    assert_eq!(opening(&p), (Some(64), 0, 0));
+
+    let mut out = Vec::new();
+    let hold = |p: &mut Pair, out: &mut Vec<_>| {
+        p.a.send_datagram(Bytes::from_static(b"unit"), true, p.now)
+            .unwrap();
+        assert!(p.a.poll_channel(P0, out, p.now));
+        assert!(out.is_empty());
+    };
+    hold(&mut p, &mut out);
+    assert_eq!(opening(&p), (Some(24), 40, 0));
+    // The channel goes away: the selection is withdrawn.
+    p.a.set_pipe_channel(P0, None, 0, 0);
+    assert_eq!(opening(&p), (Some(64), 0, 0));
+    p.a.set_pipe_channel(P0, Some(ID), MAX, MAX);
+    p.pump();
+
+    for (left, clipped) in [(24, 0), (0, 16)] {
+        hold(&mut p, &mut out);
+        p.now += Duration::from_micros(20);
+        p.a.handle_timeout(p.now);
+        assert!(p.a.poll_channel(P0, &mut out, p.now));
+        let d = out.pop().expect("released");
+        p.a.channel_done(P0, d.outcome, NativeDatagramResult::Accepted, p.now);
+        assert_eq!(opening(&p), (Some(left), 0, 64 - left));
+        let st = p.a.shaping_stats();
+        assert_eq!(st.clipped_bytes, clipped, "{st:?}");
+        assert_eq!(
+            budgets::reading(&st, "ongoing").window_bytes,
+            Some(0),
+            "{st:?}"
+        );
+    }
 }

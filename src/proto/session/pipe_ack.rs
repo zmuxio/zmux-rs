@@ -105,7 +105,15 @@ impl SessionCore {
             return;
         }
         let lane = self.tx_lane;
+        let domain = self.write_domain().cloned();
         if let Some(o) = self.out_mut(PIPE) {
+            // An isolated ACK cannot generate RTT or delivery evidence.
+            if !eliciting && o.eliciting_in_flight() == 0 {
+                return;
+            }
+            if let Some(ledger) = domain.as_ref() {
+                o.fund_batches(ledger, false);
+            }
             o.record_single_batch(lane, eliciting, SAMPLE_ENTRIES, now);
         }
     }
@@ -324,6 +332,7 @@ impl SessionCore {
 
     fn single_pipe_acked(&mut self, sample: AckSample, now: Instant) {
         if let Some(rtt) = sample.rtt {
+            self.independent_min.sample(now, rtt.latest, LOOP_SPAN);
             self.loop_min.sample(now, rtt.latest, LOOP_SPAN);
         }
         self.pace_ack(PIPE, &sample, now);

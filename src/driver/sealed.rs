@@ -85,7 +85,7 @@ impl SealedReadHalf {
         &mut self,
         cx: &mut Context<'_>,
     ) -> Poll<io::Result<Option<ReceivedRecord>>> {
-        self.0.as_mut().get_mut().poll_record(cx)
+        self.0.as_mut().get_mut().poll_record(cx, None)
     }
 }
 
@@ -122,6 +122,25 @@ impl SealedRead {
         self.records.set_accounting(ledger);
     }
 
+    pub(crate) fn workspace(&self) -> usize {
+        self.records.workspace() + self.remainder.as_ref().map_or(0, ReceivedRecord::capacity)
+    }
+
+    pub(crate) fn can_read_ahead(&self) -> bool {
+        self.remainder.is_none() && self.records.can_read_ahead()
+    }
+
+    pub(crate) fn open_buffered(
+        &mut self,
+        input: &mut bytes::BytesMut,
+    ) -> io::Result<Option<bytes::Bytes>> {
+        self.records.open_buffered(input).map_err(failure)
+    }
+
+    pub(crate) fn lower(&mut self) -> &mut Reader {
+        &mut self.lower
+    }
+
     /// Whether the reader can free resources.
     pub(crate) fn idle_buffer(&self) -> bool {
         self.remainder.is_none() && self.records.idle_buffer()
@@ -137,6 +156,7 @@ impl SealedRead {
     pub(crate) fn poll_record(
         &mut self,
         cx: &mut Context<'_>,
+        owner: Option<&Arc<crate::proto::memory::Ledger>>,
     ) -> Poll<io::Result<Option<ReceivedRecord>>> {
         if let Some(record) = self.remainder.take() {
             return Poll::Ready(Ok(Some(record)));
@@ -147,7 +167,13 @@ impl SealedRead {
                 SealedRecordRead::End => return Poll::Ready(Ok(None)),
                 SealedRecordRead::More => {
                     let mut rb = ReadBuf::new(self.records.space());
-                    let result = ready!(Pin::new(&mut self.lower).poll_read(cx, &mut rb));
+                    let Poll::Ready(result) = Pin::new(&mut self.lower).poll_read(cx, &mut rb)
+                    else {
+                        // A message target can go back to the pool immediately.
+                        // The expanded key follows the reader's idle deadline.
+                        self.records.pending_read(owner);
+                        return Poll::Pending;
+                    };
                     let n = rb.filled().len();
                     match result {
                         Ok(()) if n == 0 => self.records.eof(),
@@ -176,7 +202,7 @@ impl AsyncRead for SealedRead {
             return Poll::Ready(Ok(()));
         }
         loop {
-            let Some(mut record) = ready!(this.poll_record(cx))? else {
+            let Some(mut record) = ready!(this.poll_record(cx, None))? else {
                 return Poll::Ready(Ok(()));
             };
             let n = record.copy_prefix(out.remaining(), |data| out.put_slice(data));
@@ -192,9 +218,8 @@ impl AsyncRead for SealedRead {
 }
 
 /// The writing half: an I/O shell of [`SealedWriter`]. A write is taken
-/// (`Ready`) once its record is sealed; the record is written by this write
-/// as far as the carrier takes it, then by the next write, flush or
-/// shutdown, which wait for it first.
+/// (`Ready`) once all its records are sealed. The next write, flush or
+/// shutdown drains any ciphertext the carrier could not take immediately.
 pub(crate) struct SealedWrite {
     lower: Writer,
     records: SealedWriter,
@@ -204,6 +229,49 @@ pub(crate) struct SealedWrite {
 }
 
 impl SealedWrite {
+    pub(super) fn tcp_stream(&self) -> bool {
+        matches!(self.lower, Writer::Tcp(_)) && self.records.byte_stream()
+    }
+
+    /// A spread chunk often ends just past a record boundary. Send the
+    /// short suffix with its predecessor when the call and workspace fit.
+    pub(super) fn poll_tcp(
+        &mut self,
+        cx: &mut Context<'_>,
+        out: &mut super::engine::Outbound,
+        limit: usize,
+    ) -> Poll<io::Result<usize>> {
+        ready!(self.poll_pending(cx))?;
+        let overhead = usize::from(crate::proto::seal::sealed_overhead(Framing::ByteStream));
+        let (batch, cursor, pos, lengths) = out.record_batch();
+        let mut plain = lengths[0];
+        let mut count = 1;
+        for &len in &lengths[1..] {
+            if plain + len > limit
+                || plain + len + (count + 1) * overhead
+                    > crate::proto::memory::WriteWorkspace::MAX_ROOT
+            {
+                break;
+            }
+            plain += len;
+            count += 1;
+        }
+        // Reserve the entire ciphertext before spending the first nonce.
+        ready!(self.poll_memory(cx, plain, count));
+        self.records
+            .seal_messages(batch, cursor, pos, &lengths[..count])
+            .map_err(io::Error::other)?;
+        self.committed(cx, plain)
+    }
+
+    fn committed(&mut self, cx: &mut Context<'_>, len: usize) -> Poll<io::Result<usize>> {
+        // The nonce is spent. The next call or flush drains any suffix.
+        match self.poll_pending(cx) {
+            Poll::Ready(Err(e)) => Poll::Ready(Err(e)),
+            Poll::Ready(Ok(())) | Poll::Pending => Poll::Ready(Ok(len)),
+        }
+    }
+
     pub(super) fn set_workspace(
         &mut self,
         workspace: Option<Arc<crate::proto::memory::WriteWorkspace>>,
@@ -211,13 +279,15 @@ impl SealedWrite {
         self.records.set_workspace(workspace);
     }
 
-    fn poll_memory(&mut self, cx: &Context<'_>, len: usize) -> Poll<()> {
+    fn poll_memory(&mut self, cx: &Context<'_>, len: usize, count: usize) -> Poll<()> {
         loop {
             let epoch = self
                 .records
                 .workspace()
                 .map(|space| space.domain().release_epoch());
-            if self.records.prepare(len) {
+            if crate::proto::memory::BudgetWait::attempt(self.memory_wait.as_deref(), || {
+                self.records.prepare(len, count)
+            }) {
                 self.memory_wait = None;
                 return Poll::Ready(());
             }
@@ -225,10 +295,7 @@ impl SealedWrite {
                 .records
                 .workspace()
                 .expect("only managed writer space can be denied");
-            if !space
-                .domain()
-                .watch(epoch.unwrap(), &mut self.memory_wait, cx.waker())
-            {
+            if !space.watch(epoch.unwrap(), &mut self.memory_wait, cx.waker()) {
                 return Poll::Pending;
             }
         }
@@ -244,7 +311,7 @@ impl SealedWrite {
         self.records.release_idle();
     }
 
-    /// Writes the committed record; a failure fails the direction.
+    /// Drain committed ciphertext. A failure fails the direction.
     fn poll_pending(&mut self, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
         if let Some(e) = self.error {
             return Poll::Ready(Err(e.into()));
@@ -253,6 +320,7 @@ impl SealedWrite {
             let unit = self.records.pending();
             let wrote = match &mut self.lower {
                 Writer::Io(w) => w.as_mut().poll_write(cx, unit),
+                Writer::Tcp(w) => Pin::new(w).poll_write(cx, unit),
                 Writer::Sealed(w) => w.as_mut().poll_write(cx, unit),
                 Writer::Chunks(w) => {
                     let mut c = [unit.clone()];
@@ -295,14 +363,9 @@ impl AsyncWrite for SealedWrite {
             // Nothing to write is no record.
             return Poll::Ready(Ok(0));
         }
-        ready!(this.poll_memory(cx, buf.len()));
+        ready!(this.poll_memory(cx, buf.len(), 1));
         this.records.seal_prepared(buf).map_err(io::Error::other)?;
-        // Taken: the record is committed (its nonce spent) and goes out
-        // here as far as the carrier takes it, the rest at the next call.
-        match this.poll_pending(cx) {
-            Poll::Ready(Err(e)) => Poll::Ready(Err(e)),
-            Poll::Ready(Ok(())) | Poll::Pending => Poll::Ready(Ok(buf.len())),
-        }
+        this.committed(cx, buf.len())
     }
 
     fn poll_flush(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
@@ -356,6 +419,7 @@ pub(crate) async fn write_writer_unit(
             *attempted = true;
             let progress = match &mut *w {
                 Writer::Io(w) => w.as_mut().poll_write(cx, &rest),
+                Writer::Tcp(w) => Pin::new(w).poll_write(cx, &rest),
                 Writer::Sealed(w) => w.as_mut().poll_write(cx, &rest),
                 Writer::Chunks(w) => {
                     let mut chunks = [rest.clone()];

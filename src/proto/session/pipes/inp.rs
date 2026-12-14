@@ -104,6 +104,7 @@ enum LaneIn {
 /// An inbound lane other than lane 0.
 #[derive(Debug)]
 struct InLane {
+    _funding: Option<crate::proto::memory::Reservation>,
     number: u64,
     state: LaneIn,
     recv: RecvLane,
@@ -435,6 +436,8 @@ impl InPipe {
         )
     }
 
+    pub(crate) const LANE_CONTROL: usize = size_of::<Vec<InLane>>() + 4 * size_of::<InLane>();
+
     /// Accepts lane `number` (not 0) from its first byte: its index, or
     /// `None` when that lane was opened already.
     pub(crate) fn add_lane(
@@ -443,12 +446,14 @@ impl InPipe {
         framing: Framing,
         max_record: u64,
         now: Instant,
+        funding: Option<crate::proto::memory::Reservation>,
     ) -> Option<usize> {
         let lanes = self.lanes.get_or_insert_with(Box::default);
         let at = lanes.binary_search_by_key(&number, |l| l.number).err()?;
         lanes.insert(
             at,
             InLane {
+                _funding: funding,
                 number,
                 state: LaneIn::First,
                 recv: RecvLane::new(framing, max_record, now),

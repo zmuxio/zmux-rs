@@ -5,9 +5,12 @@
 use std::process::exit;
 use std::time::Duration;
 
-use bytes::Bytes;
+use bytes::{Bytes, BytesMut};
+use moq_net::transport::{
+    Metrics as _,
+    poll::{RecvStream as _, SendOptions, SendStream as _, Session as _},
+};
 use tokio::net::{TcpListener, TcpStream};
-use web_transport_trait::{RecvStream as _, SendStream as _, Session as _, Stats as _};
 
 type Session = qmux::Session;
 type Send = qmux::SendStream;
@@ -38,11 +41,11 @@ async fn main() {
         match args[i].as_str() {
             "--rtt-ms" if i + 1 < args.len() => {
                 let ms: u64 = args[i + 1].parse().unwrap_or_else(|_| usage());
-                config.rtt_interval = Duration::from_millis(ms);
+                config.rtt_interval = (ms != 0).then(|| Duration::from_millis(ms));
                 i += 2;
             }
             "--no-datagrams" => {
-                config.max_datagram_frame_size = 0;
+                config.max_datagram_frame_size = None;
                 i += 1;
             }
             _ => usage(),
@@ -57,19 +60,20 @@ async fn main() {
         TcpStream::connect(addr).await.expect("connect")
     };
     let _ = tcp.set_nodelay(true);
-    let transport = qmux::transport::Stream::new(tcp, config.version, config.max_record_size);
+    let transport = qmux::transport::Stream::new(tcp);
     let session = if server {
         Session::accept(transport, config).await
     } else {
         Session::connect(transport, config).await
     };
-    let session = match session {
+    let (session, driver) = match session {
         Ok(s) => s,
         Err(e) => {
             println!("CLOSED handshake {e}");
             exit(1);
         }
     };
+    let driver = tokio::spawn(driver);
     println!("ESTABLISHED");
 
     let bi = {
@@ -92,7 +96,7 @@ async fn main() {
         let session = session.clone();
         tokio::spawn(async move {
             while let Ok(d) = session.recv_datagram().await {
-                let _ = session.send_datagram(d);
+                let _ = session.send_datagram(d, SendOptions::default());
             }
         })
     };
@@ -102,14 +106,20 @@ async fn main() {
     for t in [bi, uni, dgram] {
         t.abort();
     }
-    // `closed()` resolves once the close is recorded, before the backend has
-    // written the CONNECTION_CLOSE; keep the runtime up so the frame reaches the
-    // socket before the process exits (qmux has no way to wait for it).
-    tokio::time::sleep(Duration::from_millis(300)).await;
+    // The driver flushes the close frame before shutting down the transport.
+    driver.await.expect("qmux driver");
+}
+
+async fn read_all(recv: &mut qmux::RecvStream) -> Result<Bytes, qmux::Error> {
+    let mut data = BytesMut::new();
+    while let Some(chunk) = recv.read_chunk(64 * 1024).await? {
+        data.extend_from_slice(&chunk);
+    }
+    Ok(data.freeze())
 }
 
 fn rtt(session: &Session) -> String {
-    match session.stats().rtt() {
+    match session.metrics().rtt() {
         Some(d) => d.as_micros().to_string(),
         None => "none".to_string(),
     }
@@ -117,11 +127,11 @@ fn rtt(session: &Session) -> String {
 
 fn describe(err: &qmux::Error) -> String {
     match err {
-        qmux::Error::ConnectionClosed { code, reason } => {
-            format!("app {} {}", code.into_inner(), reason)
+        qmux::Error::ApplicationClosed { code, reason } => {
+            format!("app {code} {reason}")
         }
         qmux::Error::ConnectionReset { code, reason } => {
-            format!("transport {} {}", code.into_inner(), reason)
+            format!("transport {code} {reason}")
         }
         other => format!("other {other}"),
     }
@@ -131,17 +141,15 @@ fn describe(err: &qmux::Error) -> String {
 /// narrow to u32.
 fn stream_code(err: &qmux::Error) -> String {
     match err {
-        qmux::Error::StreamReset(code) | qmux::Error::StreamStop(code) => {
-            code.into_inner().to_string()
-        }
+        qmux::Error::StreamReset(code) | qmux::Error::StreamStop(code) => code.to_string(),
         other => format!("error({other})"),
     }
 }
 
 /// Sends `text` on a new unidirectional stream.
 async fn report(session: &Session, text: String) {
-    if let Ok(mut s) = session.open_uni().await
-        && s.write_all(text.as_bytes()).await.is_ok()
+    if let Ok(mut s) = session.open_uni(SendOptions::default()).await
+        && s.write_chunk(Bytes::from(text)).await.is_ok()
         && s.finish().is_ok()
     {
         let _ = s.closed().await;
@@ -149,18 +157,22 @@ async fn report(session: &Session, text: String) {
 }
 
 async fn reply(send: &mut Send, text: &str) {
-    if send.write_all(text.as_bytes()).await.is_ok() && send.finish().is_ok() {
+    if send
+        .write_chunk(Bytes::copy_from_slice(text.as_bytes()))
+        .await
+        .is_ok()
+        && send.finish().is_ok()
+    {
         let _ = send.closed().await;
     }
 }
 
 /// Reads until FIN, discarding; reports a reset.
 async fn drain(session: &Session, recv: &mut Recv) -> bool {
-    let mut buf = vec![0u8; 16 * 1024];
     loop {
-        match recv.read(&mut buf).await {
-            Ok(Some(n)) if n > 0 => {}
-            Ok(_) => return true,
+        match recv.read_chunk(16 * 1024).await {
+            Ok(Some(_)) => {}
+            Ok(None) => return true,
             Err(e) => {
                 report(session, format!("reset:{}", stream_code(&e))).await;
                 return false;
@@ -172,7 +184,6 @@ async fn drain(session: &Session, recv: &mut Recv) -> bool {
 async fn bidi(session: Session, mut send: Send, mut recv: Recv) {
     // The command is the first line; what follows it is the payload.
     let mut acc = Vec::new();
-    let mut buf = vec![0u8; 64 * 1024];
     let mut fin = false;
     let newline = loop {
         if let Some(p) = acc.iter().position(|&b| b == b'\n') {
@@ -181,9 +192,9 @@ async fn bidi(session: Session, mut send: Send, mut recv: Recv) {
         if acc.len() > MAX_COMMAND {
             break None;
         }
-        match recv.read(&mut buf).await {
-            Ok(Some(n)) if n > 0 => acc.extend_from_slice(&buf[..n]),
-            Ok(_) => {
+        match recv.read_chunk(64 * 1024).await {
+            Ok(Some(chunk)) => acc.extend_from_slice(&chunk),
+            Ok(None) => {
                 fin = true;
                 break None;
             }
@@ -206,18 +217,18 @@ async fn bidi(session: Session, mut send: Send, mut recv: Recv) {
     };
 
     if verb == "echo" {
-        if send.write_all(&rest).await.is_err() {
+        if send.write_chunk(Bytes::from(rest)).await.is_err() {
             return;
         }
         if !fin {
             loop {
-                match recv.read(&mut buf).await {
-                    Ok(Some(n)) if n > 0 => {
-                        if send.write_all(&buf[..n]).await.is_err() {
+                match recv.read_chunk(64 * 1024).await {
+                    Ok(Some(chunk)) => {
+                        if send.write_chunk(chunk).await.is_err() {
                             return;
                         }
                     }
-                    Ok(_) => break,
+                    Ok(None) => break,
                     Err(e) => {
                         report(&session, format!("reset:{}", stream_code(&e))).await;
                         return;
@@ -236,9 +247,9 @@ async fn bidi(session: Session, mut send: Send, mut recv: Recv) {
         let mut n = rest.len() as u64;
         if !fin {
             loop {
-                match recv.read(&mut buf).await {
-                    Ok(Some(k)) if k > 0 => n += k as u64,
-                    Ok(_) => break,
+                match recv.read_chunk(64 * 1024).await {
+                    Ok(Some(chunk)) => n += chunk.len() as u64,
+                    Ok(None) => break,
                     Err(e) => {
                         report(&session, format!("reset:{}:{n}", stream_code(&e))).await;
                         return;
@@ -262,9 +273,9 @@ async fn bidi(session: Session, mut send: Send, mut recv: Recv) {
     match verb.as_str() {
         "flood" => {
             // Write until the opener's STOP_SENDING arrives.
-            let chunk = vec![b'x'; 1024];
+            let chunk = Bytes::from_static(&[b'x'; 1024]);
             let err = loop {
-                if let Err(e) = send.write_all(&chunk).await {
+                if let Err(e) = send.write_chunk(chunk.clone()).await {
                     break e;
                 }
                 tokio::time::sleep(Duration::from_millis(1)).await;
@@ -273,16 +284,16 @@ async fn bidi(session: Session, mut send: Send, mut recv: Recv) {
         }
         "reset" => {
             let code: u32 = arg.parse().unwrap_or(0);
-            let _ = send.write_all(&[7u8; 1000]).await;
+            let _ = send.write_chunk(Bytes::from_static(&[7u8; 1000])).await;
             tokio::time::sleep(Duration::from_millis(20)).await;
             send.reset(code);
         }
         "open-bidi" => {
             let answer = async {
-                let (mut s, mut r) = session.open_bi().await.ok()?;
-                s.write_all(arg.as_bytes()).await.ok()?;
+                let (mut s, mut r) = session.open_bi(SendOptions::default()).await.ok()?;
+                s.write_chunk(Bytes::from(arg)).await.ok()?;
                 s.finish().ok()?;
-                r.read_all().await.ok()
+                read_all(&mut r).await.ok()
             }
             .await;
             match answer {
@@ -316,10 +327,10 @@ async fn bidi(session: Session, mut send: Send, mut recv: Recv) {
 }
 
 async fn uni(session: Session, mut recv: Recv) {
-    match recv.read_all().await {
+    match read_all(&mut recv).await {
         Ok(data) => {
-            if let Ok(mut s) = session.open_uni().await
-                && s.write_chunk(Bytes::from(data.to_vec())).await.is_ok()
+            if let Ok(mut s) = session.open_uni(SendOptions::default()).await
+                && s.write_chunk(data).await.is_ok()
                 && s.finish().is_ok()
             {
                 let _ = s.closed().await;

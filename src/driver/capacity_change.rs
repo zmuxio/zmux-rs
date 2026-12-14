@@ -534,6 +534,14 @@ pub enum ChangeError {
     Cancelled,
     /// The protocol refused the requested drain.
     Drain(PipeError),
+    /// A prepared attachment failed. The settled reason survives even
+    /// when the carrier supplied no error.
+    Attempt {
+        /// Terminal classification of the Join attempt.
+        reason: AttemptReason,
+        /// Underlying attachment or opener error, if any.
+        error: Option<PipeError>,
+    },
 }
 
 impl fmt::Display for ChangeError {
@@ -542,7 +550,15 @@ impl fmt::Display for ChangeError {
     }
 }
 
-impl std::error::Error for ChangeError {}
+impl std::error::Error for ChangeError {
+    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+        match self {
+            Self::Closed(e) => Some(e),
+            Self::Drain(e) | Self::Attempt { error: Some(e), .. } => Some(e),
+            _ => None,
+        }
+    }
+}
 
 impl From<PipeError> for ChangeError {
     fn from(error: PipeError) -> Self {
@@ -751,8 +767,26 @@ impl Changes {
             .sum()
     }
 
+    #[cfg(all(feature = "test-hooks", feature = "tokio", not(loom)))]
+    pub(super) fn active_slots(&self) -> usize {
+        self.waiting.len() + self.batches.len() + self.reserved
+    }
+
+    // BTreeMap::remove retains the last leaf (room for eleven full
+    // transactions). Drop it when the last ticket or batch leaves.
+    fn dequeue(&mut self, id: u64) -> Option<Queued> {
+        let queued = self.waiting.remove(&id)?;
+        if self.waiting.is_empty() {
+            self.waiting = BTreeMap::new();
+        }
+        Some(queued)
+    }
+
     fn remove(&mut self, id: u64) -> Option<Batch> {
         let batch = self.batches.remove(&id)?;
+        if self.batches.is_empty() {
+            self.batches = BTreeMap::new();
+        }
         self.reserved -= batch
             .work
             .values()
@@ -1397,6 +1431,65 @@ impl Admission {
 }
 
 impl<D: Driver> Session<D> {
+    /// A prepared carrier is a one-member capacity transaction. Dropping
+    /// the admission or the owned change withdraws the ticket or batch.
+    pub(super) async fn add_prepared(
+        &self,
+        carrier: D::Carrier,
+        options: PipeOptions,
+    ) -> Result<super::handle::Pipe<D>, ChangeError> {
+        let dirs = match options.direction {
+            PipeDirection::Out => Directions::SEND,
+            PipeDirection::In => Directions::RECEIVE,
+            PipeDirection::Bidi => Directions::BOTH,
+        };
+        let mut request = ChangeRequest::new(self.capacity(), Duration::ZERO);
+        request.add.push(MemberSpec {
+            candidate: None,
+            attachments: vec![AttachmentSpec::new(dirs, options)],
+        });
+        let change = self.queue_change(request)?.wait().await?;
+        self.join_prepared(change, carrier).await
+    }
+
+    async fn join_prepared(
+        &self,
+        change: CapacityChangeFor<D>,
+        carrier: D::Carrier,
+    ) -> Result<super::handle::Pipe<D>, ChangeError> {
+        use super::handle::SessionApi;
+        // add_pipe uses the configured Join timeout. There is no caller
+        // deadline to report to handles of the pending attachment.
+        let attempt = change.start_member_inner(
+            0,
+            CarrierOpenerFor::prepared(vec![carrier]),
+            AttemptCause::Manual,
+            None,
+            None,
+            JoinDeadline::Protocol,
+        )?;
+        let result = attempt.wait().await;
+        // The attempt owner settled the cause under the session lock. A
+        // later close or policy change cannot reclassify that outcome.
+        if result.reason != AttemptReason::Confirmed {
+            return Err(ChangeError::Attempt {
+                reason: result.reason,
+                error: result
+                    .error
+                    .or_else(|| result.open_error.map(PipeError::Io)),
+            });
+        }
+        change.commit()?;
+        result
+            .pipes
+            .first()
+            .and_then(|&id| self.pipe(id))
+            .ok_or(ChangeError::Attempt {
+                reason: result.reason,
+                error: Some(PipeError::UnknownPipe),
+            })
+    }
+
     pub(super) fn single_member_change(
         &self,
         options: PipeOptions,
@@ -1653,7 +1746,7 @@ impl<D: Driver> Session<D> {
             grant()?;
             let changes = &mut state.control.get_or_insert_default().changes;
             if let Some(ticket) = ticket {
-                changes.waiting.remove(&ticket);
+                changes.dequeue(ticket);
             }
             if total != 0 {
                 if repairs && ordinary_ready {
@@ -1815,7 +1908,16 @@ impl<D: Driver> ChangeAdmissionFor<D> {
         let mut released = shared.lock().observe_carrier_release();
         drop(session);
         loop {
-            let observed = shared.lock().capacity_observed();
+            // Expiry of peer refusal backoff opens Join room without
+            // releasing a carrier or advancing the capacity watermark.
+            let (observed, retry) = {
+                let state = shared.lock();
+                let capacity = state.capacity();
+                (
+                    capacity.observed,
+                    capacity.peer_retry_at.filter(|&at| at > state.now()),
+                )
+            };
             match self.try_admit() {
                 Err(ChangeError::Capacity) => {}
                 result => return result,
@@ -1823,6 +1925,7 @@ impl<D: Driver> ChangeAdmissionFor<D> {
             tokio::select! {
                 _ = super::handle::capacity_changed(&shared, observed) => {}
                 _ = released.changed() => {}
+                () = super::deadline::sleep::<D>(&clock, retry) => {}
                 () = super::deadline::sleep::<D>(&clock, self.deadline) => return Err(ChangeError::Deadline),
             }
         }
@@ -1834,7 +1937,7 @@ impl<D: Driver> ChangeAdmissionFor<D> {
             if state
                 .control
                 .as_mut()
-                .and_then(|control| control.changes.waiting.remove(&id))
+                .and_then(|control| control.changes.dequeue(id))
                 .is_some()
             {
                 state.notify_capacity_change();
@@ -1878,6 +1981,18 @@ impl<D: Driver> CapacityChangeFor<D> {
         cause: AttemptCause,
         need: Option<Directions>,
         feedback: Option<ManagedAttempt>,
+    ) -> Result<Attempt, ChangeError> {
+        self.start_member_inner(index, opener, cause, need, feedback, JoinDeadline::Caller)
+    }
+
+    fn start_member_inner(
+        &self,
+        index: usize,
+        opener: CarrierOpenerFor<D::Carrier>,
+        cause: AttemptCause,
+        need: Option<Directions>,
+        feedback: Option<ManagedAttempt>,
+        join_deadline: fn(Instant) -> JoinDeadline,
     ) -> Result<Attempt, ChangeError> {
         let session = self.session.upgrade().ok_or(ChangeError::Cancelled)?;
         let start = session.command(|state| state.now());
@@ -1965,6 +2080,7 @@ impl<D: Driver> CapacityChangeFor<D> {
                 cancelled,
                 batch_finished,
                 deadline_at,
+                join_deadline,
                 progress,
             ),
         );
@@ -2304,6 +2420,9 @@ pub(super) fn invalidate_batches<D: Driver>(
                 queued.request.policy_revision == revision
             }
         });
+        if control.changes.waiting.is_empty() {
+            control.changes.waiting = BTreeMap::new();
+        }
         let obsolete: Vec<_> = control
             .changes
             .batches
@@ -2477,6 +2596,7 @@ async fn run_attempt<D: Driver>(
     mut cancelled: watch::Receiver<bool>,
     mut batch_finished: watch::Receiver<bool>,
     deadline_at: watch::Receiver<Instant>,
+    join_deadline: fn(Instant) -> JoinDeadline,
     progress: watch::Sender<AttemptSnapshot>,
 ) {
     let mut pipes = Vec::new();
@@ -2595,7 +2715,7 @@ async fn run_attempt<D: Driver>(
             let join = session.start_join_inner(
                 carrier,
                 &options,
-                Some(JoinDeadline::Caller(deadline)),
+                Some(join_deadline(deadline)),
                 Some((&submission, &mut reservation)),
             );
             match join {
@@ -2886,4 +3006,96 @@ async fn a_stale_confirmation_cannot_settle_after_handoff() {
     })
     .await
     .unwrap();
+}
+
+#[cfg(all(test, feature = "tokio"))]
+mod add_pipe_errors {
+    use super::*;
+    use crate::PipeIo;
+    use crate::driver::controller::owner_tests::session;
+    use tokio::io::{AsyncReadExt, duplex};
+
+    fn revise(client: &crate::Session) {
+        let mut policy = client.session_policy();
+        policy.revision += 1;
+        client.set_session_policy(policy).unwrap();
+    }
+
+    fn occupy_carriers(client: &crate::Session) -> CarrierReservation {
+        client.command(|state| {
+            let cut = state.capacity();
+            let free = cut.local_carrier_limit - cut.local_carriers;
+            assert!(free > 0);
+            state.reserve_carriers(free).unwrap()
+        })
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn policy_change_while_queued_is_stale() {
+        let (client, _peer, _listener) = session().await;
+        let _occupied = occupy_carriers(&client);
+        let (near, _far) = duplex(65536);
+        let mut adding = std::pin::pin!(client.add_pipe(PipeIo::new(near), PipeOptions::new()));
+        std::future::poll_fn(|cx| {
+            assert!(adding.as_mut().poll(cx).is_pending());
+            std::task::Poll::Ready(())
+        })
+        .await;
+        revise(&client);
+        assert!(matches!(adding.await, Err(ChangeError::Stale)));
+    }
+
+    async fn interrupt_join(interrupt: impl FnOnce(&crate::Session)) -> ChangeError {
+        let (client, _peer, _listener) = session().await;
+        let (near, mut far) = duplex(65536);
+        let adding = tokio::spawn(client.add_pipe(PipeIo::new(near), PipeOptions::new()));
+        // The first Hello byte proves admission and attachment have both
+        // happened. No Reply can race the interruption.
+        far.read_u8().await.unwrap();
+        interrupt(&client);
+        adding.await.unwrap().unwrap_err()
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn policy_change_during_join_is_cancelled() {
+        let error = interrupt_join(revise).await;
+        assert!(
+            matches!(
+                error,
+                ChangeError::Attempt {
+                    reason: AttemptReason::Cancelled,
+                    error: None
+                }
+            ),
+            "{error:?}"
+        );
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn local_close_during_join_keeps_the_settled_reason() {
+        let error = interrupt_join(|s| s.abort(crate::VarInt::from_u32(7), b"")).await;
+        assert!(
+            matches!(
+                error,
+                ChangeError::Attempt {
+                    reason: AttemptReason::SessionClosed,
+                    error: None
+                }
+            ),
+            "{error:?}"
+        );
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn carrier_taken_between_admission_and_start_is_capacity() {
+        let (client, _peer, _listener) = session().await;
+        let change = client
+            .single_member_change(PipeOptions::new(), None, None)
+            .unwrap();
+        let _occupied = occupy_carriers(&client);
+        let (near, _far) = duplex(65536);
+        let result = client.join_prepared(change, PipeIo::new(near)).await;
+        assert!(matches!(result, Err(ChangeError::Capacity)), "{result:?}");
+        assert_eq!(client.capacity().reserved_attachments, 0);
+    }
 }

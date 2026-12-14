@@ -14,6 +14,9 @@ use std::sync::{Arc, Mutex};
 use std::task::{Context, Poll, Waker};
 
 use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
+
+#[path = "common/budgets.rs"]
+mod budgets;
 use zmux::{Config, PipeIo, Session};
 
 /// One direction of an in-memory message pipe.
@@ -270,15 +273,15 @@ async fn split_stream_messages_settle_from_the_carrier_batch_receipt() {
     let messages = calls.lock().unwrap().clone();
     assert_eq!(messages, [2]);
     assert_eq!(stats.record_splits, 1);
-    assert_eq!(stats.ledger.measured_bytes, 6 + 7); // continuation header and message envelope
+    assert_eq!(budgets::consumed(&stats, "ongoing"), 6 + 7); // continuation header and message envelope
 }
 
 #[tokio::test]
 async fn frozen_message_cover_after_the_carrier_takes_the_prefix() {
     use std::time::Duration;
     use zmux::shaping::{
-        Account, Budget, Caps, Injection, InjectionAmount, Placement, ProfileLimits, RecordPlan,
-        RecordView, ShapedPipe, Shaper, ShapingBudget,
+        Balance, Caps, Injection, InjectionAmount, Placement, RecordPlan, RecordView, ShapedPipe,
+        Shaper, ShapingBudget,
     };
     struct Delayed;
     impl Shaper for Delayed {
@@ -333,15 +336,16 @@ async fn frozen_message_cover_after_the_carrier_takes_the_prefix() {
         let (_s, mut recv) = server.accept_bi().await.unwrap();
         recv.read_exact(&mut [0; 1]).await.unwrap();
         calls.lock().unwrap().clear();
-        let account = Account::new(100, 100, 0, 0);
-        let profile = ProfileLimits::new(10, 0, 100, Duration::from_secs(3600));
         client
             .set_shaper(
                 Some(Arc::new(|_: &ShapedPipe| {
                     Some(Box::new(Delayed) as Box<dyn Shaper>)
                 })),
                 Some(ShapingBudget::new(move || {
-                    Budget::new(Some(account), Some(profile), false)
+                    budgets::window_with_cover(
+                        (10, 0, 100, Duration::from_secs(3600)),
+                        Balance::new(100, 100),
+                    )
                 })),
             )
             .unwrap();
@@ -351,13 +355,20 @@ async fn frozen_message_cover_after_the_carrier_takes_the_prefix() {
         assert!(n > 0 && n < got.len());
         assert_eq!(*calls.lock().unwrap(), [1]);
         let frozen = client.shaping_stats();
-        assert_eq!((frozen.wire_spent, frozen.injection_accepted_bytes), (0, 0));
-        assert!(frozen.ledger.policy.unwrap().reserved_bytes >= 10);
+        assert_eq!(
+            (
+                budgets::consumed(&frozen, "cover"),
+                frozen.injection_accepted_bytes
+            ),
+            (0, 0)
+        );
+        assert!(budgets::reading(&frozen, "ongoing").reserved_bytes >= 10);
         if replace {
             client.set_shaper(None, None).unwrap();
         } else {
             let mut limits = client.shaping_limits();
-            limits.profile = Some(ProfileLimits::new(10, 0, 100, Duration::ZERO));
+            limits.max_added_delay = Some(Duration::ZERO);
+            budgets::local_window(&mut limits, 10, 0, 100);
             client.set_shaping_limits(limits).unwrap();
         }
         recv.read_exact(&mut got[n..]).await.unwrap();
@@ -368,7 +379,10 @@ async fn frozen_message_cover_after_the_carrier_takes_the_prefix() {
         );
         let final_stats = client.shaping_stats();
         assert_eq!(
-            (final_stats.wire_spent, final_stats.injection_sent_bytes),
+            (
+                budgets::consumed(&final_stats, "cover"),
+                final_stats.injection_sent_bytes
+            ),
             if replace {
                 (0, 0)
             } else {

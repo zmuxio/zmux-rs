@@ -118,20 +118,6 @@ pub type ServerSend = h3::server::RequestStream<SendStream<ChunkBuf>, ChunkBuf>;
 /// The receiving half of a server's request stream: the request body.
 pub type ServerRecv = h3::server::RequestStream<RecvStream, ChunkBuf>;
 
-#[cfg(feature = "test-hooks")]
-type PipeTapFuture = Pin<Box<dyn Future<Output = io::Result<PipeIo>> + Send>>;
-
-#[cfg(feature = "test-hooks")]
-#[derive(Clone)]
-struct PipeTap(Arc<dyn Fn(PipeIo) -> PipeTapFuture + Send + Sync>);
-
-#[cfg(feature = "test-hooks")]
-impl std::fmt::Debug for PipeTap {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.write_str("PipeTap")
-    }
-}
-
 /// The adapter's options: how the carriers size the connection's flow
 /// control for lanes, and the fallback of requests.
 #[derive(Debug, Clone)]
@@ -156,8 +142,6 @@ pub struct Options {
     /// request's response head (default [`zmux::adapter::DIAL_TIMEOUT`],
     /// 10 s); one not done within it fails with `TimedOut`.
     pub timeout: std::time::Duration,
-    #[cfg(feature = "test-hooks")]
-    pipe_tap: Option<PipeTap>,
 }
 
 impl Default for Options {
@@ -167,26 +151,11 @@ impl Default for Options {
             fallback: None,
             carrier_credential: None,
             timeout: zmux::adapter::DIAL_TIMEOUT,
-            #[cfg(feature = "test-hooks")]
-            pipe_tap: None,
         }
     }
 }
 
 impl Options {
-    /// Installs a test observer on each admitted request's PipeIo.
-    #[cfg(feature = "test-hooks")]
-    #[doc(hidden)]
-    #[must_use]
-    pub fn with_pipe_tap<F, Fut>(mut self, tap: F) -> Self
-    where
-        F: Fn(PipeIo) -> Fut + Send + Sync + 'static,
-        Fut: Future<Output = io::Result<PipeIo>> + Send + 'static,
-    {
-        self.pipe_tap = Some(PipeTap(Arc::new(move |pipe| Box::pin(tap(pipe)))));
-        self
-    }
-
     /// The defaults.
     #[must_use]
     pub fn new() -> Self {
@@ -788,8 +757,6 @@ async fn serve_reserved(
         handshake,
         conn: conn.clone(),
         fallback: options.fallback.clone(),
-        #[cfg(feature = "test-hooks")]
-        pipe_tap: options.pipe_tap.clone(),
         _charge: charge,
         connection: Mutex::new(None),
     });
@@ -808,15 +775,14 @@ async fn serve_reserved(
     // the connection's first one: a peer that opens streams and sends no
     // HEADERS holds neither tasks nor the connection beyond it.
     let head_limit = listener.adapter().handshake_timeout();
-    let first_by =
-        zmux::adapter::handshake_deadline(tokio::time::Instant::now().into_std(), head_limit)
-            .map(tokio::time::Instant::from_std);
+    let clock = listener.adapter().clock_domain();
+    let first_by = clock.now().checked_add(head_limit);
     let resolved = Arc::new(AtomicBool::new(false));
     {
-        let (conn, resolved) = (conn.clone(), resolved.clone());
+        let (conn, resolved, clock) = (conn.clone(), resolved.clone(), clock.clone());
         tokio::spawn(async move {
             // Gone with the connection: no wait for a closed one.
-            if zmux::adapter::while_open(conn.closed(), zmux::adapter::wait_deadline(first_by))
+            if zmux::adapter::while_open(conn.closed(), clock.sleep_until(first_by))
                 .await
                 .is_none()
             {
@@ -838,17 +804,12 @@ async fn serve_reserved(
         let (stopped, fallback_stop) = request_stop.take();
         let shared = shared.clone();
         let resolved = resolved.clone();
+        let clock = clock.clone();
+        let deadline = clock.now().checked_add(head_limit);
         tokio::spawn(async move {
-            let deadline = zmux::adapter::handshake_deadline(
-                tokio::time::Instant::now().into_std(),
-                head_limit,
-            )
-            .map(tokio::time::Instant::from_std);
-            let Some(Ok((head, stream))) = zmux::adapter::while_open(
-                zmux::adapter::wait_deadline(deadline),
-                pending.resolve_request(),
-            )
-            .await
+            let Some(Ok((head, stream))) =
+                zmux::adapter::while_open(clock.sleep_until(deadline), pending.resolve_request())
+                    .await
             else {
                 return;
             };
@@ -904,8 +865,6 @@ struct Served {
     handshake: zmux_quinn::Handshake,
     conn: Connection,
     fallback: Option<Fallback>,
-    #[cfg(feature = "test-hooks")]
-    pipe_tap: Option<PipeTap>,
     /// The connection's receive window in the listener's budget, until the
     /// last of its requests ends (not only its accept loop).
     _charge: MemoryCharge,
@@ -930,15 +889,6 @@ impl Served {
 
     async fn handle(self: &Arc<Self>, io: PipeIo, entry: Entry, stopped: bounded::Stopped) -> bool {
         let io = with_connection(io, self.id(), self, |s| &s.conn);
-        #[cfg(feature = "test-hooks")]
-        let io = if let Some(tap) = &self.pipe_tap {
-            let Ok(io) = tap.0(io).await else {
-                return false;
-            };
-            io
-        } else {
-            io
-        };
         self.listener
             .adapter()
             .setup_until(io, PipeHint::from_entry(entry), stopped)
@@ -1653,6 +1603,7 @@ struct BodyReader {
 impl BodyReader {
     fn client(mut recv: ClientRecv, keep: Arc<ClientInner>, limit: std::time::Duration) -> Self {
         let response: Response = Box::pin(async move {
+            // Client dial I/O, before any listener or session owns this stream.
             let r = match tokio::time::timeout(limit, recv.recv_response()).await {
                 Ok(Ok(resp)) if resp.status().is_success() => Ok(()),
                 Ok(Ok(resp)) => Err(io::Error::new(

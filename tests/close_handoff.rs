@@ -11,6 +11,10 @@
     reason = "scenario code: buffers and futures stay on the stack on purpose, long scripted scenarios read top to bottom"
 )]
 
+#[path = "common/clock.rs"]
+mod clock;
+use zmux::{ClockDomain, MonotonicClock};
+
 #[path = "common/pending.rs"]
 mod pending;
 
@@ -563,7 +567,10 @@ async fn add_pipe_times_out_and_leaves_no_pipe() {
     let r = tokio::time::timeout(GUARD, joining).await.unwrap();
     assert!(matches!(
         r.err(),
-        Some(PipeError::Failed(zmux::PipeFailure::JoinTimedOut))
+        Some(zmux::ChangeError::Attempt {
+            reason: zmux::AttemptReason::Deadline,
+            ..
+        })
     ));
     assert_eq!(live_joins(&client), 0);
     // The session goes on over pipe 0.
@@ -594,8 +601,8 @@ async fn a_cancelled_add_pipe_aborts_the_pipe() {
 }
 
 /// A pipe removed before the peer attached it fails the call with the
-/// pipe-gone error, the session's end with the session's error.
-#[tokio::test]
+/// pipe-gone error. Session closure has its own attempt reason.
+#[tokio::test(start_paused = true)]
 async fn add_pipe_fails_when_the_pipe_or_the_session_goes() {
     let (client, _server, listener, _) = setup(config()).await;
     let stall = Arc::new(Stall::default());
@@ -613,7 +620,13 @@ async fn add_pipe_fails_when_the_pipe_or_the_session_goes() {
         .unwrap()
         .unwrap_err();
     assert!(
-        matches!(e, PipeError::Failed(_) | PipeError::UnknownPipe),
+        matches!(
+            e,
+            zmux::ChangeError::Attempt {
+                reason: zmux::AttemptReason::ConfirmationFailed,
+                error: Some(PipeError::Failed(_) | PipeError::UnknownPipe)
+            }
+        ),
         "{e:?}"
     );
 
@@ -626,7 +639,16 @@ async fn add_pipe_fails_when_the_pipe_or_the_session_goes() {
         .await
         .unwrap()
         .unwrap_err();
-    assert!(matches!(e, PipeError::SessionLost(_)), "{e:?}");
+    assert!(
+        matches!(
+            e,
+            zmux::ChangeError::Attempt {
+                reason: zmux::AttemptReason::SessionClosed,
+                error: None
+            }
+        ),
+        "{e:?}"
+    );
     listener.close();
 }
 
@@ -1020,6 +1042,27 @@ async fn a_peer_close_during_a_flush_keeps_the_read_drain() {
         got += b.len();
     }
     assert_eq!(got, 50_000);
+    listener.close();
+}
+
+/// The hand-off uses the protocol clock. Once it expires a stuck carrier
+/// must be released even if that clock never advances again.
+#[tokio::test(start_paused = true)]
+async fn a_stuck_writer_is_released_with_the_protocol_clock_frozen() {
+    let (clock, domain) = clock::ManualClock::domain(Duration::ZERO);
+    let mut c = config();
+    c.clock_domain = domain;
+    let handoff = Duration::from_secs(2);
+    c.test_hooks().close_handoff_limit = Some(handoff);
+    let (client, _server, listener, stall) = setup_client(config(), c).await;
+    stall.set(true);
+    let mut closing = pin!(client.close());
+    assert!(is_pending(closing.as_mut()).await);
+    write_is_blocked(&stall).await;
+    tokio::time::advance(handoff).await;
+    assert_eq!(client.state(), zmux::SessionState::Closing);
+    clock.advance(handoff);
+    tokio::time::timeout(GUARD, client.closed()).await.unwrap();
     listener.close();
 }
 

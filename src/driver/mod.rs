@@ -57,6 +57,24 @@ pub(crate) mod blocking;
 pub(crate) mod blocking_listen;
 #[cfg(all(any(feature = "tokio", feature = "blocking"), not(loom)))]
 pub(crate) mod cache;
+#[cfg(all(
+    test,
+    zmux_dev_checkout,
+    feature = "tokio",
+    feature = "test-hooks",
+    not(loom)
+))]
+#[macro_use]
+mod contracts;
+#[cfg(all(
+    test,
+    zmux_dev_checkout,
+    feature = "tokio",
+    feature = "test-hooks",
+    not(loom)
+))]
+use contracts::fixture;
+
 #[cfg(all(any(feature = "tokio", feature = "blocking"), not(loom)))]
 pub(crate) mod capacity_change;
 #[cfg(all(any(feature = "tokio", feature = "blocking"), not(loom)))]
@@ -145,7 +163,8 @@ pub(crate) use crate::proto::session::{GoAway, SessionEvent as Event};
 
 /// The read buffer of a pipe: at least `max_record_size + 4` (65539).
 /// A byte-stream buffer fits a complete record even with its length prefix.
-pub(crate) const READ_BUFFER: usize = crate::proto::receive::MAX_CLASS;
+#[cfg(feature = "tokio")]
+pub(crate) const READ_BUFFER: usize = crate::proto::receive::FRAMED_RECORD;
 
 /// A whole message plus one byte, so a carrier can expose an oversized record.
 #[cfg(all(any(feature = "tokio", feature = "blocking"), not(loom)))]
@@ -155,7 +174,7 @@ const MESSAGE_READ: usize = {
 };
 
 /// A pipe idle this long frees its buffers.
-#[cfg(any(feature = "tokio", feature = "blocking"))]
+#[cfg(feature = "tokio")]
 pub(crate) const IDLE_RELEASE: std::time::Duration = std::time::Duration::from_secs(1);
 
 /// Read buffers of idle pipes, shared by every session of the process: an idle
@@ -163,33 +182,18 @@ pub(crate) const IDLE_RELEASE: std::time::Duration = std::time::Duration::from_s
 /// the next read after idleness takes one, so quiet sessions neither hold
 /// a read buffer nor allocate and zero a read buffer for each record. At most
 /// 8 MiB of receive storage is kept across byte and message buffers.
-#[cfg(all(any(feature = "tokio", feature = "blocking"), not(loom)))]
+#[cfg(all(feature = "tokio", not(loom)))]
 pub(crate) mod read_pool {
     use bytes::BytesMut;
 
     use crate::proto::receive;
     use crate::proto::session::Backing;
 
-    /// An empty read buffer of [`super::READ_BUFFER`] bytes' capacity, and
-    /// its identity.
-    pub(crate) fn take() -> (BytesMut, Backing) {
-        let buf = receive::take_streaming(super::READ_BUFFER);
+    /// An empty read buffer in the funded size class, and its identity.
+    pub(crate) fn take(capacity: usize) -> (BytesMut, Backing) {
+        let buf = receive::take_streaming(capacity);
         let backing = Backing::new(buf.capacity());
         (buf, backing)
-    }
-
-    /// A read buffer of [`super::READ_BUFFER`] initialized bytes, for
-    /// readers that need initialized memory (`std::io::Read`).
-    #[cfg(feature = "blocking")]
-    pub(crate) fn take_initialized() -> BytesMut {
-        let (mut buf, _) = take();
-        buf.resize(super::READ_BUFFER, 0);
-        buf
-    }
-
-    /// Gives a buffer back, ready to reuse once received data releases it.
-    pub(crate) fn give(buf: BytesMut, capacity: usize) {
-        receive::give_streaming(buf, capacity);
     }
 
     /// A fresh identity for `buf`, a buffer that was reclaimed or grown
@@ -202,7 +206,10 @@ pub(crate) mod read_pool {
 
 /// The stack buffer an idle pipe reads into before it allocates its read
 /// buffer again.
-#[cfg(any(feature = "tokio", feature = "blocking"))]
+#[cfg(all(
+    any(feature = "tokio", all(feature = "blocking", feature = "test-hooks")),
+    not(loom)
+))]
 pub(crate) const IDLE_READ: usize = crate::proto::receive::MIN_CLASS;
 
 /// Maximum cleanup time for a carrier after a completed setup decision.
@@ -229,14 +236,14 @@ pub fn handshake_deadline(
     start.checked_add(limit)
 }
 
-/// Waits for a representable setup deadline.
+/// Compatibility helper for standalone adapters with a Tokio deadline.
+/// An owned protocol wait uses the listener's or session's clock directly.
 #[cfg(all(feature = "tokio", not(loom)))]
 #[doc(hidden)]
 pub async fn wait_deadline(end: Option<::tokio::time::Instant>) {
-    match end {
-        Some(end) => ::tokio::time::sleep_until(end).await,
-        None => std::future::pending().await,
-    }
+    crate::ClockDomain::default()
+        .sleep_until(end.map(::tokio::time::Instant::into_std))
+        .await;
 }
 
 /// The room of one read of a handshake (a join's, a transform's) on either

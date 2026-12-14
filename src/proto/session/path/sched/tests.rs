@@ -30,6 +30,7 @@ fn eta_at_the_carrier_queue_limit_stays_large() {
         rate: 1,
         estimate: 1,
         owd: 0.0,
+        excess_delay: 0.0,
     };
     assert_eq!(
         eta.of(128).total_cmp(&f64_of(u64::MAX)),
@@ -131,6 +132,15 @@ pub(in crate::proto::session) fn two_pipes(
     second: Option<u64>,
     ready: usize,
 ) -> (SessionCore, StreamKey) {
+    setup_paths(policy, second, ready, false).0
+}
+
+fn setup_paths(
+    policy: Scheduler,
+    second: Option<u64>,
+    ready: usize,
+    third: bool,
+) -> ((SessionCore, StreamKey), SessionCore) {
     let mut now = Instant::now();
     let mut a = SessionCore::new(config(policy.clone()), Role::Client, None, now).unwrap();
     let mut b_cfg = config(policy);
@@ -152,8 +162,27 @@ pub(in crate::proto::session) fn two_pipes(
         .unwrap();
     assert_eq!(id, PipeId(2));
     join(&mut a, &mut b, &mut l, id, now);
+    if third {
+        let id = a
+            .add_pipe(
+                Some(BS),
+                Some(BS),
+                &PipeOptions::default(),
+                RecordMode::Trusted,
+                None,
+                now,
+            )
+            .unwrap();
+        assert_eq!(id, PipeId(4));
+        join(&mut a, &mut b, &mut l, id, now);
+    }
     for _ in 0..20 {
-        pump(&mut a, &mut b, &[0, 2], now);
+        pump(
+            &mut a,
+            &mut b,
+            if third { &[0, 2, 4] } else { &[0, 2] },
+            now,
+        );
         now += 5 * MS;
         a.handle_timeout(now);
         b.handle_timeout(now);
@@ -173,7 +202,7 @@ pub(in crate::proto::session) fn two_pipes(
     a.views_changed();
     let k = a.open(Dir::Bidi).unwrap();
     assert_eq!(a.write(k, &vec![7; ready]).unwrap(), ready);
-    (a, k)
+    ((a, k), b)
 }
 
 /// Whether the next chunk of `k` goes on pipe `id` at a write
@@ -331,7 +360,7 @@ fn ecf_counts_the_round_robins_share_of_the_level() {
 
 /// BLEST's stream term takes F / n, the direction's share of the fast pipe
 /// among the incremental directions of its level with data ready; the session's
-/// credit and the reorder budget take all of F.
+/// credit takes all of F.
 #[test]
 fn blest_checks_the_streams_share_of_f_against_its_credit() {
     // F is about 440 KB: more than one stream's 256 KiB of credit, less
@@ -642,4 +671,613 @@ fn replacement_room_skips_failed_drained_attachments() {
         1,
         "a failed attachment returns no steady slot"
     );
+}
+
+#[test]
+fn z19_class_activates_both_scopes_on_fast_arrival() {
+    let (mut a, k) = two_pipes(Scheduler::SpreadEta, Some(FAST), 1);
+    a.rx = 0;
+    slow_second(&mut a, FAST, 110 * MS);
+    assert_eq!(a.autotune_rtt(Some(k)), None);
+    a.autotune_data(k, 1, a.now);
+    for scope in [None, Some(k)] {
+        assert_eq!(a.autotune_rtt(scope), Some(110 * MS));
+    }
+    a.set_pipe_receive_priority(PipeId(2), 5).unwrap();
+    assert_eq!(a.autotune_rtt(None), None);
+    a.autotune_data(k, 2, a.now);
+    assert_eq!(a.autotune_rtt(Some(k)), Some(10 * MS));
+    a.set_pipe_receive_status(PipeId(2), true, 0).unwrap();
+    a.set_pipe_carrier_rtt(PipeId(0), Some(Duration::ZERO));
+    a.autotune_data(k, 3, a.now);
+    assert_eq!(a.autotune_rtt(None), Some(Duration::ZERO));
+    assert_eq!(a.class_rtt(2), Some(110 * MS));
+    a.set_pipe_receive_standby(PipeId(2), false).unwrap();
+    a.set_pipe_carrier_rtt(PipeId(2), Some(60 * MS));
+    a.autotune_data(k, 4, a.now);
+    assert_eq!(a.autotune_rtt(None), Some(60 * MS));
+    assert_eq!(a.autotune_rtt(Some(k)), Some(60 * MS));
+}
+
+#[test]
+fn z19_s5_auto_reverse_probes_without_carrier_samples() {
+    let (mut receiver, key) = two_pipes(Scheduler::SpreadEta, None, 0);
+    let start = receiver.now;
+    // Eliminate the fixture's estimates. Only the receiver's outbound
+    // probe acknowledgements can supply either minimum.
+    for (id, delay) in [(0, 10 * MS), (2, 110 * MS)] {
+        receiver.set_pipe_carrier_rtt(PipeId(id), None);
+        let out = receiver.out_mut(id).unwrap();
+        *out.est_mut() = Estimator::new(INITIAL_RTT, start);
+        assert_eq!(out.min_rtt(), None);
+        out.ping_written();
+        out.batch_sent(0, 10, 1, Some(10));
+        out.mp_batch_sent(0, true, None, start);
+        let end = out.sent_on(0);
+        receiver.rx = id;
+        receiver.process_ack(id, 0, end, Duration::ZERO, None, start + delay);
+        assert_eq!(receiver.pipe_min_rtt(id), Some(delay));
+    }
+    assert_eq!(receiver.autotune_rtt(None), None);
+    assert_eq!(receiver.autotune_rtt(Some(key)), None);
+    receiver.rx = 0;
+    receiver.autotune_data(key, 1, start + 111 * MS);
+    for scope in [None, Some(key)] {
+        assert_eq!(receiver.autotune_rtt(scope), Some(110 * MS));
+    }
+}
+
+#[test]
+fn z19_residual_does_not_count_visible_wait_twice() {
+    let eta = super::Eta {
+        queued: 0,
+        rate: 2_000_000,
+        estimate: 2_000_000,
+        owd: 0.1565,
+        excess_delay: 0.0,
+    };
+    let min = Some(295 * MS);
+    for (smoothed, age) in [(2770 * MS, Duration::ZERO), (295 * MS, 2770 * MS)] {
+        for (queue, wanted) in [(0, 2.6315), (2_000_000, 2.6315), (6_000_000, 3.1565)] {
+            let e = super::Eta {
+                queued: queue,
+                ..eta
+            }
+            .residual(min, smoothed, age);
+            assert!((e.of(0) - wanted).abs() < 1e-10);
+        }
+    }
+}
+
+#[test]
+fn z19_degraded_rate_recovery_and_placement() {
+    let (mut a, _) = two_pipes(Scheduler::SpreadEta, None, 1);
+    let now = a.now;
+    let place = |s: &SessionCore| s.eta_of(2).unwrap().rate;
+    let initial = a.out_ref(2).unwrap().est().rate;
+    assert_eq!(place(&a), FAST);
+    a.out_mut(2).unwrap().est_mut().srtt = 50 * MS;
+    assert_eq!(place(&a), initial);
+    a.out_mut(2).unwrap().est_mut().srtt = 10 * MS;
+    let est = a.out_mut(0).unwrap().est_mut();
+    est.srtt = 50 * MS;
+    assert!(est.reject_inflated(12, None));
+    assert_eq!(est.rate, FAST);
+    assert!(est.reject_inflated(12, Some(49 * MS)));
+    assert_eq!(est.rate, FAST);
+    assert_eq!(place(&a), initial);
+    let est = a.out_mut(0).unwrap().est_mut();
+    assert!(est.reject_inflated(12, Some(50 * MS)));
+    assert_eq!(est.rate, 12);
+    est.srtt = 10 * MS;
+    assert!(!est.reject_inflated(6, Some(60 * MS)));
+    est.rate_sample(FAST, true, now);
+    est.rate_sample(1, true, now);
+    assert_eq!(est.rate, FAST);
+}
+
+#[test]
+fn z19_eta_short_prefixes_avoid_impaired_and_high_delay_pipes() {
+    let mut gaps = 0;
+    let mut rtts = Vec::new();
+    for k in 0..100 {
+        let payload = 256 + 64 * (k / 16);
+        let ((mut a, key), mut b) = setup_paths(Scheduler::SpreadEta, Some(FAST), payload, true);
+        let start = a.now;
+        for (id, minimum, smoothed) in [(0, 277, 277), (2, 970, 970), (4, 295, 2770)] {
+            let est = a.out_mut(id).unwrap().est_mut();
+            *est = Estimator::new(INITIAL_RTT, start);
+            est.rtt_sample(minimum * MS, Duration::ZERO, false, start);
+            est.srtt = smoothed * MS;
+            est.rate_sample(2_000_000, false, start);
+        }
+        a.views_changed();
+        assert!((a.eta_of(4).unwrap().delay() - 2.6315).abs() < 1e-8);
+        let mut out = TransmitBuf::default();
+        if k % 16 == 15 {
+            for id in [2, 4] {
+                let before = a.stats().send_buffered;
+                a.poll_transmit(PipeId(id), start, &mut out);
+                if a.stats().send_buffered < before {
+                    gaps += 1;
+                }
+            }
+        }
+        assert_eq!(a.write(key, &[7; 32]).unwrap(), 32);
+        a.poll_transmit(PipeId(0), start + MS, &mut out);
+        let mut wire = Vec::new();
+        out.copy_to_vec(&mut wire);
+        let half = Duration::from_micros(138_500);
+        let serialization = |n: usize| Duration::from_nanos(n as u64 * 500);
+        let arrived = start + MS + half + serialization(wire.len());
+        b.receive(PipeId(0), &wire, arrived);
+        let peer = b.accept(Dir::Bidi).unwrap().unwrap();
+        let mut data = vec![0; payload + 32];
+        assert_eq!(b.read(peer, &mut data).unwrap().unwrap().0, data.len());
+        assert_eq!(b.write(peer, &data).unwrap(), data.len());
+        b.poll_transmit(PipeId(0), arrived, &mut out);
+        wire.clear();
+        out.copy_to_vec(&mut wire);
+        let end = arrived + half + serialization(wire.len());
+        a.receive(PipeId(0), &wire, end);
+        assert_eq!(a.read(key, &mut data).unwrap().unwrap().0, data.len());
+        rtts.push(end.duration_since(start));
+    }
+    rtts.sort_unstable();
+    eprintln!("S-ETA gaps={gaps} p99={:?}", rtts[98]);
+    assert_eq!(gaps, 0);
+    assert!(rtts[98] <= Duration::from_millis(279));
+}
+
+#[test]
+fn z19_outstanding_age_ignores_control_and_individual_lane_acks() {
+    let (mut a, _) = two_pipes(Scheduler::SpreadEta, Some(FAST), 1);
+    let start = a.now;
+    let proof = crate::proto::session::estimator::Confirmation {
+        eta: a.eta_of(0).unwrap(),
+        return_flight: 5 * MS,
+    };
+    let o = a.out_mut(0).unwrap();
+    assert_eq!(o.request_lane(), 1);
+    assert!(o.lane_attached(1, BS));
+    o.lanes_mut().unwrap().wrote_first(1, 23);
+    o.ack_lane(1, 23, start);
+    o.batch_sent(0, 10, 1, Some(10));
+    o.mp_batch_sent(0, true, None, start);
+    assert_eq!(o.outstanding_age(start + MS), Duration::ZERO);
+    o.batch_sent(1, 50, 1, Some(50));
+    o.mp_batch_sent(1, true, Some(proof), start + MS);
+    let now = start + 50 * MS;
+    assert_eq!(o.outstanding_age(now), 49 * MS);
+    assert!(o.ack_lane(1, 73, now).1.is_none());
+    assert_eq!(o.outstanding_age(now), Duration::ZERO);
+}
+
+/// A real pair of cores on four independent serial links. Only propagation
+/// and the 125 MB/s wire clock are simulated. No estimates are seeded.
+#[test]
+fn z19_s5_auto() {
+    use std::collections::VecDeque;
+    const STEP: Duration = Duration::from_micros(100);
+    const START: u32 = 30_000;
+    const JOIN: u32 = 5_000;
+    let start = Instant::now();
+    let mut a = SessionCore::new(config(Scheduler::SpreadEta), Role::Client, None, start).unwrap();
+    let mut cfg = config(Scheduler::SpreadEta);
+    cfg.locator = b"server".to_vec();
+    let mut b = SessionCore::new(cfg, Role::Server, None, start).unwrap();
+    let mut listener = ListenerCore::new(ListenerConfig::default());
+    for core in [&mut a, &mut b] {
+        core.attach_pipe(PipeId(0), BS, start);
+        core.set_pipe_carrier_rtt(PipeId(0), Some(10 * MS));
+    }
+    let mut flight = [(); 4].map(|()| VecDeque::<(Instant, Vec<u8>, u64)>::new());
+    let mut ready = [start; 4];
+    let mut service = [0u64; 2];
+    let mut received = 0u64;
+    let mut out = TransmitBuf::default();
+    let mut data = vec![0; 65536];
+    let mut key = None;
+    let mut peer = None;
+    let mut first = false;
+    let mut rejects = [0u64; 2];
+    let mut evidence = None;
+    for tick in 0..200_000 {
+        let now = start + STEP * tick;
+        if tick == JOIN {
+            let id = a
+                .add_pipe(
+                    Some(BS),
+                    Some(BS),
+                    &PipeOptions::default(),
+                    RecordMode::Trusted,
+                    None,
+                    now,
+                )
+                .unwrap();
+            assert_eq!(id, PipeId(2));
+            join(&mut a, &mut b, &mut listener, id, now);
+            for core in [&mut a, &mut b] {
+                core.set_pipe_carrier_rtt(id, Some(110 * MS));
+            }
+        }
+        let links = if tick >= JOIN { 4 } else { 2 };
+        for (i, q) in flight.iter_mut().enumerate().take(links) {
+            while q.front().is_some_and(|(at, _, _)| *at <= now) {
+                let (_, wire, n) = q.pop_front().unwrap();
+                let dst = if i % 2 == 0 { &mut b } else { &mut a };
+                dst.receive(PipeId((i & 2) as u64), &wire, now);
+                if tick >= START {
+                    service[i / 2] += n;
+                }
+            }
+        }
+        for core in [&mut a, &mut b] {
+            if core.poll_timeout().is_some_and(|t| t <= now) {
+                core.handle_timeout(now);
+            }
+            while core.poll_event().is_some() {}
+        }
+        if peer.is_none() {
+            peer = b.accept(Dir::Bidi).unwrap();
+        }
+        if let Some(k) = peer {
+            while let Some((n, _)) = b.read(k, &mut data).unwrap() {
+                if n == 0 {
+                    break;
+                }
+                if tick >= START {
+                    received += n as u64;
+                }
+            }
+            if tick >= JOIN && !first {
+                evidence = Some((
+                    b.autotune_rtt(None),
+                    b.autotune_rtt(Some(k)),
+                    b.streams.recv_flow().window,
+                    b.streams.recv(k).unwrap().window,
+                ));
+            }
+        }
+        if key.is_none() {
+            key = a.open(Dir::Bidi).ok();
+        }
+        if let Some(k) = key {
+            while a.write(k, &data).unwrap() == data.len() {}
+        }
+        for i in 0..links {
+            let id = (i & 2) as u64;
+            let pipe = PipeId(id);
+            let src = if i % 2 == 0 { &mut a } else { &mut b };
+            if ready[i] + STEP <= now {
+                ready[i] = now;
+            }
+            while ready[i] <= now && src.wants_write(pipe) {
+                let offset = |s: &SessionCore| {
+                    if i % 2 == 0 {
+                        key.and_then(|k| s.streams.send(k)).map_or(0, |s| s.offset)
+                    } else {
+                        0
+                    }
+                };
+                let before = offset(src);
+                if i == 2
+                    && let Some(k) = key
+                {
+                    let d = src.decision(id, src.gate());
+                    let send = src.streams.send(k).unwrap();
+                    if let (Some(p), Some(f)) = src.decision_etas(&d) {
+                        let chunk = src.config.spread_chunk as u64;
+                        let room = send.max_data.saturating_sub(send.offset);
+                        let (backlog, beta) = src.ecf_backlog(
+                            &d,
+                            send.priority.urgency(),
+                            Some(send.demand().min(room)),
+                            chunk,
+                        );
+                        let need = f64_of(f.estimate) * (p.of(chunk) - f.owd).max(0.);
+                        if p.of(chunk) > (1. + beta) * f.of(backlog + chunk) {
+                            rejects[0] += 1;
+                        } else if !src.blest_ok(&d, f, p.of(chunk), room, 1) {
+                            rejects[1] += 1;
+                        } else if !first && !send.buf.is_empty() {
+                            eprintln!(
+                                "slow opportunity {tick} ECF={} <= {} backlog={backlog} BLEST={need} room={room}/{}",
+                                p.of(chunk),
+                                (1. + beta) * f.of(backlog + chunk),
+                                src.reorder_budget(d.gate).budget
+                            );
+                        }
+                    }
+                }
+                src.poll_transmit(pipe, now, &mut out);
+                let mut wire = Vec::new();
+                out.copy_to_vec(&mut wire);
+                if wire.is_empty() {
+                    break;
+                }
+                let n = offset(src) - before;
+                if i == 2 && n > 0 && !first {
+                    eprintln!(
+                        "first slow at {:?} rtt and windows {evidence:?}",
+                        now - start
+                    );
+                    let (session, stream, _, _) = evidence.unwrap();
+                    assert_eq!((session, stream), (Some(110 * MS), Some(110 * MS)));
+                    first = true;
+                }
+                src.pipe_written(pipe, wire.len() as u64, now);
+                ready[i] += Duration::from_nanos(wire.len() as u64 * 8);
+                flight[i].push_back((ready[i] + if id == 0 { 5 * MS } else { 55 * MS }, wire, n));
+            }
+        }
+    }
+    eprintln!(
+        "S-5-auto service={service:?} ordered={received} ({:.3} Mbit/s) ECF/BLEST rejected={rejects:?} evidence={evidence:?}",
+        f64_of(received) * 8. / 17e6
+    );
+    assert!(first && service[1] > 0);
+    assert!(received >= 17 * 247_500_000);
+}
+
+#[test]
+fn z19_zero_room_reinjection_and_control() {
+    let ((mut a, k), mut b) = setup_paths(Scheduler::SpreadEta, Some(FAST), 4096, false);
+    let now = a.now;
+    let domain = a.write_domain().unwrap().clone();
+    let used = domain.snapshot().used;
+    assert!(domain.set_limit(Some(used)));
+    let mut out = TransmitBuf::default();
+    a.poll_transmit(PipeId(0), now, &mut out);
+    let mut lost = Vec::new();
+    out.copy_to_vec(&mut lost);
+    assert!(lost.len() > 4096);
+    a.pipe_written(PipeId(0), lost.len() as u64, now);
+    a.write_failed(PipeId(0), std::io::ErrorKind::BrokenPipe, now);
+    let ticket = a.ping().unwrap();
+    for step in 1..=12 {
+        let t = now + step * MS;
+        pump(&mut a, &mut b, &[2], t);
+        a.handle_timeout(t);
+        b.handle_timeout(t);
+    }
+    let peer = b.accept(Dir::Bidi).unwrap().unwrap();
+    let mut data = vec![0; 4096];
+    assert_eq!(b.read(peer, &mut data).unwrap(), Some((4096, false)));
+    assert_eq!(data, [7; 4096]);
+    assert!(a.ping_rtt(ticket).is_some());
+    assert_eq!(a.streams.send(k).unwrap().mp().resent, 4096);
+    assert!(domain.snapshot().used <= used);
+}
+
+fn measured_path(core: &mut SessionCore, id: u64, minimum: Duration, extra: Duration, rate: u64) {
+    let now = core.now;
+    let est = core.out_mut(id).unwrap().est_mut();
+    *est = Estimator::new(INITIAL_RTT, now);
+    est.rtt_sample(minimum, Duration::ZERO, false, now);
+    est.srtt = minimum + extra;
+    est.rate_sample(rate, false, now);
+    core.views_changed();
+}
+
+fn common_residual_paths(third: bool) -> (SessionCore, StreamKey) {
+    const CREDIT: u64 = 8 << 20;
+    const RATE: u64 = 125_000_000;
+    let ((mut core, key), _) = setup_paths(Scheduler::SpreadEta, Some(RATE), 16_384, third);
+    core.streams.send_flow_mut().max = CREDIT;
+    core.streams.send_mut(key).unwrap().max_data = CREDIT;
+    measured_path(&mut core, 0, 2 * MS, 14 * MS, RATE);
+    measured_path(&mut core, 2, 5 * MS, 14 * MS, RATE);
+    (core, key)
+}
+
+fn check_blest(core: &SessionCore, key: StreamKey, expected: bool, case: &str) {
+    let decision = core.decision(2, core.gate());
+    assert_eq!(core.stream_on_pipe(&decision, key), expected, "{case}");
+    assert!(decision.reorder.get().is_some(), "ECF rejected {case}");
+    let probe = core.decision(2, core.gate());
+    assert_eq!(core.any_stream_on(&probe, true), expected, "probe {case}");
+}
+
+#[test]
+fn blest_common_residual() {
+    let (mut core, key) = common_residual_paths(false);
+    let check = |core: &SessionCore, expected, case| check_blest(core, key, expected, case);
+    let budget = core.reorder_budget(core.gate());
+    assert!((budget.budget - 1_516_384.0).abs() < 1e-6);
+    assert_eq!(Duration::from_secs_f64(budget.common), 14 * MS);
+    // The full ETA passes ECF even with only the final chunk ready.
+    check(&core, true, "tail");
+    let more = (4 << 20) - 16_384;
+    assert_eq!(core.write(key, &vec![1; more]).unwrap(), more);
+    // F = 2,141,384 B, only 391,384 B can overtake.
+    check(&core, true, "14 ms common");
+    let credit = core.streams.send_flow().max;
+    core.streams.send_flow_mut().max = 2_000_000;
+    check(&core, false, "session credit");
+    core.streams.send_flow_mut().max = credit;
+    core.streams.send_mut(key).unwrap().max_data = 2_000_000;
+    check(&core, false, "stream credit");
+    core.streams.send_mut(key).unwrap().max_data = credit;
+    core.set_pipe_unsent(PipeId(2), 250_000, core.now);
+    check(&core, false, "2 ms visible leaves 12 ms common");
+    core.set_pipe_unsent(PipeId(2), 0, core.now);
+    measured_path(&mut core, 0, 2 * MS, 5 * MS, 125_000_000);
+    measured_path(
+        &mut core,
+        2,
+        5 * MS,
+        Duration::from_micros(2500),
+        125_000_000,
+    );
+    check(&core, false, "only 2.5 ms cancels");
+    let empty = core.reorder_budget(None);
+    assert_eq!(empty.common.to_bits(), 0);
+    assert_eq!(
+        empty.budget.to_bits(),
+        f64_of(core.config.spread_chunk as u64).to_bits()
+    );
+}
+
+#[test]
+fn blest_includes_ineligible_tiers_but_excludes_standby_and_penalized() {
+    let (mut core, key) = common_residual_paths(true);
+    let check = |core: &SessionCore, expected, case| check_blest(core, key, expected, case);
+    std::sync::Arc::make_mut(&mut core.config).overflow_delay = Duration::from_secs(1);
+    core.set_pipe_send_priority(PipeId(4), Some(1)).unwrap();
+    measured_path(&mut core, 4, 17 * MS, Duration::ZERO, 1_000_000);
+    let more = (4 << 20) - 16_384;
+    assert_eq!(core.write(key, &vec![1; more]).unwrap(), more);
+    assert_eq!(core.gate().unwrap().last(), 0);
+    check(&core, false, "another tier has zero residual");
+    core.set_pipe_send_standby(PipeId(4), Some(true)).unwrap();
+    check(&core, true, "standby");
+    core.set_pipe_send_standby(PipeId(4), Some(false)).unwrap();
+    core.out_mut(4).unwrap().batch_sent(0, 1, 1, None);
+    assert!(core.out_mut(4).unwrap().penalize().is_some());
+    core.views_changed();
+    check(&core, true, "penalized");
+}
+
+#[test]
+fn spread_eta_refresh_after_rejection() {
+    for probe in [false, true] {
+        let (mut core, key) = two_pipes(Scheduler::SpreadEta, Some(FAST), 16_384);
+        measured_path(&mut core, 0, 70 * MS, Duration::ZERO, 80_000_000);
+        measured_path(&mut core, 2, 90 * MS, Duration::ZERO, 35_000_000);
+        core.streams.send_flow_mut().max = 8 << 20;
+        core.streams.send_mut(key).unwrap().max_data = 4 << 20;
+        let allowed = |core: &SessionCore| {
+            let decision = core.decision(2, core.gate());
+            if probe {
+                core.any_stream_on(&decision, true)
+            } else {
+                core.stream_on_pipe(&decision, key)
+            }
+        };
+        assert!(!allowed(&core), "ECF, one chunk");
+        let more = (1 << 20) - 16_384;
+        assert_eq!(core.write(key, &vec![1; more]).unwrap(), more);
+        assert!(allowed(&core), "ECF, refill");
+        core.streams.send_mut(key).unwrap().max_data = 1 << 20;
+        assert!(!allowed(&core), "BLEST, one stream");
+        let other = more_streams(&mut core, 1, 1 << 20)[0];
+        core.streams.send_mut(other).unwrap().max_data = 1 << 20;
+        assert!(allowed(&core), "BLEST, two streams");
+        core.reset(other, crate::VarInt::ZERO).unwrap();
+        assert!(!allowed(&core), "BLEST, departed sharer");
+    }
+}
+
+#[test]
+fn queue_floor_only_models_explicit_refusal() {
+    use crate::proto::session::PipeWrite;
+    let (mut core, _) = two_pipes(Scheduler::SpreadEta, Some(FAST), 0);
+    let now = core.now;
+    let pipe = core.out_mut(2).unwrap();
+    pipe.set_paced(true, now);
+    pipe.limiter_parts().unwrap().0.hold();
+    assert_eq!(SessionCore::placement_queue(pipe), 0);
+    pipe.batch_sent(0, 1024, 1, None);
+    pipe.write_progress(&PipeWrite::started(now, 1024), false, false, now);
+    assert_eq!(SessionCore::placement_queue(pipe), 1024);
+    pipe.write_progress(
+        &PipeWrite::returned(now, now, 0, 0, true),
+        false,
+        false,
+        now,
+    );
+    assert_eq!(SessionCore::placement_queue(pipe), super::NOTSENT_LOWAT);
+    pipe.set_unsent(50_000, now);
+    assert_eq!(SessionCore::placement_queue(pipe), 51_024);
+}
+
+#[test]
+fn write_refusal_changes_placement_until_recovery_without_changing_tier_load() {
+    use crate::proto::session::PipeWrite;
+
+    // With no unsent report, Q consists entirely of the outstanding batch.
+    // At 1 MB/s, an RTT of 524288 us also exercises a 64 KiB low-water mark.
+    for (batch, unsent, low_water) in [
+        (1024, None, false),
+        (0, None, false),
+        (0, Some(1024), false),
+        (1024, None, true),
+        (1024, Some(65_536), false),
+    ] {
+        let (mut core, key) = two_pipes(Scheduler::Affinity, Some(1_000_000), 0);
+        let now = core.now;
+        let id = PipeId(2);
+        core.set_pipe_send_priority(PipeId(0), Some(1)).unwrap();
+        std::sync::Arc::make_mut(&mut core.config).overflow_delay = 10 * MS;
+        if low_water {
+            slow_second(&mut core, 1_000_000, Duration::from_micros(524_288));
+            core.set_pipe_low_water(id, true);
+            assert_eq!(core.notsent_lowat(id), 65_536);
+        }
+        if let Some(n) = unsent {
+            core.set_pipe_unsent(id, n, now);
+        }
+        if batch > 0 {
+            core.out_mut(2).unwrap().batch_sent(0, batch, 1, None);
+        }
+        let actual = batch + unsent.unwrap_or(0);
+        let tiers = |core: &SessionCore| {
+            let mut rows = Vec::new();
+            core.for_each_tier(core.waiting_data(), |tier| {
+                rows.push(tier);
+                true
+            });
+            rows
+        };
+        let before = tiers(&core);
+        assert_eq!(before[0].queued, actual);
+        assert_eq!(before[0].saturated, actual > 10_000);
+        let check = |core: &SessionCore, visible: u64| {
+            let eta = core.eta_of(2).unwrap();
+            let wait = |n| Duration::from_secs_f64(eta.of(n) - eta.owd);
+            // ECF compares the current chunk to the other path's backlog plus chunk.
+            assert_eq!(wait(0), Duration::from_micros(visible));
+            assert_eq!(wait(500), Duration::from_micros(visible + 500));
+            assert_eq!(wait(2500), Duration::from_micros(visible + 2500));
+            let residual = eta.residual(Some(10 * MS), 30 * MS, Duration::ZERO);
+            assert_eq!(
+                Duration::from_secs_f64(residual.excess_delay),
+                Duration::from_micros(20_000_u64.saturating_sub(visible))
+            );
+            assert_eq!(core.passing_tier(key), Some(u64::from(visible > 10_000)));
+            assert_eq!(core.pipe_info(id).unwrap().queued_bytes, unsent);
+            assert_eq!(tiers(core), before);
+        };
+        check(&core, actual);
+        if batch != 0 {
+            core.pipe_write(id, PipeWrite::started(now, batch), now);
+            check(&core, actual);
+            core.pipe_write(id, PipeWrite::returned(now, now, 0, 0, false), now);
+        }
+        if !low_water && unsent.is_none() {
+            let pipe = core.out_mut(2).unwrap();
+            pipe.set_paced(true, now);
+            pipe.limiter_parts().unwrap().0.hold();
+            check(&core, actual);
+        }
+        for accepted in [0, 1] {
+            core.pipe_write(id, PipeWrite::returned(now, now, 0, 0, true), now);
+            check(&core, actual.max(32_768));
+            core.pipe_write(id, PipeWrite::returned(now, now, accepted, 0, false), now);
+            check(&core, actual);
+        }
+    }
+}
+
+#[test]
+fn affinity_bulk_cost_recovers_on_the_first_writable_report() {
+    use crate::proto::session::PipeWrite;
+
+    let (mut core, key) = two_pipes(Scheduler::Affinity, Some(FAST), 1 << 20);
+    let now = core.now;
+    for (refused, preferred) in [(false, 0), (true, 2), (false, 0)] {
+        core.pipe_write(PipeId(0), PipeWrite::returned(now, now, 0, 0, refused), now);
+        assert_eq!(core.binding_choice(key), Some(preferred));
+    }
 }

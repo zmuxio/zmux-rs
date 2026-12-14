@@ -369,17 +369,42 @@ mod core_bulk {
     fn memory_usage_matches_the_heap_of_an_idle_session() {
         let _serial = crate::serial();
         let now = Instant::now();
-        let (s, held) = crate::live_bytes(|| {
-            let mut s =
-                Box::new(SessionCore::new(Config::default(), Role::Client, None, now).unwrap());
-            s.attach_pipe(P0, Framing::ByteStream, now);
-            s
-        });
+        let mut s = Box::new(SessionCore::new(Config::default(), Role::Client, None, now).unwrap());
+        s.attach_pipe(P0, Framing::ByteStream, now);
         let counted = s.memory_usage() as i64;
+        // Measure what the session owns even when it was the first to
+        // initialize the process-wide built-in shaping tables.
+        let ((), delta) = crate::live_bytes(|| drop(s));
+        let held = -delta;
         assert!(
             (counted - held).abs() <= held / 20,
             "memory_usage {counted} B, heap {held} B"
         );
+    }
+
+    #[test]
+    fn memory_usage_tracks_shaping_budget_capacity() {
+        use std::sync::Arc;
+        use zmux::shaping::{Budget, ShapedPipe, Shaper};
+
+        let _serial = crate::serial();
+        let now = Instant::now();
+        let mut s = SessionCore::new(Config::default(), Role::Client, None, now).unwrap();
+        let factory = Arc::new(|_: &ShapedPipe| -> Option<Box<dyn Shaper>> { None });
+        s.set_shaper_budgeted(Some(factory.clone()), Budget::lightweight())
+            .unwrap();
+        let before = s.memory_usage() as i64;
+
+        let ((), heap_growth) = crate::live_bytes(|| {
+            let mut budget = Budget::lightweight();
+            budget.accounts.reserve_exact(16);
+            budget.charges.reserve_exact(16);
+            budget.charges[0].chains.reserve_exact(16);
+            budget.charges[0].chains[0].reserve_exact(16);
+            s.set_shaper_budgeted(Some(factory), budget).unwrap();
+        });
+        assert!(heap_growth > 0);
+        assert_eq!(s.memory_usage() as i64 - before, heap_growth);
     }
 
     type Pair = crate::core_pair::CorePair;
@@ -504,6 +529,33 @@ mod core_bulk {
         // shared header) when the transfer starts or ends at a new
         // high-water mark, never per frame.
         assert!(n <= 4, "{n} allocations for {records} records");
+    }
+
+    #[test]
+    fn owned_records_reuse_the_payload_and_shared_header() {
+        let _serial = crate::serial();
+        let mut p = Pair::framed(Config::default(), Config::default(), Framing::Records);
+        p.pump();
+        let send = p.a.open(Dir::Uni).unwrap();
+        let mut recv = None;
+        // Drain each write before starting the next. A growing number of
+        // simultaneously pinned records would measure pool growth as well.
+        let mut round = || {
+            let mut records = 0;
+            for _ in 0..1024 {
+                let (read, sent) = transfer(&mut p, send, &mut recv, 16 << 10, None);
+                // The carrier has consumed the entire batch. Like the
+                // driver, release its views before the next copied write.
+                p.out.clear();
+                assert_eq!(read, 16 << 10);
+                records += sent;
+            }
+            records
+        };
+        round();
+        let (records, n) = super::allocations(round);
+        assert!(records >= 1024);
+        assert_eq!(n, 0, "{n} allocations for {records} records");
     }
 
     #[test]

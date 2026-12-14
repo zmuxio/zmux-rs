@@ -17,6 +17,7 @@ pub(crate) struct Suspension {
     /// When the session entered SUSPENDED, and whether it was DRAINING.
     since: Option<Instant>,
     was_draining: bool,
+    registration: Option<std::sync::Arc<()>>,
     /// When the grace period ends.
     deadline: Option<Instant>,
 }
@@ -27,6 +28,7 @@ impl Suspension {
             grace,
             since: None,
             was_draining: false,
+            registration: None,
             deadline: None,
         }
     }
@@ -49,6 +51,7 @@ impl Suspension {
 
     /// The session is closing: the grace timer stops.
     pub(in crate::proto::session) fn closing(&mut self) {
+        self.registration = None;
         self.deadline = None;
     }
 }
@@ -67,6 +70,7 @@ impl SessionCore {
         self.keep_alive_deadline = None;
         self.mp_mut().counters.suspensions += 1;
         let s = self.mp_mut().suspension_mut();
+        s.registration = None;
         s.was_draining = draining;
         s.since = Some(now);
         s.deadline = now.checked_add(s.grace);
@@ -96,6 +100,7 @@ impl SessionCore {
         mp.resumed(now);
         let s = mp.suspension_mut();
         let draining = s.was_draining;
+        s.registration = None;
         let since = s.since.take();
         s.deadline = None;
         self.state = if draining || self.goaway_announced() {
@@ -153,6 +158,28 @@ impl SessionCore {
                 .and_then(|grace| grace.checked_sub(Duration::from_nanos(1)))
                 .unwrap_or(now)
         })
+    }
+
+    #[cfg(all(any(feature = "tokio", feature = "blocking"), not(loom)))]
+    pub(crate) fn register_suspension(&mut self) -> Option<(u64, std::sync::Weak<()>)> {
+        if self.state != State::Suspended {
+            return None;
+        }
+        let mp = self.mp_mut();
+        let generation = mp.counters.suspensions;
+        let s = mp.suspension_mut();
+        if s.registration.is_some() {
+            return None;
+        }
+        Some((
+            generation,
+            std::sync::Arc::downgrade(s.registration.insert(std::sync::Arc::new(()))),
+        ))
+    }
+
+    #[cfg(all(any(feature = "tokio", feature = "blocking"), not(loom)))]
+    pub(crate) fn still_suspended(&self, generation: u64) -> bool {
+        self.state == State::Suspended && self.mp().counters.suspensions == generation
     }
 
     /// When the session entered SUSPENDED, while it is.

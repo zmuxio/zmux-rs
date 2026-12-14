@@ -69,6 +69,10 @@ enum PeerAttachment {
     reason = "independent state flags, not a mode that an enum would encode"
 )]
 struct AttMp {
+    // Keep the control and minimum dispatch storage until retirement.
+    funding: Option<crate::proto::memory::Reservation>,
+    /// Only explicit capacity assignments need more than the creation sequence.
+    member: Option<Box<super::super::capacity::MemberBinding>>,
     accounting: Option<std::sync::Arc<crate::proto::session::accounting::Ledger>>,
     health: HealthTracker,
     fate_group: u64,
@@ -135,6 +139,8 @@ struct AttMp {
 impl AttMp {
     const fn new(fate_group: u64, seq: u64) -> Self {
         Self {
+            funding: None,
+            member: None,
             accounting: None,
             health: HealthTracker::new(),
             fate_group,
@@ -177,6 +183,20 @@ impl AttMp {
 static NO_ATT_MP: AttMp = AttMp::new(0, 0);
 
 impl Attachment {
+    pub(in crate::proto::session) fn member(
+        &self,
+    ) -> Option<&super::super::capacity::MemberBinding> {
+        self.mp().member.as_deref()
+    }
+
+    #[cfg(all(any(feature = "tokio", feature = "blocking"), not(loom)))]
+    pub(in crate::proto::session) fn bind_member(
+        &mut self,
+        member: super::super::capacity::MemberBinding,
+    ) {
+        self.mp_mut().member = Some(Box::new(member));
+    }
+
     pub(in crate::proto::session) fn accounting(
         &self,
     ) -> Option<&std::sync::Arc<crate::proto::session::accounting::Ledger>> {
@@ -408,14 +428,26 @@ impl Attachment {
         self.mp.get_or_insert_with(|| Box::new(AttMp::new(0, 0)))
     }
 
+    // The list reserves exactly one new slot. During a move both lists
+    // exist, so each live member pays for both copies of its inline part.
+    pub(crate) const CONTROL: usize = 2 * size_of::<Self>()
+        + size_of::<AttMp>()
+        + size_of::<crate::proto::session::PipeOptions>()
+        + OutPipe::CONTROL;
+
+    pub(crate) fn fund(&mut self, grant: Option<crate::proto::memory::Reservation>) {
+        self.mp_mut().funding = grant;
+    }
+
     /// Heap bytes the attachment holds.
     pub(crate) fn heap_bytes(&self) -> usize {
         self.out.as_ref().map_or(0, OutPipe::heap_bytes)
             + self.inp.as_ref().map_or(0, InPipe::heap_bytes)
-            + self
-                .mp
-                .as_deref()
-                .map_or(0, |m| size_of::<AttMp>() + m.tier.heap_bytes())
+            + self.mp.as_deref().map_or(0, |m| {
+                size_of::<AttMp>()
+                    + m.tier.heap_bytes()
+                    + m.member.as_deref().map_or(0, size_of_val)
+            })
     }
 
     // ---- fate group, join and failure ---------------------------------------

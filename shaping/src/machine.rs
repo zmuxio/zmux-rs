@@ -7,15 +7,16 @@ use std::fmt;
 use std::sync::Arc;
 use std::time::Duration;
 
+use zmux::shaping::{AccountId, Budget, ChargeId, CreditAmount, Transfer};
 use zmux::shaping::{
     Caps, DatagramPlan, DatagramView, Effects, Event, EventKind, Factory, Gate, Injection,
-    InjectionAmount, Meters, ObservationWindow, Placement, ProfileLimits, RecordPlan, RecordView,
-    ShapedPipe, Shaper, UnitPlan, gate_wait, wire_ppm,
+    InjectionAmount, Meters, ObservationWindow, Placement, RecordPlan, RecordView, ShapedPipe,
+    Shaper, UnitPlan, gate_wait,
 };
 
 use crate::error::{Error, err};
 use crate::json::{Json, known, parse};
-use crate::limits::switch;
+use crate::limits::{Names, Use, switch};
 use crate::random::Source;
 use crate::value::{
     ALL_SCOPES, Family, Reader, Sampler, Scope, Value, idx32, int, parse_value, to_u32, to_usize,
@@ -165,13 +166,13 @@ enum What {
     Counter(u32),
     Len,
     Seq,
-    WireLeft,
     StallLeft,
-    WireSpent,
     EarnedBytes,
-    WirePpm,
     WireOut,
     WindowOut,
+    Left(AccountId),
+    Consumed(AccountId),
+    Ppm(AccountId),
 }
 
 #[derive(Debug, Clone)]
@@ -191,12 +192,12 @@ struct Transition {
 
 #[derive(Debug, Clone)]
 enum Action {
-    Grant(Value),
     Inject {
         after: Value,
         amount: Value,
         target: bool,
         place: Placement,
+        charge: Option<ChargeId>,
     },
     InjectCancel,
     Reset,
@@ -229,6 +230,16 @@ enum Action {
     Weight {
         value: Value,
     },
+    Release {
+        account: AccountId,
+        len: Value,
+        lifetime: Value,
+    },
+    Credit {
+        account: AccountId,
+        amount: Value,
+        target: bool,
+    },
     Stop,
     Restart,
 }
@@ -243,6 +254,8 @@ impl Action {
             | Self::Add { value, .. }
             | Self::Sub { value, .. }
             | Self::Weight { value } => [Some(value), None],
+            Self::Release { len, lifetime, .. } => [Some(len), Some(lifetime)],
+            Self::Credit { amount, .. } => [Some(amount), None],
             _ => [None, None],
         }
     }
@@ -257,6 +270,7 @@ struct Record {
     pad: Option<Value>,
     delay: Option<Value>,
     flush: bool,
+    charge: Option<ChargeId>,
 }
 
 #[derive(Debug, Clone, Default)]
@@ -302,6 +316,7 @@ fn slot(x: &Json, limit: u32, what: &str) -> Result<u32, Error> {
 
 struct Ctx<'a, 'b> {
     reader: &'b Reader<'a>,
+    names: &'b Names<'b>,
     n: usize,
     counters: u32,
     timers: u32,
@@ -329,6 +344,7 @@ impl Ctx<'_, '_> {
             pad: self.opt(r, "pad", Family::Length)?,
             delay: self.opt(r, "delay", Family::Time)?,
             flush: switch(r, "flush")?,
+            charge: r.get("charge").map(|c| self.names.charge(c)).transpose()?,
         })
     }
 
@@ -348,6 +364,7 @@ impl Ctx<'_, '_> {
                     "pad",
                     "delay",
                     "flush",
+                    "charge",
                 ],
             )?);
         }
@@ -355,7 +372,7 @@ impl Ctx<'_, '_> {
             st.datagram = Some(self.plan(
                 r,
                 "datagram",
-                &["target", "pad_to", "pad_multiple", "pad", "delay"],
+                &["target", "pad_to", "pad_multiple", "pad", "delay", "charge"],
             )?);
         }
         if let Some(e) = x.get("enter") {
@@ -398,14 +415,14 @@ impl Ctx<'_, '_> {
             _ => return Err(err("type", "op")),
         };
         Ok(match op {
-            "grant" => {
-                known(x, &["op", "len"], op)?;
-                Action::Grant(self.value(req(x, "len", op)?, Family::Length, "len")?)
-            }
             "inject" => {
-                known(x, &["op", "cancel", "after", "len", "to", "place"], op)?;
+                known(
+                    x,
+                    &["op", "cancel", "after", "len", "to", "place", "charge"],
+                    op,
+                )?;
                 if Self::cancel(x)? {
-                    if ["after", "len", "to", "place"]
+                    if ["after", "len", "to", "place", "charge"]
                         .iter()
                         .any(|key| x.get(key).is_some())
                     {
@@ -443,6 +460,7 @@ impl Ctx<'_, '_> {
                         )?,
                         target,
                         place,
+                        charge: x.get("charge").map(|c| self.names.charge(c)).transpose()?,
                     }
                 }
             }
@@ -492,6 +510,36 @@ impl Ctx<'_, '_> {
                 known(x, &["op", "value"], op)?;
                 Action::Weight {
                     value: self.value(req(x, "value", op)?, Family::Weight, "value")?,
+                }
+            }
+            "release" => {
+                known(x, &["op", "account", "len", "for"], op)?;
+                let account = req(x, "account", op)?;
+                let (len, lifetime) = (req(x, "len", op)?, req(x, "for", op)?);
+                Action::Release {
+                    account: self.names.account(account, Use::Release)?,
+                    len: self.value(len, Family::Counter, "len")?,
+                    lifetime: self.value(lifetime, Family::Time, "for")?,
+                }
+            }
+            "credit" => {
+                known(x, &["op", "account", "len", "to"], op)?;
+                let account = self.names.account(req(x, "account", op)?, Use::Credit)?;
+                let (amount, target) = match (x.get("len"), x.get("to")) {
+                    (Some(len), None) => (len, false),
+                    (None, Some(to)) => (to, true),
+                    _ => {
+                        return Err(err("conflict", "credit requires exactly one of len and to"));
+                    }
+                };
+                Action::Credit {
+                    account,
+                    amount: self.value(
+                        amount,
+                        Family::Counter,
+                        if target { "to" } else { "len" },
+                    )?,
+                    target,
                 }
             }
             "stop" | "restart" => {
@@ -548,31 +596,35 @@ impl Ctx<'_, '_> {
     }
 
     fn cond(&self, c: &Json) -> Result<Cond, Error> {
-        known(c, &["what", "slot", "cmp", "value"], "if")?;
+        known(c, &["what", "slot", "account", "cmp", "value"], "if")?;
         let Json::Str(w) = req(c, "what", "if")? else {
             return Err(err("type", "if.what"));
         };
+        let account = |used: fn(AccountId) -> What| {
+            let account = req(c, "account", "if")?;
+            self.names.account(account, Use::Read).map(used)
+        };
         let what = match w.as_str() {
             "counter" => What::Counter(slot(c, self.counters, "if")?),
-            "len" | "seq" | "wire_left" | "stall_left" | "wire_spent" | "earned_bytes"
-            | "wire_ppm" | "wire_out" | "window_out" => {
-                if c.get("slot").is_some() {
-                    return Err(err("unknown_member", "if.slot"));
-                }
-                match w.as_str() {
-                    "len" => What::Len,
-                    "seq" => What::Seq,
-                    "wire_left" => What::WireLeft,
-                    "stall_left" => What::StallLeft,
-                    "wire_spent" => What::WireSpent,
-                    "earned_bytes" => What::EarnedBytes,
-                    "wire_ppm" => What::WirePpm,
-                    "wire_out" => What::WireOut,
-                    _ => What::WindowOut,
-                }
-            }
+            "len" => What::Len,
+            "seq" => What::Seq,
+            "stall_left" => What::StallLeft,
+            "earned_bytes" => What::EarnedBytes,
+            "wire_out" => What::WireOut,
+            "window_out" => What::WindowOut,
+            "left" => account(What::Left)?,
+            "consumed" => account(What::Consumed)?,
+            "ppm" => account(What::Ppm)?,
             _ => return Err(err("type", "if.what")),
         };
+        if !matches!(what, What::Counter(_)) && c.get("slot").is_some() {
+            return Err(err("unknown_member", "if.slot"));
+        }
+        if !matches!(what, What::Left(_) | What::Consumed(_) | What::Ppm(_))
+            && c.get("account").is_some()
+        {
+            return Err(err("unknown_member", "if.account"));
+        }
         let cmp = match req(c, "cmp", "if")? {
             Json::Str(s) => match s.as_str() {
                 "lt" => Cmp::Lt,
@@ -593,13 +645,18 @@ impl Ctx<'_, '_> {
     }
 }
 
-pub(crate) fn parse_machines(x: &Json, reader: &Reader<'_>) -> Result<Vec<Machine>, Error> {
-    parse_with_layout(x, reader, &[])
+pub(crate) fn parse_machines(
+    x: &Json,
+    reader: &Reader<'_>,
+    names: &Names<'_>,
+) -> Result<Vec<Machine>, Error> {
+    parse_with_layout(x, reader, names, &[])
 }
 
 fn parse_with_layout(
     x: &Json,
     reader: &Reader<'_>,
+    names: &Names<'_>,
     layout: &[Trigger],
 ) -> Result<Vec<Machine>, Error> {
     let Json::Arr(list) = x else {
@@ -611,13 +668,13 @@ fn parse_with_layout(
     over(list.len(), reader.limits.max_machines, "machines")?;
     let machines = list
         .iter()
-        .map(|m| parse_machine(m, reader))
+        .map(|m| parse_machine(m, reader, names))
         .collect::<Result<Vec<_>, _>>()?;
     structure::validate(&machines, layout)?;
     Ok(machines)
 }
 
-fn parse_machine(x: &Json, reader: &Reader<'_>) -> Result<Machine, Error> {
+fn parse_machine(x: &Json, reader: &Reader<'_>, names: &Names<'_>) -> Result<Machine, Error> {
     known(x, &["start", "counters", "timers", "states"], "machine")?;
     let start = int(req(x, "start", "machine")?).ok_or_else(|| err("type", "machine.start"))?;
     if start < 0 {
@@ -639,6 +696,7 @@ fn parse_machine(x: &Json, reader: &Reader<'_>) -> Result<Machine, Error> {
     }
     let cx = Ctx {
         reader,
+        names,
         n: list.len(),
         counters,
         timers,
@@ -893,7 +951,10 @@ impl fmt::Debug for MachineFactory {
 }
 
 impl MachineFactory {
-    /// Reads a definition: a JSON object with `machines` and optional `tables`.
+    /// Reads a definition: a JSON object with `machines` and optional `tables`. The
+    /// accounts and charges it names are those of the built-in budget
+    /// ([`Budget::lightweight`]); a definition under another budget is a candidate of a
+    /// [`Bundle`](crate::Bundle).
     ///
     /// # Errors
     ///
@@ -912,7 +973,9 @@ impl MachineFactory {
             return Err(err("type", "tables"));
         }
         let reader = Reader::new(tables, options.limits);
-        let machines = parse_machines(req(&doc, "machines", "definition")?, &reader)?;
+        let budget = Budget::lightweight();
+        let names = Names::new(&budget, &budget);
+        let machines = parse_machines(req(&doc, "machines", "definition")?, &reader, &names)?;
         let mut s = options.sampler();
         let mut shared = Vec::new();
         let program = compile(
@@ -922,7 +985,7 @@ impl MachineFactory {
             &mut shared,
             options,
         );
-        if program.gate_bounds.wait > ProfileLimits::LIGHTWEIGHT.max_added_delay {
+        if program.gate_bounds.wait > budget.max_added_delay {
             return Err(err(
                 "conflict",
                 format!(
@@ -931,6 +994,7 @@ impl MachineFactory {
                 ),
             ));
         }
+        names.check()?;
         Ok(Self(Arc::new(program)))
     }
 
@@ -1007,7 +1071,7 @@ struct Run {
     now: u64,
     stop: bool,
     last_inject: Option<Injection>,
-    grants: Vec<u64>,
+    transfers: Vec<Transfer>,
     last_wake: Option<u64>,
     last_gate: Gate,
     last_weight: u32,
@@ -1058,11 +1122,11 @@ impl MachineShaper {
                 pause_until: 0,
                 seq: 0,
                 len: 0,
-                meters: Meters::new(0, u64::MAX, 0, 0),
+                meters: Meters::default(),
                 now: 0,
                 stop: false,
                 last_inject: None,
-                grants: Vec::new(),
+                transfers: Vec::new(),
                 last_wake: None,
                 last_gate: Gate::default(),
                 last_weight: 0,
@@ -1129,7 +1193,7 @@ impl Run {
         self.now.clone_from(&current.now);
         self.stop.clone_from(&current.stop);
         self.last_inject.clone_from(&current.last_inject);
-        self.grants.clone_from(&current.grants);
+        self.transfers.clone_from(&current.transfers);
         self.last_wake.clone_from(&current.last_wake);
         self.last_gate.clone_from(&current.last_gate);
         self.last_weight.clone_from(&current.last_weight);
@@ -1153,6 +1217,7 @@ impl Run {
                     plan.max_len = cut;
                 }
                 plan.flush |= r.flush;
+                plan.charge = plan.charge.or(r.charge);
             }
         }
         plan.pad_to = unit.pad_to;
@@ -1236,13 +1301,13 @@ impl Run {
             What::Counter(s) => self.ctr[(self.ctr_at[m as usize] + s) as usize],
             What::Len => self.len,
             What::Seq => self.seq,
-            What::WireLeft => self.meters.wire_left,
             What::StallLeft => self.meters.stall_left,
-            What::WireSpent => self.meters.wire_spent,
             What::EarnedBytes => self.meters.earned_bytes,
             What::WireOut => self.meters.wire_out,
             What::WindowOut => self.meters.window(self.window(m)),
-            What::WirePpm => wire_ppm(self.meters.wire_spent, self.meters.earned_bytes),
+            What::Left(account) => self.meters.account(account).left,
+            What::Consumed(account) => self.meters.account(account).consumed,
+            What::Ppm(account) => self.meters.account(account).ppm(),
         };
         let y = self.val(&c.value);
         match c.cmp {
@@ -1292,10 +1357,37 @@ impl Run {
     fn act(&mut self, m: u32, action: &Action) {
         let i = m as usize;
         match action {
-            Action::Grant(len) => {
+            Action::Release {
+                account,
+                len,
+                lifetime,
+            } => {
                 let len = self.val(len);
                 if len != 0 {
-                    self.grants.push(len);
+                    let for_us = self.val(lifetime);
+                    self.transfers.push(Transfer::Release {
+                        account: *account,
+                        len,
+                        for_us,
+                    });
+                }
+            }
+            Action::Credit {
+                account,
+                amount,
+                target,
+            } => {
+                let amount = self.val(amount);
+                if amount != 0 {
+                    let amount = if *target {
+                        CreditAmount::To(amount)
+                    } else {
+                        CreditAmount::Len(amount)
+                    };
+                    self.transfers.push(Transfer::Credit {
+                        account: *account,
+                        amount,
+                    });
                 }
             }
             Action::Inject {
@@ -1303,6 +1395,7 @@ impl Run {
                 amount,
                 target,
                 place,
+                charge,
             } => {
                 let after = self.val(after);
                 let amount = self.val(amount);
@@ -1327,6 +1420,7 @@ impl Run {
                 );
                 request.owner = m;
                 request.stream_id = if first { self.stream } else { None };
+                request.charge = *charge;
                 self.injection = Some(request);
             }
             Action::InjectCancel => {
@@ -1386,7 +1480,7 @@ impl Run {
 
     /// What changed since the last entrance.
     fn effects(&mut self, out: &mut Effects) {
-        out.grants.append(&mut self.grants);
+        out.transfers.append(&mut self.transfers);
         for (owner, changed) in self.changed_windows.iter_mut().enumerate() {
             if std::mem::take(changed) {
                 out.reset.push(ObservationWindow {
@@ -1502,6 +1596,7 @@ impl Shaper for MachineShaper {
         for (m, def) in p.machines.iter().enumerate() {
             if let Some(r) = &def.states[run.cur[m] as usize].datagram {
                 run.draw_unit(r, &mut plan.unit);
+                plan.unit.charge = plan.unit.charge.or(r.charge);
             }
         }
         run.fire(p, Trigger::DatagramPlan, view.len as u64, None);
@@ -1696,7 +1791,10 @@ mod size_tests {
             let definition = definition.replace("TRIGGER", name);
             let doc = parse(definition.as_bytes()).unwrap();
             let reader = Reader::new(None, SizeLimits::default());
-            let result = parse_with_layout(doc.get("machines").unwrap(), &reader, &[trigger]);
+            let budget = Budget::lightweight();
+            let names = Names::new(&budget, &budget);
+            let machines = doc.get("machines").unwrap();
+            let result = parse_with_layout(machines, &reader, &names, &[trigger]);
             assert_eq!(result.unwrap_err().class(), "zero_delay_cycle", "{name}");
         }
     }

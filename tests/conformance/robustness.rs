@@ -354,10 +354,7 @@ proptest! {
                 Ok(tp) => {
                     let mut buf = vec![0u8; tp.encoded_len(None)];
                     tp.encode(None, &mut buf).unwrap();
-                    // `legacy_datagrams` is decoding only: the re-encoded
-                    // block carries the family parameter instead.
-                    let sent = TransportParameters { legacy_datagrams: false, ..tp };
-                    prop_assert_eq!(TransportParameters::decode(&buf).unwrap(), sent);
+                    prop_assert_eq!(TransportParameters::decode(&buf).unwrap(), tp);
                 }
                 Err(e) => {
                     prop_assert_eq!(e.code(), TransportErrorCode::TRANSPORT_PARAMETER_ERROR);

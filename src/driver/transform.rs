@@ -201,6 +201,7 @@ impl AsyncWrite for PipeStream {
         let records = this.framing == Framing::Records;
         let n = match w {
             Writer::Io(w) => ready!(w.as_mut().poll_write(cx, buf))?,
+            Writer::Tcp(w) => ready!(Pin::new(w).poll_write(cx, buf))?,
             Writer::Sealed(w) => ready!(w.as_mut().poll_write(cx, buf))?,
             Writer::Chunks(_) => {
                 if buf.is_empty() {

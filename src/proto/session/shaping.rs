@@ -10,6 +10,7 @@
 //! Every length of a plan is the length of one unit on the carrier; the core
 //! converts it. Times are microseconds of the session clock, which starts at 0.
 
+pub use super::accounts::*;
 use std::fmt;
 use std::ops::BitOr;
 use std::panic::{AssertUnwindSafe, catch_unwind};
@@ -119,7 +120,7 @@ pub trait Factory: Send + Sync {
 
     /// The budget of the direction an end of `role` sends, for a session
     /// whose [`crate::Config::shaping_budget`] is unset; `None` (the
-    /// default) keeps the Lightweight budget without a cover account.
+    /// default) keeps the built-in budget ([`Budget::lightweight`]).
     fn direction_budget(&self, role: crate::Role) -> Option<ShapingBudget> {
         let _ = role;
         None
@@ -203,7 +204,7 @@ impl RecordView {
             limit,
             write_start: false,
             now,
-            meters: Meters::new(0, 0, 0, 0),
+            meters: Meters::new(0),
         }
     }
 
@@ -235,6 +236,9 @@ pub struct UnitPlan {
     pub pad: usize,
     /// Wait before the write.
     pub delay: Duration,
+    /// The charge the unit's optional bytes pay under; `None`: the default
+    /// of its class.
+    pub charge: Option<ChargeId>,
 }
 
 impl UnitPlan {
@@ -246,6 +250,7 @@ impl UnitPlan {
             pad_multiple,
             pad,
             delay: Duration::ZERO,
+            charge: None,
         }
     }
 
@@ -271,18 +276,18 @@ impl UnitPlan {
             .min(physical_room)
     }
 
-    /// Applies `limits`: `no_padding` clears the lengths, `no_pause` the delay, and the
+    /// Applies `rules`: `no_padding` clears the lengths, `no_pause` the delay, and the
     /// bound on one wait bounds it.
-    pub fn apply_limits(&mut self, limits: &Limits) {
-        if limits.no_padding {
+    pub fn apply_rules(&mut self, rules: &Rules) {
+        if rules.no_padding {
             self.pad_to = 0;
             self.pad_multiple = 0;
             self.pad = 0;
         }
-        if limits.no_pause {
+        if rules.no_pause {
             self.delay = Duration::ZERO;
         }
-        self.delay = self.delay.min(limits.max_added_delay());
+        self.delay = self.delay.min(rules.max_added_delay);
     }
 }
 
@@ -362,16 +367,12 @@ pub enum PlanAnswer {
     Fault,
 }
 
-/// Asks `shaper` about a message and applies `limits` to the plan.
+/// Asks `shaper` about a message and applies `rules` to the plan.
 #[must_use]
-pub fn ask_handshake(
-    shaper: &HandshakeShaper,
-    view: &HandshakeView,
-    limits: &Limits,
-) -> PlanAnswer {
+pub fn ask_handshake(shaper: &HandshakeShaper, view: &HandshakeView, rules: &Rules) -> PlanAnswer {
     match catch_unwind(AssertUnwindSafe(|| shaper.0(view))) {
         Ok(Some(mut plan)) => {
-            plan.apply_limits(limits);
+            plan.apply_rules(rules);
             PlanAnswer::Plan(plan)
         }
         Ok(None) => PlanAnswer::Unplanned,
@@ -653,7 +654,7 @@ impl DatagramView {
             room,
             padding: false,
             replica: false,
-            meters: Meters::new(0, 0, 0, 0),
+            meters: Meters::new(0),
         }
     }
 }
@@ -689,6 +690,10 @@ pub struct RecordPlan {
     pub delay: Duration,
     /// Shaping of the pipe ends after the record.
     pub stop: bool,
+    /// The charge the record's increment pays under, the whole split
+    /// group's when the record is its first; `None`: the default of
+    /// records.
+    pub charge: Option<ChargeId>,
     /// Applied when the plan is made.
     pub effects: Effects,
 }
@@ -767,9 +772,9 @@ pub enum RuntimeReason {
     ClippedRoom,
     /// Policy or peer disallows this operation.
     Disabled,
-    /// The available cover balance is too small.
-    InsufficientCoverCredit,
-    /// The profile's byte ceiling would be exceeded.
+    /// A balance of the charge is too small, or the unit's class has no charge.
+    InsufficientCredit,
+    /// A window of the charge admits no more.
     OverheadLimit,
     /// The protocol's no-effect limit was reached.
     RateLimit,
@@ -841,7 +846,7 @@ impl Event {
             reason: None,
             stream: None,
             peer_uni: false,
-            meters: Meters::new(0, 0, 0, 0),
+            meters: Meters::new(0),
         }
     }
 
@@ -879,8 +884,9 @@ impl Event {
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 #[non_exhaustive]
 pub struct Effects {
-    /// Requests to transfer bytes from the grant account to ongoing allowance, in action order.
-    pub grants: Vec<u64>,
+    /// Releases and credits on balances, in action order; they take effect
+    /// when the entry that asked ends.
+    pub transfers: Vec<Transfer>,
     /// The pending injection, or none.
     pub inject: Option<Option<Injection>>,
     /// Observation windows advanced during this entry, in owner order.
@@ -899,7 +905,7 @@ pub struct Effects {
 impl Effects {
     pub(crate) fn is_empty(&self) -> bool {
         self.inject.is_none()
-            && self.grants.is_empty()
+            && self.transfers.is_empty()
             && self.reset.is_empty()
             && self.wake.is_none()
             && self.gate.is_none()
@@ -973,6 +979,8 @@ pub struct Injection {
     pub amount: InjectionAmount,
     /// Stream context carried by a first-frame request.
     pub stream_id: Option<u64>,
+    /// The charge the cover pays under; `None`: the default of cover.
+    pub charge: Option<ChargeId>,
 }
 
 impl Injection {
@@ -986,6 +994,7 @@ impl Injection {
             place,
             amount,
             stream_id: None,
+            charge: None,
         }
     }
 }
@@ -1019,243 +1028,6 @@ impl Gate {
 /// counted in [`Stats::clamped`].
 pub const MIN_MAX_LEN: usize = 64;
 
-/// The largest [`Account::initial`].
-pub const MAX_ACCOUNT_INITIAL: u64 = 1 << 53;
-
-/// The largest [`Account::per_mb`] and [`Account::per_sec`], and the largest rate of a [`Gate`].
-pub const MAX_ACCOUNT_RATE: u64 = 1 << 43;
-
-/// An allowance for injections, in bytes on the carrier.
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
-#[non_exhaustive]
-pub struct Account {
-    /// Maximum balance. Zero disables the account.
-    pub ceiling: u64,
-    /// Balance the first time a positive ceiling is configured.
-    pub initial: u64,
-    /// Added per million carrier-confirmed own bytes.
-    pub per_mb: u64,
-    /// Added per second.
-    pub per_sec: u64,
-}
-
-impl Account {
-    /// An account of the given values.
-    #[must_use]
-    pub const fn new(ceiling: u64, initial: u64, per_mb: u64, per_sec: u64) -> Self {
-        Self {
-            ceiling,
-            initial,
-            per_mb,
-            per_sec,
-        }
-    }
-
-    fn validate(self) -> Result<(), crate::InvalidConfig> {
-        if self.ceiling > MAX_ACCOUNT_INITIAL
-            || self.initial > self.ceiling
-            || self.per_mb > MAX_ACCOUNT_RATE
-            || self.per_sec > MAX_ACCOUNT_RATE
-        {
-            return Err(crate::InvalidConfig::new(
-                "shaping wire account",
-                "invalid ceiling, initial, or refill rate",
-            ));
-        }
-        Ok(())
-    }
-
-    fn under(self, other: Self) -> Self {
-        Self::new(
-            self.ceiling.min(other.ceiling),
-            self.initial.min(other.initial),
-            self.per_mb.min(other.per_mb),
-            self.per_sec.min(other.per_sec),
-        )
-    }
-}
-
-/// Hard deployment limits at the zmux handoff boundary.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-#[non_exhaustive]
-pub struct ProfileLimits {
-    /// Number of one-second buckets in the sliding window.
-    pub window_seconds: u32,
-    /// Extra bytes per million proved baseline bytes.
-    pub extra_bytes_ppm: u32,
-    /// Absolute allowance per direction and window.
-    pub floor_bytes: u64,
-    /// Maximum additional local wait of a unit.
-    pub max_added_delay: Duration,
-}
-
-impl ProfileLimits {
-    /// The default hard limits of an enabled policy.
-    pub const LIGHTWEIGHT: Self = Self::new(10, 50_000, 540, Duration::from_micros(2000));
-
-    /// Hard limits of the given values.
-    #[must_use]
-    pub const fn new(
-        window_seconds: u32,
-        extra_bytes_ppm: u32,
-        floor_bytes: u64,
-        max_added_delay: Duration,
-    ) -> Self {
-        Self {
-            window_seconds,
-            extra_bytes_ppm,
-            floor_bytes,
-            max_added_delay,
-        }
-    }
-
-    fn validate(self) -> Result<(), crate::InvalidConfig> {
-        if self.window_seconds == 0
-            || self.extra_bytes_ppm > 1_000_000
-            || self.floor_bytes > MAX_ACCOUNT_INITIAL
-            || self.max_added_delay > Duration::from_secs(1_000_000_000)
-            || !self.max_added_delay.subsec_nanos().is_multiple_of(1000)
-        {
-            return Err(crate::InvalidConfig::new(
-                "shaping profile",
-                "invalid window, ratio, floor or delay",
-            ));
-        }
-        Ok(())
-    }
-
-    /// Extra bytes allowed for the proved baseline in this window.
-    #[must_use]
-    pub fn allowance(self, baseline: u64) -> u64 {
-        let ratio = u128::from(baseline) * u128::from(self.extra_bytes_ppm) / 1_000_000;
-        self.floor_bytes
-            .max(u64::try_from(ratio).unwrap_or(u64::MAX))
-    }
-}
-
-/// Local session bounds. The peer never receives them.
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
-#[non_exhaustive]
-pub struct Limits {
-    /// A cap on a policy's cover grant.
-    pub wire: Option<Account>,
-    /// The effective policy grant account, exposed only on `Budget`.
-    pub(super) grant: Option<Account>,
-    /// A local profile cap, or the policy profile on effective limits.
-    pub profile: Option<ProfileLimits>,
-    pub(super) local_profile: Option<ProfileLimits>,
-    /// Disable all padding.
-    pub no_padding: bool,
-    /// Disable shaping delays.
-    pub no_pause: bool,
-    /// Disable cover injection.
-    pub no_injection: bool,
-}
-
-impl Limits {
-    /// Checks all configured bounds before they take effect.
-    pub fn validate(&self) -> Result<(), crate::InvalidConfig> {
-        Budget {
-            wire: self.wire,
-            profile: self.profile,
-            ..Budget::default()
-        }
-        .validate()
-    }
-
-    /// Effective profile windows, with the policy first.
-    pub fn profiles(&self) -> impl Iterator<Item = ProfileLimits> + use<> {
-        [self.profile, self.local_profile].into_iter().flatten()
-    }
-
-    /// Effective per-unit delay limit.
-    #[must_use]
-    pub fn max_added_delay(&self) -> Duration {
-        if self.no_pause {
-            return Duration::ZERO;
-        }
-        self.profiles()
-            .map(|p| p.max_added_delay)
-            .min()
-            .unwrap_or(ProfileLimits::LIGHTWEIGHT.max_added_delay)
-    }
-
-    /// Applies the enabled policy and the independent local cap.
-    #[must_use]
-    pub fn under(mut self, budget: &Budget) -> Self {
-        self.wire = budget
-            .wire
-            .map(|grant| self.wire.map_or(grant, |cap| grant.under(cap)));
-        self.grant = budget.grant;
-        self.local_profile = self.profile;
-        self.profile = Some(budget.profile.unwrap_or(ProfileLimits::LIGHTWEIGHT));
-        self.no_injection |= budget.no_injection;
-        self
-    }
-}
-
-/// What an enabled shaping configuration allows for a session.
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
-#[non_exhaustive]
-pub struct Budget {
-    /// Longest rate-gate recovery certified for this sending direction.
-    pub required_gate_wait: Duration,
-    /// Cover grant, if configured.
-    pub wire: Option<Account>,
-    /// An account for event-driven overhead grants.
-    pub grant: Option<Account>,
-    /// Hard deployment limits. Absent selects Lightweight.
-    pub profile: Option<ProfileLimits>,
-    /// Disable cover injection.
-    pub no_injection: bool,
-}
-
-impl Budget {
-    /// A budget of the given values.
-    #[must_use]
-    pub const fn new(
-        wire: Option<Account>,
-        profile: Option<ProfileLimits>,
-        no_injection: bool,
-    ) -> Self {
-        Self {
-            required_gate_wait: Duration::ZERO,
-            wire,
-            grant: None,
-            profile,
-            no_injection,
-        }
-    }
-
-    /// Checks all configured bounds before they take effect.
-    pub fn validate(&self) -> Result<(), crate::InvalidConfig> {
-        self.validate_under(&Limits::default())
-    }
-
-    pub(super) fn validate_under(&self, local: &Limits) -> Result<(), crate::InvalidConfig> {
-        for account in [self.wire, self.grant].into_iter().flatten() {
-            account.validate()?;
-        }
-        if let Some(profile) = self.profile {
-            profile.validate()?;
-        }
-        let mut limit = self
-            .profile
-            .unwrap_or(ProfileLimits::LIGHTWEIGHT)
-            .max_added_delay;
-        if let Some(profile) = local.profile {
-            limit = limit.min(profile.max_added_delay);
-        }
-        if self.required_gate_wait > limit {
-            return Err(crate::InvalidConfig::new(
-                "shaping profile",
-                "conflict: certified gate wait exceeds max_added_delay",
-            ));
-        }
-        Ok(())
-    }
-}
-
 /// One completed outbound Establish unit at the handoff boundary.
 #[derive(Debug, Clone, Copy)]
 pub struct EstablishReceipt {
@@ -1263,8 +1035,8 @@ pub struct EstablishReceipt {
     pub at: std::time::Instant,
     /// Encoded unpadded bytes accepted.
     pub baseline: u64,
-    /// Structural allowance for this unit alone.
-    pub allowance: u64,
+    /// The charge the unit's plan named.
+    pub charge: Option<ChargeId>,
     /// Encoded padding bytes accepted.
     pub extra: u64,
     /// Shaping-induced wait before dispatch.
@@ -1273,6 +1045,22 @@ pub struct EstablishReceipt {
 
 /// The initiator writes at most two Establish messages.
 pub type EstablishReceipts = [Option<EstablishReceipt>; 2];
+
+impl Budget {
+    /// What an Establish message may add under `charge` (`None`: the default of
+    /// handshake messages) with the local chains of `limits`, after the `earlier`
+    /// messages of the same Establish: the accounts of a session that does not exist
+    /// yet, as its new attachment starts them.
+    #[must_use]
+    pub fn establish_room(
+        &self,
+        limits: &Limits,
+        earlier: &[EstablishReceipt],
+        charge: Option<ChargeId>,
+    ) -> u64 {
+        super::shape_accounts::establish_room(self, limits, earlier, charge)
+    }
+}
 
 /// An immutable outbound Join layout and its settlement identity.
 #[derive(Debug)]
@@ -1290,7 +1078,7 @@ pub(super) struct JoinDispatch {
     pub(super) overhead: usize,
     pub(super) observation: Option<super::shape::ObservationDispatch>,
     pub(super) extra_at: usize,
-    pub(super) extra: usize,
+    pub(super) payment: super::shape_accounts::Payment,
 }
 
 impl JoinUnit {
@@ -1336,66 +1124,12 @@ pub enum ObservationBoundary {
     ZmuxHandoff,
 }
 
-/// Meter readings for one effective admission window.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct WindowStats {
-    pub profile: ProfileLimits,
-    pub baseline_bytes: u64,
-    pub allowance_bytes: u64,
-    pub consumed_bytes: u64,
-    pub reserved_bytes: u64,
-    pub history_complete: bool,
-}
-
-/// Send-direction ledger readings at the observation boundary.
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
-pub struct LedgerStats {
-    pub boundary: ObservationBoundary,
-    pub precision: CostPrecision,
-    pub policy: Option<WindowStats>,
-    pub local: Option<WindowStats>,
-    pub measured_bytes: u64,
-    pub baseline_bytes: u64,
-}
-
-/// Gives the budget of a session: called once per session, outside every lock; it may be
-/// called concurrently. A panic rejects the installation.
-#[derive(Clone)]
-pub struct ShapingBudget(pub Arc<dyn Fn() -> Budget + Send + Sync>);
-
-impl ShapingBudget {
-    /// The source of `f`.
-    pub fn new(f: impl Fn() -> Budget + Send + Sync + 'static) -> Self {
-        Self(Arc::new(f))
-    }
-
-    /// Resolves one session's budget.
-    ///
-    /// # Errors
-    ///
-    /// The source panicked while sampling the policy.
-    pub fn ask(&self) -> Result<Budget, crate::InvalidConfig> {
-        catch_unwind(AssertUnwindSafe(|| self.0()))
-            .map_err(|_| crate::InvalidConfig::new("shaping budget", "budget source panicked"))
-    }
-}
-
-impl fmt::Debug for ShapingBudget {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.write_str("ShapingBudget")
-    }
-}
-
 /// A session's readings.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 #[non_exhaustive]
 pub struct Meters {
-    /// What the account allows injections now.
-    pub wire_left: u64,
     /// Reserved; `u64::MAX`.
     pub stall_left: u64,
-    /// All wire bytes shaping added.
-    pub wire_spent: u64,
     /// The waits applied, microseconds.
     pub stall_spent: u64,
     /// The bytes this endpoint sent of its own: no padding, injections or copies.
@@ -1405,22 +1139,40 @@ pub struct Meters {
     /// Proved bytes in the first machine's current observation window.
     pub window_out: u64,
     windows: Option<Arc<[(ObservationWindow, u64)]>>,
+    accounts: Option<Arc<[AccountMeter]>>,
 }
 
 impl Meters {
-    /// Readings of the given values, `stall_spent` 0.
+    /// Readings of `earned_bytes`, every other value 0.
     #[must_use]
-    pub const fn new(wire_left: u64, stall_left: u64, wire_spent: u64, earned_bytes: u64) -> Self {
+    pub const fn new(earned_bytes: u64) -> Self {
         Self {
-            wire_left,
-            stall_left,
-            wire_spent,
+            stall_left: u64::MAX,
             stall_spent: 0,
             earned_bytes,
             wire_out: 0,
             window_out: 0,
             windows: None,
+            accounts: None,
         }
+    }
+
+    /// With the readings of the budget's accounts, by
+    /// [`AccountId`].
+    #[must_use]
+    pub fn with_accounts(mut self, accounts: impl Into<Arc<[AccountMeter]>>) -> Self {
+        self.accounts = Some(accounts.into());
+        self
+    }
+
+    /// The reading of `account`; zero when the session gave none.
+    #[must_use]
+    pub fn account(&self, account: AccountId) -> AccountMeter {
+        self.accounts
+            .as_deref()
+            .and_then(|accounts| accounts.get(account.index()))
+            .copied()
+            .unwrap_or_default()
     }
 
     /// With the current machine windows that have moved from their initial origin.
@@ -1451,19 +1203,6 @@ impl Meters {
             0
         }
     }
-}
-
-/// Cover account debits as parts per million of confirmed own bytes.
-#[must_use]
-pub fn wire_ppm(spent: u64, earned: u64) -> u64 {
-    if spent == 0 {
-        return 0;
-    }
-    if earned == 0 {
-        return u64::MAX;
-    }
-    let ratio = u128::from(spent) * 1_000_000 / u128::from(earned);
-    u64::try_from(ratio).unwrap_or(u64::MAX)
 }
 
 /// Worst required recovery after draining the bucket or an indivisible prefix.
@@ -1498,28 +1237,12 @@ pub const fn burst_floor(burst: u64, record_max: u64) -> (u64, bool) {
     (if burst > 1 << 53 { 1 << 53 } else { burst }, false)
 }
 
-/// Cumulative accounting for event-driven overhead and window-funded increments.
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
-#[non_exhaustive]
-pub struct GrantStats {
-    /// Bytes transferred from the grant account.
-    pub granted_bytes: u64,
-    /// Proved overhead funded by grants.
-    pub granted_used_bytes: u64,
-    /// Unused bytes that expired.
-    pub granted_expired_bytes: u64,
-    /// Proved overhead funded by the rolling window.
-    pub ongoing_used_bytes: u64,
-}
-
 /// Counters over a session.
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
 #[non_exhaustive]
 pub struct Stats {
     /// Current session policy generation.
     pub generation: u64,
-    /// Cumulative cover account debits.
-    pub wire_spent: u64,
     /// Waits applied.
     pub stall_spent: Duration,
     /// Longest additional local wait applied.
@@ -1546,26 +1269,46 @@ pub struct Stats {
     pub injection_rejected_rate_limit: u64,
     /// Cover requests refused because the available room was insufficient.
     pub injection_rejected_clipped_room: u64,
-    /// Cover requests refused because cover credit was insufficient.
-    pub injection_rejected_insufficient_cover_credit: u64,
+    /// Cover requests refused because their charge had too little credit.
+    pub injection_rejected_insufficient_credit: u64,
     /// Cover requests refused because of the overhead limit.
     pub injection_rejected_overhead_limit: u64,
     /// Observed clipping and failure reasons.
     pub runtime_reasons: [u64; RuntimeReason::COUNT],
-    /// The direction's ongoing overhead.
-    pub ledger: LedgerStats,
-    /// How ongoing overhead was funded.
-    pub grants: GrantStats,
-    /// Structural handshake padding proved accepted.
-    pub handshake_measured_bytes: u64,
-    /// Structural handshake padding awaiting a terminal result.
-    pub handshake_reserved_bytes: u64,
-    /// Structural handshake padding of unknown terminal progress.
-    pub handshake_unresolved_bytes: u64,
+    /// The boundary the byte costs are observed at.
+    pub boundary: ObservationBoundary,
+    /// Whether a window account of the direction holds an unresolved
+    /// estimate inside its window. A reading, not an admission input.
+    pub precision: CostPrecision,
+    /// The readings of the budget's accounts, in its order; frozen ones
+    /// follow.
+    pub accounts: Vec<AccountStats>,
+    /// The readings of the local accounts.
+    pub local_accounts: Vec<AccountStats>,
+    /// Accompanying padding asked less the padding admitted, over the units
+    /// whose charge could not pay all of it; complete layout differences,
+    /// counted at commit.
+    pub clipped_bytes: u64,
+    /// All proved ordinary bytes of the direction.
+    pub baseline_bytes: u64,
     /// Calls that panicked, of a handshake shaper on a Join too.
     pub faults: u64,
     /// Messages of a Join a handshake shaper had no plan for.
     pub handshake_unplanned: u64,
+}
+
+impl Stats {
+    /// The readings of the budget's account `name`.
+    #[must_use]
+    pub fn account(&self, name: &str) -> Option<&AccountStats> {
+        AccountStats::of(&self.accounts, name)
+    }
+
+    /// The readings of the local account `name`.
+    #[must_use]
+    pub fn local_account(&self, name: &str) -> Option<&AccountStats> {
+        AccountStats::of(&self.local_accounts, name)
+    }
 }
 
 impl fmt::Debug for dyn Factory {

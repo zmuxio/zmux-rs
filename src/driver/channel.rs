@@ -31,16 +31,12 @@ use super::wait::{List, Wait};
 use crate::proto::frame::channel;
 use crate::proto::session::{NativeDatagram, NativeDatagramOutcome, NativeDatagramResult, PipeId};
 
-/// The datagram channel of a pipe's carrier, an optional capability of a
-/// carrier ([`crate::PipeIo::with_datagram_channel`]): an unreliable
-/// datagram service of the carrier besides the reliable stream that is the
-/// pipe, such as the QUIC datagrams of the connection a QUIC stream belongs
-/// to, the HTTP Datagrams of an HTTP/3 request stream, or the datagrams of
-/// a WebTransport session. When both endpoints negotiate it, a session with
-/// datagrams enabled sends a DATAGRAM frame that fits the channel on it
-/// instead of in a record, so that a lost carrier packet loses that
-/// datagram instead of delaying every later one; nothing changes for the
-/// application.
+/// An unreliable datagram service alongside a pipe's reliable stream.
+/// QUIC pipes share their connection's datagrams. WebTransport pipes share
+/// their session's datagrams. Ordinary HTTP/3 requests use zmux records.
+/// Attach a channel with [`crate::PipeIo::with_datagram_channel`].
+/// When both endpoints negotiate the channel, a datagram that fits can
+/// travel independently of stream retransmissions.
 ///
 /// A channel datagram is the varint [`DatagramChannel::channel_prefix`], when
 /// the channel has one, then one DATAGRAM frame without its Length field

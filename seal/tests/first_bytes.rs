@@ -1,5 +1,5 @@
 //! The server's zmux parameters in message 2 (secure-carrier/SPEC.md Section 6.3): in
-//! Profiles 1 and 3 a client that offers to receive first bytes has the parameters, and its session,
+//! Profiles 1 and 3 the client has the parameters, and its session,
 //! while its message 3 has not reached the server; in Profiles 4 and 5 they follow the
 //! handshake. A Locator they carry is not usable for a join before message 3 verifies
 //! (Section 5 rule 4).
@@ -238,6 +238,100 @@ async fn profiles_with_a_key_carry_the_parameters_in_message_2() {
     }
 }
 
+/// A listener for Profiles 1 and 3 whose message 2 carries `len` bytes of application data.
+fn listener_with_app_data(len: usize) -> Listener {
+    let server = ServerConfig::new(
+        Arc::new(TestGate {
+            psk: keys().psk.to_vec(),
+            refusal: None,
+        }),
+        StaticKey::from_scalar(NODE),
+        ServerOptions {
+            accepted_profiles: vec![1, 3],
+            max_app_data: None,
+            app_data: Some(Arc::new(move |_: &AppDataRequest<'_>| {
+                Box::pin(async move { Ok(vec![0xa5_u8; len]) }) as BoxFuture<'static, _>
+            }) as AppDataSource),
+            ..Default::default()
+        },
+    )
+    .expect("valid server configuration");
+    let mut lc = ListenerConfig::default();
+    lc.inbound_transform = Some(server.transform());
+    Listener::new(config(), lc).expect("valid listener configuration")
+}
+
+fn unbounded_client(profile: u64) -> ClientConfig {
+    let mut cfg = client(profile);
+    cfg.max_app_data = None;
+    cfg
+}
+
+/// The largest application data of message 2 the handshake accepts, measured: message 2 is
+/// then exactly at the handshake message floor, so no first bytes fit beside it.
+async fn largest_app_data(profile: u64) -> usize {
+    let (mut fits, mut over) = (0, zmux::proto::seal::HANDSHAKE_MESSAGE_FLOOR + 1);
+    while over - fits > 1 {
+        let mid = usize::midpoint(fits, over);
+        let (p, _) = relayed(&listener_with_app_data(mid));
+        if bounded(establish(p, &unbounded_client(profile)))
+            .await
+            .is_ok()
+        {
+            fits = mid;
+        } else {
+            over = mid;
+        }
+    }
+    fits
+}
+
+/// Profiles 1 and 3 where the first bytes do not fit in message 2: the server's
+/// application data fills the message to the floor, so the parameters follow the
+/// handshake as the carrier's first record and the client's session waits for its
+/// message 3 to verify, then both ends exchange data.
+#[tokio::test(start_paused = true)]
+async fn profiles_with_a_key_send_the_parameters_after_the_handshake_when_they_do_not_fit() {
+    for profile in [1, 3] {
+        let l = listener_with_app_data(largest_app_data(profile).await);
+        let (p, relay) = relayed(&l);
+        let (p, _) = bounded(establish(p, &unbounded_client(profile)))
+            .await
+            .unwrap();
+        let mut connect = Box::pin(zmux::Session::connect(p, config()));
+        // Message 2 held no parameters: the client cannot start before message 3 verifies.
+        assert!(
+            tokio::time::timeout(Duration::from_secs(1), &mut connect)
+                .await
+                .is_err()
+        );
+        // Nothing but message 2 was written: the server embedded no first bytes, and the
+        // parameters follow as a unit of their own once message 3 is released.
+        assert_eq!(relay.units.load(Ordering::SeqCst), 1);
+        relay.release();
+        let c = bounded(connect).await.unwrap();
+        let s = bounded(l.accept()).await.unwrap();
+        bounded(c.established()).await.unwrap();
+        assert!(relay.units.load(Ordering::SeqCst) >= 2);
+        let echo = tokio::spawn(async move {
+            let (mut send, mut recv) = s.accept_bi().await.unwrap();
+            let data = recv.read_to_end(1 << 16).await.unwrap();
+            send.write_all(&data).await.unwrap();
+            send.finish().unwrap();
+            s
+        });
+        let (mut send, mut recv) = c.open_bi().await.unwrap();
+        send.write_all(b"after handshake").await.unwrap();
+        send.finish().unwrap();
+        assert_eq!(
+            bounded(recv.read_to_end(1 << 16)).await.unwrap(),
+            b"after handshake"
+        );
+        drop(bounded(echo).await.unwrap());
+        c.close().await;
+    }
+}
+
 #[tokio::test(start_paused = true)]
 async fn commit_refusal_closes_the_session_presented_in_message_2() {
     let code = zmux::VarInt::from_u32(0x123);
@@ -285,75 +379,6 @@ async fn commit_refusal_closes_the_session_presented_in_message_2() {
         assert_eq!(l.stats().sessions, 0);
         assert_eq!(relay.units.load(Ordering::SeqCst), 2);
     }
-}
-
-/// A PSK client with an empty Hello payload gets the parameters as a separate record.
-#[tokio::test(start_paused = true)]
-async fn first_bytes_are_not_sent_to_legacy_client() {
-    use zmux_seal_proto::{Initiator, InitiatorConfig};
-
-    bounded(Box::pin(async {
-        let l = listener(vec![1, 3]);
-        let (mut client, server) = duplex(1 << 20);
-        let listener = l.clone();
-        tokio::spawn(async move {
-            listener
-                .handle_pipe(PipeIo::new(server), zmux::PipeHint::default())
-                .await
-        });
-        let key = keys();
-        let mode = RecordMode::Sealed;
-        let init = Initiator::new(InitiatorConfig {
-            profile: Profile::from_value(1).unwrap(),
-            mode,
-            framing: Framing::ByteStream,
-            handle: &key.handle,
-            psk: &key.psk,
-            static_key: &[0x23; 32],
-            binding: &[],
-            max_app_data: Some(DEFAULT_MAX_APP_DATA),
-        })
-        .unwrap();
-        let (hello, wait) = init.write_hello(&[]).unwrap();
-        client.write_all(&hello).await.unwrap();
-
-        let length = client.read_u16().await.unwrap();
-        let mut reply = vec![0; usize::from(length)];
-        client.read_exact(&mut reply).await.unwrap();
-        let verified = wait.read_reply(&reply).unwrap();
-        assert_eq!(
-            verified.peer_static(),
-            StaticKey::from_scalar(NODE).public_key()
-        );
-        assert!(verified.payload().first_bytes().is_none());
-        let (finish, complete) = verified.accept().write_finish(&[]).unwrap();
-        client.write_all(&finish).await.unwrap();
-
-        let exporter = complete.exporter_only();
-        let (sealer, opener) = complete.into_records().unwrap();
-        let pipe = PipeIo::new(client)
-            .seal_records(sealer, opener)
-            .with_secure_first_pipe(mode)
-            .with_handshake_exporter(move |label, context, output| {
-                match exporter.export(label.as_bytes(), context, output.len()) {
-                    Ok(bytes) => {
-                        output.copy_from_slice(&bytes);
-                        true
-                    }
-                    Err(_) => false,
-                }
-            });
-        let client = zmux::Session::connect(pipe, config()).await.unwrap();
-        let server = l.accept().await.unwrap();
-        client.established().await.unwrap();
-        let (mut send, _) = client.open_bi().await.unwrap();
-        send.write_all(b"legacy client").await.unwrap();
-        send.finish().unwrap();
-        let (_, mut recv) = server.accept_bi().await.unwrap();
-        assert_eq!(recv.read_to_end(64).await.unwrap(), b"legacy client");
-        client.close().await;
-    }))
-    .await;
 }
 
 /// Profiles 4 and 5: message 2 does not know carrier first bytes; the parameters follow

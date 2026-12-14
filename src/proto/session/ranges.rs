@@ -1,4 +1,8 @@
 //! Sets of byte ranges for multipath retention and reassembly.
+// The first promotion beyond the small range set still fits the
+// direction allowance. Keep it for the next reorder burst.
+pub(super) const FEW_RANGES: usize = 8;
+const WARM: usize = 2 * FEW_RANGES;
 
 /// Disjoint, non-adjacent half-open ranges in increasing order. Small in
 /// practice (a few gaps per stream); the vector keeps its capacity, so a
@@ -9,6 +13,8 @@ pub(crate) struct RangeSet {
 }
 
 impl RangeSet {
+    pub(super) const WARM_BYTES: usize = WARM * size_of::<(u64, u64)>();
+
     /// An empty set.
     pub(crate) const fn new() -> Self {
         Self { ranges: Vec::new() }
@@ -46,8 +52,10 @@ impl RangeSet {
     }
 
     pub(super) fn trim_spare(&mut self) {
-        if self.ranges.capacity() / 4 > self.ranges.len() {
-            self.ranges.shrink_to_fit();
+        let capacity = self.ranges.capacity();
+        let target = crate::util::spare_target(capacity, self.len()).max(WARM);
+        if target < capacity {
+            self.ranges.shrink_to(target);
         }
     }
 
@@ -173,6 +181,23 @@ impl RangeSet {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_paid_range_directory_survives_repeated_reordering() {
+        let mut ranges = RangeSet::new();
+        for i in 0..(WARM * 2) as u64 {
+            ranges.insert(2 * i, 2 * i + 1);
+        }
+        ranges.clear();
+        ranges.trim_spare();
+        assert_eq!(ranges.memory(), RangeSet::WARM_BYTES);
+        let data = ranges.ranges.as_ptr();
+        for i in 0..WARM as u64 {
+            ranges.insert(2 * i, 2 * i + 1);
+            ranges.trim_spare();
+        }
+        assert_eq!(ranges.ranges.as_ptr(), data);
+    }
 
     #[test]
     fn within_and_gaps_partition_a_span() {

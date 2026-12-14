@@ -247,6 +247,10 @@ pub(crate) struct MpNet<X, S> {
     /// Every join must be accepted (a carrier B's listener closes fails
     /// the test).
     pub(crate) strict_joins: bool,
+    /// Report every batch as proved by the carrier
+    /// ([`SessionCore::transmit_progress`]), as a driver does. Off, the shaping accounts
+    /// keep the batches' payments reserved and the shapers observe no proved bytes.
+    pub(crate) prove_writes: bool,
     pub(crate) s: S,
 }
 
@@ -272,6 +276,7 @@ impl<X: Observe, S> MpNet<X, S> {
             listener: ListenerCore::new(ListenerConfig::default()),
             events: [Vec::new(), Vec::new()],
             strict_joins: false,
+            prove_writes: false,
             s,
         }
     }
@@ -386,6 +391,10 @@ impl<X: Observe, S> MpNet<X, S> {
                 let t = core.poll_transmit(pipe, now, &mut self.out);
                 self.wire.clear();
                 self.out.copy_to_vec(&mut self.wire);
+                if self.prove_writes {
+                    let len = self.out.stream_len();
+                    core.transmit_progress(pipe.into(), &mut self.out, len, true, now);
+                }
                 core.pipe_written(pipe, self.wire.len() as u64, now);
                 if !self.wire.is_empty() {
                     if w == A {

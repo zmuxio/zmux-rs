@@ -758,7 +758,7 @@ fn the_std_listener_refuses_carriers_it_could_not_bound() {
 fn the_std_listener_refuses_at_its_memory_limit() {
     use std::os::unix::net::UnixStream;
     let mut limits = ListenerConfig::default();
-    limits.limits.memory_budget = Some(1);
+    limits.memory_budget = Some(zmux::MemoryBudget::new(Some(1)));
     let config = Arc::new(config());
     let listener =
         b::Listener::new(config.clone(), limits, None).expect("valid listener configuration");

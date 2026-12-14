@@ -24,7 +24,9 @@ use std::sync::{Condvar, Mutex as StdMutex};
 use std::task::{Context, Poll, Waker};
 use std::time::{Duration, Instant};
 
-use bytes::{Buf, Bytes};
+#[cfg(feature = "tokio")]
+use bytes::Buf;
+use bytes::Bytes;
 
 use super::attachment::{Attachment, JoinResources, PipeOutcome};
 use super::events::EventQueue;
@@ -67,7 +69,7 @@ pub trait Driver: std::fmt::Debug + Clone + sealed::Sealed + Sized + Send + Sync
     type Paths: Send + Sync;
     /// The driver's carrier type (`PipeIo`).
     #[doc(hidden)]
-    type Carrier: Send;
+    type Carrier: Send + 'static;
     /// What a stream handle keeps for blocking calls (their timeout).
     #[doc(hidden)]
     type Timeout: Copy + Default + Send + Sync + Unpin;
@@ -340,13 +342,13 @@ pub struct AfterUnlock<X> {
 
 /// A datagram's grant of the send limiter: refunded when dropped unless
 /// [`DatagramAllowance::queued`] says the datagram was queued.
-pub(crate) struct DatagramAllowance<'a> {
-    limiter: Option<&'a dyn crate::Limiter>,
+pub(crate) struct DatagramAllowance {
+    limiter: Option<Arc<dyn crate::Limiter>>,
     /// The grant, `None` when the limiter refused.
     granted: Option<u64>,
 }
 
-impl DatagramAllowance<'_> {
+impl DatagramAllowance {
     /// Whether the limiter allowed the datagram.
     pub(crate) const fn allowed(&self) -> bool {
         self.granted.is_some()
@@ -365,10 +367,10 @@ impl DatagramAllowance<'_> {
     }
 }
 
-impl Drop for DatagramAllowance<'_> {
+impl Drop for DatagramAllowance {
     fn drop(&mut self) {
         if let Some(n) = self.granted {
-            limit::refund(self.limiter, n);
+            limit::refund(self.limiter.as_deref(), n);
         }
     }
 }
@@ -673,8 +675,6 @@ pub struct State<D: Driver> {
     pub(super) wakes: WakeList,
     /// Host deadline verdicts waiting for input already read ([`after_input`]).
     verdicts: Verdicts,
-    #[cfg(all(feature = "test-hooks", feature = "tokio"))]
-    revision: tokio::sync::watch::Sender<()>,
     /// The driver's work for after the lock.
     pub(super) deferred: D::Deferred,
     /// Application handles (sessions and streams) alive.
@@ -841,6 +841,38 @@ impl<D: Driver> State<D> {
         }
     }
 
+    // A stream wake and a budget wake can race. The ticket still owns
+    // its offer until its poll consumes it, or its cancellation removes it.
+    fn begin_write(
+        &mut self,
+        key: StreamKey,
+        slot: &mut Option<Ticket>,
+    ) -> Option<Arc<crate::proto::memory::BudgetWait>> {
+        let offer = slot.and_then(|t| self.waiters.take_offer(t));
+        self.leave_stream(List::Writable(key), slot);
+        offer
+    }
+
+    fn park_write(
+        &mut self,
+        key: StreamKey,
+        slot: &mut Option<Ticket>,
+        w: &Waker,
+        mut request: Option<Arc<crate::proto::memory::BudgetWait>>,
+    ) {
+        self.wait_stream(List::Writable(key), slot, w);
+        if let Some((epoch, need)) = self.core.take_write_dependency(key)
+            && let Some(domain) = self.core.write_domain()
+        {
+            if domain.watch(epoch, need, &mut request, w) {
+                self.wakes.push(w.clone());
+            }
+            if let Some(request) = request {
+                self.waiters.park_offer(slot.unwrap(), request);
+            }
+        }
+    }
+
     /// The application event of a pipe direction's new state: `PipeAdded` when an outbound direction is first seen,
     /// then `PipeJoined`, `PipeSuspect`, `PipeRecovered`, `PipeFailed` or
     /// `PipeClosed`; a joining or draining direction, and an inbound one
@@ -979,8 +1011,6 @@ impl<D: Driver> State<D> {
             waiters: Waiters::default(),
             wakes: WakeList::default(),
             verdicts: Verdicts::default(),
-            #[cfg(all(feature = "test-hooks", feature = "tokio"))]
-            revision: tokio::sync::watch::Sender::new(()),
             deferred: D::Deferred::default(),
             handles: 0,
             dialer: transport.map(|r| r == Role::Client),
@@ -1149,7 +1179,7 @@ impl<D: Driver> State<D> {
             self.waiters.wake_list(List::Close, &mut self.wakes);
         }
         #[cfg(all(feature = "test-hooks", feature = "tokio"))]
-        let _ = self.revision.send(());
+        self.core.notify_revision();
     }
 
     fn dispatch_pipe_retired(
@@ -1524,31 +1554,34 @@ impl<D: Driver> State<D> {
     }
 }
 
-/// A stream the core opened or offered, with its meter and the slot of
-/// its final statistics.
-type Opened = (StreamKey, Arc<Meter>, FinalStats);
+use crate::proto::session::StreamView;
 
-/// The statistics and settings a stream had when the session released it,
-/// kept for the handles that outlive it.
-type FinalStats = Arc<OnceLock<core::StreamFinal>>;
+impl StreamView {
+    fn meter<D: Driver>(&self, conn: &Shared<D>, key: StreamKey) -> &Arc<Meter> {
+        self.meter.get_or_init(|| {
+            conn.lock()
+                .core
+                .stream_meter(key)
+                .unwrap_or_else(|| self.final_meter())
+        })
+    }
 
-/// The meter and the final-statistics slot of a stream the core holds (a
-/// stream it just opened or offered always is).
-fn with_meter<D: Driver>(core: &mut core::SessionCore, key: StreamKey) -> Opened {
-    let meter = core
-        .stream_meter(key)
-        .unwrap_or_else(|| Arc::new(Meter::new()));
-    let last = core.stream_final(key).unwrap_or_default();
-    (key, meter, last)
+    fn observe<D: Driver>(self: &Arc<Self>, conn: &Shared<D>, key: StreamKey) {
+        conn.lock().core.observe_stream(key, self);
+    }
+
+    fn snapshot(&self) -> Option<&core::StreamFinal> {
+        self.last.get().map(Box::as_ref)
+    }
 }
 
 /// A stream's statistics: the core's while it holds the stream, else the
 /// final ones it kept (read under the lock it sets them under).
-fn stream_stats<D: Driver>(conn: &Shared<D>, key: StreamKey, last: &FinalStats) -> StreamStats {
+fn stream_stats<D: Driver>(conn: &Shared<D>, key: StreamKey, view: &StreamView) -> StreamStats {
     let st = conn.lock();
     st.core
         .stream_stats(key)
-        .or_else(|| last.get().map(|f| f.stats.clone()))
+        .or_else(|| view.snapshot().map(|f| f.stats.clone()))
         .unwrap_or_default()
 }
 
@@ -1561,12 +1594,12 @@ fn stream_stats<D: Driver>(conn: &Shared<D>, key: StreamKey, last: &FinalStats) 
 fn stream_settings<D: Driver>(
     conn: &Shared<D>,
     key: StreamKey,
-    last: &FinalStats,
+    view: &StreamView,
 ) -> core::StreamSettings {
     let st = conn.lock();
     st.core
         .stream_settings(key)
-        .or_else(|| last.get().map(|f| f.settings.clone()))
+        .or_else(|| view.snapshot().map(|f| f.settings.clone()))
         .unwrap_or_default()
 }
 
@@ -1681,17 +1714,17 @@ impl<D: Driver> StreamSetters<'_, D> {
 }
 
 /// The core's answer to opening a stream, for the openers' queue.
-fn attempt<D: Driver>(
+fn attempt(
     core: &mut core::SessionCore,
     dir: Dir,
     preamble: Option<&Preamble>,
-) -> Attempt<Opened, OpenError> {
+) -> Attempt<StreamKey, OpenError> {
     let opened = match preamble {
         Some(p) => core.open_with(dir, p),
         None => core.open(dir),
     };
     match opened {
-        Ok(k) => Attempt::Opened(with_meter::<D>(core, k)),
+        Ok(k) => Attempt::Opened(k),
         Err(OpenError::Blocked) => Attempt::Blocked,
         Err(e) => Attempt::Failed(e),
     }
@@ -1710,7 +1743,7 @@ pub struct Shared<D: Driver> {
     datagram_limiter: DatagramLimiter,
     /// The session's identity in this process.
     pub(crate) id: crate::SessionId,
-    _live: Live,
+    _live: Live<{ Kind::Session as usize }>,
 }
 
 impl<D: Driver> Shared<D> {
@@ -1754,7 +1787,7 @@ impl<D: Driver> Shared<D> {
             paths,
             meter,
             datagram_limiter,
-            _live: Live::new(Kind::Session),
+            _live: Live::new(),
         }
     }
 
@@ -1799,11 +1832,11 @@ impl<D: Driver> Shared<D> {
 
     /// The send limiter's allowance of a datagram of `len` payload bytes,
     /// taken before the lock: given back unless the datagram is queued.
-    fn datagram_allowed(&self, len: usize) -> DatagramAllowance<'_> {
+    fn datagram_allowed(&self, len: usize) -> DatagramAllowance {
         let limiter = self.datagram_limiter.send.as_deref();
         DatagramAllowance {
             granted: limiter.map_or(Some(0), |l| limit::police(l, len as u64)),
-            limiter,
+            limiter: self.datagram_limiter.send.clone(),
         }
     }
 
@@ -1926,7 +1959,7 @@ type Answering = (u64, Pin<Box<dyn Future<Output = bool> + Send>>);
 /// the trace backlog. A later answer still pending when the session ended
 /// is dropped.
 pub(crate) async fn run_hook<D: Driver>(shared: Arc<Shared<D>>, hooks: HookStart) {
-    let _live = Live::new(Kind::Hook);
+    let _live = Live::<{ Kind::Hook as usize }>::new();
     let mut answering: Option<Answering> = None;
     loop {
         let next = {
@@ -2155,22 +2188,17 @@ pub(crate) fn join_keys_wait<D: Driver>(shared: &Shared<D>) -> impl Future<Outpu
 /// A carrier a Hello of a session named: the session side of the acceptor's steps.
 impl<D: Driver> Shared<D> {
     /// The acceptor's processing of a Hello from its Locator lookup to
-    /// the Pipe ID check, unless `admit` (told whether the session is
-    /// suspended) refuses the join first (`None`).
+    /// the Pipe ID check, including incremental memory admission.
     pub(crate) fn open_hello(
         &self,
         hello: &crate::proto::seal::join::JoinHello<'_>,
         binding: &[u8],
-        admit: impl FnOnce(bool) -> bool,
-    ) -> Option<crate::proto::session::OpenedHello> {
+    ) -> crate::proto::session::OpenedHello {
         let mut st = self.lock();
-        if !admit(st.core.state() == CoreState::Suspended) {
-            return None;
-        }
         let now = st.now();
         let v = st.core.open_hello(hello, binding, now);
         st.after_command();
-        Some(v)
+        v
     }
 
     /// A listener stopped before the application accepted this session.
@@ -2182,6 +2210,42 @@ impl<D: Driver> Shared<D> {
     /// Queues `CONNECTION_REFUSED` for the session driver to flush within its close deadline.
     pub(crate) fn refuse(&self, reason: Bytes) {
         self.command(|st| st.core.refuse_with_reason(reason, st.now()));
+    }
+
+    pub(crate) fn report_suspension(self: &Arc<Self>, core: &mut core::SessionCore) {
+        let Some((generation, alive)) = core.register_suspension() else {
+            return;
+        };
+        let Some(domain) = core.write_domain() else {
+            return;
+        };
+        let weak = Arc::downgrade(self);
+        let owner = weak.clone();
+        domain.suspended(crate::proto::memory::Suspended {
+            alive,
+            size: Box::new(move || {
+                let shared = weak.upgrade()?;
+                let st = shared.lock();
+                st.core
+                    .still_suspended(generation)
+                    .then(|| crate::util::usize_sat(st.core.stats().memory.net_releasable))
+            }),
+            close: Box::new(move || {
+                if let Some(shared) = owner.upgrade() {
+                    let mut st = shared.lock();
+                    if st.core.still_suspended(generation)
+                        && st
+                            .core
+                            .write_domain()
+                            .is_some_and(|d| d.snapshot().available() == Some(0))
+                    {
+                        let now = st.now();
+                        st.core.close_suspended(now);
+                        st.after_command();
+                    }
+                }
+            }),
+        });
     }
 
     /// Ends the session while it is suspended (the suspended-session
@@ -2210,8 +2274,7 @@ impl<D: Driver> Shared<D> {
         use crate::shaping::{HandshakeView, UnitPlan, ask_handshake};
         let (shaper, limits) = {
             let st = self.lock();
-            let c = st.core.config();
-            (c.handshake_shaper.clone(), st.core.join_shaping_limits())
+            (st.core.join_shaper(), st.core.shaping_rules())
         };
         let Some(shaper) = shaper else {
             return UnitPlan::default();
@@ -2431,36 +2494,6 @@ impl<D: Driver> Drop for CloseOnDrop<'_, D> {
     }
 }
 
-/// Aborts a pipe that `add_pipe` started unless the call succeeded, also
-/// when its future is dropped: a failed or cancelled call leaves no pipe
-/// behind.
-pub(crate) struct AbortUnlessAdded<'a, D: Driver>(pub(crate) Option<&'a Pipe<D>>);
-
-impl<D: Driver> AbortUnlessAdded<'_, D> {
-    /// The call succeeded: the pipe stays.
-    pub(crate) fn added(mut self) {
-        self.0 = None;
-    }
-}
-
-impl<D: Driver> Drop for AbortUnlessAdded<'_, D> {
-    fn drop(&mut self) {
-        if let Some(p) = self.0.take() {
-            p.conn.command(|state| {
-                let now = state.now();
-                withdraw_join(
-                    &mut state.core,
-                    p.id,
-                    &p.end,
-                    false,
-                    PipeError::CallerCancelled(None),
-                    now,
-                );
-            });
-        }
-    }
-}
-
 /// The result of a graceful shutdown: the local application close it
 /// requested, or the error that ended the session first.
 fn shutdown_result(e: SessionError) -> Result<(), SessionError> {
@@ -2549,7 +2582,7 @@ pub struct Session<D: Driver> {
 impl<D: Driver> Session<D> {
     #[cfg(all(feature = "test-hooks", feature = "tokio"))]
     pub(crate) fn revisions(&self) -> tokio::sync::watch::Receiver<()> {
-        self.conn.lock().revision.subscribe()
+        self.conn.lock().core.revisions()
     }
 
     #[cfg(all(feature = "test-hooks", feature = "tokio"))]
@@ -2697,6 +2730,125 @@ impl<D: Driver> Session<D> {
         self.conn.command(f)
     }
 
+    /// Fund one session datagram before constructing its payload.
+    pub fn try_reserve_datagram(
+        &self,
+        len: usize,
+    ) -> Result<DatagramReservation, crate::PacketError> {
+        self.try_reserve_datagram_with(len, crate::DatagramSendOptions::default())
+    }
+    /// Reserve a packet by immutable backing identity.
+    pub fn try_reserve_datagram_chunk(
+        &self,
+        input: &crate::Chunk,
+    ) -> Result<DatagramReservation, crate::PacketError> {
+        self.try_reserve_datagram_chunk_with(input, crate::DatagramSendOptions::default())
+    }
+
+    /// Resolve the packet options and fund just the missing physical bytes.
+    pub fn try_reserve_datagram_chunk_with(
+        &self,
+        input: &crate::Chunk,
+        options: crate::DatagramSendOptions,
+    ) -> Result<DatagramReservation, crate::PacketError> {
+        DatagramReservation::immediate(&self.conn.0, None, input.len(), options, Some(input))
+    }
+    /// Resolve settings and protect the queue slot in the admission transaction.
+    pub fn try_reserve_datagram_with(
+        &self,
+        len: usize,
+        options: crate::DatagramSendOptions,
+    ) -> Result<DatagramReservation, crate::PacketError> {
+        DatagramReservation::immediate(&self.conn.0, None, len, options, None)
+    }
+    /// Wait for storage for a session datagram.
+    pub async fn reserve_datagram(
+        &self,
+        len: usize,
+    ) -> Result<DatagramReservation, crate::PacketError> {
+        self.reserve_datagram_with(len, crate::DatagramSendOptions::default())
+            .await
+    }
+    /// Wait for storage and resolve the packet settings at admission.
+    pub async fn reserve_datagram_with(
+        &self,
+        len: usize,
+        options: crate::DatagramSendOptions,
+    ) -> Result<DatagramReservation, crate::PacketError> {
+        self.reserve_packet_input(len, options, None).await
+    }
+
+    /// Wait for a packet grant for this immutable view.
+    pub async fn reserve_datagram_chunk(
+        &self,
+        input: &crate::Chunk,
+    ) -> Result<DatagramReservation, crate::PacketError> {
+        self.reserve_datagram_chunk_with(input, crate::DatagramSendOptions::default())
+            .await
+    }
+
+    /// Wait for a known-root packet grant with these packet settings.
+    pub async fn reserve_datagram_chunk_with(
+        &self,
+        input: &crate::Chunk,
+        options: crate::DatagramSendOptions,
+    ) -> Result<DatagramReservation, crate::PacketError> {
+        self.reserve_packet_input(input.len(), options, Some(input))
+            .await
+    }
+
+    async fn reserve_packet_input(
+        &self,
+        len: usize,
+        options: crate::DatagramSendOptions,
+        input: Option<&crate::Chunk>,
+    ) -> Result<DatagramReservation, crate::PacketError> {
+        let allowance = self.conn.datagram_allowed(len);
+        let mut wait = Wait::new(&self.conn.inner, List::DatagramSend, ());
+        let mut subscription = None;
+        let grant = std::future::poll_fn(|cx| {
+            let mut retry = false;
+            let poll = wait.poll_with(cx, |(), st, waker| {
+                let epoch = st.core.current_budget_epoch();
+                let now = st.now();
+                let result =
+                    crate::proto::memory::BudgetWait::attempt(subscription.as_deref(), || {
+                        st.core.reserve_packet_storage(
+                            input,
+                            None,
+                            len,
+                            options,
+                            allowance.allowed(),
+                            now,
+                        )
+                    });
+                st.after_command();
+                if matches!(result, Err(DatagramError::ResourceExhausted)) {
+                    let need = st.core.packet_need(len, input);
+                    if let (Some(domain), Some(epoch)) = (st.core.write_domain(), epoch)
+                        && !st.core.impossible_grant(need)
+                    {
+                        retry = domain.watch(epoch, need, &mut subscription, waker);
+                        return None;
+                    }
+                    st.core.packet_refused();
+                }
+                Some(result)
+            });
+            if retry {
+                cx.waker().wake_by_ref();
+            }
+            poll
+        })
+        .await?;
+        Ok(DatagramReservation::funded(
+            &self.conn.0,
+            grant,
+            len,
+            allowance,
+        ))
+    }
+
     /// Queues a session datagram with per-packet settings.
     pub fn send_datagram_with(
         &self,
@@ -2756,24 +2908,22 @@ impl<D: Driver> Session<D> {
         self.conn.lock().core.datagram_arrivals(pipe, channel)
     }
 
-    fn send_stream(&self, (key, meter, last): Opened) -> SendStream<D> {
+    fn send_stream(&self, key: StreamKey, view: Arc<StreamView>) -> SendStream<D> {
         SendStream {
             conn: self.conn.clone(),
             key,
-            meter,
-            last,
+            view,
             slot: None,
             #[cfg(feature = "blocking")]
             timeout: D::Timeout::default(),
         }
     }
 
-    fn recv_stream(&self, (key, meter, last): Opened) -> RecvStream<D> {
+    fn recv_stream(&self, key: StreamKey, view: Arc<StreamView>) -> RecvStream<D> {
         RecvStream {
             conn: self.conn.clone(),
             key,
-            meter,
-            last,
+            view,
             #[cfg(feature = "tokio")]
             slot: None,
             #[cfg(feature = "blocking")]
@@ -2781,10 +2931,11 @@ impl<D: Driver> Session<D> {
         }
     }
 
-    fn bidi(&self, (key, meter, last): Opened) -> (SendStream<D>, RecvStream<D>) {
+    fn bidi(&self, key: StreamKey) -> (SendStream<D>, RecvStream<D>) {
+        let view = Arc::default();
         (
-            self.send_stream((key, meter.clone(), last.clone())),
-            self.recv_stream((key, meter, last)),
+            self.send_stream(key, Arc::clone(&view)),
+            self.recv_stream(key, view),
         )
     }
 
@@ -2795,15 +2946,31 @@ impl<D: Driver> Session<D> {
         &'a self,
         dir: Dir,
         preamble: Option<&'a Preamble>,
-    ) -> impl Future<Output = Result<Opened, OpenError>> + 'a {
+    ) -> impl Future<Output = Result<StreamKey, OpenError>> + 'a {
+        let mut request = None;
         Open::new(
             &self.conn.inner,
             di(dir),
-            // A waiting open also waits for receive memory: the core wakes
-            // openers after the budget's next release.
-            move |st: &mut State<D>| match attempt::<D>(&mut st.core, dir, preamble) {
-                Attempt::Failed(OpenError::MemoryBudget) => Attempt::Blocked,
-                a => a,
+            move |st: &mut State<D>, w: &Waker| loop {
+                let a = crate::proto::memory::BudgetWait::attempt(request.as_deref(), || {
+                    attempt(&mut st.core, dir, preamble)
+                });
+                if !matches!(a, Attempt::Failed(OpenError::MemoryBudget)) {
+                    request = None;
+                    return a;
+                }
+                let Some((epoch, need)) = st.core.take_open_dependency(dir) else {
+                    return a;
+                };
+                if st.core.open_impossible(dir) {
+                    return a;
+                }
+                let Some(domain) = st.core.write_domain() else {
+                    return a;
+                };
+                if !domain.watch(epoch, need, &mut request, w) {
+                    return Attempt::Blocked;
+                }
             },
             |st: &mut State<D>, waits: bool| {
                 if waits {
@@ -2825,28 +2992,28 @@ impl<D: Driver> Session<D> {
         &self,
         preamble: Option<&Preamble>,
     ) -> Result<SendStream<D>, OpenError> {
-        Ok(self.send_stream(self.open_key(Dir::Uni, preamble).await?))
+        Ok(self.send_stream(self.open_key(Dir::Uni, preamble).await?, Arc::default()))
     }
 
-    fn try_open(&self, dir: Dir, preamble: Option<&Preamble>) -> Result<Opened, OpenError> {
+    fn try_open(&self, dir: Dir, preamble: Option<&Preamble>) -> Result<StreamKey, OpenError> {
         self.command(|st| {
             open_now(&st.waiters.open[di(dir)], || {
-                attempt::<D>(&mut st.core, dir, preamble)
+                let a = attempt(&mut st.core, dir, preamble);
+                if matches!(a, Attempt::Failed(OpenError::MemoryBudget)) {
+                    st.core.take_open_dependency(dir);
+                }
+                a
             })
             .unwrap_or(Err(OpenError::Blocked))
         })
     }
 
-    fn accept_key(&self, dir: Dir) -> impl Future<Output = Result<Opened, SessionError>> + '_ {
+    fn accept_key(&self, dir: Dir) -> impl Future<Output = Result<StreamKey, SessionError>> + '_ {
         Wait::new(
             &self.conn.inner,
             List::Accept(di(dir)),
             move |st: &mut State<D>| {
-                let r = st
-                    .core
-                    .accept(dir)
-                    .map(|k| k.map(|k| with_meter::<D>(&mut st.core, k)))
-                    .transpose();
+                let r = st.core.accept(dir).transpose();
                 // The first accept may grant lazy stream credit.
                 st.after_command();
                 r
@@ -2861,29 +3028,51 @@ impl<D: Driver> Session<D> {
     }
 
     pub(crate) async fn accept_uni_wait(&self) -> Result<RecvStream<D>, SessionError> {
-        Ok(self.recv_stream(self.accept_key(Dir::Uni).await?))
+        Ok(self.recv_stream(self.accept_key(Dir::Uni).await?, Arc::default()))
     }
 
     pub(crate) async fn send_datagram_wait_op(&self, data: Bytes) -> Result<(), DatagramError> {
         let allowance = self.conn.datagram_allowed(data.len());
         let allowed = allowance.allowed();
-        let mut data = Some(data);
-        // A datagram the limiter refused does not wait for room.
-        let queued = Wait::new(
-            &self.conn.inner,
-            List::DatagramSend,
-            move |st: &mut State<D>| {
-                if allowed && st.core.datagram_queue_full() && st.core.error().is_none() {
-                    return None;
-                }
+        let mut wait = Wait::new(&self.conn.inner, List::DatagramSend, ());
+        let mut subscription = None;
+        let queued = std::future::poll_fn(|cx| {
+            let mut retry = false;
+            let poll = wait.poll_with(cx, |(), st, waker| {
+                let epoch = st.core.current_budget_epoch();
                 let now = st.now();
-                let r = st
-                    .core
-                    .send_datagram(data.take().unwrap_or_default(), allowed, now);
+                let result =
+                    crate::proto::memory::BudgetWait::attempt(subscription.as_deref(), || {
+                        st.core.send_session_packet(
+                            data.clone(),
+                            crate::DatagramSendOptions::default(),
+                            allowed,
+                            now,
+                            true,
+                        )
+                    });
                 st.after_command();
-                Some(r)
-            },
-        )
+                match result {
+                    Err(DatagramError::Blocked) => None,
+                    Err(DatagramError::ResourceExhausted) => {
+                        let need = core::SessionCore::packet_cost(data.len());
+                        if let (Some(domain), Some(epoch)) = (st.core.write_domain(), epoch)
+                            && !st.core.impossible_grant(need)
+                        {
+                            retry = domain.watch(epoch, need, &mut subscription, waker);
+                            return None;
+                        }
+                        st.core.packet_refused();
+                        Some(result)
+                    }
+                    _ => Some(result),
+                }
+            });
+            if retry {
+                cx.waker().wake_by_ref();
+            }
+            poll
+        })
         .await;
         allowance.queued(queued)
     }
@@ -3154,6 +3343,7 @@ impl<D: Driver> Session<D> {
     }
 
     /// The configured deadline for an individual submitted carrier.
+    #[cfg(feature = "test-hooks")]
     pub(crate) fn join_deadline(&self) -> Option<core::JoinDeadline> {
         let mut st = self.conn.lock();
         let now = st.now();
@@ -3445,29 +3635,6 @@ fn added_result(
     attachment_result(core, id, end).or_else(|| reply.then(|| core.pipe_joined(id)).flatten())
 }
 
-fn withdraw_join(
-    core: &mut core::SessionCore,
-    id: PipeId,
-    end: &PipeOutcome,
-    reply: bool,
-    reason: PipeError,
-    now: Instant,
-) -> bool {
-    // An expired attachment cannot be withdrawn with a different cause while
-    // the timer worker is waiting for this same session lock.
-    if let Some(cause) = core.expire_join(id.get(), now) {
-        // A deferred pipe may already have been retired by expiry.
-        let _ = end.join.set(Err(PipeError::Failed(cause)));
-        return false;
-    }
-    if added_result(core, id, end, reply).is_some() {
-        return false;
-    }
-    let _ = end.join.set(Err(reason));
-    let _ = core.remove_pipe(id, false, now);
-    true
-}
-
 impl<D: Driver> Pipe<D> {
     /// Applies physical failure evidence from the registered carrier adapter.
     ///
@@ -3666,7 +3833,11 @@ impl<D: Driver, F> Drop for StreamWait<'_, D, F> {
     fn drop(&mut self) {
         // A call that completed left its list already.
         if self.ticket.is_some() {
-            self.conn.lock().leave_stream(self.list, &mut self.ticket);
+            let mut st = self.conn.lock();
+            st.leave_stream(self.list, &mut self.ticket);
+            if let List::Writable(key) = self.list {
+                st.core.end_write_wait(key, true);
+            }
         }
     }
 }
@@ -3698,8 +3869,7 @@ fn ready_to_read(core: &core::SessionCore, key: StreamKey) -> bool {
 pub struct StreamHandle<D: Driver> {
     shared: Arc<Shared<D>>,
     key: StreamKey,
-    meter: Arc<Meter>,
-    last: FinalStats,
+    view: Arc<StreamView>,
 }
 
 impl<D: Driver> Clone for StreamHandle<D> {
@@ -3707,8 +3877,7 @@ impl<D: Driver> Clone for StreamHandle<D> {
         Self {
             shared: self.shared.clone(),
             key: self.key,
-            meter: self.meter.clone(),
-            last: self.last.clone(),
+            view: self.view.clone(),
         }
     }
 }
@@ -3722,12 +3891,12 @@ impl<D: Driver> std::fmt::Debug for StreamHandle<D> {
 }
 
 impl<D: Driver> StreamHandle<D> {
-    fn of(conn: &ConnRef<D>, key: StreamKey, meter: &Arc<Meter>, last: &FinalStats) -> Self {
+    fn of(conn: &ConnRef<D>, key: StreamKey, view: &Arc<StreamView>) -> Self {
+        view.observe(&conn.0, key);
         Self {
             shared: conn.0.clone(),
             key,
-            meter: meter.clone(),
-            last: last.clone(),
+            view: view.clone(),
         }
     }
 
@@ -3742,12 +3911,12 @@ impl<D: Driver> StreamHandle<D> {
 
     /// A snapshot of the stream's statistics (final once it was released).
     pub fn stats(&self) -> StreamStats {
-        stream_stats(&self.shared, self.key, &self.last)
+        stream_stats(&self.shared, self.key, &self.view)
     }
 
     /// The stream's application byte counters, read without a lock.
     pub fn meter(&self) -> &Arc<Meter> {
-        &self.meter
+        self.view.meter(&self.shared, self.key)
     }
 
     /// The sending part's local scheduling priority: the last one set, or
@@ -3757,32 +3926,32 @@ impl<D: Driver> StreamHandle<D> {
     /// while the part is busy in a write or a wait, never fails and never
     /// waits, and after the session closed returns the value held last.
     pub fn priority(&self) -> Priority {
-        stream_settings(&self.shared, self.key, &self.last).priority
+        stream_settings(&self.shared, self.key, &self.view).priority
     }
 
     /// The scheduling policy set on the sending part; `None`: the
     /// session's. Never fails and never waits.
     pub fn scheduler(&self) -> Option<Scheduler> {
-        stream_settings(&self.shared, self.key, &self.last).scheduler
+        stream_settings(&self.shared, self.key, &self.view).scheduler
     }
 
     /// The redundancy set on the sending part; `None`: it follows the
     /// session's `redundancy` parameter. Never fails and never waits.
     pub fn redundant(&self) -> Option<bool> {
-        stream_settings(&self.shared, self.key, &self.last).redundant
+        stream_settings(&self.shared, self.key, &self.view).redundant
     }
 
     /// The bound of the sending part's written-but-unsent bytes in force
     /// (0 for a stream without a sending part). Never fails and never
     /// waits.
     pub fn send_buffer(&self) -> usize {
-        send_buffer_len(stream_settings(&self.shared, self.key, &self.last).send_buffer)
+        send_buffer_len(stream_settings(&self.shared, self.key, &self.view).send_buffer)
     }
 
     /// The priority last asked of the peer for its sending part of the
     /// stream; `None`: none asked. Never fails and never waits.
     pub fn peer_priority(&self) -> Option<Priority> {
-        stream_settings(&self.shared, self.key, &self.last).peer_priority
+        stream_settings(&self.shared, self.key, &self.view).peer_priority
     }
 
     /// The receiving part's window settings, `(initial, max)`: the initial
@@ -3791,7 +3960,7 @@ impl<D: Driver> StreamHandle<D> {
     /// the cap as set, 0 when it is automatic (`(0, 0)` for a stream without
     /// a receiving part). Never fails and never waits.
     pub fn receive_window(&self) -> (u64, u64) {
-        stream_settings(&self.shared, self.key, &self.last).receive_window
+        stream_settings(&self.shared, self.key, &self.view).receive_window
     }
 
     fn setters(&self) -> StreamSetters<'_, D> {
@@ -3844,6 +4013,12 @@ impl<D: Driver> StreamHandle<D> {
         options: crate::DatagramSendOptions,
     ) -> Result<(), DatagramError> {
         stream_send_datagram(&self.shared, self.key, context, data, options)
+    }
+
+    /// Attempts to send without waiting for physical room.
+    pub fn try_send_datagram(&self, context: u64, data: Bytes) -> Result<(), crate::PacketError> {
+        self.try_reserve_datagram(context, data.len())?
+            .commit_bytes(data)
     }
 
     /// Sets the outgoing flow's default datagram options.
@@ -3906,7 +4081,7 @@ impl<D: Driver> StreamHandle<D> {
     ///
     /// # Errors
     ///
-    /// [`StreamError::InvalidArgument`]: an `initial` below 4 KiB, an
+    /// [`StreamError::InvalidArgument`]: an `initial` of 0, an
     /// `initial` or `max` above the largest varint (2^62 - 1), or a
     /// nonzero `max` below `initial`; nothing changed. [`StreamError::ClosedLocally`]: the stream has no
     /// receiving part (or it was released and the session discarded the
@@ -3986,7 +4161,621 @@ pub(crate) struct WaitSlot<'a, D: Driver> {
 impl<D: Driver> Drop for WaitSlot<'_, D> {
     fn drop(&mut self) {
         if self.ticket.is_some() {
-            self.conn.lock().leave_stream(self.list, &mut self.ticket);
+            let mut st = self.conn.lock();
+            st.leave_stream(self.list, &mut self.ticket);
+            if let List::Writable(key) = self.list {
+                st.core.end_write_wait(key, true);
+            }
+        }
+    }
+}
+
+/// Number of independently committed nonempty pieces in one reservation.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct WriteOptions {
+    /// Maximum number of pieces, including the unsplit remainder.
+    pub segments: usize,
+}
+impl Default for WriteOptions {
+    fn default() -> Self {
+        Self { segments: 1 }
+    }
+}
+
+type SettleWrite =
+    dyn Fn(&WriteReservation, usize, Option<crate::Chunk>, bool) -> usize + Send + Sync;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum WriteStage {
+    Reserved,
+    Queued,
+    Flushing,
+}
+
+/// A prepaid portion of a stream's unsent room. Dropping it cancels the
+/// unused portion. Splitting transfers ownership without a second grant.
+#[must_use]
+pub struct WriteReservation {
+    bound: Option<crate::Chunk>,
+    settle: Arc<SettleWrite>,
+    // Only outstanding prefixes share caller metadata.
+    batch: Option<Arc<BatchOverhead>>,
+    grant: crate::proto::memory::Reservation,
+    owner: crate::Attribution,
+    stage: WriteStage,
+    len: usize,
+    segments: usize,
+}
+
+impl std::fmt::Debug for WriteReservation {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("WriteReservation")
+            .field("len", &self.len)
+            .field("owner", &self.owner)
+            .field("stage", &self.stage)
+            .finish_non_exhaustive()
+    }
+}
+impl WriteReservation {
+    fn new<D: Driver>(
+        shared: &Arc<Shared<D>>,
+        key: StreamKey,
+        lengths: std::ops::RangeInclusive<usize>,
+        overhead: usize,
+        owner: crate::Attribution,
+        segments: usize,
+        input: Option<&crate::Chunk>,
+    ) -> Result<Self, crate::ReserveError> {
+        let grant = shared.lock().core.reserve_write(
+            key,
+            lengths,
+            overhead as u64,
+            owner,
+            segments,
+            core::WriteInput::from(input),
+        )?;
+        Ok(Self::from_grant(
+            shared, key, overhead, owner, segments, grant,
+        ))
+    }
+
+    fn from_grant<D: Driver>(
+        shared: &Arc<Shared<D>>,
+        key: StreamKey,
+        overhead: usize,
+        owner: crate::Attribution,
+        segments: usize,
+        core::WriteLease {
+            mut grant,
+            bound,
+            len,
+        }: core::WriteLease,
+    ) -> Self {
+        let batch =
+            (overhead != 0).then(|| Arc::new(BatchOverhead(grant.split_off(overhead as u64))));
+        let shared = shared.clone();
+        let settle = Arc::new(
+            move |lease: &WriteReservation,
+                  segments: usize,
+                  chunk: Option<crate::Chunk>,
+                  copied: bool| {
+                let mut st = shared.lock();
+                let submitted = chunk.is_some();
+                let n = st
+                    .core
+                    .settle_write(key, lease.len as u64, segments, chunk, |added| {
+                        lease.retire(segments, submitted, added);
+                    });
+                #[cfg(all(feature = "test-hooks", feature = "tokio", not(loom)))]
+                st.core.count_work(|mut work| {
+                    if copied {
+                        work.copied_bytes += n as u64;
+                    } else {
+                        work.adopted_bytes += n as u64;
+                    }
+                    work
+                });
+                #[cfg(not(all(feature = "test-hooks", feature = "tokio", not(loom))))]
+                let _ = copied;
+                D::finish_write(&shared, st);
+                n
+            },
+        );
+        Self {
+            bound,
+            settle,
+            batch,
+            grant,
+            owner,
+            stage: WriteStage::Reserved,
+            len,
+            segments,
+        }
+    }
+
+    /// Uncommitted room in this reservation.
+    pub fn len(&self) -> usize {
+        self.len
+    }
+    /// Whether this reservation has no room left.
+    pub fn is_empty(&self) -> bool {
+        self.len == 0
+    }
+
+    /// Record acceptance of the entire grant by the asyncio writer.
+    /// Also returns an interrupted flush to the queue without acquiring room.
+    ///
+    /// # Panics
+    /// Requires a fresh or flushing asyncio reservation.
+    pub fn mark_queued(&mut self) {
+        assert_eq!(self.owner, crate::Attribution::Asyncio);
+        assert_ne!(self.stage, WriteStage::Queued);
+        self.grant.domain().usage(|w| {
+            match self.stage {
+                WriteStage::Reserved => w.core -= self.len as u64,
+                WriteStage::Flushing => w.flushing -= self.len as u64,
+                WriteStage::Queued => unreachable!(),
+            }
+            w.queued += self.len as u64;
+        });
+        self.stage = WriteStage::Queued;
+    }
+
+    /// Move queued bytes into the writer's in-progress flush. Committing
+    /// directly from the queue performs the handoff synchronously.
+    ///
+    /// # Panics
+    /// Requires a queued asyncio reservation.
+    pub fn begin_flush(&mut self) {
+        assert_eq!(self.stage, WriteStage::Queued);
+        self.grant.domain().usage(|w| {
+            w.queued -= self.len as u64;
+            w.flushing += self.len as u64;
+        });
+        self.stage = WriteStage::Flushing;
+    }
+
+    /// Transfers the first `n` bytes.
+    ///
+    /// # Panics
+    /// Panics if the payload or the declared number of nonempty pieces would be exceeded.
+    pub fn split_to(&mut self, n: usize) -> Self {
+        assert!(n <= self.len);
+        let segments = if n == 0 {
+            0
+        } else if n == self.len {
+            std::mem::take(&mut self.segments)
+        } else {
+            assert!(self.segments > 1, "split exceeds WriteOptions::segments");
+            self.segments -= 1;
+            1
+        };
+        self.len -= n;
+        let cost = if n == 0 || self.bound.is_some() {
+            0
+        } else if self.len == 0 {
+            self.grant.bytes()
+        } else {
+            segments as u64 * crate::proto::memory::Ledger::ROOT_COST + n as u64
+        };
+        Self {
+            bound: if n == 0 {
+                None
+            } else if self.len == 0 {
+                self.bound.take()
+            } else {
+                self.bound.as_mut().map(|v| v.split_to(n))
+            },
+            settle: self.settle.clone(),
+            batch: if n == 0 {
+                None
+            } else if self.len == 0 {
+                self.batch.take()
+            } else {
+                self.batch.clone()
+            },
+            grant: self.grant.split_off(cost),
+            owner: self.owner,
+            stage: self.stage,
+            len: n,
+            segments,
+        }
+    }
+
+    /// Fills one authorized payload in place.
+    ///
+    /// # Errors
+    /// Returns the error from `fill` and releases the entire grant.
+    ///
+    /// # Panics
+    /// An immutable reservation requires [`Self::commit_chunk`].
+    pub fn commit_with<E>(self, fill: impl FnOnce(&mut [u8]) -> Result<(), E>) -> Result<usize, E> {
+        let len = self.len;
+        self.fill_prefix(len, fill)
+    }
+
+    fn fill_prefix<E>(
+        self,
+        n: usize,
+        fill: impl FnOnce(&mut [u8]) -> Result<(), E>,
+    ) -> Result<usize, E> {
+        assert!(
+            self.bound.is_none(),
+            "immutable reservation requires commit_chunk"
+        );
+        let mut data = vec![0; n];
+        fill(&mut data)?;
+        Ok(self.publish(crate::Chunk::from(data), true))
+    }
+
+    /// Copies the authorized prefix and releases unused room.
+    ///
+    /// # Panics
+    /// An immutable reservation requires [`Self::commit_chunk`].
+    pub fn commit_copy(self, data: &[u8]) -> usize {
+        let n = data.len().min(self.len);
+        self.fill_prefix(n, |out| {
+            out.copy_from_slice(&data[..n]);
+            Ok::<_, std::convert::Infallible>(())
+        })
+        .unwrap()
+    }
+
+    /// Takes a uniquely held root without a second allocation when its
+    /// capacity is funded. Opaque, shared or unfunded views use a compact copy.
+    ///
+    /// # Panics
+    /// An immutable reservation requires [`Self::commit_chunk`].
+    pub fn commit_bytes(self, data: Bytes) -> usize {
+        if data.is_empty() || data.len() > self.len {
+            return self.commit_copy(&data);
+        }
+        let owned = match data.try_into_mut() {
+            Ok(b) => Vec::from(b),
+            Err(b) => return self.commit_copy(&b),
+        };
+        self.commit_chunk(crate::Chunk::from(owned))
+    }
+
+    /// Adopt the root once, or copy only the prepaid prefix if the
+    /// backing belongs to another budget or its capacity cannot fit.
+    ///
+    /// # Panics
+    /// A reservation made for an immutable view requires that same view
+    /// (or its clone) here. A split requires its corresponding subrange.
+    pub fn commit_chunk(self, chunk: crate::Chunk) -> usize {
+        self.publish(chunk, false)
+    }
+
+    fn publish(mut self, mut chunk: crate::Chunk, copied: bool) -> usize {
+        if chunk.is_empty() {
+            return 0;
+        }
+        if let Some(view) = &self.bound {
+            chunk = view.clone().submit(&chunk);
+        } else if chunk.len() > self.len || !chunk.adopt(&mut self.grant, self.len) {
+            return self.commit_copy(&chunk);
+        }
+        let pieces = std::mem::take(&mut self.segments);
+        (self.settle)(&self, pieces, Some(chunk), copied)
+    }
+
+    /// Copies only the authorized prefix, in vector order.
+    ///
+    /// # Panics
+    /// An immutable reservation requires [`Self::commit_chunk`].
+    pub fn commit_vectored(self, bufs: &[std::io::IoSlice<'_>]) -> usize {
+        let mut n = 0;
+        for buf in bufs {
+            n += buf.len().min(self.len - n);
+            if n == self.len {
+                break;
+            }
+        }
+        self.fill_prefix(n, |mut out| {
+            for buf in bufs {
+                if out.is_empty() {
+                    break;
+                }
+                let count = buf.len().min(out.len());
+                out[..count].copy_from_slice(&buf[..count]);
+                out = &mut out[count..];
+            }
+            Ok::<_, std::convert::Infallible>(())
+        })
+        .unwrap()
+    }
+
+    fn retire(&self, segments: usize, submitted: bool, added: u64) {
+        let len = self.len as u64;
+        self.grant.domain().transfer_write(added, |w| {
+            match self.stage {
+                WriteStage::Reserved => w.core -= len,
+                WriteStage::Queued => w.queued -= len,
+                WriteStage::Flushing => w.flushing -= len,
+            }
+            if self.bound.is_none() {
+                let slot = crate::proto::memory::Ledger::ROOT_COST;
+                w.continuing -= segments as u64 * slot;
+                w.metadata -= (segments - usize::from(submitted)) as u64 * slot;
+                match self.owner {
+                    crate::Attribution::Core => w.continuing -= len,
+                    crate::Attribution::Asyncio => w.committed -= len,
+                }
+            }
+        });
+    }
+}
+
+struct BatchOverhead(crate::proto::memory::Reservation);
+impl Drop for BatchOverhead {
+    fn drop(&mut self) {
+        self.0.domain().usage(|w| w.committed -= self.0.bytes());
+    }
+}
+
+impl Drop for WriteReservation {
+    fn drop(&mut self) {
+        if self.segments != 0 {
+            (self.settle)(self, self.segments, None, false);
+        }
+    }
+}
+
+type SettlePacket = Box<dyn FnOnce(core::PacketGrant, Option<crate::Chunk>) + Send>;
+
+/// One admitted datagram. The queue entry is protected from eviction
+/// until commit. Dropping the reservation returns the slot, the backing
+/// grant and the send limiter allowance.
+#[must_use]
+pub struct DatagramReservation {
+    len: usize,
+    grant: Option<core::PacketGrant>,
+    settle: Option<SettlePacket>,
+}
+
+impl std::fmt::Debug for DatagramReservation {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("DatagramReservation")
+            .field("len", &self.len)
+            .finish_non_exhaustive()
+    }
+}
+
+impl DatagramReservation {
+    fn new<D: Driver>(
+        shared: &Arc<Shared<D>>,
+        target: Option<(StreamKey, u64)>,
+        len: usize,
+        options: crate::DatagramSendOptions,
+        input: Option<&crate::Chunk>,
+        wait: Option<&crate::proto::memory::BudgetWait>,
+    ) -> Result<Self, crate::PacketError> {
+        let allowance = shared.datagram_allowed(len);
+        let grant = shared.command(|st| {
+            let now = st.now();
+            crate::proto::memory::BudgetWait::attempt(wait, || {
+                st.core.reserve_packet_storage(
+                    input,
+                    target,
+                    len,
+                    options,
+                    allowance.allowed(),
+                    now,
+                )
+            })
+        })?;
+        Ok(Self::funded(shared, grant, len, allowance))
+    }
+
+    fn immediate<D: Driver>(
+        shared: &Arc<Shared<D>>,
+        target: Option<(StreamKey, u64)>,
+        len: usize,
+        options: crate::DatagramSendOptions,
+        input: Option<&crate::Chunk>,
+    ) -> Result<Self, crate::PacketError> {
+        Self::new(shared, target, len, options, input, None).inspect_err(|error| {
+            if matches!(error, crate::PacketError::ResourceExhausted) {
+                shared.lock().core.packet_refused();
+            }
+        })
+    }
+
+    fn funded<D: Driver>(
+        shared: &Arc<Shared<D>>,
+        grant: core::PacketGrant,
+        len: usize,
+        mut allowance: DatagramAllowance,
+    ) -> Self {
+        let shared = shared.clone();
+        let settle = Box::new(move |grant, data: Option<crate::Chunk>| {
+            if data.is_some() {
+                allowance.commit();
+            }
+            shared.command(|st| st.core.settle_packet(grant, data));
+        });
+        Self {
+            len,
+            grant: Some(grant),
+            settle: Some(settle),
+        }
+    }
+
+    /// Fills the protected payload.
+    ///
+    /// # Errors
+    /// Returns the error from `fill` and refunds storage and tokens.
+    ///
+    /// # Panics
+    /// An immutable reservation requires [`Self::commit_chunk`].
+    pub fn commit_with<E>(self, fill: impl FnOnce(&mut [u8]) -> Result<(), E>) -> Result<usize, E> {
+        let len = self.len;
+        assert!(
+            self.grant.as_ref().unwrap().bound.is_none(),
+            "immutable reservation requires commit_chunk"
+        );
+        let mut payload = vec![0; len];
+        fill(&mut payload)?;
+        self.commit_chunk(crate::Chunk::from(payload))
+            .expect("prepaid private packet");
+        Ok(len)
+    }
+
+    /// Copies exactly the admitted length.
+    ///
+    /// # Errors
+    /// Admission has already succeeded, so this currently always returns `Ok(())`.
+    ///
+    /// # Panics
+    /// Panics on a length mismatch or an immutable reservation, which
+    /// requires [`Self::commit_chunk`].
+    pub fn commit_copy(self, data: &[u8]) -> Result<(), crate::PacketError> {
+        assert_eq!(data.len(), self.len, "reserved datagram length");
+        self.commit_with(|out| {
+            out.copy_from_slice(data);
+            Ok(())
+        })
+        .map(|_| ())
+    }
+
+    /// Takes a unique, funded allocation. Shared or opaque views and
+    /// roots whose spare capacity cannot be funded are copied once.
+    ///
+    /// # Errors
+    /// Admission has already succeeded, so this currently always returns `Ok(())`.
+    ///
+    /// # Panics
+    /// Panics on a length mismatch or an immutable reservation, which
+    /// requires [`Self::commit_chunk`].
+    pub fn commit_bytes(self, data: Bytes) -> Result<(), crate::PacketError> {
+        assert_eq!(data.len(), self.len, "reserved datagram length");
+        if data.is_empty() {
+            return self.commit_copy(&data);
+        }
+        let owned = match data.try_into_mut() {
+            Ok(b) => Vec::from(b),
+            Err(b) => return self.commit_copy(&b),
+        };
+        self.commit_chunk(crate::Chunk::from(owned))
+    }
+
+    /// Commit a known immutable root, copying only if it cannot be funded.
+    ///
+    /// # Errors
+    /// Admission has already succeeded, so this currently always returns `Ok(())`.
+    ///
+    /// # Panics
+    /// If the length differs from the admitted datagram or an immutable
+    /// reservation is submitted with another view.
+    pub fn commit_chunk(mut self, mut data: crate::Chunk) -> Result<(), crate::PacketError> {
+        assert_eq!(data.len(), self.len, "reserved datagram length");
+        if !self.grant.as_mut().unwrap().adopt(&mut data) {
+            return self.commit_copy(&data);
+        }
+        self.settle.take().unwrap()(self.grant.take().unwrap(), Some(data));
+        Ok(())
+    }
+}
+
+impl Drop for DatagramReservation {
+    fn drop(&mut self) {
+        if let Some(settle) = self.settle.take() {
+            settle(self.grant.take().unwrap(), None);
+        }
+    }
+}
+
+macro_rules! reservation_api {
+    ($($shared:tt)+) => {
+        /// Reserves the backing of one datagram without copying the input.
+        pub fn try_reserve_datagram(&self,context:u64,len:usize)->Result<DatagramReservation,crate::PacketError>{
+            self.try_reserve_datagram_with(context,len,Default::default())
+        }
+
+        /// Reserve a packet by immutable backing identity.
+        pub fn try_reserve_datagram_chunk(&self, context: u64, input: &crate::Chunk)
+            -> Result<DatagramReservation, crate::PacketError> {
+            self.try_reserve_datagram_chunk_with(context, input, Default::default())
+        }
+
+        /// Resolve the packet options and fund just the missing physical bytes.
+        pub fn try_reserve_datagram_chunk_with(&self, context: u64, input: &crate::Chunk, options: crate::DatagramSendOptions)
+            -> Result<DatagramReservation, crate::PacketError> {
+            DatagramReservation::immediate(&self.$($shared)+, Some((self.key,context)), input.len(), options, Some(input))
+        }
+
+        /// Resolve packet options and fund a stream datagram before copying.
+        pub fn try_reserve_datagram_with(&self,context:u64,len:usize,options:crate::DatagramSendOptions)->Result<DatagramReservation,crate::PacketError>{
+            DatagramReservation::immediate(&self.$($shared)+, Some((self.key,context)), len, options, None)
+        }
+
+        /// Reserve an immutable view by root identity. Commit that same
+        /// view with `commit_chunk`. Clones retain the identity.
+        pub fn try_reserve_chunk(&self, input: &crate::Chunk, overhead: usize,
+            attribution: crate::Attribution) -> Result<WriteReservation, crate::ReserveError> {
+            self.try_reserve_chunk_with(input, overhead, attribution, &WriteOptions::default())
+        }
+
+        /// Reserve a known view with its declared split count.
+        pub fn try_reserve_chunk_with(&self, input: &crate::Chunk, overhead: usize,
+            attribution: crate::Attribution, options: &WriteOptions)
+            -> Result<WriteReservation, crate::ReserveError> {
+            WriteReservation::new(&self.$($shared)+, self.key, input.len()..=input.len(), overhead,
+                attribution, options.segments, Some(input))
+        }
+
+        /// Reserve the longest prefix of an immutable view with a single piece.
+        pub fn try_reserve_chunk_prefix(&self, input: &crate::Chunk, min: usize,
+            overhead: usize, attribution: crate::Attribution) -> Result<WriteReservation, crate::ReserveError> {
+            self.try_reserve_chunk_prefix_with(input, min, overhead, attribution, &WriteOptions::default())
+        }
+
+        /// Reserve the longest prefix of an immutable view. Even a short
+        /// prefix retains the entire root when shared. A divisible request
+        /// can instead fund a compact copy. Commit the matching prefix
+        /// with `commit_chunk(input.slice(..len))` using the granted length.
+        pub fn try_reserve_chunk_prefix_with(&self, input: &crate::Chunk, min: usize,
+            overhead: usize, attribution: crate::Attribution, options: &WriteOptions)
+            -> Result<WriteReservation, crate::ReserveError> {
+            if min == 0 {
+                return Err(crate::ReserveError::Impossible);
+            }
+            WriteReservation::new(&self.$($shared)+, self.key, min..=input.len(), overhead,
+                attribution, options.segments, Some(input))
+        }
+        /// Secures the complete input without waiting or accepting payload.
+        pub fn try_reserve(&self,payload_len:usize,overhead:usize,attribution:crate::Attribution)
+            ->Result<WriteReservation,crate::ReserveError> {
+            self.try_reserve_with(payload_len,overhead,attribution,&WriteOptions::default())
+        }
+
+        /// Reserve the payload, caller storage and all core segment descriptors.
+        pub fn try_reserve_with(&self,payload_len:usize,overhead:usize,attribution:crate::Attribution,options:&WriteOptions)
+            ->Result<WriteReservation,crate::ReserveError> {
+            WriteReservation::new(&self.$($shared)+, self.key, payload_len..=payload_len, overhead,
+                attribution, options.segments, None)
+        }
+
+        /// Reserve the largest prefix up to `max` without waiting. For a
+        /// nonempty input, require `1 <= min <= max`.
+        /// Read the grant's length before filling it. No payload is accepted
+        /// until commit. The fixed caller overhead is charged once.
+        pub fn try_reserve_prefix(&self, max: usize, min: usize, overhead: usize,
+            attribution: crate::Attribution) -> Result<WriteReservation, crate::ReserveError> {
+            self.try_reserve_prefix_with(max, min, overhead, attribution, &WriteOptions::default())
+        }
+
+        /// As [`Self::try_reserve_prefix`], funding every declared piece.
+        /// A nonempty grant must have at least one byte per piece.
+        pub fn try_reserve_prefix_with(&self, max: usize, min: usize, overhead: usize,
+            attribution: crate::Attribution, options: &WriteOptions)
+            -> Result<WriteReservation, crate::ReserveError> {
+            if min == 0 {
+                return Err(crate::ReserveError::Impossible);
+            }
+            WriteReservation::new(&self.$($shared)+, self.key, min..=max, overhead,
+                attribution, options.segments, None)
         }
     }
 }
@@ -3996,8 +4785,7 @@ impl<D: Driver> Drop for WaitSlot<'_, D> {
 pub struct SendStream<D: Driver> {
     conn: ConnRef<D>,
     key: StreamKey,
-    meter: Arc<Meter>,
-    last: FinalStats,
+    view: Arc<StreamView>,
     /// The wait of the handle's own `poll_*` calls (the calls that return
     /// futures wait under their own tickets).
     pub(crate) slot: Option<Ticket>,
@@ -4014,7 +4802,12 @@ impl<D: Driver> std::fmt::Debug for SendStream<D> {
     }
 }
 
+impl<D: Driver> StreamHandle<D> {
+    reservation_api!(shared);
+}
+
 impl<D: Driver> SendStream<D> {
+    reservation_api!(conn.0);
     /// Current original-copy payload capacities for this flow and Context ID.
     pub fn datagram_path(&self, context: u64) -> crate::DatagramPath {
         stream_datagram_path(&self.conn.0, self.key, context)
@@ -4048,7 +4841,7 @@ impl<D: Driver> SendStream<D> {
 
     /// A [`StreamHandle`] of this stream.
     pub fn handle(&self) -> StreamHandle<D> {
-        StreamHandle::of(&self.conn, self.key, &self.meter, &self.last)
+        StreamHandle::of(&self.conn, self.key, &self.view)
     }
 
     /// A write wait for a caller that polls through `&self`.
@@ -4116,17 +4909,236 @@ impl<D: Driver> SendStream<D> {
         buf: &[u8],
     ) -> Poll<Result<usize, StreamError>> {
         let mut st = self.conn.lock();
-        st.leave_stream(List::Writable(self.key), slot);
-        match st.core.write(self.key, buf) {
+        let request = st.begin_write(self.key, slot);
+        match crate::proto::memory::BudgetWait::attempt(request.as_deref(), || {
+            st.core.write(self.key, buf)
+        }) {
             Ok(0) if !buf.is_empty() => {
-                st.wait_stream(List::Writable(self.key), slot, waker);
+                st.park_write(self.key, slot, waker, request);
                 Poll::Pending
             }
             r => {
+                st.core.end_write_wait(self.key, false);
                 D::finish_write(&self.conn, st);
                 Poll::Ready(r)
             }
         }
+    }
+
+    /// Waits for the complete payload and its batch metadata. Dropping the
+    /// future unregisters both the stream and budget waits.
+    pub async fn reserve(
+        &self,
+        payload_len: usize,
+        overhead: usize,
+        attribution: crate::Attribution,
+    ) -> Result<WriteReservation, crate::ReserveError> {
+        self.reserve_with(payload_len, overhead, attribution, &WriteOptions::default())
+            .await
+    }
+
+    /// Wait for enough storage for every declared piece, without copying input.
+    pub async fn reserve_with(
+        &self,
+        payload_len: usize,
+        overhead: usize,
+        attribution: crate::Attribution,
+        options: &WriteOptions,
+    ) -> Result<WriteReservation, crate::ReserveError> {
+        self.reserve_input(payload_len, overhead, attribution, options, None)
+            .await
+    }
+
+    /// Wait for room and the net cost of a known backing.
+    pub async fn reserve_chunk(
+        &self,
+        input: &crate::Chunk,
+        overhead: usize,
+        attribution: crate::Attribution,
+    ) -> Result<WriteReservation, crate::ReserveError> {
+        self.reserve_chunk_with(input, overhead, attribution, &WriteOptions::default())
+            .await
+    }
+
+    /// Like `reserve_chunk` with a declared segment count.
+    pub async fn reserve_chunk_with(
+        &self,
+        input: &crate::Chunk,
+        overhead: usize,
+        attribution: crate::Attribution,
+        options: &WriteOptions,
+    ) -> Result<WriteReservation, crate::ReserveError> {
+        self.reserve_input(input.len(), overhead, attribution, options, Some(input))
+            .await
+    }
+
+    async fn reserve_input(
+        &self,
+        payload_len: usize,
+        overhead: usize,
+        attribution: crate::Attribution,
+        options: &WriteOptions,
+        input: Option<&crate::Chunk>,
+    ) -> Result<WriteReservation, crate::ReserveError> {
+        let segments = options.segments;
+        let mut subscription = None;
+        let len = payload_len as u64;
+        StreamWait::new(
+            &self.conn,
+            List::Writable(self.key),
+            move |w: &Waker, t: &mut Option<Ticket>| {
+                let mut st = self.conn.lock();
+                st.leave_stream(List::Writable(self.key), t);
+                loop {
+                    let epoch = st.core.current_budget_epoch();
+                    break match crate::proto::memory::BudgetWait::attempt(
+                        subscription.as_deref(),
+                        || {
+                            st.core.reserve_write(
+                                self.key,
+                                payload_len..=payload_len,
+                                overhead as u64,
+                                attribution,
+                                segments,
+                                core::WriteInput::from(input),
+                            )
+                        },
+                    ) {
+                        Ok(grant) => {
+                            st.core.end_write_wait(self.key, false);
+                            drop(st);
+                            Poll::Ready(Ok(WriteReservation::from_grant(
+                                &self.conn.0,
+                                self.key,
+                                overhead,
+                                attribution,
+                                segments,
+                                grant,
+                            )))
+                        }
+                        Err(crate::ReserveError::Exhausted) => {
+                            if st.core.wait_lease(self.key, len) {
+                                subscription = None;
+                            } else {
+                                let domain =
+                                    st.core.write_domain().ok_or(crate::ReserveError::Closed)?;
+                                let plan = st.core.lease_peak(
+                                    self.key,
+                                    len,
+                                    overhead as u64,
+                                    attribution,
+                                    segments,
+                                    domain.write_funding().quote(input),
+                                )?;
+                                if domain.watch(epoch.unwrap(), plan.need, &mut subscription, w) {
+                                    continue;
+                                }
+                            }
+                            st.wait_stream(List::Writable(self.key), t, w);
+                            Poll::Pending
+                        }
+                        Err(error) => {
+                            st.core.end_write_wait(self.key, true);
+                            Poll::Ready(Err(error))
+                        }
+                    };
+                }
+            },
+        )
+        .await
+    }
+
+    pub(crate) fn reserve_datagram_op(
+        &self,
+        context: u64,
+        len: usize,
+    ) -> impl Future<Output = Result<DatagramReservation, crate::PacketError>> + '_ {
+        self.reserve_datagram_with(context, len, crate::DatagramSendOptions::default())
+    }
+
+    /// Waits for an authorized stream datagram with these send settings.
+    pub async fn reserve_datagram_with(
+        &self,
+        context: u64,
+        len: usize,
+        options: crate::DatagramSendOptions,
+    ) -> Result<DatagramReservation, crate::PacketError> {
+        self.reserve_packet_input(context, len, options, None).await
+    }
+
+    /// Wait for a packet grant for this immutable view.
+    pub async fn reserve_datagram_chunk(
+        &self,
+        context: u64,
+        input: &crate::Chunk,
+    ) -> Result<DatagramReservation, crate::PacketError> {
+        self.reserve_datagram_chunk_with(context, input, crate::DatagramSendOptions::default())
+            .await
+    }
+
+    /// Wait for a known-root packet grant with these packet settings.
+    pub async fn reserve_datagram_chunk_with(
+        &self,
+        context: u64,
+        input: &crate::Chunk,
+        options: crate::DatagramSendOptions,
+    ) -> Result<DatagramReservation, crate::PacketError> {
+        self.reserve_packet_input(context, input.len(), options, Some(input))
+            .await
+    }
+
+    async fn reserve_packet_input(
+        &self,
+        context: u64,
+        len: usize,
+        options: crate::DatagramSendOptions,
+        input: Option<&crate::Chunk>,
+    ) -> Result<DatagramReservation, crate::PacketError> {
+        let mut budget_wait = None;
+        StreamWait::new(
+            &self.conn,
+            List::Writable(self.key),
+            move |w: &Waker, t: &mut Option<Ticket>| {
+                loop {
+                    let (domain, epoch) = {
+                        let mut st = self.conn.lock();
+                        st.leave_stream(List::Writable(self.key), t);
+                        (
+                            st.core.write_domain().cloned(),
+                            st.core.current_budget_epoch(),
+                        )
+                    };
+                    let result = DatagramReservation::new(
+                        &self.conn.0,
+                        Some((self.key, context)),
+                        len,
+                        options,
+                        input,
+                        budget_wait.as_deref(),
+                    );
+                    if !matches!(result, Err(crate::PacketError::ResourceExhausted)) {
+                        return Poll::Ready(result);
+                    }
+                    let Some(domain) = domain else {
+                        return Poll::Ready(Err(crate::PacketError::Closed));
+                    };
+                    let mut st = self.conn.lock();
+                    let need = st.core.packet_need(len, input);
+                    if st.core.impossible_grant(need) {
+                        st.core.packet_refused();
+                        return Poll::Ready(Err(crate::PacketError::ResourceExhausted));
+                    }
+                    if st.core.error().is_some() || st.core.is_local_stream(self.key).is_none() {
+                        return Poll::Ready(Err(crate::PacketError::Closed));
+                    }
+                    if !domain.watch(epoch.unwrap(), need, &mut budget_wait, w) {
+                        st.wait_stream(List::Writable(self.key), t, w);
+                        return Poll::Pending;
+                    }
+                }
+            },
+        )
+        .await
     }
 
     pub(crate) fn write_op<'a>(
@@ -4138,6 +5150,29 @@ impl<D: Driver> SendStream<D> {
             List::Writable(self.key),
             move |w: &Waker, t: &mut Option<Ticket>| self.poll_write_buf(w, t, buf),
         )
+    }
+
+    pub(crate) async fn vectored_prefix_op(
+        &self,
+        bufs: &[std::io::IoSlice<'_>],
+    ) -> Result<usize, StreamError> {
+        let mut total = 0;
+        for buf in bufs.iter().filter(|b| !b.is_empty()) {
+            let n = if total == 0 {
+                self.write_op(buf).await?
+            } else {
+                let mut st = self.conn.lock();
+                let n = st.core.write(self.key, buf).unwrap_or(0);
+                st.core.end_write_wait(self.key, false);
+                D::finish_write(&self.conn, st);
+                n
+            };
+            total += n;
+            if n < buf.len() {
+                break;
+            }
+        }
+        Ok(total)
     }
 
     pub(crate) async fn write_all_op(&self, mut buf: &[u8]) -> Result<(), StreamError> {
@@ -4157,12 +5192,14 @@ impl<D: Driver> SendStream<D> {
             List::Writable(self.key),
             move |w: &Waker, slot: &mut Option<Ticket>| {
                 let mut st = self.conn.lock();
-                st.leave_stream(List::Writable(self.key), slot);
+                let request = st.begin_write(self.key, slot);
                 let mut wrote = false;
                 while !data.is_empty() {
-                    match st.core.write_chunk(self.key, data.clone()) {
+                    match crate::proto::memory::BudgetWait::attempt(request.as_deref(), || {
+                        st.core.write_chunk_from(self.key, &mut data)
+                    }) {
                         Ok(0) => {
-                            st.wait_stream(List::Writable(self.key), slot, w);
+                            st.park_write(self.key, slot, w, request);
                             if wrote {
                                 // What went in is written through meanwhile.
                                 D::finish_write(&self.conn, st);
@@ -4171,8 +5208,7 @@ impl<D: Driver> SendStream<D> {
                             }
                             return Poll::Pending;
                         }
-                        Ok(n) => {
-                            data.advance(n);
+                        Ok(_) => {
                             wrote = true;
                         }
                         Err(e) => {
@@ -4196,18 +5232,19 @@ impl<D: Driver> SendStream<D> {
             List::Writable(self.key),
             move |waker: &Waker, slot: &mut Option<Ticket>| {
                 let mut st = self.conn.lock();
-                st.leave_stream(List::Writable(self.key), slot);
+                let request = st.begin_write(self.key, slot);
                 let mut w = Written::default();
                 for b in bufs.iter_mut() {
                     if b.is_empty() {
                         w.chunks += 1;
                         continue;
                     }
-                    match st.core.write_chunk(self.key, b.clone()) {
+                    match crate::proto::memory::BudgetWait::attempt(request.as_deref(), || {
+                        st.core.write_chunk_from(self.key, b)
+                    }) {
                         Ok(0) => break,
                         Ok(n) => {
                             w.bytes += n;
-                            b.advance(n);
                             if !b.is_empty() {
                                 break;
                             }
@@ -4221,7 +5258,7 @@ impl<D: Driver> SendStream<D> {
                     }
                 }
                 if w.bytes == 0 && w.chunks < bufs.len() {
-                    st.wait_stream(List::Writable(self.key), slot, waker);
+                    st.park_write(self.key, slot, waker, request);
                     st.after_command();
                     return Poll::Pending;
                 }
@@ -4296,10 +5333,12 @@ impl<D: Driver> SendStream<D> {
         slot: &mut Option<Ticket>,
     ) -> Poll<Result<u64, StreamError>> {
         let mut st = self.conn.lock();
-        st.leave_stream(List::Writable(self.key), slot);
-        match st.core.poll_write_room(self.key) {
+        let request = st.begin_write(self.key, slot);
+        match crate::proto::memory::BudgetWait::attempt(request.as_deref(), || {
+            st.core.poll_write_room(self.key)
+        }) {
             Ok(0) => {
-                st.wait_stream(List::Writable(self.key), slot, waker);
+                st.park_write(self.key, slot, waker, request);
                 st.after_command();
                 Poll::Pending
             }
@@ -4428,7 +5467,7 @@ impl<D: Driver> SendStream<D> {
             .resolve(admitted)
     }
 
-    pub(crate) fn datagram_allowance(&self, len: usize) -> DatagramAllowance<'_> {
+    pub(crate) fn datagram_allowance(&self, len: usize) -> DatagramAllowance {
         self.conn.datagram_allowed(len)
     }
 
@@ -4665,6 +5704,7 @@ impl<D: Driver> SendStream<D> {
 impl<D: Driver> Drop for SendStream<D> {
     fn drop(&mut self) {
         let mut st = self.conn.lock();
+        st.leave_stream(List::Writable(self.key), &mut self.slot);
         let State { waiters, wakes, .. } = &mut *st;
         waiters.forget_send(self.key, wakes);
         st.core.release_send(self.key);
@@ -4677,8 +5717,7 @@ impl<D: Driver> Drop for SendStream<D> {
 pub struct RecvStream<D: Driver> {
     conn: ConnRef<D>,
     key: StreamKey,
-    meter: Arc<Meter>,
-    last: FinalStats,
+    view: Arc<StreamView>,
     /// The wait of the handle's own `poll_*` calls (the calls that return
     /// futures wait under their own tickets).
     #[cfg(feature = "tokio")]
@@ -4768,7 +5807,7 @@ impl<D: Driver> RecvStream<D> {
 
     /// A [`StreamHandle`] of this stream.
     pub fn handle(&self) -> StreamHandle<D> {
-        StreamHandle::of(&self.conn, self.key, &self.meter, &self.last)
+        StreamHandle::of(&self.conn, self.key, &self.view)
     }
 
     /// Reads into `buf` what is there now, never waiting.
@@ -5349,6 +6388,7 @@ pub(crate) trait SessionApi<D: Driver> {
     ) -> Result<(), crate::InvalidConfig>;
     fn shaping_meters(&self) -> core::shaping::Meters;
     fn shaping_stats(&self) -> core::shaping::Stats;
+    fn shaping_budget(&self) -> Option<core::shaping::Budget>;
     fn set_quality_band(&self, band: Option<QualityBand>) -> Result<(), PipeError>;
     fn set_capacity_floor(&self, floor: Option<CapacityFloor>) -> Result<(), PipeError>;
     fn quality_band(&self) -> Option<QualityBand>;
@@ -5379,11 +6419,11 @@ impl<D: Driver> SessionApi<D> for Session<D> {
     }
 
     fn try_open_uni(&self) -> Result<SendStream<D>, OpenError> {
-        Ok(self.send_stream(self.try_open(Dir::Uni, None)?))
+        Ok(self.send_stream(self.try_open(Dir::Uni, None)?, Arc::default()))
     }
 
     fn try_open_uni_with(&self, preamble: &Preamble) -> Result<SendStream<D>, OpenError> {
-        Ok(self.send_stream(self.try_open(Dir::Uni, Some(preamble))?))
+        Ok(self.send_stream(self.try_open(Dir::Uni, Some(preamble))?, Arc::default()))
     }
 
     fn send_datagram(&self, data: Bytes) -> Result<(), DatagramError> {
@@ -5603,6 +6643,7 @@ impl<D: Driver> SessionApi<D> for Session<D> {
     ) -> Result<(), crate::InvalidConfig> {
         let b = budget
             .as_ref()
+            .filter(|_| factory.is_some())
             .map(core::shaping::ShapingBudget::ask)
             .transpose()?
             .unwrap_or_default();
@@ -5625,6 +6666,10 @@ impl<D: Driver> SessionApi<D> for Session<D> {
         let now = state.now();
         state.core.tick(now);
         state.core.shaping_stats()
+    }
+
+    fn shaping_budget(&self) -> Option<core::shaping::Budget> {
+        self.conn.lock().core.shaping_budget()
     }
 
     fn set_quality_band(&self, band: Option<QualityBand>) -> Result<(), PipeError> {
@@ -6061,10 +7106,12 @@ macro_rules! session_api {
         /// Installs `factory` on every outbound pipe of the session, those
         /// joined later included, replacing earlier shapers (a pipe's own
         /// from [`Pipe::set_shaper`](crate::Pipe#method.set_shaper)
-        /// included); `None`: no shaping. `budget` is asked once now for
-        /// this session's budget, which cannot widen the shaping limits;
-        /// `None`: no budget of the configuration. The account carries
-        /// over.
+        /// included); `None` disables shaping until a factory is installed
+        /// again: every account freezes, the local ones included, and
+        /// handshakes and peer quality reports are not shaped. When installing
+        /// a factory, `budget` is asked once for this session's budget under its
+        /// shaping limits; `None`: the built-in budget. The accounts
+        /// continue by name.
         ///
         /// # Errors
         ///
@@ -6098,6 +7145,14 @@ macro_rules! session_api {
         /// The shaping counters.
         pub fn shaping_stats(&self) -> crate::shaping::Stats {
             <Self as crate::driver::handle::SessionApi<$d>>::shaping_stats(self)
+        }
+
+        /// The budget in force for the direction the session sends: the
+        /// configured one, or the built-in one; `None` while shaping is
+        /// disabled ([`Self::set_shaper`] with no factory).
+        #[must_use]
+        pub fn shaping_budget(&self) -> Option<crate::shaping::Budget> {
+            <Self as crate::driver::handle::SessionApi<$d>>::shaping_budget(self)
         }
 
         /// Sets the quality band of the session's outbound pipes that have
@@ -6493,8 +7548,8 @@ macro_rules! pipe_api {
         /// probed and carries no traffic in either direction. Only the peer
         /// releases its own hold. Holding the last serving attachment
         /// suspends the session (resume) or closes it with `NO_VIABLE_PATH`.
-        /// Returns `PipeError::NotNegotiated` if the peer did not negotiate
-        /// hold. In that case the pipe keeps its current state.
+        /// Returns `PipeError::NotNegotiated` when multipath is not in use.
+        /// In that case the pipe keeps its current state.
         pub fn set_hold(&self, hold: bool) -> Result<(), crate::PipeError> {
             <Self as crate::driver::handle::PipeApi<$d>>::set_hold(self, hold)
         }
@@ -6503,7 +7558,8 @@ macro_rules! pipe_api {
         /// session's next [`Session::set_shaper`](crate::Session#method.set_shaper);
         /// `None`: the pipe is not shaped.
         /// [`PipeError::InvalidArgument`]
-        /// when the pipe has no outbound direction.
+        /// when the pipe has no outbound direction, or for a shaper while the
+        /// session's shaping is disabled.
         pub fn set_shaper(
             &self,
             shaper: Option<Box<dyn crate::shaping::Shaper>>,
@@ -6549,7 +7605,7 @@ pub(crate) trait SendStreamApi<D: Driver> {
     fn set_send_buffer(&self, bytes: u64) -> Result<(), StreamError>;
     fn max_datagram_size(&self, context: u64) -> Option<usize>;
     fn path_datagram_size(&self, context: u64) -> Option<usize>;
-    fn send_datagram(&self, context: u64, data: Bytes) -> Result<(), DatagramError>;
+
     fn meter(&self) -> &Arc<Meter>;
     fn stats(&self) -> StreamStats;
     fn send_capacity(&self) -> u64;
@@ -6581,15 +7637,15 @@ impl<D: Driver> SendStreamApi<D> for SendStream<D> {
     }
 
     fn scheduler(&self) -> Option<Scheduler> {
-        stream_settings(&self.conn.0, self.key, &self.last).scheduler
+        stream_settings(&self.conn.0, self.key, &self.view).scheduler
     }
 
     fn redundant(&self) -> Option<bool> {
-        stream_settings(&self.conn.0, self.key, &self.last).redundant
+        stream_settings(&self.conn.0, self.key, &self.view).redundant
     }
 
     fn send_buffer(&self) -> usize {
-        send_buffer_len(stream_settings(&self.conn.0, self.key, &self.last).send_buffer)
+        send_buffer_len(stream_settings(&self.conn.0, self.key, &self.view).send_buffer)
     }
 
     fn finish(&mut self) -> Result<(), StreamError> {
@@ -6609,7 +7665,7 @@ impl<D: Driver> SendStreamApi<D> for SendStream<D> {
     }
 
     fn priority(&self) -> Priority {
-        stream_settings(&self.conn.0, self.key, &self.last).priority
+        stream_settings(&self.conn.0, self.key, &self.view).priority
     }
 
     fn set_send_buffer(&self, bytes: u64) -> Result<(), StreamError> {
@@ -6624,16 +7680,12 @@ impl<D: Driver> SendStreamApi<D> for SendStream<D> {
         self.datagram_path(context).payload
     }
 
-    fn send_datagram(&self, context: u64, data: Bytes) -> Result<(), DatagramError> {
-        self.send_datagram_with(context, data, crate::DatagramSendOptions::default())
-    }
-
     fn meter(&self) -> &Arc<Meter> {
-        &self.meter
+        self.view.meter(&self.conn.0, self.key)
     }
 
     fn stats(&self) -> StreamStats {
-        stream_stats(&self.conn.0, self.key, &self.last)
+        stream_stats(&self.conn.0, self.key, &self.view)
     }
 
     fn send_capacity(&self) -> u64 {
@@ -6659,6 +7711,7 @@ impl<D: Driver> SendStreamApi<D> for SendStream<D> {
     fn try_write(&mut self, buf: &[u8]) -> Result<usize, StreamError> {
         let mut st = self.conn.lock();
         let r = st.core.write(self.key, buf);
+        st.core.end_write_wait(self.key, false);
         D::finish_write(&self.conn, st);
         r
     }
@@ -6666,10 +7719,8 @@ impl<D: Driver> SendStreamApi<D> for SendStream<D> {
     fn try_write_chunk(&mut self, chunk: &mut crate::Chunk) -> Result<usize, StreamError> {
         let mut st = self.conn.lock();
         // Like `try_write`: whatever the outcome, the call ends with `finish_write`.
-        let r = st.core.write_chunk(self.key, chunk.clone());
-        if let Ok(n) = r {
-            chunk.advance(n);
-        }
+        let r = st.core.write_chunk_from(self.key, chunk);
+        st.core.end_write_wait(self.key, false);
         D::finish_write(&self.conn, st);
         r
     }
@@ -6798,12 +7849,13 @@ macro_rules! sendstream_api {
         }
 
         /// Sends a datagram on this stream (Flow = stream ID + 1). Never waits.
-        pub fn send_datagram(
+        pub fn try_send_datagram(
             &self,
             context: u64,
             data: ::bytes::Bytes,
-        ) -> Result<(), crate::DatagramError> {
-            <Self as crate::driver::handle::SendStreamApi<$d>>::send_datagram(self, context, data)
+        ) -> Result<(), crate::PacketError> {
+            self.try_reserve_datagram(context, data.len())?
+                .commit_bytes(data)
         }
 
         /// The application byte counters of the stream:
@@ -6930,14 +7982,17 @@ impl<D: Driver> RecvStreamApi<D> for RecvStream<D> {
     }
 
     fn receive_window(&self) -> (u64, u64) {
-        stream_settings(&self.conn.0, self.key, &self.last).receive_window
+        stream_settings(&self.conn.0, self.key, &self.view).receive_window
     }
 
     fn peer_priority(&self) -> Option<Priority> {
-        stream_settings(&self.conn.0, self.key, &self.last).peer_priority
+        stream_settings(&self.conn.0, self.key, &self.view).peer_priority
     }
 
     fn reject(self) -> Result<(), StreamError> {
+        // Reject can release an unwritten sending part even while the
+        // application still holds it.
+        self.view.observe(&self.conn.0, self.key);
         self.command(core::SessionCore::reject)
     }
 
@@ -6954,11 +8009,11 @@ impl<D: Driver> RecvStreamApi<D> for RecvStream<D> {
     }
 
     fn meter(&self) -> &Arc<Meter> {
-        &self.meter
+        self.view.meter(&self.conn.0, self.key)
     }
 
     fn stats(&self) -> StreamStats {
-        stream_stats(&self.conn.0, self.key, &self.last)
+        stream_stats(&self.conn.0, self.key, &self.view)
     }
 }
 
@@ -6994,7 +8049,7 @@ macro_rules! recvstream_api {
         /// # Errors
         ///
         /// [`StreamError::InvalidArgument`]: an `initial`
-        /// below 4 KiB, an `initial` or `max` above the largest varint
+        /// of 0, an `initial` or `max` above the largest varint
         /// (2^62 - 1), or a nonzero `max` below `initial`; nothing changed.
         /// [`StreamError::ClosedLocally`]: the stream has
         /// no receiving part left.
@@ -7148,3 +8203,12 @@ mod record_limit_tests {
         assert!(check_pipe_record_limit(Some(sealed_max_record(Some(8210), 18))).is_ok());
     }
 }
+
+#[cfg(all(
+    test,
+    zmux_dev_checkout,
+    feature = "tokio",
+    feature = "test-hooks",
+    not(shuttle)
+))]
+mod write_admission;

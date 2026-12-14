@@ -358,6 +358,7 @@ fn idle_readers_resume_with_a_new_buffer() {
             socket: TcpStream,
             at_boundary: Option<(mpsc::Sender<()>, mpsc::Receiver<()>)>,
             after_idle: Option<mpsc::Sender<()>>,
+            saw_body: bool,
             check_small_read: bool,
         }
 
@@ -366,15 +367,18 @@ fn idle_readers_resume_with_a_new_buffer() {
                 if std::mem::take(&mut self.check_small_read) {
                     assert_eq!(
                         buf.len(),
-                        256,
+                        16,
                         "an idle read must give back the large buffer"
                     );
                     self.after_idle.take().unwrap().send(()).unwrap();
                     // Split the next record at a prescribed byte, independently of TCP read size.
                     return self.socket.read(&mut buf[..1]);
                 }
-                // A read into the entire large buffer starts at a record boundary.
-                if buf.len() == 128 * 1024
+                // BlockingInput stages the Size in its inline header and
+                // releases the rented body at the next record boundary.
+                self.saw_body |= buf.len() > 16;
+                if self.saw_body
+                    && buf.len() == 16
                     && let Some((entered, resume)) = self.at_boundary.take()
                 {
                     entered.send(()).unwrap();
@@ -387,8 +391,6 @@ fn idle_readers_resume_with_a_new_buffer() {
         }
 
         let (a, b) = tcp();
-        let server =
-            thread::spawn(move || Session::accept(PipeIo::from_tcp(b), Config::default()).unwrap());
         let (entered, waiting) = mpsc::channel();
         let (release, resume) = mpsc::channel();
         let (after_idle, small_read) = mpsc::channel();
@@ -397,6 +399,7 @@ fn idle_readers_resume_with_a_new_buffer() {
             socket: a.try_clone().unwrap(),
             at_boundary: Some((entered, resume)),
             after_idle: Some(after_idle),
+            saw_body: false,
             check_small_read: false,
         };
         let pipe = PipeIo::from_halves(reader, a).with_closer(move |how| {
@@ -405,7 +408,13 @@ fn idle_readers_resume_with_a_new_buffer() {
         let (clock, domain) = clock::ManualClock::domain(Duration::ZERO);
         let mut config = Config::default();
         config.clock_domain = domain;
+        // Time stops after the idle gap. Either sender could hit its in-flight
+        // cap below the peer's PIPE_ACK threshold and wait for a delayed ACK
+        // whose timer cannot fire.
         config.test_hooks().unpaced = true;
+        let server_config = config.clone();
+        let server =
+            thread::spawn(move || Session::accept(PipeIo::from_tcp(b), server_config).unwrap());
         let client = Session::connect(pipe, config).unwrap();
         let server = server.join().unwrap();
         let task = serve(server.clone());
@@ -415,7 +424,7 @@ fn idle_readers_resume_with_a_new_buffer() {
         };
         waiting
             .recv_timeout(Duration::from_secs(5))
-            .expect("the reader reached a record boundary with the large buffer");
+            .expect("the reader released a record body at a boundary");
         clock.advance(Duration::from_secs(1));
         release.send(()).unwrap();
         small_read

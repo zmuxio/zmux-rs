@@ -252,7 +252,7 @@ mod contract_cases {
             let (control, relay, (source, _source_recv), (_destination_send, destination)) =
                 controlled_hop(&hop, opts, true).await;
             for payload in [Bytes::from_static(b"ab"), Bytes::from_static(b"cde")] {
-                source.send_datagram(0, payload.clone()).unwrap();
+                source.try_send_datagram(0, payload.clone()).unwrap();
                 assert_eq!(
                     watchdog(10, "record datagram", destination.read_datagram())
                         .await

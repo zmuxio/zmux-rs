@@ -717,6 +717,9 @@ pub enum Op {
         invalid: bool,
         #[serde(default)]
         carrier_early: bool,
+        /// `plain_qmux`: the carrier's evidence of a plain QMux resumption
+        /// context; absent, an unknown context.
+        early_context: Option<String>,
     },
     PeerDatagram {
         pipe: u64,
@@ -1109,7 +1112,6 @@ pub enum Feature {
     Goaway,
     Preamble,
     Priority,
-    DatagramFlows,
     Multipath,
     PipeAck,
     AckTime,

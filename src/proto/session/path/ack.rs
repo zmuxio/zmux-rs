@@ -1,6 +1,7 @@
 //! Multipath acknowledgement and reinjection: receive positions and
 //! `PIPE_ACK` generation, `PIPE_ACK` processing with RTT and delivery-rate
 //! sampling, and re-sending the information of suspect and failed pipes.
+use crate::util::Reclaim;
 
 use crate::PipeHalf;
 use std::collections::BTreeMap;
@@ -441,6 +442,7 @@ impl SessionCore {
         let at = self.ack_time(now);
         let written = entries.is_empty()
             || Self::write_snapshot(&entries, at, w, first || pair_only || primary);
+        entries.reclaim();
         self.mp_mut().acks_mut().scratch = entries;
         if !written {
             // The complete snapshot is still owed, at the start of the next
@@ -718,6 +720,10 @@ impl SessionCore {
         for f in acked.drain(..) {
             self.frame_acked(f, now);
         }
+        // Return excess scratch before its source log releases pages.
+        if acked.capacity() * size_of::<SentFrame>() > crate::util::SCRATCH_PAGE {
+            acked.reclaim();
+        }
         self.mp_mut().acks_mut().frames = acked;
         let revalidated = ack.as_ref().is_some_and(|ack| ack.revalidated);
         if let Some(ack) = ack {
@@ -726,7 +732,7 @@ impl SessionCore {
                 // idle timer restarts.
                 self.restart_idle(now);
             }
-            self.ack_progress(id, now);
+            self.try_recover_pipe(id, now);
         }
         let returned_ping = returned_ping.or(acked_ping.filter(|_| matched_return && revalidated));
         self.record_health_proof(
@@ -971,11 +977,11 @@ impl SessionCore {
 
     /// Stream bytes `off..off + len` (and the FIN) were acknowledged.
     fn stream_acked(&mut self, key: StreamKey, off: u64, len: u64, fin: bool) {
-        let mut released = 0;
+        let mut released = (0, 0);
         if let Some((s, chunks)) = self.streams.stream_and_chunks(key)
             && let Some(send) = s.send.as_mut()
         {
-            let before = send.unacked();
+            let before = send.flight();
             let m = send.mp_mut();
             m.open_acked |= off == 0;
             m.ack(off, off + len);
@@ -1001,10 +1007,15 @@ impl SessionCore {
                     m.buf_floor = floor + n;
                 }
             }
-            released = before - send.unacked();
+            let floor = send.mp().buf_floor;
+            if off + len > floor {
+                send.buf
+                    .gap_ack(off.saturating_sub(floor), off + len - floor, chunks);
+            }
+            released = (before.0 - send.unacked(), before.1 - send.unacked_payload());
         }
-        if released > 0 {
-            self.mp_mut().release(released);
+        if released.0 > 0 {
+            self.flight_change(released, (0, 0));
             // Acknowledged bytes free send-buffer room.
             self.sync_holder(key);
             self.wake_send_waiters();
@@ -1043,7 +1054,7 @@ impl SessionCore {
             return;
         }
         let reset = send.state == SendState::ResetSent;
-        let kept = send.unacked();
+        let kept = send.flight();
         send.state = if reset {
             SendState::ResetRecvd
         } else {
@@ -1054,7 +1065,7 @@ impl SessionCore {
         m.lost.clear();
         m.clear_ranges();
         m.drop_carried(u64::MAX);
-        self.release_retained(kept);
+        self.flight_change(kept, (0, 0));
         self.notify_writable(key);
         self.try_discard(key);
     }
@@ -1078,6 +1089,9 @@ impl SessionCore {
         self.mp_mut().counters.reinjections += 1;
         for f in frames.drain(..) {
             self.reinject_frame(f, now);
+        }
+        if frames.capacity() * size_of::<SentFrame>() > crate::util::SCRATCH_PAGE {
+            frames.reclaim();
         }
         self.mp_mut().acks_mut().frames = frames;
         self.check_hold_settled(id);

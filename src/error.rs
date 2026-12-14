@@ -27,10 +27,10 @@ pub enum ConnectError {
 }
 
 impl ConnectError {
-    /// Whether establishing may succeed if repeated on a new carrier: only
-    /// after [`SessionError::EarlyDataRejected`], without early data.
-    pub fn is_retryable(&self) -> bool {
-        matches!(self, Self::SessionLost(e) if e.is_retryable())
+    /// Whether establishing may succeed if repeated: never (a session that
+    /// ended during establishment is not retryable).
+    pub const fn is_retryable(&self) -> bool {
+        false
     }
 }
 

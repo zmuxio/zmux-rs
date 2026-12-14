@@ -697,8 +697,10 @@ fn plans_reach_the_wire() {
         assert_eq!(done.confirm.len(), 300);
         assert_eq!(join.read_confirm(&done.confirm).unwrap(), Some(300));
         p.a.complete_join_write(&mut done.confirm, 300, false, now);
-        assert!(p.a.shaping_stats().handshake_measured_bytes > 500);
-        assert_eq!(p.a.shaping_stats().wire_spent, 0);
+        let st = p.a.shaping_stats();
+        let consumed = |name| st.account(name).map_or(0, |a| a.consumed_bytes);
+        assert!(consumed("handshake") > 500, "{st:?}");
+        assert_eq!(consumed("cover"), 0, "{st:?}");
     }
 }
 

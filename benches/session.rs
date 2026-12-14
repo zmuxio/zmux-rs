@@ -1666,7 +1666,13 @@ fn cpu_secs() -> Option<f64> {
     Some(tv(ru.ru_utime) + tv(ru.ru_stime))
 }
 
-#[cfg(not(unix))]
+#[cfg(windows)]
+#[path = "common/windows_cpu.rs"]
+mod windows_cpu;
+#[cfg(windows)]
+use windows_cpu::cpu_secs;
+
+#[cfg(not(any(unix, windows)))]
 fn cpu_secs() -> Option<f64> {
     None
 }

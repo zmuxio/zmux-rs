@@ -106,12 +106,7 @@ fn largest_capsule(max_packet: usize) -> usize {
 }
 
 impl PacketSend {
-    /// Committed payload not yet sent, after retiring what `sent`
-    /// application bytes cover.
-    fn retire(&mut self, sent: u64) -> usize {
-        while self.committed.front().is_some_and(|&(end, _)| end <= sent) {
-            self.committed.pop_front();
-        }
+    fn unsent(&self) -> usize {
         self.committed.iter().map(|&(_, n)| n).sum()
     }
 
@@ -158,11 +153,10 @@ impl SessionCore {
     /// The stream's send counters; `None` once the stream is gone.
     #[cfg(all(feature = "tokio", not(loom)))]
     pub(crate) fn packet_send_counts(&mut self, key: StreamKey) -> PacketSendCounts {
-        let sent = self.app_bytes_sent(key);
         let Some(p) = self.packet_send_mut(key) else {
             return PacketSendCounts::default();
         };
-        let unsent = p.retire(sent);
+        let unsent = p.unsent();
         let mut counts = p.counts;
         counts.pending_capsule_bytes = (p.queued + unsent) as u64;
         counts
@@ -187,57 +181,163 @@ impl SessionCore {
     pub(super) fn stream_send_charge(&mut self, key: StreamKey) -> (usize, usize) {
         let id = self.streams.get(key).and_then(|s| s.id);
         let (mut items, mut bytes) = id.map_or((0, 0), |id| self.dgram().send.stream_charge(id));
-        let sent = self.app_bytes_sent(key);
         if let Some(p) = self.packet_send_mut(key) {
-            let unsent = p.retire(sent);
+            let unsent = p.unsent();
             items += p.queue.len() + p.committed.len();
             bytes += p.queued + unsent;
         }
         (items, bytes)
     }
 
-    /// Evicts the stream's oldest evictable entries, queued datagrams and
-    /// try capsules in admission order, until `len` more payload bytes and
-    /// one more item fit the stream's budget, or nothing evictable is left.
-    pub(super) fn make_stream_room(&mut self, key: StreamKey, len: usize) {
-        let budget = self.stream_datagram_budget();
-        let slots = self.config.stream_queue_bound();
-        let id = self.streams.get(key).and_then(|s| s.id);
-        let mut evicted_datagrams = false;
-        loop {
-            let (items, bytes) = self.stream_send_charge(key);
-            if slots.is_none_or(|slots| items < slots)
-                && budget.is_none_or(|b| bytes.saturating_add(len) <= b)
-            {
-                break;
-            }
-            let datagram = id.and_then(|id| self.dgram().send.oldest_of(id));
-            let capsule = self.packet_send(key).and_then(|p| {
-                p.queue
-                    .iter()
-                    .position(|e| e.blocking.is_none())
-                    .map(|i| (i, p.queue[i].tag))
-            });
-            let datagram_first = match (datagram, capsule) {
-                (Some((_, d)), Some((_, c))) => tag_before(d, c),
-                (Some(_), None) => true,
-                (None, _) => false,
-            };
-            match (datagram, capsule) {
-                (Some((i, _)), _) if datagram_first => {
-                    self.remove_send_datagram(i, crate::shaping::RuntimeReason::Cancelled);
-                    self.count_datagram_drop(DatagramDrop::QueueOverflow, 1);
-                    self.count_packet(key, |c| c.dropped_overflow += 1);
-                    evicted_datagrams = true;
+    /// Retire the global charge at the same handoff as the stream bytes.
+    pub(super) fn retire_capsules(&mut self, key: StreamKey) {
+        if self.dgram().capsules.items == 0 {
+            return;
+        }
+        let sent = self.app_bytes_sent(key);
+        let full = self.datagram_queue_full();
+        while let Some(p) = self.packet_send_mut(key)
+            && p.committed.front().is_some_and(|&(end, _)| end <= sent)
+        {
+            let (_, payload) = p.committed.pop_front().unwrap();
+            self.dgram_mut().capsule_remove(1, payload, 0);
+        }
+        if self
+            .packet_send(key)
+            .is_some_and(|p| p.queue.is_empty() && p.committed.is_empty())
+        {
+            self.unlist_capsule_stream(key);
+        }
+        self.datagram_room_returned(full);
+    }
+
+    pub(super) fn packet_fits(
+        &self,
+        scope: Option<StreamKey>,
+        items: usize,
+        bytes: usize,
+        len: usize,
+    ) -> bool {
+        let (slots, limit) = if scope.is_some() {
+            (
+                self.config.stream_queue_bound(),
+                self.stream_datagram_budget(),
+            )
+        } else {
+            (
+                Some(self.config.datagram_send_queue),
+                Some(self.config.datagram_send_bytes.get()),
+            )
+        };
+        slots.is_none_or(|n| items < n)
+            && (items == 0 || limit.is_none_or(|cap| bytes.saturating_add(len) <= cap))
+    }
+
+    /// Check protected entries before deciding on any eviction.
+    pub(super) fn packet_admissible(&mut self, key: Option<StreamKey>, len: usize) -> bool {
+        let d = self.dgram();
+        let mut charge = d.send.protected();
+        let (items, bytes) = d.reserved_charge();
+        charge.items += items;
+        charge.bytes += bytes;
+        for &key in &d.capsule_streams {
+            if let Some(p) = self.packet_send(key) {
+                for e in p.queue.iter().filter(|e| e.blocking.is_none()) {
+                    charge.remove(e.payload);
                 }
-                (_, Some((i, _))) => {
-                    self.drop_capsule(key, i, DatagramDrop::QueueOverflow);
-                }
-                _ => break,
             }
         }
-        if evicted_datagrams {
-            self.constrain_native_flows();
+        if !self.packet_fits(None, charge.items, charge.bytes, len) {
+            return false;
+        }
+        if let Some(k) = key {
+            let native = self
+                .streams
+                .get(k)
+                .and_then(|s| s.id)
+                .map(|id| d.send.protected_flow(Some(id)))
+                .unwrap_or_default();
+            let (mut count, mut bytes) = (native.items, native.bytes);
+            if let Some(p) = self.packet_send_mut(k) {
+                count += p.queue.len() + p.committed.len();
+                bytes += p.queued + p.unsent();
+                for e in p.queue.iter().filter(|e| e.blocking.is_none()) {
+                    count -= 1;
+                    bytes -= e.payload;
+                }
+            }
+            return self.packet_fits(key, count, bytes, len);
+        }
+        true
+    }
+
+    pub(super) fn make_packet_room(
+        &mut self,
+        key: Option<StreamKey>,
+        len: usize,
+        packet_stream: bool,
+    ) -> bool {
+        if !packet_stream && !self.packet_admissible(key, len) {
+            return false;
+        }
+        self.evict_for_packet(key, len);
+        true
+    }
+
+    pub(super) fn evict_for_packet(&mut self, key: Option<StreamKey>, len: usize) {
+        for scope in key.map(Some).into_iter().chain([None]) {
+            loop {
+                let d = self.dgram();
+                let (items, bytes) = match scope {
+                    Some(k) => self.stream_send_charge(k),
+                    None => (d.held_send_items(), d.held_send_bytes()),
+                };
+                if self.packet_fits(scope, items, bytes, len) {
+                    break;
+                }
+                let d = self.dgram();
+                let datagram = if let Some(k) = scope {
+                    self.streams
+                        .get(k)
+                        .and_then(|s| s.id)
+                        .and_then(|id| d.send.oldest_of(id))
+                } else {
+                    d.send
+                        .iter()
+                        .enumerate()
+                        .map(|(i, p)| (i, p.tag))
+                        .reduce(|a, b| if tag_before(a.1, b.1) { a } else { b })
+                };
+                let capsule = d
+                    .capsule_streams
+                    .iter()
+                    .filter(|&&k| scope.is_none_or(|s| s == k))
+                    .filter_map(|&k| {
+                        let p = self.packet_send(k)?;
+                        let i = p.queue.iter().position(|e| e.blocking.is_none())?;
+                        Some((k, i, p.queue[i].tag))
+                    })
+                    .reduce(|a, b| if tag_before(a.2, b.2) { a } else { b });
+                if let Some((k, i, tag)) = capsule
+                    && datagram.is_none_or(|(_, other)| tag_before(tag, other))
+                {
+                    self.drop_capsule(k, i, DatagramDrop::QueueOverflow);
+                } else if let Some((i, _)) = datagram {
+                    let old = self
+                        .remove_send_datagram(i, crate::shaping::RuntimeReason::Cancelled)
+                        .unwrap();
+                    self.count_datagram_drop(DatagramDrop::QueueOverflow, 1);
+                    if let Some((id, _)) = old.flow
+                        && let Some(k) = self.streams.key_of(id)
+                    {
+                        self.count_packet(k, |c| c.dropped_overflow += 1);
+                    }
+                    self.constrain_native_flows();
+                } else {
+                    debug_assert!(key.is_some(), "session admission checked protected entries");
+                    break;
+                }
+            }
         }
     }
 
@@ -254,7 +354,7 @@ impl SessionCore {
             _ => p.counts.dropped_closed += 1,
         }
         let d = self.dgram_mut();
-        super::debit(&mut d.capsule_bytes, e.data.backing_capacity());
+        d.capsule_remove(1, e.payload, e.data.backing_capacity());
         d.stats.capsules_dropped_send.count(reason, 1);
     }
 
@@ -272,16 +372,24 @@ impl SessionCore {
     ) -> Result<PacketSent, DatagramError> {
         self.writable_part(key)
             .map_err(|_| DatagramError::ClosedStream)?;
-        self.make_stream_room(key, payload.len());
+
         let mut header = [0; capsule::MAX_HEADER];
         let width = capsule::datagram_header(context, payload.len(), &mut header);
-        let mut encoded = Vec::with_capacity(width + payload.len());
-        encoded.extend_from_slice(&header[..width]);
-        encoded.extend_from_slice(payload);
-        let data = Chunk::from(encoded);
+        let data = self
+            .packet_storage(&header[..width], payload)
+            .inspect_err(|_| self.packet_refused())?;
+        if !self.make_packet_room(Some(key), payload.len(), true) {
+            self.dgram_mut().stats.capsules_dropped_send.queue_overflow += 1;
+            self.count_packet(key, |c| c.dropped_overflow += 1);
+            return Err(DatagramError::Dropped(DatagramDrop::QueueOverflow));
+        }
         let tag = self.dgram_mut().send.next_admission();
         let d = self.dgram_mut();
+        d.capsules.add(payload.len());
         d.capsule_bytes += data.backing_capacity();
+        if let Some(domain) = &d.send.ledger {
+            domain.packet_change(true, 1, payload.len(), data.backing_capacity());
+        }
         if !d.capsule_streams.contains(&key) {
             d.capsule_streams.push(key);
         }
@@ -354,7 +462,7 @@ impl SessionCore {
                     max_packet,
                 ),
                 super::PacketRepresentation::Datagram { stream_id, context } => self
-                    .queue_stream_packet(flow.0, (stream_id, context), data, options, allowed)
+                    .queue_stream_packet(flow.0, (stream_id, context), data, options, allowed, true)
                     .map(|()| PacketSent::Datagram),
             });
         self.count_packet_result(flow.0, &result);
@@ -412,7 +520,7 @@ impl SessionCore {
             p.counts.dropped_deadline += 1;
         }
         let d = self.dgram_mut();
-        super::debit(&mut d.capsule_bytes, e.data.backing_capacity());
+        d.capsule_remove(1, e.payload, e.data.backing_capacity());
         if expired {
             d.stats
                 .capsules_dropped_send
@@ -431,7 +539,9 @@ impl SessionCore {
                 return;
             };
             let Some(head) = p.queue.front() else {
-                self.unlist_capsule_stream(key);
+                if p.committed.is_empty() {
+                    self.unlist_capsule_stream(key);
+                }
                 return;
             };
             if let Err(e) = self.writable_part(key) {
@@ -454,7 +564,7 @@ impl SessionCore {
                     ));
                 }
                 let d = self.dgram_mut();
-                super::debit(&mut d.capsule_bytes, capacity);
+                d.capsule_remove(1, payload, capacity);
                 d.stats
                     .capsules_dropped_send
                     .count(DatagramDrop::Deadline, 1);
@@ -476,11 +586,11 @@ impl SessionCore {
             }
             let epoch = self.current_budget_epoch();
             let p = self.packet_send_mut(key).expect("queued capsule");
-            let e = p.remove(0);
+            let mut e = p.remove(0);
             let capacity = e.data.backing_capacity();
             if !self
                 .streams
-                .write_bytes(key, e.data.clone())
+                .write_bytes(key, &mut e.data)
                 .expect("checked writable")
             {
                 let p = self.packet_send_mut(key).expect("queued capsule");
@@ -502,7 +612,7 @@ impl SessionCore {
                 p.outcomes.push((id, CapsuleOutcome::Committed));
             }
             let d = self.dgram_mut();
-            super::debit(&mut d.capsule_bytes, capacity);
+            d.capsule_remove(0, 0, capacity);
             d.stats.capsules_sent += 1;
             d.stats.capsule_bytes_sent += payload as u64;
         }
@@ -515,6 +625,8 @@ impl SessionCore {
             return;
         };
         let mut dropped = 0;
+        let mut items = p.queue.len();
+        let mut bytes = p.queued;
         let mut freed = 0;
         let mut waiting = false;
         for e in std::mem::take(&mut p.queue) {
@@ -549,14 +661,18 @@ impl SessionCore {
         let p = self.packet_send_mut(key).expect("checked above");
         if discarded {
             // The committed bytes left with the buffer.
+            items += p.committed.len();
+            bytes += p.unsent();
             p.committed.clear();
         }
         let d = self.dgram_mut();
-        super::debit(&mut d.capsule_bytes, freed);
+        d.capsule_remove(items, bytes, freed);
         d.stats
             .capsules_dropped_send
             .count(DatagramDrop::ClosedFlow, dropped);
-        self.unlist_capsule_stream(key);
+        if self.packet_send(key).is_none_or(|p| p.committed.is_empty()) {
+            self.unlist_capsule_stream(key);
+        }
         if waiting {
             self.notify_writable(key);
         }
@@ -585,4 +701,21 @@ impl SessionCore {
 /// Whether admission tag `a` precedes `b` (tags wrap).
 fn tag_before(a: u64, b: u64) -> bool {
     b.wrapping_sub(a).cast_signed() > 0
+}
+
+impl super::DatagramState {
+    fn capsule_remove(&mut self, items: usize, bytes: usize, capacity: usize) {
+        self.capsules.items -= items;
+        self.capsules.bytes -= bytes;
+        super::debit(&mut self.capsule_bytes, capacity);
+        if let Some(domain) = &self.send.ledger {
+            domain.packet_change(false, items, bytes, capacity);
+        }
+    }
+}
+
+impl Drop for super::DatagramState {
+    fn drop(&mut self) {
+        self.capsule_remove(self.capsules.items, self.capsules.bytes, self.capsule_bytes);
+    }
 }

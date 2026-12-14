@@ -1,9 +1,11 @@
 //! The receive path: records and frames from the peer.
+use crate::util::Reclaim;
 
 use std::time::Instant;
 
 use bytes::Bytes;
 
+use super::Queue;
 use super::pipes::{Attachment, Classified, InPipe};
 use super::recv_store::{InputSpan, Source};
 use super::stream::{self, Offer, RecvPart, RecvState, SendOutcome, SendState, Stream, StreamKey};
@@ -46,6 +48,7 @@ impl SessionCore {
     /// and applied later.
     pub fn receive(&mut self, at: impl Into<LaneId>, data: &[u8], now: Instant) {
         self.receive_inner(at.into(), data, now, false, None);
+        self.check_retired();
     }
 
     /// Applies the complete records at the start of `data` without
@@ -53,7 +56,9 @@ impl SessionCore {
     /// rest (an incomplete record) and passes it again with more bytes
     /// appended; its buffer must hold `max_record_size + 4` bytes.
     pub fn receive_in_place(&mut self, at: impl Into<LaneId>, data: &[u8], now: Instant) -> usize {
-        self.receive_inner(at.into(), data, now, true, None)
+        let used = self.receive_inner(at.into(), data, now, true, None);
+        self.check_retired();
+        used
     }
 
     /// [`SessionCore::receive_in_place`] for a chunk whose backing is known.
@@ -95,26 +100,34 @@ impl SessionCore {
         now: Instant,
         retain: bool,
     ) -> usize {
+        self.track_input(at, backing);
+        let input = InputSpan::new(data, backing);
+        let used = self.receive_inner(at, data, now, retain, Some(&input));
+        input.finish(&mut self.receive);
+        self.check_retired();
+        used
+    }
+
+    fn track_input(&mut self, at: LaneId, backing: super::Backing) {
         let refs = &mut self.recv_refs;
-        let mut moved = false;
         match refs.current.iter_mut().find(|(lane, _)| *lane == at) {
             Some((_, b)) if b.id == backing.id => {}
             Some((_, b)) => {
                 // The lane's reads moved on: its last buffer is retired.
                 refs.retired_at_most += std::mem::replace(b, backing).size;
-                moved = true;
             }
             None => refs.current.push((at, backing)),
         }
-        let input = InputSpan::new(data, backing);
-        let used = self.receive_inner(at, data, now, retain, Some(&input));
-        input.finish(&mut self.receive);
-        // Checked with the new buffer's data referenced.
+    }
+
+    fn check_retired(&mut self) {
+        // Check driver rotations and retired copy blocks together, after
+        // the batch has published all its references.
+        self.recv_refs.retired_at_most += self.receive.take_copied_capacity();
         let refs = &self.recv_refs;
-        if moved && refs.retired_at_most > 2 * refs.referenced_at_least {
+        if refs.retired_at_most > super::RecvRefs::retired_bound(refs.referenced_at_least) {
             self.settle_recv_refs();
         }
-        used
     }
 
     /// A lane of pipe `pipe` ended or the pipe left: the buffer it read
@@ -130,7 +143,7 @@ impl SessionCore {
     /// on to a new buffer or a lane ends, and enforced only while the
     /// receive memory is at its budget (memory pressure, or the roots held
     /// reach the session receive window): the retired buffers that received
-    /// data keeps alive stay within twice the bytes it references in all
+    /// data keeps alive stay within 5/4 of the bytes it references in all
     /// buffers (those the driver still reads into are alive anyway, and
     /// their referenced bytes count). Beyond that, the pieces of the least
     /// used retired buffers are copied out until the bound holds again. A
@@ -178,10 +191,9 @@ impl SessionCore {
         // where it arrived, without a copy.
         let at_budget = self.streams.memory_pressure()
             || u64::try_from(held_roots).is_ok_and(|held| held >= self.streams.recv_flow().window);
-        if at_budget && retired > 2 * referenced {
+        if at_budget && retired > super::RecvRefs::retired_bound(referenced) {
             // Copy out the sparsest retired roots first, preserving every
-            // node's offset and queue links. The copies go to the pooled
-            // copy blocks; a block they fill retires and is counted below.
+            // node's offset and queue links. Each replacement is exact.
             let used = |&(_, size, held): &(u64, usize, usize)| (held as u128, size as u128);
             tally.sort_unstable_by(|a, b| {
                 let ((ha, sa), (hb, sb)) = (used(a), used(b));
@@ -190,7 +202,7 @@ impl SessionCore {
             let selected = tally
                 .iter()
                 .take_while(|&&(_, size, held)| {
-                    if retired <= 2 * referenced {
+                    if retired <= super::RecvRefs::retired_bound(referenced) {
                         return false;
                     }
                     retired -= size.saturating_sub(held);
@@ -253,10 +265,39 @@ impl SessionCore {
     fn receive_record(
         &mut self,
         at: LaneId,
-        message: crate::proto::ReceivedRecord,
+        mut message: crate::proto::ReceivedRecord,
         now: Instant,
         account: bool,
     ) {
+        if let Some(owner) = self.write_domain() {
+            message.attribute(owner);
+        }
+        let segment = super::Segment {
+            backing: super::Backing::new(message.capacity()),
+            bytes: message.into_bytes(),
+        };
+        self.apply_record(at, &segment, now, account);
+        // Single-message carriers hand over a complete root.
+        self.recv_refs.retired_at_most += segment.backing.size;
+        segment.recycle_record(self.write_domain().map(AsRef::as_ref));
+        self.check_retired();
+    }
+
+    /// Several authenticated messages can share a driver-owned read root.
+    #[cfg(all(feature = "tokio", not(loom)))]
+    pub(crate) fn receive_sealed_segment(
+        &mut self,
+        at: LaneId,
+        segment: &super::Segment,
+        now: Instant,
+    ) {
+        self.track_input(at, segment.backing);
+        self.apply_record(at, segment, now, false);
+        self.check_retired();
+    }
+
+    fn apply_record(&mut self, at: LaneId, segment: &super::Segment, now: Instant, account: bool) {
+        let message = &segment.bytes;
         let len = message.as_ref().len();
         let pipe = at.pipe.0;
         self.tick(now);
@@ -291,23 +332,14 @@ impl SessionCore {
         }
         self.rx = pipe;
         self.rx_lane = li;
-        let backing = super::Backing::new(message.capacity());
-        let message = message.into_bytes();
         let mut input = message.as_ref();
-        let source = InputSpan::new(&message, backing);
+        let source = InputSpan::new(message, segment.backing);
         self.drain_reader(&mut reader, &mut input, now, false, Some(&source), account);
         source.finish(&mut self.receive);
         if let Some(p) = self.inp_mut(pipe) {
             p.return_reader(li, reader);
         }
         self.stats.bytes_received += len as u64;
-        self.account_copied_input();
-        // This carrier handed over a complete root. No driver will fill
-        // any remaining capacity on a later call.
-        self.recv_refs.retired_at_most += backing.size;
-        if self.recv_refs.retired_at_most > 2 * self.recv_refs.referenced_at_least {
-            self.settle_recv_refs();
-        }
     }
 
     fn receive_inner(
@@ -365,20 +397,12 @@ impl SessionCore {
         } else {
             data.len() - input.len()
         };
-        self.account_copied_input();
         if retain && let Some(p) = self.inp_mut(pipe) {
             // The driver holds an incomplete record (for `pipe_ended`).
             p.set_partial(li, used < data.len());
         }
         self.stats.bytes_received += if retain { used } else { data.len() } as u64;
         used
-    }
-
-    fn account_copied_input(&mut self) {
-        self.recv_refs.retired_at_most += self.receive.take_copied_capacity();
-        if self.recv_refs.retired_at_most > 2 * self.recv_refs.referenced_at_least {
-            self.settle_recv_refs();
-        }
     }
 
     fn drain_reader(
@@ -642,17 +666,7 @@ impl SessionCore {
                 "first frame is not QX_TRANSPORT_PARAMETERS",
             ));
         }
-        if self.carrier_early_in()
-            && matches!(
-                frame,
-                Frame::Stream(_)
-                    | Frame::ResetStream(_)
-                    | Frame::ResetStreamAt(_)
-                    | Frame::StopSending(_)
-                    | Frame::Datagram(_)
-            )
-            && (!self.is_plain_qmux_peer() || !matches!(frame, Frame::Stream(_)))
-        {
+        if self.refused_early(&frame) {
             return Err(violation(
                 T::PROTOCOL_VIOLATION,
                 ty,
@@ -669,8 +683,7 @@ impl SessionCore {
                         "QX_TRANSPORT_PARAMETERS not first",
                     ));
                 }
-                let hold = crate::proto::params::pipe_hold_in(f.block)?;
-                self.on_peer_parameters(f.parameters()?.as_ref(), hold, now)
+                self.on_peer_parameters(f.parameters()?.as_ref(), now)
             }
             Frame::Stream(s) => self.on_stream(s, ty, now, source),
             Frame::ResetStream(f) => {
@@ -782,15 +795,12 @@ impl SessionCore {
             Frame::PipeStatus(f) if self.is_multipath() => {
                 self.on_pipe_status(f.pipe_id, f.sequence, f.status.into(), f.priority)
             }
-            Frame::PipeHold(f) if self.is_multipath() => {
-                frame.check_hold(self.features.pipe_hold)?;
-                self.on_pipe_status(
-                    f.pipe_id,
-                    f.sequence,
-                    crate::proto::session::pipes::RequestStatus::Held,
-                    f.priority,
-                )
-            }
+            Frame::PipeHold(f) if self.is_multipath() => self.on_pipe_status(
+                f.pipe_id,
+                f.sequence,
+                crate::proto::session::pipes::RequestStatus::Held,
+                f.priority,
+            ),
             Frame::SessionEpoch(f) if self.is_multipath() => self.on_session_epoch(f, now),
             _ => Err(violation(
                 T::FRAME_ENCODING_ERROR,
@@ -1131,7 +1141,7 @@ impl SessionCore {
         // Release credit for the offsets in this frame, including when the
         // application has stopped reading and their payload is discarded.
         let previous_history = r.protected_history();
-        let fresh = r.arrive(offset, end);
+        let fresh = r.arrive(&mut self.receive, offset, end);
         let protected_history = r.protected_history();
         // Every byte stored is new; the others (preamble bytes, discarded
         // data) are consumed on arrival.
@@ -1163,8 +1173,16 @@ impl SessionCore {
         if trimmed > 0 {
             self.credit_consumed(trimmed);
         }
-        if increase > 0 {
+        if increase > 0 && fresh > 0 {
             self.autotune_data(key, received, now);
+        } else if mp
+            && fresh > 0
+            && let Some(rtt) = self.class_rtt(self.rx)
+        {
+            // Filling a hole identifies a carrying pipe even though the
+            // highest offset and the rate and credit-loop inputs did not move.
+            self.streams.activate_class(key, self.inbound_generation());
+            self.streams.autotune_gap(key, rtt, now);
         }
         if parsed || discard {
             self.streams.check_stream_credit(key);
@@ -1346,15 +1364,15 @@ impl SessionCore {
                     r.keep_preamble = false;
                 }
                 let unsent = send.buf.len();
-                let before = send.unacked();
+                let before = send.flight();
                 send.buf.clear();
                 if let Some(m) = send.mp.as_deref_mut() {
                     m.lost.clear();
                     m.fin_lost = false;
                 }
-                let freed = before - send.unacked();
-                self.streams.drop_unsent(unsent);
-                self.release_retained(freed);
+                let after = send.flight();
+                self.drop_unsent(key, unsent);
+                self.flight_change(before, after);
                 self.unschedule(key);
                 self.streams.queue_ctrl(key);
             }
@@ -1414,11 +1432,10 @@ impl SessionCore {
         if r.state.is_terminal() {
             return Ok(());
         }
-        if r.cold().blocked_seen.is_some_and(|b| limit <= b) {
+        if limit != r.limit || r.cold().blocked_seen.is_some_and(|b| limit <= b) {
             return self.charge_dup();
         }
         r.cold_mut().blocked_seen = Some(limit);
-        self.streams.autotune_blocked(key, limit);
         self.streams.check_stream_credit(key);
         Ok(())
     }
@@ -1514,6 +1531,8 @@ impl SessionCore {
             {
                 self.ping.outstanding = None;
                 let sample = now.saturating_duration_since(sent);
+                self.independent_min
+                    .sample(now, sample, super::filter::LOOP_SPAN);
                 self.loop_min.sample(now, sample, super::filter::LOOP_SPAN);
                 let (srtt, rttvar) =
                     super::filter::smooth_rtt(self.srtt, self.ping.rttvar, sample, sample);
@@ -1618,10 +1637,10 @@ impl SessionCore {
                 };
                 // Never processed by the peer.
                 s.goaway = Some(stream::GoAwayFail::Rejected);
-                let (mut unsent, mut freed) = (0, 0);
+                let (mut unsent, mut freed) = (0, (0, 0));
                 if let Some(send) = s.send.as_mut() {
                     unsent = send.buf.len();
-                    freed = send.unacked();
+                    freed = send.flight();
                     send.buf.clear();
                     if let Some(m) = send.mp.as_deref_mut() {
                         m.lost.clear();
@@ -1632,8 +1651,8 @@ impl SessionCore {
                 if let Some(r) = s.recv.as_mut() {
                     r.state = RecvState::ResetRead;
                 }
-                self.streams.drop_unsent(unsent);
-                self.release_retained(freed);
+                self.drop_unsent(k, unsent);
+                self.flight_change(freed, (0, 0));
                 self.unschedule(k);
                 self.notify_readable(k);
                 self.notify_writable(k);
@@ -1657,13 +1676,11 @@ impl SessionCore {
         ty: u64,
         pipe: u64,
     ) -> Result<(), Error> {
-        if self.features.legacy_datagrams {
-            self.count_dropped(1);
-            return Ok(());
-        }
         if !self.features.same_family {
             self.dgram_mut().counters.received += 1;
-            let data = super::Chunk::copy_from_slice(d.data);
+            let Some(data) = self.received_packet(d.data) else {
+                return Ok(());
+            };
             self.datagram_arrived(None, None, data);
             return Ok(());
         }
@@ -1688,7 +1705,9 @@ impl SessionCore {
         }
         self.advance_datagram_sequence(sequence);
         let sequence = Some(sequence);
-        let data = super::Chunk::copy_from_slice(payload);
+        let Some(data) = self.received_packet(payload) else {
+            return Ok(());
+        };
         let accepted = match flow {
             Flow::Session => {
                 self.dgram_mut().counters.received += 1;
@@ -1699,7 +1718,7 @@ impl SessionCore {
             }
             Flow::Stream { stream_id, context } => {
                 self.dgram_mut().counters.received += 1;
-                self.stream_datagram_arrived(stream_id, context, sequence, data)
+                self.stream_datagram_arrived(stream_id, context, sequence, data, None)
             }
         };
         self.occupy_datagram(sequence, accepted);
@@ -1742,6 +1761,7 @@ impl SessionCore {
         context: u64,
         sequence: Option<u64>,
         data: super::Chunk,
+        existing: Option<(u64, Instant)>,
     ) -> bool {
         let key = self.streams.key_of(stream_id);
         let usable = key
@@ -1752,7 +1772,7 @@ impl SessionCore {
                 if let Some(s) = self.streams.get_mut(k) {
                     s.datagrams_mut().counts.received += 1;
                 }
-                self.datagram_arrived(Some((k, context)), sequence, data)
+                self.stage_datagram(Some((k, context)), sequence, data, existing)
             }
             _ => {
                 self.drop_received_datagram(key.map(|k| (k, context)));
@@ -1765,6 +1785,20 @@ impl SessionCore {
     /// released, unread: counted as dropped, their bytes leave the stream's
     /// and the session's accounting.
     pub(super) fn clear_stream_datagrams(&mut self, key: StreamKey) {
+        let pending: Vec<_> = self
+            .dgram()
+            .held
+            .iter()
+            .filter_map(|(&order, p)| p.stream.is_some_and(|(k, _)| k == key).then_some(order))
+            .collect();
+        for order in pending {
+            let d = self.dgram_mut();
+            let p = d.held.remove(&order).unwrap();
+            d.unoffered.remove(&order);
+            d.index.remove(Queue::Stream(key), order, p.data.len());
+            self.occupy_datagram(p.sequence, false);
+            self.drop_received_datagram(p.stream);
+        }
         let Some(s) = self.streams.get_mut(key) else {
             return;
         };
@@ -1777,8 +1811,14 @@ impl SessionCore {
             .iter()
             .map(|packet| packet.data.backing_capacity())
             .sum();
-        q.queue.clear();
-        q.bytes = 0;
+        for packet in q.queue.drain(..) {
+            self.dgram.as_mut().unwrap().index.remove(
+                Queue::Stream(key),
+                packet.order,
+                packet.data.len(),
+            );
+        }
+        q.queue.reclaim();
         q.codel.idle();
         q.counts.dropped_recv += n;
         if n > 0 {
@@ -1790,8 +1830,7 @@ impl SessionCore {
 
     /// Holds a datagram for the peer stream `stream_id`, within the limit
     /// and not opened yet, until it opens or one smoothed RTT passed; it
-    /// counts in the session's datagram bytes, where the oldest held ones
-    /// make room first.
+    /// counts toward the same receive total as an open stream.
     fn hold_datagram(
         &mut self,
         stream_id: u64,
@@ -1799,16 +1838,13 @@ impl SessionCore {
         sequence: Option<u64>,
         data: super::Chunk,
     ) -> bool {
-        let recv_bytes_cap = self.config.datagram_receive_bytes;
-        let hold_packets = self.config.datagram_config().hold_packets;
-        if hold_packets.is_some_and(|limit| self.dgram().waiting.len() >= limit) {
-            self.count_dropped(1);
+        let mut data = data;
+        if !self.receive_backing(None, &mut data) {
             return false;
         }
-        let cost = data.len() + super::WAITING_COST;
-        self.trim_waiting(cost);
-        let d = self.dgram_mut();
-        if d.recv_bytes + d.held_bytes + cost > recv_bytes_cap {
+        let hold_packets = self.config.datagram_config().hold_packets;
+        if hold_packets.is_some_and(|limit| self.dgram().waiting.len() >= limit) {
+            self.dgram_mut().stats.receive_drops.queue_overflow += 1;
             self.count_dropped(1);
             return false;
         }
@@ -1819,17 +1855,22 @@ impl SessionCore {
                 self.config
                     .datagram_config()
                     .hold_time
-                    .unwrap_or_else(|| self.rtt_or_default()),
+                    // A measured RTT of zero still leaves the opening frame one timer tick to arrive.
+                    .unwrap_or_else(|| self.rtt_or_default().max(super::limiter::GRANULARITY)),
             )
             .filter(|&until| until > self.now)
         else {
             self.count_dropped(1);
             return false;
         };
+        let at = self.now;
         let d = self.dgram_mut();
-        d.recv_bytes += cost;
+        let queue = Queue::Unopened(stream_id);
+        let order = d.index.push(queue, data.len());
         d.waiting.push(
             super::WaitingDatagram {
+                at,
+                order,
                 sequence,
                 stream_id,
                 context,
@@ -1838,24 +1879,7 @@ impl SessionCore {
             },
             until,
         );
-        true
-    }
-
-    /// Drops the oldest datagrams held for streams not opened yet until
-    /// `len` more bytes fit in the session's datagram bytes.
-    fn trim_waiting(&mut self, len: usize) {
-        let recv_bytes_cap = self.config.datagram_receive_bytes;
-        let mut dropped = 0;
-        let d = self.dgram_mut();
-        while d.recv_bytes + d.held_bytes + len > recv_bytes_cap
-            && let Some(old) = d.waiting.pop_front()
-        {
-            d.release_waiting_slot(&old);
-            dropped += 1;
-        }
-        if dropped > 0 {
-            self.count_dropped(dropped);
-        }
+        self.bound_receive(queue, order)
     }
 
     /// Delivers the datagrams held for peer streams that opened, in
@@ -1869,14 +1893,23 @@ impl SessionCore {
         let ready: Vec<_> = d
             .waiting
             .take_opened(opened)
-            .inspect(|w| super::debit(&mut d.recv_bytes, w.cost()))
+            .inspect(|w| {
+                d.index
+                    .remove(Queue::Unopened(w.stream_id), w.order, w.data.len());
+            })
             .collect();
         for w in ready {
             self.dgram_mut().counters.received += 1;
             if w.channel {
                 self.dgram_mut().counters.received_channel += 1;
             }
-            if !self.stream_datagram_arrived(w.stream_id, w.context, w.sequence, w.data) {
+            if !self.stream_datagram_arrived(
+                w.stream_id,
+                w.context,
+                w.sequence,
+                w.data,
+                Some((w.order, w.at)),
+            ) {
                 self.occupy_datagram(w.sequence, false);
             }
         }
@@ -1893,6 +1926,7 @@ impl SessionCore {
         let mut dropped = 0;
         if let Some(d) = self.dgram.as_deref_mut() {
             while let Some(entry) = d.waiting.take_due(now) {
+                d.stats.receive_drops.deadline += 1;
                 d.release_waiting_slot(&entry);
                 dropped += 1;
             }
@@ -1906,69 +1940,73 @@ impl SessionCore {
     /// context: queued for the application at once without a receive
     /// limiter; with one, held for the driver, which asks the limiter
     /// outside the lock ([`SessionCore::take_received_datagrams`]). Every
-    /// datagram held, whether waiting for the limiter
-    /// or queued, counts in the session's datagram bytes: the oldest waiting ones make room, and
-    /// one that still does not fit is dropped.
+    /// datagram counts toward the receive total. The longest queue by
+    /// payload bytes gives up its oldest entry first.
     fn datagram_arrived(
         &mut self,
         stream: Option<(StreamKey, u64)>,
         sequence: Option<u64>,
         data: super::Chunk,
     ) -> bool {
-        let recv_bytes_cap = self.config.datagram_receive_bytes;
-        if self.config.datagram_limiter.receive.is_none() {
-            if stream.is_none() {
-                self.trim_waiting(data.len());
-            }
-            return self.queue_received_datagram(stream, data);
-        }
-        self.trim_waiting(data.len());
-        let len = data.len();
-        let mut dropped = Vec::new();
-        {
-            let d = self.dgram_mut();
-            while d.held_bytes + d.recv_bytes + len > recv_bytes_cap
-                && let Some(old) = d.held.pop_front()
-            {
-                super::debit(&mut d.held_bytes, old.data.len());
-                super::datagram::occupy_window(&mut d.window, old.sequence, false);
-                dropped.push(old.stream);
-            }
-        }
-        for old in dropped {
-            self.drop_received_datagram(old);
-        }
-        let d = self.dgram_mut();
-        if d.held_bytes + d.recv_bytes + len > recv_bytes_cap {
-            self.drop_received_datagram(stream);
-            return false;
-        }
-        d.held_bytes += data.len();
-        d.held.push_back(super::ReceivedDatagram {
-            sequence,
-            stream,
-            data,
-            granted: None,
-        });
-        true
+        self.stage_datagram(stream, sequence, data, None)
     }
 
-    /// Queues a received datagram for the application; `false` when the
-    /// queue refused it (dropped and counted).
+    fn stage_datagram(
+        &mut self,
+        stream: Option<(StreamKey, u64)>,
+        sequence: Option<u64>,
+        mut data: super::Chunk,
+        existing: Option<(u64, Instant)>,
+    ) -> bool {
+        if !self.receive_backing(stream, &mut data) {
+            return false;
+        }
+        let target = stream.map_or(Queue::Session, |(key, _)| Queue::Stream(key));
+        let (order, at) = if let Some((tag, at)) = existing {
+            self.dgram_mut().index.insert(target, data.len(), tag);
+            (tag, at)
+        } else {
+            (self.dgram_mut().index.push(target, data.len()), self.now)
+        };
+        if self.config.datagram_limiter.receive.is_some() {
+            let d = self.dgram_mut();
+            d.held.insert(
+                order,
+                super::HeldDatagram {
+                    at,
+                    sequence,
+                    stream,
+                    data,
+                },
+            );
+            d.unoffered.insert(order);
+        } else {
+            self.queue_received_datagram(stream, data, order, at);
+        }
+        self.bound_receive(target, order)
+    }
+
     pub(super) fn queue_received_datagram(
         &mut self,
         stream: Option<(StreamKey, u64)>,
         data: super::Chunk,
-    ) -> bool {
-        match stream {
-            None => self.queue_session_datagram(data.into_bytes()),
-            Some((key, context)) => {
-                let expires = self
-                    .config
-                    .datagram_config()
-                    .receive_lifetime
-                    .and_then(|lifetime| self.now.checked_add(lifetime));
-                self.queue_stream_datagram(key, context, data, expires)
+        order: u64,
+        at: Instant,
+    ) {
+        if let Some((key, context)) = stream {
+            let expires = self
+                .config
+                .datagram_config()
+                .receive_lifetime
+                .and_then(|ttl| at.checked_add(ttl));
+            self.deliver_stream_datagram(key, context, data, expires, order, at);
+        } else {
+            let q = &mut self.dgram_mut().recv;
+            let notify = q.is_empty();
+            let i = q.partition_point(|entry| entry.2 < order);
+            q.insert(i, (data, at, order));
+            if notify {
+                self.events.push_back(CoreEvent::DatagramReceived);
             }
         }
     }
@@ -1981,45 +2019,12 @@ impl SessionCore {
         self.count_dropped(1);
     }
 
-    /// Queues a session datagram: the oldest session datagrams make room
-    /// (128 at most); one that still does not fit within the session's
-    /// datagram bytes is dropped (`false`).
-    fn queue_session_datagram(&mut self, data: Bytes) -> bool {
-        let recv_queue = self.config.datagram_receive_queue;
-        let recv_bytes_cap = self.config.datagram_receive_bytes;
-        let mut dropped = 0;
-        let held = self.dgram_mut().held_bytes;
-        while (self.dgram_mut().recv.len() >= recv_queue
-            || self.dgram_mut().recv_bytes + held + data.len() > recv_bytes_cap)
-            && let Some((old, _)) = self.dgram_mut().recv.pop_front()
-        {
-            super::debit(&mut self.dgram_mut().recv_bytes, old.len());
-            dropped += 1;
-        }
-        if self.dgram_mut().recv_bytes + held + data.len() > recv_bytes_cap {
-            // Stream queues hold the bytes: drop the new one.
-            self.count_dropped(dropped + 1);
-            return false;
-        }
-        if dropped > 0 {
-            self.count_dropped(dropped);
-        }
-        self.dgram_mut().recv_bytes += data.len();
-        let at = self.now;
-        let was_empty = self.dgram_mut().recv.is_empty();
-        self.dgram_mut().recv.push_back((data, at));
-        if was_empty {
-            self.events.push_back(CoreEvent::DatagramReceived);
-        }
-        true
-    }
-
     /// Queues a stream datagram within the stream's own two bounds, the
     /// count ([`Config::datagram_stream_queue`]) and the bytes
     /// ([`super::DatagramConfig::stream_receive_bytes`]): the stream's oldest datagrams
     /// make room until both hold, each counted as dropped; one larger than
-    /// the bytes alone is kept alone. Stream queues do not count in the
-    /// session's datagram bytes. `false` when the stream is gone.
+    /// the bytes alone is kept alone within the session total.
+    #[cfg(any(test, all(feature = "test-hooks", feature = "tokio")))]
     pub(super) fn queue_stream_datagram(
         &mut self,
         key: StreamKey,
@@ -2027,46 +2032,45 @@ impl SessionCore {
         data: super::Chunk,
         expires: Option<Instant>,
     ) -> bool {
-        let stream_queue = self.config.stream_queue_bound();
-        let stream_bytes = self.config.stream_bytes_bound();
-        let now = self.now;
-        let mut dropped = 0;
-        let len = data.len();
-        let Some(s) = self.streams.get_mut(key) else {
+        let mut data = data;
+        if !self.receive_backing(Some((key, context)), &mut data) {
             return false;
-        };
-        let s = s.datagrams_mut();
-        let dgram = self.dgram.get_or_insert_with(Box::default);
-        let mut refresh_expiry = expires.is_some();
-        while (stream_queue.is_some_and(|bound| s.queue.len() >= bound)
-            || stream_bytes.is_some_and(|cap| s.bytes + len > cap))
-            && let Some(old) = s.queue.pop_front()
-        {
-            super::debit(&mut s.bytes, old.data.len());
-            super::debit(&mut dgram.stream_bytes, old.data.backing_capacity());
-            refresh_expiry |= old.expires.is_some();
-            dropped += 1;
         }
-        s.counts.dropped_recv += dropped;
-        let was_empty = s.queue.is_empty();
-        dgram.stream_bytes += data.backing_capacity();
-        s.queue.push_back(stream::QueuedStreamDatagram {
-            context,
-            data,
-            at: now,
-            expires,
-        });
-        s.bytes += len;
-        if dropped > 0 {
-            self.count_dropped(dropped);
-        }
-        if refresh_expiry {
+        let target = Queue::Stream(key);
+        let order = self.dgram_mut().index.push(target, data.len());
+        self.deliver_stream_datagram(key, context, data, expires, order, self.now);
+        self.bound_receive(target, order)
+    }
+
+    fn deliver_stream_datagram(
+        &mut self,
+        key: StreamKey,
+        context: u64,
+        data: super::Chunk,
+        expires: Option<Instant>,
+        order: u64,
+        at: Instant,
+    ) {
+        self.dgram_mut().stream_bytes += data.backing_capacity();
+        let q = self.streams.get_mut(key).unwrap().datagrams_mut();
+        let was_empty = q.queue.is_empty();
+        let i = q.queue.partition_point(|packet| packet.order < order);
+        q.queue.insert(
+            i,
+            stream::QueuedStreamDatagram {
+                order,
+                context,
+                data,
+                at,
+                expires,
+            },
+        );
+        if expires.is_some() {
             self.refresh_stream_datagram_expiry(key);
         }
         if was_empty {
             self.events.push_back(CoreEvent::StreamDatagram(key));
         }
-        true
     }
 
     pub(super) fn refresh_stream_datagram_expiry(&mut self, key: StreamKey) {
@@ -2101,14 +2105,18 @@ impl SessionCore {
             queue.expiry = None;
             let mut capacity = 0;
             let before = queue.queue.len();
+            let d = self.dgram.as_mut().unwrap();
             queue.queue.retain(|packet| {
                 if packet.expires.is_some_and(|at| at <= now) {
-                    queue.bytes -= packet.data.len();
+                    d.index
+                        .remove(Queue::Stream(key), packet.order, packet.data.len());
+
                     capacity += packet.data.backing_capacity();
                     return false;
                 }
                 true
             });
+            queue.queue.reclaim();
             let expired = (before - queue.queue.len()) as u64;
             queue.counts.dropped_recv += expired;
             queue.counts.expired_recv += expired;
@@ -2116,6 +2124,7 @@ impl SessionCore {
                 queue.codel.idle();
             }
             super::debit(&mut self.dgram_mut().stream_bytes, capacity);
+            self.dgram_mut().stats.receive_drops.deadline += expired;
             self.count_dropped(expired);
             self.refresh_stream_datagram_expiry(key);
         }

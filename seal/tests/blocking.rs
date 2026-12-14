@@ -141,7 +141,9 @@ fn establish_and_join_on_threads() {
         .unwrap();
     pipe.joined().unwrap();
     assert_eq!(*asked.lock().unwrap(), ["hello", "confirm"]);
-    assert!(c.shaping_stats().handshake_measured_bytes > 500);
+    let stats = c.shaping_stats();
+    let handshake = zmux::shaping::AccountStats::of(&stats.accounts, "handshake").unwrap();
+    assert!(handshake.consumed_bytes > 500);
     // Joined here is before the acceptor read the confirmation.
     let begun = Instant::now();
     while s.pipe(pipe.id()).is_none() {
@@ -355,14 +357,9 @@ fn a_shaper_wait_ends_with_the_timeout() {
     });
     let mut cfg = client_config();
     cfg.shaper = Some(shaper.clone());
-    let mut limits = zmux::shaping::Limits::default();
-    limits.profile = Some(zmux::shaping::ProfileLimits::new(
-        10,
-        50_000,
-        540,
-        Duration::from_secs(60),
-    ));
-    cfg.shaping_limits = Some(limits);
+    let mut budget = zmux::shaping::Budget::lightweight();
+    budget.max_added_delay = Duration::from_secs(60);
+    cfg.shaping_budget = Some(budget);
     // The carrier has a closer: the watchdog shuts it during the wait.
     let tcp = TcpListener::bind("127.0.0.1:0").unwrap();
     let carrier = TcpStream::connect(tcp.local_addr().unwrap()).unwrap();

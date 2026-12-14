@@ -7,6 +7,7 @@ use std::io::IoSlice;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
+#[cfg(feature = "tokio")]
 use crate::Chunk;
 #[cfg(feature = "tokio")]
 use crate::proto::session::ChunkBuffer;
@@ -191,6 +192,8 @@ struct BatchAccounting {
 /// Optional state used by message framing and attributed record writes.
 #[derive(Default)]
 struct WriteExtras {
+    // Only the portion beyond one framed record needs a growth grant.
+    batch: Option<crate::proto::memory::CarrierGrant>,
     message: Vec<u8>,
     accounting: Option<BatchAccounting>,
 }
@@ -219,6 +222,14 @@ pub(crate) struct Outbound {
     msg_index: usize,
     /// Where the last walk of the batch ended.
     cursor: PieceCursor,
+    #[cfg(feature = "tokio")]
+    chunks: Option<Box<ChunkBatch>>,
+}
+
+/// Only carriers taking owned chunks need a workspace and a pending list.
+#[cfg(feature = "tokio")]
+#[derive(Default)]
+struct ChunkBatch {
     /// The batch from `pos` on as owned buffers, for a carrier that takes
     /// them (`ChunkWrite`): built up to byte `owned_end` as
     /// write calls need them, taken from `owned_head` on (the carrier
@@ -227,9 +238,7 @@ pub(crate) struct Outbound {
     owned_head: usize,
     owned_end: usize,
     /// The copies of built bytes in `owned`, split off as they are made.
-    #[cfg(feature = "tokio")]
     scratch: ChunkBuffer,
-    #[cfg(feature = "tokio")]
     memory_wait: Option<Arc<crate::proto::memory::BudgetWait>>,
 }
 
@@ -238,6 +247,51 @@ enum Shutdown {
     None,
     Pending,
     Complete,
+}
+
+#[cfg(feature = "tokio")]
+impl ChunkBatch {
+    fn prepare(
+        &mut self,
+        out: &TransmitBuf,
+        cursor: &mut PieceCursor,
+        offset: usize,
+        len: usize,
+        whole: bool,
+        cx: &Context<'_>,
+    ) -> Option<()> {
+        loop {
+            let epoch = self
+                .scratch
+                .space
+                .as_ref()
+                .map(|space| space.domain().release_epoch());
+            if let Some(n) =
+                crate::proto::memory::BudgetWait::attempt(self.memory_wait.as_deref(), || {
+                    out.owned_pieces(
+                        cursor,
+                        offset,
+                        len,
+                        whole,
+                        &mut self.owned,
+                        &mut self.scratch,
+                    )
+                })
+            {
+                self.owned_end += n;
+                self.memory_wait = None;
+                return Some(());
+            }
+            let space = self
+                .scratch
+                .space
+                .as_ref()
+                .expect("an unlimited workspace cannot be denied");
+            if !space.watch(epoch.unwrap(), &mut self.memory_wait, cx.waker()) {
+                return None;
+            }
+        }
+    }
 }
 
 impl Outbound {
@@ -255,13 +309,8 @@ impl Outbound {
             cached: CallLimit::default(),
             msg_index: 0,
             cursor: PieceCursor::default(),
-            owned: Vec::new(),
-            owned_head: 0,
-            owned_end: 0,
             #[cfg(feature = "tokio")]
-            scratch: ChunkBuffer::default(),
-            #[cfg(feature = "tokio")]
-            memory_wait: None,
+            chunks: None,
         }
     }
 
@@ -275,10 +324,20 @@ impl Outbound {
         &self.out
     }
 
-    /// Where the unwritten rest of the batch starts.
+    /// A stream carrier walks the same batch as other carrier types.
     #[cfg(feature = "tokio")]
-    pub(crate) fn pos(&self) -> usize {
-        self.pos
+    pub(crate) fn stream_batch(&mut self) -> (&TransmitBuf, &mut PieceCursor, usize) {
+        (&self.out, &mut self.cursor, self.pos)
+    }
+
+    #[cfg(feature = "tokio")]
+    pub(crate) fn record_batch(&mut self) -> (&TransmitBuf, &mut PieceCursor, usize, &[usize]) {
+        (
+            &self.out,
+            &mut self.cursor,
+            self.pos,
+            &self.out.message_lens()[self.msg_index..],
+        )
     }
 
     /// Bytes of the batch left to write.
@@ -318,26 +377,42 @@ impl Outbound {
     fn finish_io(&mut self) {
         self.finish_accounting();
         self.out.clear_io();
-        self.owned.clear();
-        self.owned_head = 0;
-        self.owned_end = 0;
+        #[cfg(feature = "tokio")]
+        if let Some(batch) = &mut self.chunks {
+            batch.owned.clear();
+            batch.owned_head = 0;
+            batch.owned_end = 0;
+        }
     }
 
-    /// The batch's buffers go while the pipe is idle.
+    /// Return both the allocation and its grant, in that order.
     #[cfg(feature = "tokio")]
     pub(crate) fn release(&mut self) {
-        self.out.shrink();
         if let Some(extra) = &mut self.extra {
             extra.message = Vec::new();
         }
-        self.owned = Vec::new();
-        self.scratch.release_storage();
+        self.release_batch();
+        if self.extra.as_ref().is_some_and(|e| e.accounting.is_none()) {
+            self.extra = None;
+        }
+    }
+
+    fn release_batch(&mut self) {
+        self.out.shrink();
+        #[cfg(feature = "tokio")]
+        if let Some(batch) = &mut self.chunks {
+            batch.owned = Vec::new();
+            batch.scratch.release_storage();
+        }
+        if let Some(extra) = self.extra.as_mut() {
+            extra.batch = None;
+        }
     }
 
     /// The batch's storage is that of a small batch.
     #[cfg(feature = "tokio")]
     pub(crate) fn is_small(&self) -> bool {
-        self.out.is_small()
+        self.extra.is_none() && self.out.is_small()
     }
 
     /// Heap bytes held.
@@ -347,8 +422,47 @@ impl Outbound {
             + self.extra.as_ref().map_or(0, |extra| {
                 size_of::<WriteExtras>() + extra.message.capacity()
             })
-            + self.owned.capacity() * size_of::<Chunk>()
-            + self.scratch.bytes.capacity()
+            + self.chunks.as_ref().map_or(0, |batch| {
+                batch.owned.capacity() * size_of::<Chunk>() + batch.scratch.bytes.capacity()
+            })
+    }
+
+    fn has_batch_grant(&self) -> bool {
+        self.extra
+            .as_ref()
+            .is_some_and(|extra| extra.batch.is_some())
+    }
+
+    fn fits_record_workspace(&self) -> bool {
+        #[cfg(feature = "tokio")]
+        if self
+            .chunks
+            .as_ref()
+            .is_some_and(|batch| batch.owned.capacity() != 0)
+        {
+            return false;
+        }
+        let record = crate::proto::receive::FRAMED_RECORD;
+        let capacity = self.out.capacity();
+        capacity <= record
+            && self
+                .extra
+                .as_ref()
+                .is_none_or(|e| e.message.capacity() <= record - capacity)
+    }
+
+    fn fund_batch(&mut self, core: &Core, requested: usize) -> usize {
+        let record = crate::proto::receive::FRAMED_RECORD;
+        let Some(domain) = core.write_domain() else {
+            return requested;
+        };
+        if requested <= record {
+            return requested;
+        }
+        let extra = self.extra.get_or_insert_default();
+        let bytes = (requested - record) as u64;
+        let granted = crate::proto::memory::CarrierGrant::grow(&mut extra.batch, domain, bytes);
+        record + crate::util::usize_sat(granted.min(bytes))
     }
 
     /// Takes the next batch of pipe `id` from the core, under its lock,
@@ -370,7 +484,7 @@ impl Outbound {
         let blocking = self.calls == Calls::Blocking;
         #[cfg(all(feature = "test-hooks", feature = "tokio", not(loom)))]
         if !blocking {
-            core.driver_work.update(|mut work| {
+            core.count_work(|mut work| {
                 work.batch_rents += 1;
                 work
             });
@@ -383,12 +497,17 @@ impl Outbound {
             Calls::NonBlocking => core.batch_limit(id.pipe, DEFAULT_BATCH, input),
             Calls::Blocking => DEFAULT_BATCH,
         };
+        let batch = self.fund_batch(core, batch);
         self.out.set_max_len(batch);
         if self.framing == Framing::Records {
-            // One message per call, built within the bound.
+            // Each message must fit a call even if the carrier can group several.
             let limit = core.write_call_limit(id.pipe, batch, blocking, input, now);
             #[cfg(feature = "tokio")]
-            let limit = if self.scratch.space.is_some() {
+            let limit = if self
+                .chunks
+                .as_ref()
+                .is_some_and(|batch| batch.scratch.space.is_some())
+            {
                 limit.min(crate::proto::memory::WriteWorkspace::MAX_ROOT)
             } else {
                 limit
@@ -508,76 +627,45 @@ impl Outbound {
     /// built bytes copied once. The carrier leaves what it takes empty.
     #[cfg(feature = "tokio")]
     pub(crate) fn chunks(&mut self, limit: usize, cx: &Context<'_>) -> Option<&mut [Chunk]> {
-        let head = self.owned_head;
+        let message_len = self.message_len();
+        let batch = self.chunks.get_or_insert_default();
+        let head = batch.owned_head;
         if self.framing == Framing::Records {
-            if head == self.owned.len() {
-                self.prepare_chunks(self.pos, self.message_len(), true, cx)?;
+            if head == batch.owned.len() {
+                batch.prepare(&self.out, &mut self.cursor, self.pos, message_len, true, cx)?;
             }
-            let end = (head + 1).min(self.owned.len());
-            return Some(&mut self.owned[head..end]);
+            let end = (head + 1).min(batch.owned.len());
+            return Some(&mut batch.owned[head..end]);
         }
         let limit = limit.min(crate::proto::memory::WriteWorkspace::MAX_ROOT);
         let want = (self.pos + limit).min(self.out.len());
-        if self.owned_end < want {
-            let ready = self.prepare_chunks(self.owned_end, want - self.owned_end, false, cx);
-            if ready.is_none() && head == self.owned.len() {
+        if batch.owned_end < want {
+            let ready = batch.prepare(
+                &self.out,
+                &mut self.cursor,
+                batch.owned_end,
+                want - batch.owned_end,
+                false,
+                cx,
+            );
+            if ready.is_none() && head == batch.owned.len() {
                 return None;
             }
         }
         let mut sum = 0;
         let mut end = head;
-        while end < self.owned.len() && sum < limit {
-            let len = self.owned[end].len();
+        while end < batch.owned.len() && sum < limit {
+            let len = batch.owned[end].len();
             if sum + len > limit {
-                let tail = self.owned[end].split_off(limit - sum);
-                self.owned.insert(end + 1, tail);
+                let tail = batch.owned[end].split_off(limit - sum);
+                batch.owned.insert(end + 1, tail);
                 end += 1;
                 break;
             }
             sum += len;
             end += 1;
         }
-        Some(&mut self.owned[head..end])
-    }
-
-    #[cfg(feature = "tokio")]
-    fn prepare_chunks(
-        &mut self,
-        offset: usize,
-        len: usize,
-        whole: bool,
-        cx: &Context<'_>,
-    ) -> Option<()> {
-        loop {
-            let epoch = self
-                .scratch
-                .space
-                .as_ref()
-                .map(|space| space.domain().release_epoch());
-            if let Some(n) = self.out.owned_pieces(
-                &mut self.cursor,
-                offset,
-                len,
-                whole,
-                &mut self.owned,
-                &mut self.scratch,
-            ) {
-                self.owned_end += n;
-                self.memory_wait = None;
-                return Some(());
-            }
-            let space = self
-                .scratch
-                .space
-                .as_ref()
-                .expect("an unlimited workspace cannot be denied");
-            if !space
-                .domain()
-                .watch(epoch.unwrap(), &mut self.memory_wait, cx.waker())
-            {
-                return None;
-            }
-        }
+        Some(&mut batch.owned[head..end])
     }
 
     #[cfg(feature = "tokio")]
@@ -585,7 +673,9 @@ impl Outbound {
         mut self,
         workspace: Option<Arc<crate::proto::memory::WriteWorkspace>>,
     ) -> Self {
-        self.scratch.space = workspace;
+        if workspace.is_some() {
+            self.chunks.get_or_insert_default().scratch.space = workspace;
+        }
         self
     }
 
@@ -593,10 +683,11 @@ impl Outbound {
     /// one call. A later message waiting for memory leaves this prefix ready.
     #[cfg(feature = "tokio")]
     pub(crate) fn message_batch(&mut self, cx: &Context<'_>) -> Option<&mut [Chunk]> {
-        let head = self.owned_head;
-        if head == self.owned.len() {
+        let end = self.write_end();
+        let batch = self.chunks.get_or_insert_default();
+        let head = batch.owned_head;
+        if head == batch.owned.len() {
             let (mut pos, mut index) = (self.pos, self.msg_index);
-            let end = self.write_end();
             while pos < end {
                 let len = self
                     .out
@@ -604,14 +695,17 @@ impl Outbound {
                     .get(index)
                     .copied()
                     .unwrap_or(self.out.len() - pos);
-                if self.prepare_chunks(pos, len, true, cx).is_none() {
+                if batch
+                    .prepare(&self.out, &mut self.cursor, pos, len, true, cx)
+                    .is_none()
+                {
                     break;
                 }
                 pos += len;
                 index += 1;
             }
         }
-        (head < self.owned.len()).then_some(&mut self.owned[head..])
+        (head < batch.owned.len()).then_some(&mut batch.owned[head..])
     }
 
     /// Tells the core, under its lock, the bytes the carrier took since
@@ -641,6 +735,21 @@ impl Outbound {
         if completed {
             self.shutdown = Shutdown::None;
             core.write_shutdown_complete(id, now);
+        }
+        if done && self.untold == 0 && self.has_batch_grant() {
+            // Return an unused grant as soon as the queue drains. In
+            // particular a handshake should not reserve a bulk batch.
+            // Only expanded Tokio arrays need a grant between bursts.
+            let fits = self.fits_record_workspace();
+            if (fits || self.calls == Calls::Blocking || core.memory_pressure())
+                && !core.wants_write(id)
+            {
+                if fits {
+                    self.extra.as_mut().unwrap().batch = None;
+                } else {
+                    self.release_batch();
+                }
+            }
         }
         shaped || completed || n != 0 && core.state() >= crate::proto::session::State::Closing
     }
@@ -705,12 +814,19 @@ impl Outbound {
             self.finish_io();
             return true;
         }
-        while self.owned.get(self.owned_head).is_some_and(Chunk::is_empty) {
-            self.owned_head += 1;
-        }
-        if self.owned_head == self.owned.len() {
-            self.owned.clear();
-            self.owned_head = 0;
+        #[cfg(feature = "tokio")]
+        if let Some(batch) = &mut self.chunks {
+            while batch
+                .owned
+                .get(batch.owned_head)
+                .is_some_and(Chunk::is_empty)
+            {
+                batch.owned_head += 1;
+            }
+            if batch.owned_head == batch.owned.len() {
+                batch.owned.clear();
+                batch.owned_head = 0;
+            }
         }
         false
     }
@@ -839,7 +955,7 @@ mod tests {
         }
         assert_eq!(got, whole);
         assert!(shared >= payloads.len());
-        assert_eq!(o.owned, Vec::<Chunk>::new());
+        assert_eq!(o.chunks.as_ref().unwrap().owned, []);
     }
 
     /// A message-framed carrier gets one message per call: a message of
@@ -888,6 +1004,136 @@ mod tests {
             o.written(*len);
         }
         assert!(o.is_empty());
+    }
+
+    #[cfg(feature = "tokio")]
+    #[tokio::test]
+    async fn sealed_prefix_respects_call_and_workspace_and_drains_once() {
+        use crate::driver::sealed::seal_carrier;
+        use crate::driver::tokio::{PipeIo, Writer};
+        use crate::proto::memory::WriteWorkspace;
+        use crate::proto::seal::{Opener, Sealer, aes_256_gcm};
+        use std::task::{Poll, Waker};
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        let (batch, payloads) = records(Framing::Records, 16, false);
+        let total = batch.stream_len();
+        let lengths = batch.message_lens().to_vec();
+        let mut out = Outbound::new(Framing::Records, Calls::NonBlocking);
+        out.out = batch;
+        let key = vec![7; 32];
+        let mut check = Opener::new(aes_256_gcm(), key.clone());
+        // A short lower write leaves even the first record incomplete.
+        let (near, mut far) = tokio::io::duplex(64);
+        let mut pipe = seal_carrier(
+            PipeIo::new(near),
+            Sealer::new(aes_256_gcm(), key.clone()),
+            Opener::new(aes_256_gcm(), key),
+        );
+        let Some(Writer::Sealed(writer)) = pipe.writer.as_mut() else {
+            panic!("sealed writer")
+        };
+        let budget = crate::MemoryBudget::new(Some(WriteWorkspace::COST));
+        let grant = budget.0.session().reserve(WriteWorkspace::COST).unwrap();
+        writer.set_workspace(Some(WriteWorkspace::new(grant)));
+        let mut cx = Context::from_waker(Waker::noop());
+        // The call allows two records first, then only 13 fit one root.
+        for (range, limit) in [
+            (0..2, lengths[..2].iter().sum()),
+            (2..15, usize::MAX),
+            (15..16, 1),
+        ] {
+            let plain = lengths[range.clone()].iter().sum::<usize>();
+            let Poll::Ready(Ok(n)) = writer.poll_tcp(&mut cx, &mut out, limit) else {
+                panic!("the progress workspace covers the entire prefix")
+            };
+            assert_eq!(n, plain);
+            let done = out.written(n);
+            if !done {
+                assert!(writer.poll_tcp(&mut cx, &mut out, limit).is_pending());
+            }
+            let receive = async {
+                for index in range {
+                    let mut encrypted = vec![0; usize::from(far.read_u16().await.unwrap())];
+                    far.read_exact(&mut encrypted).await.unwrap();
+                    let message = check.open(&encrypted).unwrap();
+                    assert_eq!(message[..7], [u8::try_from(index).unwrap(); 7]);
+                    assert_eq!(message[7..], payloads[index][..]);
+                }
+            };
+            let (flushed, ()) = tokio::join!(writer.flush(), receive);
+            flushed.unwrap();
+            assert_eq!(budget.used(), WriteWorkspace::COST);
+        }
+        assert!(out.is_empty());
+        assert_eq!(out.untold, total);
+        drop(pipe);
+        assert_eq!(budget.used(), 0);
+    }
+
+    #[test]
+    fn z19_batch_growth_is_optional_and_refunded_at_idle() {
+        let budget = crate::MemoryBudget::new(None);
+        let core = Core::new(
+            Config {
+                memory_budget: Some(budget.clone()),
+                ..Default::default()
+            },
+            Role::Client,
+            None,
+            Instant::now(),
+        )
+        .unwrap();
+        let start = budget.used();
+        let mut out = Outbound::new(Framing::ByteStream, Calls::Blocking);
+        let record = crate::proto::receive::FRAMED_RECORD;
+        budget.set_limit(Some(start)).unwrap();
+        assert_eq!(out.fund_batch(&core, record * 3), record);
+        budget.set_limit(None).unwrap();
+        assert_eq!(out.fund_batch(&core, record * 3), record * 3);
+        assert_eq!(budget.used() - start, (2 * record) as u64);
+        assert_eq!(budget.snapshot().carrier_backing, (2 * record) as u64);
+        assert_eq!(core.stats().memory.carrier_committed, (2 * record) as u64);
+        out.release();
+        assert_eq!(budget.snapshot().carrier_backing, 0);
+        assert_eq!(budget.used(), start);
+    }
+
+    #[cfg(feature = "tokio")]
+    #[test]
+    fn drained_async_batch_reuses_its_grant_until_pressure() {
+        let now = Instant::now();
+        let budget = crate::MemoryBudget::new(None);
+        let mut core = Core::new(
+            Config {
+                memory_budget: Some(budget.clone()),
+                ..Default::default()
+            },
+            Role::Client,
+            None,
+            now,
+        )
+        .unwrap();
+        let start = budget.used();
+        let mut out = Outbound::new(Framing::ByteStream, Calls::NonBlocking);
+        let id = PipeId(0);
+        assert!(!core.wants_write(id));
+        let record = crate::proto::receive::FRAMED_RECORD;
+        assert_eq!(out.fund_batch(&core, DEFAULT_BATCH), DEFAULT_BATCH);
+        out.tell(&mut core, id, now);
+        assert_eq!(budget.used(), start);
+        assert_eq!(out.fund_batch(&core, DEFAULT_BATCH), DEFAULT_BATCH);
+        out.out.push_bytes(&vec![0; record]);
+        out.out.clear_io();
+        assert!(!out.fits_record_workspace());
+        out.tell(&mut core, id, now);
+        let extra = (DEFAULT_BATCH - record) as u64;
+        assert_eq!(budget.used(), start + extra);
+        assert_eq!(budget.snapshot().carrier_backing, extra);
+        budget.set_limit(Some(budget.used())).unwrap();
+        out.tell(&mut core, id, now);
+        assert_eq!(budget.used(), start);
+        assert_eq!(budget.snapshot().carrier_backing, 0);
     }
 
     #[test]

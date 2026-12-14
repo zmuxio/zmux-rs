@@ -322,7 +322,7 @@ async fn a_join_held_by_the_cap_is_pending_and_goes_once_there_is_room() {
 /// A join the acceptor refuses for its cap reports the refusal, though the
 /// joiner retires the attachment at once: to `joined`, to every handle of
 /// the pipe, and to `add_pipe`.
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[tokio::test(start_paused = true)]
 async fn a_refused_join_reports_the_refusal_after_its_retirement() {
     let mut acceptor = config();
     acceptor.session_policy.limits.steady_attachments = 2;
@@ -367,13 +367,22 @@ async fn a_refused_join_reports_the_refusal_after_its_retirement() {
         refused.attached().await,
         Err(PipeError::Failed(zmux::PipeFailure::JoinRefused))
     ));
-    let added = client
+    let retry = client.capacity().peer_retry_at.expect("refusal backoff");
+    let error = client
         .add_pipe(carrier(&listener), PipeOptions::default())
-        .await;
-    assert!(matches!(
-        added.err(),
-        Some(PipeError::Failed(zmux::PipeFailure::JoinRefused))
-    ));
+        .await
+        .unwrap_err();
+    assert!(tokio::time::Instant::now().into_std() >= retry);
+    assert!(
+        matches!(
+            error,
+            zmux::ChangeError::Attempt {
+                reason: zmux::AttemptReason::JoinRefused,
+                error: Some(PipeError::Failed(zmux::PipeFailure::JoinRefused))
+            }
+        ),
+        "{error:?}"
+    );
 }
 
 /// A carrier pair in memory whose two ends export `ends.0` and `ends.1`;

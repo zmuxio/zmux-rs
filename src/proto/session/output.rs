@@ -560,6 +560,16 @@ impl SessionCore {
         self.build_transmit(at, now, out)
     }
 
+    fn history_room(&mut self, pipe: u64, lane: u64) -> usize {
+        if self.mp.is_some()
+            && let Some(domain) = self.write_domain().cloned()
+            && let Some(out) = self.out_mut(pipe)
+        {
+            return out.history_room(lane, &domain);
+        }
+        usize::MAX
+    }
+
     fn build_transmit(&mut self, at: LaneId, now: Instant, out: &mut TransmitBuf) -> Transmit {
         if self.close_flush.is_some() {
             // A graceful close sends its CONNECTION_CLOSE once the streams
@@ -600,6 +610,7 @@ impl SessionCore {
         let carrier_max = self.out_ref(id).and_then(OutPipe::max_record);
         let max_record = carrier_max.map_or(max_record, |m| max_record.min(m));
         let mut w = Records::new(out, max_record);
+        w.history_left.set(self.history_room(id, 0));
         if self.early_retains() {
             w.provisional = Some(self.bootstrap_start());
         }
@@ -632,17 +643,10 @@ impl SessionCore {
             // QX_TRANSPORT_PARAMETERS opens the first record.
             let grease = Some(config::grease_ref(&self.grease));
             let tp = self.local_parameters();
-            // `zmux_pipe_hold` goes with `zmux_multipath` (MULTIPATH 9.1).
-            let flags: &[u64] = if tp.zmux_multipath.is_some() {
-                &[crate::proto::params::id::ZMUX_PIPE_HOLD]
-            } else {
-                &[]
-            };
-            let n = tp.frame_len_with(grease, flags);
+            let n = tp.frame_len(grease);
             w.force(n);
-            w.out.push_with(n, |dst| {
-                tp.encode_frame_with(grease, flags, dst).unwrap_or(0)
-            });
+            w.out
+                .push_with(n, |dst| tp.encode_frame(grease, dst).unwrap_or(0));
             // Without a carrier RTT, a QX_PING request in the first record
             // gives auto-tuning an early sample.
             if id == 0
@@ -916,6 +920,7 @@ impl SessionCore {
             return Transmit::Idle;
         }
         let mut w = Records::new(out, max_record);
+        w.history_left.set(self.history_room(id, n));
         if self.shape.is_some() {
             w.shape = self.shape_lend(id, n, max_record, now);
             w.cover_eligible = self.cover_eligible(id);
@@ -1023,6 +1028,7 @@ impl SessionCore {
     /// Records a retained frame of the current batch (multipath only).
     pub(super) fn log(&mut self, w: &Records<'_>, f: pipes::SentFrame) {
         if let Some(m) = self.batch_log() {
+            w.retain_frame();
             m.txlog.push((w.log_index(), f));
             m.txlog_new = false;
         }
@@ -1057,6 +1063,7 @@ impl SessionCore {
             *at = idx;
             return;
         }
+        w.retain_frame();
         m.txlog
             .push((idx, pipes::SentFrame::Stream { key, off, len, fin }));
         m.txlog_new = true;
@@ -1107,7 +1114,13 @@ impl SessionCore {
 
     /// Writes the `PIPE_PING` pipe `id` wants, when the rate limits allow.
     pub(super) fn write_pipe_ping(&mut self, id: u64, w: &mut Records<'_>, now: Instant) {
-        if self.ping_due(id, now) && w.try_frame(&Frame::PipePing) {
+        if self.ping_due(id, now)
+            && self
+                .write_domain()
+                .cloned()
+                .is_none_or(|domain| self.out_mut(id).is_some_and(|o| o.prepare_ping(&domain)))
+            && w.try_frame(&Frame::PipePing)
+        {
             self.mp_mut().ping_sent(now);
             self.requests.record(now);
             if let Some(o) = self.out_mut(id) {
@@ -1557,7 +1570,7 @@ impl SessionCore {
             explicit_offset: false,
             explicit_len: true,
         };
-        if !w.ensure(header.encoded_len() + usize_sat(len)) {
+        if w.history_left.get() == 0 || !w.ensure(header.encoded_len() + usize_sat(len)) {
             return Err(Full);
         }
         w.stream_header(&header);
@@ -1573,10 +1586,11 @@ impl SessionCore {
         if send.state == SendState::Ready {
             send.state = SendState::Send;
         }
+        self.preamble_change(0, len);
         self.streams.spend(len);
         self.note_lane_frame(key);
         if self.retains() {
-            self.mp_mut().retain(len);
+            self.flight_change((0, 0), (len, 0));
             self.log(
                 w,
                 pipes::SentFrame::Stream {
@@ -1649,9 +1663,10 @@ impl SessionCore {
             self.note_activity(w);
             return Ok(());
         }
-        let before = send.unacked();
+        let before = send.flight();
         let unsent = send.buf.len();
         send.buf.clear_unsent();
+        let removed_pre = send.preamble_left as u64;
         send.preamble_left = 0;
         if mp {
             let m = send.mp_mut();
@@ -1673,10 +1688,11 @@ impl SessionCore {
             // Outside multipath a written reset is acknowledged.
             send.state = SendState::ResetRecvd;
         }
-        let after = send.unacked();
-        self.streams.drop_unsent(unsent);
+        let after = send.flight();
+        self.preamble_change(0, removed_pre);
+        self.drop_unsent(key, unsent);
         if mp {
-            self.mp_mut().retained_changed(before, after);
+            self.flight_change(before, after);
             self.log(w, pipes::SentFrame::Reset { key });
             self.note_activity(w);
         }
@@ -2321,12 +2337,9 @@ impl SessionCore {
         w: &mut Records<'_>,
         contested: bool,
     ) -> Step {
-        let Some(s) = self.streams.get(key) else {
+        let Some(s) = self.streams.get(key).filter(|s| s.goaway.is_none()) else {
             return Step::Done;
         };
-        if s.goaway.is_some() {
-            return Step::Done;
-        }
         if s.id.is_none() {
             let d = di(s.dir);
             if self.streams.local_dir(d).goaway.is_some() {
@@ -2385,7 +2398,8 @@ impl SessionCore {
             let budget = self.retransmit_budget();
             let retained = self.mp().retained();
             let fin_only = self.fin_only(key);
-            if retained >= budget && !fin_only {
+            // Preserve one slot each for control, FIN and reinjection.
+            if (retained >= budget || w.history_left.get() <= 3) && !fin_only {
                 return Step::Budget;
             }
             cap = cap.min(budget.saturating_sub(retained));
@@ -2556,13 +2570,14 @@ impl SessionCore {
                 SendState::DataRecvd
             };
         }
+        self.preamble_change(0, n - app);
         if lanes {
             self.note_lane_frame(key);
         }
         if mp {
             self.replica_bytes(n, false);
             self.batch_stream_bytes += n;
-            self.mp_mut().retain(n);
+            self.flight_change((0, 0), (n, app));
             self.log_new_data(w, key, off, n, fin);
             self.note_activity(w);
             self.bind_on_send(pipe, key, n);
@@ -2642,8 +2657,8 @@ impl SessionCore {
         if let Some(r) = s.recv.as_mut() {
             r.state = RecvState::ResetRead;
         }
-        self.streams.drop_unsent(unsent);
-        self.streams.settle_local_recv(key);
+        self.drop_unsent(key, unsent);
+        self.settle_local_recv(key);
         self.wake_send_waiters();
         self.notify_writable(key);
         self.notify_readable(key);
@@ -2743,6 +2758,7 @@ impl SessionCore {
             }
             send.preamble_left = n;
             send.preamble = Some(bytes);
+            self.preamble_change(n as u64, 0);
             if grease.is_some() {
                 self.grease_tlv_used = true;
             }
@@ -2779,6 +2795,7 @@ impl SessionCore {
     /// once nothing is unsent, and sending changes no
     /// credit, so no `MAX_DATA` or `MAX_STREAM_DATA` would end it.
     pub(super) fn after_send_progress(&mut self, key: StreamKey) {
+        self.retire_capsules(key);
         let mut sent = false;
         if let Some(send) = self.streams.send_mut(key) {
             send.pop_marks();
@@ -2877,6 +2894,7 @@ pub(super) struct Records<'a> {
     pub(super) allow_peer_quality: bool,
     /// A frame that cannot be split was longer than the record limit.
     pub(super) oversized: bool,
+    history_left: std::cell::Cell<usize>,
 }
 
 impl<'a> Records<'a> {
@@ -2912,6 +2930,7 @@ impl<'a> Records<'a> {
             cover_eligible: false,
             allow_peer_quality: false,
             oversized: false,
+            history_left: std::cell::Cell::new(usize::MAX),
         }
     }
 
@@ -3212,6 +3231,11 @@ impl<'a> Records<'a> {
         paid
     }
 
+    fn retain_frame(&self) {
+        self.history_left
+            .set(self.history_left.get().checked_sub(1).unwrap());
+    }
+
     pub(super) fn try_frame(&mut self, f: &Frame<'_>) -> bool {
         self.try_frame_with_origin(f, true)
     }
@@ -3221,6 +3245,19 @@ impl<'a> Records<'a> {
     }
 
     pub(super) fn try_frame_with_origin(&mut self, f: &Frame<'_>, own: bool) -> bool {
+        // Non-retained ACKs and probes must still turn the peer's log over.
+        if self.history_left.get() == 0
+            && !matches!(
+                f,
+                Frame::PipeAck(_)
+                    | Frame::DatagramAck(_)
+                    | Frame::PipePing
+                    | Frame::QxPing(QxPing { response: true, .. })
+                    | Frame::Padding(_)
+            )
+        {
+            return false;
+        }
         let frame_len = f.encoded_len();
         if !self.ensure(frame_len) {
             return false;
@@ -3300,7 +3337,10 @@ impl<'a> Records<'a> {
                 preferred,
             )
         };
-        if self.closed() || want > 0 && (self.data_held() || self.gate_out()) {
+        if self.history_left.get() == 0
+            || self.closed()
+            || want > 0 && (self.data_held() || self.gate_out())
+        {
             return None;
         }
         if self.out.in_record() {
@@ -3362,7 +3402,7 @@ impl<'a> Records<'a> {
         self.out.push_with(n, |dst| h.encode(dst).unwrap_or(0));
     }
 
-    /// Raw datagrams contain externally owned views of unknown capacity.
+    /// Coalesce short payloads and padding with the preceding header.
     pub(super) fn payload(&mut self, b: &[u8]) {
         self.out.push_bytes(b);
     }
@@ -3392,15 +3432,14 @@ mod receive_credit_tests {
         let initial = config.initial_connection_receive_window;
         let half = 100;
         let delta = 2 * half;
-        let extra = ReceiveStore::POSITION_COST * delta;
-        // Window growth leaves one local direction's funding unused.
-        let ledger = Ledger::new(
-            Some(
-                memory::minimum_listener_admission(&config) + ReceiveStore::DIRECTION_COST + extra,
-            ),
-            None,
-        );
-        let hold = ledger.reserve(extra / 2).unwrap();
+        let extra = ReceiveStore::cost(initial + delta) - ReceiveStore::cost(initial);
+        // Keep the next admission and one local direction funded so the
+        // remaining bytes exercise partial growth outside pressure.
+        let entry = memory::minimum_listener_admission(&config);
+        let ledger = Ledger::new(Some(entry + ReceiveStore::DIRECTION_COST + extra));
+        let hold = ledger
+            .reserve(ReceiveStore::cost(initial + delta) - ReceiveStore::cost(initial + half))
+            .unwrap();
         let now = Instant::now();
         let mut core =
             SessionCore::new_in(config.into(), Role::Client, None, now, Some(ledger), 0).unwrap();

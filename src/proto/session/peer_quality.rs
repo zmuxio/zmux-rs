@@ -1,9 +1,10 @@
 //! Peer-reported delivery and the receive path's local ACK timing observations.
 
-use std::collections::{BTreeMap, HashMap, VecDeque};
+use std::collections::{BTreeMap, HashMap, LinkedList};
 use std::time::{Duration, Instant};
 
 use crate::proto::frame::{Frame, MAX_PIPE_QUALITY_SIZE, PipeQuality, PipeQualityEntry};
+use crate::proto::memory::{Ledger, Reservation};
 use crate::proto::varint;
 
 use super::output::Records;
@@ -178,9 +179,7 @@ impl PeerQuality {
                 .received
                 .values()
                 .flat_map(|entry| entry.lanes.values())
-                .map(|lane| {
-                    size_of::<(u64, Timeline)>() + lane.minima.capacity() * size_of::<Timing>()
-                })
+                .map(|lane| size_of::<(u64, Timeline)>() + lane.minima.len() * TIMING_COST)
                 .sum::<usize>()
     }
 }
@@ -266,7 +265,14 @@ struct PeerSample {
 
 #[derive(Debug, Default)]
 struct Timeline {
-    minima: VecDeque<Timing>,
+    // The newest observation is the implicit tail. Keep only strictly
+    // smaller predecessors. Each node owns its grant, including both links.
+    #[expect(
+        clippy::linkedlist,
+        reason = "a deque retains capacity after expiry and requires funding both arrays during growth"
+    )]
+    minima: LinkedList<(Timing, Option<Reservation>)>,
+    omitted: Option<Instant>,
     generation: u64,
     previous: Option<Instant>,
     newest: Option<Timing>,
@@ -280,8 +286,20 @@ struct Timing {
     rtt: Option<Duration>,
 }
 
+const TIMING_COST: usize = size_of::<(Timing, Option<Reservation>, [usize; 2])>();
+
 impl Timeline {
-    fn push(&mut self, sample: Timing, window: Duration) {
+    fn expire(&mut self, now: Instant, window: Duration) {
+        while self
+            .minima
+            .front()
+            .is_some_and(|(x, _)| now.saturating_duration_since(x.at) >= window)
+        {
+            self.minima.pop_front();
+        }
+    }
+
+    fn push(&mut self, sample: Timing, window: Duration, ledger: Option<&std::sync::Arc<Ledger>>) {
         if let Some(last) = self.newest {
             if sample.peer_stamp == last.peer_stamp {
                 return;
@@ -294,28 +312,33 @@ impl Timeline {
                 || u128::from(sample.peer_stamp - last.peer_stamp) * 1000 > gap_ns + allowance
             {
                 self.minima.clear();
+                self.omitted = None;
                 self.previous = None;
                 self.generation += 1;
             } else {
                 self.previous = Some(last.at);
+                self.expire(sample.at, window);
+                while self
+                    .minima
+                    .back()
+                    .is_some_and(|(x, _)| x.offset >= sample.offset)
+                {
+                    self.minima.pop_back();
+                }
+                if gap < window && last.offset < sample.offset {
+                    let grant = ledger.and_then(|d| d.reserve_observation(TIMING_COST as u64));
+                    if ledger.is_some() && grant.is_none() {
+                        // ACK processing continues. A suffix cannot authorize
+                        // an estimate while a missing minimum is still in scope.
+                        self.minima.clear();
+                        self.omitted = Some(last.at);
+                    } else {
+                        self.minima.push_back((last, grant));
+                    }
+                }
             }
         }
         self.newest = Some(sample);
-        while self
-            .minima
-            .front()
-            .is_some_and(|x| sample.at.duration_since(x.at) >= window)
-        {
-            self.minima.pop_front();
-        }
-        while self
-            .minima
-            .back()
-            .is_some_and(|x| x.offset >= sample.offset)
-        {
-            self.minima.pop_back();
-        }
-        self.minima.push_back(sample);
     }
 
     fn projection(
@@ -328,10 +351,17 @@ impl Timeline {
         let previous = self
             .previous
             .filter(|&at| now.duration_since(at) < window)?;
+        if self
+            .omitted
+            .is_some_and(|at| now.saturating_duration_since(at) < window)
+        {
+            return None;
+        }
         let minimum = self
             .minima
             .iter()
-            .find(|x| now.duration_since(x.at) < window)?;
+            .find(|(x, _)| now.duration_since(x.at) < window)
+            .map_or(newest, |(x, _)| *x);
         let nanos = u128::try_from(newest.offset - minimum.offset).ok()?;
         let delay = Duration::new(
             u64::try_from(nanos / 1_000_000_000).ok()?,
@@ -430,6 +460,38 @@ impl SessionCore {
         })
     }
 
+    pub(super) fn timing_deadline(&self) -> Option<Instant> {
+        let window = self.queue_delay_window();
+        self.peer_quality
+            .as_ref()?
+            .received
+            .values()
+            .flat_map(|r| r.lanes.values())
+            .filter_map(|lane| lane.minima.front()?.0.at.checked_add(window))
+            .min()
+    }
+
+    pub(super) fn expire_timing(&mut self, now: Instant) {
+        let window = self.queue_delay_window();
+        if let Some(state) = self.peer_quality.as_mut() {
+            for lane in state
+                .received
+                .values_mut()
+                .flat_map(|r| r.lanes.values_mut())
+            {
+                lane.expire(now, window);
+            }
+        }
+    }
+
+    pub(super) fn clear_timing(&mut self) {
+        if let Some(state) = self.peer_quality.as_mut() {
+            for received in state.received.values_mut() {
+                received.lanes.clear();
+            }
+        }
+    }
+
     pub(super) fn finish_peer_quality(&mut self, record: RecordQuality, now: Instant) {
         let id = self.rx;
         let Some(inp) = self.att(id).and_then(Attachment::inp) else {
@@ -438,7 +500,10 @@ impl SessionCore {
         let lane = inp.lane_number(self.rx_lane);
         let rtt = self.measured_receive_rtt(id).map(|(_, rtt)| rtt);
         let window = self.queue_delay_window();
-        if let Some(peer_stamp) = record.ack_time {
+        if let Some(peer_stamp) = record.ack_time
+            && self.state < State::Closing
+        {
+            let ledger = self.write_domain().cloned();
             let offset = i128::try_from(now.saturating_duration_since(self.clock_epoch).as_nanos())
                 .expect("Duration fits i128")
                 - i128::from(peer_stamp) * 1000;
@@ -458,6 +523,7 @@ impl SessionCore {
                         rtt,
                     },
                     window,
+                    ledger.as_ref(),
                 );
         }
         let Some((sequence, entries)) = record.report else {

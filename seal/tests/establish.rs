@@ -545,8 +545,8 @@ async fn the_handshake_shaper_plans_each_message() {
         let stats = c.shaping_stats();
         assert_eq!(stats.max_added_delay, Duration::from_micros(2000));
         assert_eq!(stats.stall_spent, Duration::from_micros(4000));
-        assert_eq!(stats.wire_spent, 0);
-        assert_eq!(stats.handshake_measured_bytes == 0, no_padding);
+        assert_eq!(consumed(&stats, "cover"), 0);
+        assert_eq!(consumed(&stats, "handshake") == 0, no_padding);
         let s = l.accept().await.unwrap();
         echo_once(&c, &s).await;
         c.close().await;
@@ -672,7 +672,7 @@ async fn a_join_is_shaped_by_the_handshake_shaper() {
         assert_eq!(*server_log.lock().unwrap(), ["reply"]);
         let st = c.shaping_stats();
         match (plan, fail) {
-            (Some(_), false) => assert!(st.handshake_measured_bytes > 500, "{st:?}"),
+            (Some(_), false) => assert!(consumed(&st, "handshake") > 500, "{st:?}"),
             (None, _) => assert_eq!(st.handshake_unplanned, 2, "{st:?}"),
             (Some(_), true) => assert_eq!(st.faults, 2, "{st:?}"),
         }
@@ -1701,7 +1701,7 @@ async fn hook_views_are_built_by_new() {
 #[tokio::test]
 async fn g4_establish_uses_the_sampled_session_profile_before_writing() {
     use std::sync::atomic::{AtomicUsize, Ordering};
-    use zmux::shaping::{Budget, Caps, ProfileLimits, ShapedPipe, Shaper, ShapingBudget};
+    use zmux::shaping::{Budget, Caps, ShapedPipe, Shaper, ShapingBudget};
 
     struct Noop;
     impl Shaper for Noop {
@@ -1720,11 +1720,9 @@ async fn g4_establish_uses_the_sampled_session_profile_before_writing() {
             let samples = samples.clone();
             move || {
                 samples.fetch_add(1, Ordering::Relaxed);
-                Budget::new(
-                    None,
-                    Some(ProfileLimits::new(10, 50_000, 540, delay)),
-                    false,
-                )
+                let mut budget = Budget::lightweight();
+                budget.max_added_delay = delay;
+                budget
             }
         }));
         (config, samples)
@@ -1797,4 +1795,9 @@ async fn secure_bootstrap_handle_waits_for_protocol_rtt() {
         .wait_first_rtt()
         .await
         .unwrap();
+}
+
+/// What the account `name` paid, over the session.
+fn consumed(stats: &zmux::shaping::Stats, name: &str) -> u64 {
+    zmux::shaping::AccountStats::of(&stats.accounts, name).map_or(0, |a| a.consumed_bytes)
 }

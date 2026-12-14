@@ -461,9 +461,7 @@ pub struct PipeOptions {
     pub fate_group: u64,
     /// Joins the attachment held (MULTIPATH Section 9.1): its Hello carries
     /// Status 2 and no first batch, and it carries only keep-alive frames
-    /// until released ([`SessionCore::set_pipe_hold`]). Adding a
-    /// held pipe fails with [`PipeError::NotNegotiated`] when hold is not
-    /// negotiated.
+    /// until released ([`SessionCore::set_pipe_hold`]).
     pub hold: bool,
 }
 
@@ -728,8 +726,14 @@ pub struct PipeFinal {
     reason = "public statistics: each bool reports an independent pipe condition"
 )]
 pub struct PipeStats {
-    /// How ongoing shaping overhead was funded.
-    pub grants: crate::shaping::GrantStats,
+    /// The readings of the budget's accounts for this pipe: its own pipe
+    /// instances in full, and what its units paid from direction accounts.
+    pub accounts: Vec<crate::shaping::AccountStats>,
+    /// The same readings of the local accounts.
+    pub local_accounts: Vec<crate::shaping::AccountStats>,
+    /// Accompanying padding asked less the padding admitted, over this pipe's
+    /// units whose charge could not pay all of it.
+    pub clipped_bytes: u64,
     /// Cover requests committed.
     pub injection_accepted_requests: u64,
     /// Optional record boundaries admitted by shaping.
@@ -746,8 +750,8 @@ pub struct PipeStats {
     pub injection_rejected_rate_limit: u64,
     /// Cover requests refused because the available room was insufficient.
     pub injection_rejected_clipped_room: u64,
-    /// Cover requests refused because cover credit was insufficient.
-    pub injection_rejected_insufficient_cover_credit: u64,
+    /// Cover requests refused because their charge had too little credit.
+    pub injection_rejected_insufficient_credit: u64,
     /// Cover requests refused because of the overhead limit.
     pub injection_rejected_overhead_limit: u64,
     /// The committed directional health of the attachment.
@@ -1050,6 +1054,7 @@ pub(crate) struct Mp {
     pings: crate::proto::session::pipes::RateLimiter<8>,
     /// Retained, unacknowledged stream bytes.
     retained: u64,
+    pub(in crate::proto::session) preamble_in_flight: u64,
     /// The running aggregates of the scheduled stream directions, brought
     /// up to date on read (`SessionCore::ledger`).
     ledger: std::cell::RefCell<crate::proto::session::ledger::Ledger>,
@@ -1088,7 +1093,6 @@ pub(super) struct JoinControl {
     pub(super) pending: super::join::PendingPeers,
     pub(super) peer_sources: std::collections::HashMap<u64, super::CarrierHalfSources>,
     physical_failures: super::health::PhysicalFailures,
-    members: std::collections::HashMap<PipeId, super::capacity::MemberBinding>,
     #[cfg(all(any(feature = "tokio", feature = "blocking"), not(loom)))]
     rotation: std::collections::HashMap<crate::MemberId, MemberRotation>,
     #[cfg(all(any(feature = "tokio", feature = "blocking"), not(loom)))]
@@ -1122,8 +1126,7 @@ impl JoinControl {
     pub(super) fn idle(&self) -> bool {
         let idle = self.pending.is_empty()
             && self.peer_sources.is_empty()
-            && self.physical_failures.0.is_empty()
-            && self.members.is_empty();
+            && self.physical_failures.0.is_empty();
         #[cfg(all(any(feature = "tokio", feature = "blocking"), not(loom)))]
         let idle =
             idle && self.receive.is_empty() && !self.receive_changed && self.rotation.is_empty();
@@ -1242,6 +1245,11 @@ impl Mp {
         }
     }
 
+    #[cfg(all(feature = "test-hooks", feature = "tokio", not(loom)))]
+    pub(crate) fn control_bytes(&self) -> usize {
+        self.join_control.as_deref().map_or(0, size_of_val)
+    }
+
     /// Heap bytes the multipath state holds besides the attachments.
     pub(crate) fn heap_bytes(&self) -> usize {
         size_of::<Self>()
@@ -1284,22 +1292,14 @@ impl Mp {
         self.retained
     }
 
-    /// `n` more stream bytes are retained.
-    #[inline]
-    pub(crate) fn retain(&mut self, n: u64) {
-        self.retained += n;
-    }
-
-    /// `n` retained stream bytes are released.
-    #[inline]
-    pub(crate) fn release(&mut self, n: u64) {
-        self.retained = self.retained.saturating_sub(n);
-    }
-
-    /// A direction's retained bytes went from `before` to `after`.
-    #[inline]
-    pub(crate) fn retained_changed(&mut self, before: u64, after: u64) {
-        self.retained = (self.retained + after).saturating_sub(before);
+    pub(in crate::proto::session) fn change_flight(
+        &mut self,
+        before: (u64, u64),
+        after: (u64, u64),
+    ) {
+        self.retained = self.retained - before.0 + after.0;
+        self.preamble_in_flight =
+            self.preamble_in_flight - (before.0 - before.1) + (after.0 - after.1);
     }
 
     // ---- the PIPE_PING limit --------------------------------------------------------
@@ -1470,6 +1470,33 @@ fn sequenced_datagram_replica_burst(local_cap: u64, peer_cap: u64) -> u64 {
 impl SessionCore {
     // ---- setup ------------------------------------------------------------------
 
+    /// Checks both endpoints' Secret Flags when both sent `zmux_multipath`
+    /// in the family (MULTIPATH Section 9), before any feature is enabled:
+    /// flags that differ, or no common source on a first pipe that is a
+    /// secure carrier, are a `TRANSPORT_PARAMETER_ERROR`; no common source
+    /// on another carrier leaves multipath out of use.
+    pub(in crate::proto::session) fn check_secret_flags(
+        &self,
+        local: &TransportParameters,
+        peer: &TransportParameters,
+    ) -> Result<(), Error> {
+        if !local.zmux_family || !peer.zmux_family {
+            return Ok(());
+        }
+        let (Some(l), Some(p)) = (&local.zmux_multipath, &peer.zmux_multipath) else {
+            return Ok(());
+        };
+        match keys::select_secret_source(l.secret_flags, p.secret_flags) {
+            keys::SecretFlags::Selected(_) => Ok(()),
+            keys::SecretFlags::NoSource if self.first_pipe_mode.is_none() => Ok(()),
+            keys::SecretFlags::NoSource | keys::SecretFlags::Differ => Err(Error::new(
+                T::TRANSPORT_PARAMETER_ERROR,
+                0,
+                "Secret Flags that do not select one source",
+            )),
+        }
+    }
+
     /// Multipath is in use: derive the keys and limits.
     pub(in crate::proto::session) fn mp_setup(
         &mut self,
@@ -1481,20 +1508,11 @@ impl SessionCore {
         let (Some(l), Some(p)) = (&local.zmux_multipath, &peer.zmux_multipath) else {
             return;
         };
-        let source = match keys::select_secret_source(l.secret_flags, p.secret_flags) {
-            keys::SecretFlags::NoSource if self.first_pipe_mode.is_none() => return,
-            keys::SecretFlags::NoSource | keys::SecretFlags::Differ => {
-                self.protocol_error(
-                    Error::new(
-                        T::TRANSPORT_PARAMETER_ERROR,
-                        0,
-                        "Secret Flags that do not select one source",
-                    ),
-                    now,
-                );
-                return;
-            }
-            keys::SecretFlags::Selected(source) => source,
+        // Settled before the features ([`Self::check_secret_flags`]).
+        let keys::SecretFlags::Selected(source) =
+            keys::select_secret_source(l.secret_flags, p.secret_flags)
+        else {
+            return;
         };
         let initiator = self.role == Role::Client;
         let (i_nonce, r_nonce) = if initiator {
@@ -1621,6 +1639,7 @@ impl SessionCore {
             seq: 1,
             pings: crate::proto::session::pipes::RateLimiter::default(),
             retained: 0,
+            preamble_in_flight: 0,
             ledger: std::cell::RefCell::default(),
             detect_from: now,
             inbound_live: true,
@@ -1968,7 +1987,7 @@ impl SessionCore {
         if self.state == State::Establishing {
             return Err(PipeError::NotEstablished);
         }
-        if self.mp.is_none() || (opts.hold && !self.hold_negotiated()) {
+        if self.mp.is_none() {
             return Err(PipeError::NotNegotiated);
         }
         if self.join_pending() {
@@ -1985,9 +2004,11 @@ impl SessionCore {
             return Err(PipeError::InvalidArgument);
         }
         let work = self.reserve_join_work()?;
+        let funding = self.reserve_work(Attachment::CONTROL as u64)?;
         let id = PipeId::allocate(&mut self.mp_mut().next_id)?.get();
         let seq = self.next_att_seq();
         let mut att = Attachment::new(id, true, opts.fate_group, seq);
+        att.fund(funding);
         att.set_attach_by(deadline);
         // The directions of the carrier are the pipe's direction, fixed.
         att.set_options(&PipeOptions {
@@ -2448,13 +2469,6 @@ impl SessionCore {
         mp.seq
     }
 
-    pub(in crate::proto::session) fn member_binding(
-        &self,
-        pipe: PipeId,
-    ) -> Option<&super::capacity::MemberBinding> {
-        self.mp.as_ref()?.join_control.as_ref()?.members.get(&pipe)
-    }
-
     #[cfg(all(any(feature = "blocking", feature = "tokio"), not(loom)))]
     pub(crate) fn set_member_rotation(
         &mut self,
@@ -2534,19 +2548,15 @@ impl SessionCore {
                 .map_or_else(super::DirectionExclusion::default, |candidate| {
                     self.session_policy().exclusion(candidate)
                 });
-            self.mp_mut()
-                .join_control
-                .get_or_insert_default()
-                .members
-                .insert(
-                    pipe,
-                    super::capacity::MemberBinding {
-                        id,
-                        candidate,
-                        expected,
-                        attachments,
-                    },
-                );
+            let Some(attachment) = self.att_mut(pipe.0) else {
+                return;
+            };
+            attachment.bind_member(super::capacity::MemberBinding {
+                id,
+                candidate,
+                expected,
+                attachments,
+            });
             self.set_pipe_topology_exclusion(pipe, exclusion, self.now);
         }
     }
@@ -2596,6 +2606,7 @@ impl SessionCore {
     pub(in crate::proto::session) fn insert_attachment(&mut self, att: Attachment) -> usize {
         let pos = self.atts.insert(att);
         if let Some(mp) = &mut self.mp {
+            mp.tiers_mut().inbound_generation += 1;
             mp.acks_mut().invalidate_backlog();
         }
         self.views_changed();
@@ -2871,6 +2882,9 @@ impl SessionCore {
             return;
         };
         self.cancel_pipe_lane_open(id);
+        if let Some(mp) = &mut self.mp {
+            mp.tiers_mut().inbound_generation += 1;
+        }
         if self.atts.at(i).deferred() {
             let pending = self.atts.at_mut(i);
             pending.fail();
@@ -2984,10 +2998,9 @@ impl SessionCore {
         }
     }
 
-    /// The pipe's acknowledged position advanced: a suspect pipe whose
-    /// carrier accepts bytes recovers.
-    pub(in crate::proto::session) fn ack_progress(&mut self, id: u64, now: Instant) {
-        if !self.out_mut(id).is_some_and(OutPipe::ack_progress) {
+    /// Either the cumulative ACK or the end of a write hold can arrive last.
+    pub(in crate::proto::session) fn try_recover_pipe(&mut self, id: u64, now: Instant) {
+        if !self.out_mut(id).is_some_and(OutPipe::try_recover) {
             return;
         }
         // A pipe back from SUSPECT is in probation, and may end a suspension.
@@ -3072,7 +3085,6 @@ impl SessionCore {
         self.mp_mut().acks_mut().invalidate_backlog_pipe(id);
         if let Some(control) = &mut self.mp_mut().join_control {
             control.peer_sources.remove(&id);
-            control.members.remove(&PipeId(id));
             #[cfg(all(any(feature = "tokio", feature = "blocking"), not(loom)))]
             {
                 control.receive_changed |= control.receive.remove(&PipeId(id)).is_some();
@@ -3546,6 +3558,14 @@ impl SessionCore {
         !out || !inb
     }
 
+    /// Marks the first pipe as on the secure carrier with `mode`, keeping
+    /// the configured Secret Flags, for tests of the parameter checks
+    /// ([`Self::set_secure_first_pipe`] also selects the exporter).
+    #[cfg(feature = "test-hooks")]
+    pub fn debug_secure_first_pipe(&mut self, mode: RecordMode) {
+        self.first_pipe_mode = Some(mode);
+    }
+
     /// Whether an interval without a live inbound pipe is open (its
     /// acknowledgements give no samples), for tests.
     #[cfg(feature = "test-hooks")]
@@ -3656,8 +3676,11 @@ impl SessionCore {
         let cover = self.pipe_injection_counts(a.id());
         let (record_splits, record_split_rejected_overhead_limit) =
             self.record_split_counts(Some(a.id()));
+        let (accounts, local_accounts, clipped_bytes) = self.shape_account_stats(a.id());
         PipeStats {
-            grants: self.shape_grant_stats(Some(a.id())),
+            accounts,
+            local_accounts,
+            clipped_bytes,
             record_splits,
             record_split_rejected_overhead_limit,
             injection_accepted_requests: cover.accepted,
@@ -3666,7 +3689,7 @@ impl SessionCore {
             injection_rejected_disabled: cover.disabled,
             injection_rejected_rate_limit: cover.rate_limit,
             injection_rejected_clipped_room: cover.clipped_room,
-            injection_rejected_insufficient_cover_credit: cover.insufficient_cover_credit,
+            injection_rejected_insufficient_credit: cover.insufficient_credit,
             injection_rejected_overhead_limit: cover.overhead_limit,
             health,
             accounting: a.accounting().map(|ledger| ledger.snapshot()),
@@ -3832,6 +3855,9 @@ impl SessionCore {
         let waits = write.refused && write.end.is_some() && self.bytes_wait_for(pipe.0);
         if let Some(o) = self.out_mut(pipe.0) {
             o.write_progress(&write, has_data, waits, now);
+            if o.state() == OutState::Suspect && o.open() {
+                self.try_recover_pipe(pipe.0, now);
+            }
         }
     }
 
@@ -4672,7 +4698,7 @@ impl SessionCore {
                     .is_some_and(|t| now >= t)
             {
                 #[cfg(all(feature = "test-hooks", feature = "tokio", not(loom)))]
-                self.driver_work.update(|mut work| {
+                self.count_work(|mut work| {
                     work.dependency_deadline_fires += 1;
                     work
                 });
@@ -4743,7 +4769,7 @@ mod tests {
         };
 
         let local = TransportParameters {
-            zmux_datagram_family: true,
+            zmux_family: true,
             zmux_multipath: Some(MultipathParameter {
                 secret_flags: secret_flags::PSK,
                 session_nonce: [0; 16],
@@ -4752,9 +4778,9 @@ mod tests {
             ..Default::default()
         };
         let mut peer = local.clone();
-        peer.zmux_datagram_family = false;
+        peer.zmux_family = false;
         assert!(!Features::negotiate(&local, &peer).multipath);
-        peer.zmux_datagram_family = true;
+        peer.zmux_family = true;
         let features = Features::negotiate(&local, &peer);
         assert!(features.multipath && features.same_family);
         assert_eq!(

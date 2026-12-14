@@ -17,40 +17,18 @@ use crate::proto::seal::Error as SealError;
 use crate::proto::seal::join::JoinHello;
 use crate::proto::varint;
 
-/// A change of a listener's memory pressure: it
-/// started (the charges reached the budget) or ended (they
-/// fell below three quarters of it).
+/// A pressure transition on a shared [`crate::MemoryBudget`].
+/// A finite budget enters pressure on exhaustion and leaves below 75%.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-#[non_exhaustive]
-pub struct MemoryPressure {
-    /// The sum of the charges, in bytes, at the transition.
+pub struct PressureEvent {
+    /// Number of this transition, starting at one.
+    pub sequence: u64,
+    /// The sum of the charges at this transition.
     pub used: u64,
-    /// The budget in effect (0 once it was made unlimited).
-    pub budget: u64,
-    /// Pressure started (`true`) or ended.
-    pub active: bool,
-}
-
-/// The hook `on_memory_pressure`: called outside every
-/// lock on the listener's own serial context, never on an I/O path, when
-/// pressure starts and when it ends; free to close sessions. A panic is
-/// ignored.
-// Called by the tokio listener only.
-#[cfg_attr(not(all(feature = "tokio", not(loom))), allow(dead_code))]
-#[derive(Clone)]
-pub struct OnMemoryPressure(pub(crate) std::sync::Arc<dyn Fn(MemoryPressure) + Send + Sync>);
-
-impl OnMemoryPressure {
-    /// The hook calling `f`.
-    pub fn new(f: impl Fn(MemoryPressure) + Send + Sync + 'static) -> Self {
-        Self(std::sync::Arc::new(f))
-    }
-}
-
-impl std::fmt::Debug for OnMemoryPressure {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.write_str("OnMemoryPressure(..)")
-    }
+    /// The live budget, or unlimited.
+    pub limit: Option<u64>,
+    /// True on entry and false on recovery.
+    pub pressure: bool,
 }
 
 /// The default bound on a carrier's first record
@@ -94,20 +72,13 @@ pub struct ListenerLimits {
     pub max_suspended: usize,
     /// The first record or Hello must arrive within this (default 2 s).
     pub first_record_timeout: Duration,
-    /// Budget shared by the listener, its carriers and its sessions (default 1 GiB; `None` is
-    /// unlimited), in place of their own
-    /// [`Config::memory_budget`](crate::Config#structfield.memory_budget).
-    /// Pressure starts when less than one minimum admission remains. It
-    /// limits new work and closes suspended sessions. Pressure ends once
-    /// the sum falls below three quarters of the budget and there is room
-    /// for a minimum admission. A new limit must cover existing charges.
-    pub memory_budget: Option<u64>,
     /// Physical bytes a session may add to its receive-position grant above
     /// the amount admitted at bootstrap. Zero uses a quarter of the current
     /// listener budget (unlimited if the listener budget is unlimited).
     /// A negative value removes the per-session cap. Changes apply to new
-    /// grants, and the listener's shared budget still applies. Under
-    /// pressure the listener favors smaller receive-position grants.
+    /// grants, and the listener's shared budget still applies. Optional
+    /// growth must leave room for replacing one record of unread data.
+    /// Pressure pauses growth without revoking advertised credit.
     pub session_receive_growth_limit: i64,
     /// The prefix an IPv4 source is counted by: its first this many bits
     /// (`None`: [`DEFAULT_SOURCE_PREFIX_V4`], the address on its own; 0 to
@@ -145,7 +116,6 @@ impl Default for ListenerLimits {
             max_pending_per_source: 8,
             max_suspended: 1024,
             first_record_timeout: DEFAULT_FIRST_RECORD_TIMEOUT,
-            memory_budget: Some(super::session::DEFAULT_MEMORY_BUDGET),
             session_receive_growth_limit: 0,
             source_prefix_v4: None,
             source_prefix_v6: None,
@@ -231,8 +201,8 @@ pub struct ListenerConfig {
     /// refuses a new session after its transport parameters with
     /// `CONNECTION_REFUSED`. Concurrent bootstraps can publish in any order.
     pub max_unaccepted: Option<usize>,
-    /// Called when memory pressure starts and ends (unset by default).
-    pub on_memory_pressure: Option<OnMemoryPressure>,
+    /// Shared memory commitments. If omitted, the listener gets a private 1 GiB budget.
+    pub memory_budget: Option<crate::MemoryBudget>,
     /// Bytes at the start of every session locator, for load-balancer
     /// stickiness; random bytes fill the rest of the 16-byte locator. At
     /// most [`MAX_INSTANCE_ID_LEN`] bytes (empty by default).
@@ -666,7 +636,7 @@ impl Default for ListenerConfig {
             max_record_size: 65535,
             accept_sessions: true,
             max_unaccepted: Some(DEFAULT_MAX_UNACCEPTED),
-            on_memory_pressure: None,
+            memory_budget: None,
             instance_id: Vec::new(),
             trusted_proxies: super::trusted::TrustedProxies::new(),
             admission: None,
@@ -848,17 +818,25 @@ pub struct ListenerCore {
 }
 
 impl ListenerConfig {
-    /// Subscribes to what the listener's logger and `on_memory_pressure`
-    /// are told: [`ListenerConfig::logger`] and
-    /// [`ListenerConfig::on_memory_pressure`] become hooks that queue it, at
-    /// most `capacity` log lines and reports unread, and call the ones set
-    /// before, with the subscription semantics of [`crate::Config::events`] (a listener's lines are not a session's: `capacity` bounds them). The listener's
-    /// sessions log and trace through their own configuration's
-    /// subscription.
-    pub fn events(&mut self, capacity: usize) -> crate::proto::host_events::HostEvents {
+    /// Subscribes to listener logs and budget transitions with the same
+    /// queue semantics as [`crate::Config::events`].
+    pub fn events(
+        &mut self,
+        capacity: usize,
+    ) -> Result<crate::proto::host_events::HostEvents, crate::ReserveError> {
         use crate::proto::host_events::{HostEvent, HostEvents};
         let (events, tx) = HostEvents::channel(capacity);
         let log = tx.clone();
+        let budget = self.memory_budget.clone().unwrap_or_default();
+        let bytes = capacity
+            .max(1)
+            .checked_mul(size_of::<HostEvent>())
+            .ok_or(crate::ReserveError::Impossible)?;
+        let subscription = budget.subscribe(
+            std::sync::Arc::new(move |p| tx.push(HostEvent::MemoryPressure(p))),
+            bytes as u64,
+        )?;
+        self.memory_budget = Some(budget);
         let before = self.logger.take();
         self.logger = Some(crate::proto::session::Logger::new(move |level, message| {
             if let Some(b) = &before {
@@ -870,14 +848,8 @@ impl ListenerConfig {
                 message: message.to_owned(),
             });
         }));
-        let before = self.on_memory_pressure.take();
-        self.on_memory_pressure = Some(OnMemoryPressure::new(move |p| {
-            if let Some(b) = &before {
-                b.0(p);
-            }
-            tx.push(HostEvent::MemoryPressure(p));
-        }));
-        events
+        events.set_subscription(subscription);
+        Ok(events)
     }
 
     /// `max_record_size` as a length, saturating where `usize` is narrower.
@@ -975,27 +947,17 @@ impl ListenerCore {
     }
 
     /// Checks the pre-establishment limits.
-    pub fn admit_session(&self, closing: bool, pressure: bool) -> Result<(), &'static str> {
-        if closing {
-            Err("draining")
-        } else if pressure {
-            Err("memory budget")
-        } else {
-            Ok(())
-        }
+    pub fn admit_session(&self, closing: bool) -> Result<(), &'static str> {
+        if closing { Err("draining") } else { Ok(()) }
     }
 
     /// Decides whether the bootstrap can start, before its locator is visible.
     #[cfg(any(feature = "blocking", feature = "tokio"))]
-    pub(crate) fn bootstrap_admission(
-        &self,
-        closing: bool,
-        pressure: bool,
-    ) -> Result<(), BootstrapRefusal> {
+    pub(crate) fn bootstrap_admission(&self, closing: bool) -> Result<(), BootstrapRefusal> {
         if let Some(reason) = self.bootstrap_refusal() {
             return Err(BootstrapRefusal::Drain(reason));
         }
-        self.admit_session(closing, pressure)
+        self.admit_session(closing)
             .map_err(BootstrapRefusal::Capacity)
     }
 

@@ -7,7 +7,7 @@ use std::time::{Duration, Instant};
 
 use crate::util::{f64_of, u64_sat};
 
-use crate::proto::session::ledger::{Expected, Tag};
+use crate::proto::session::ledger::Tag;
 use crate::proto::session::mpath::Mp;
 use crate::proto::session::pipes::{Attachment, Attachments, OutPipe};
 use crate::proto::session::policy::{
@@ -17,7 +17,7 @@ use crate::proto::session::stream::SendPart;
 use crate::proto::session::tier::{Class, Gate};
 use crate::proto::session::{PipeId, SessionCore, StreamKey};
 
-/// The carrier low-water mark in multipath sessions.
+/// Fixed minimum of the multipath low-water formula (SCHEDULER §9).
 pub(in crate::proto::session) const NOTSENT_LOWAT: u64 = 32 * 1024;
 
 /// ECF hysteresis.
@@ -113,6 +113,7 @@ fn placement_rate(atts: &Attachments, a: &Attachment, o: &OutPipe, off: bool) ->
     let est = o.est();
     let from = est.placed_from.get();
     if off
+        || est.inflated()
         || est.rate_measured
         || est.penalized
         || from.is_some_and(|r| est.round >= r.saturating_add(PLACEMENT_ROUNDS))
@@ -125,7 +126,9 @@ fn placement_rate(atts: &Attachments, a: &Attachment, o: &OutPipe, off: bool) ->
         .iter()
         .filter(|q| q.id() != a.id() && q.send_tier() == tier && q.standby() == standby)
         .filter_map(|q| q.out())
-        .filter(|q| (q.est().rate_measured || q.est().penalized) && q.usable(false))
+        .filter(|q| {
+            !q.est().inflated() && (q.est().rate_measured || q.est().penalized) && q.usable(false)
+        })
         .map(|q| q.est().rate)
         .max()
         .unwrap_or(0);
@@ -158,8 +161,7 @@ pub(in crate::proto::session) struct Decision {
     /// Computed when a policy needs them: the reorder budget, the session
     /// send buffer, the active pipe of `session-affinity` and the session's
     /// `spread-round-robin` choice.
-    reorder: OnceCell<u64>,
-    session_buffer: OnceCell<u64>,
+    reorder: OnceCell<Reorder>,
     session_pipe: OnceCell<Option<u64>>,
     round_robin: OnceCell<Option<u64>>,
     /// The `affinity` bindings chosen in the decision, by what they depend
@@ -189,7 +191,6 @@ impl Decision {
     /// on the pipes, which a chunk does not change.
     pub(in crate::proto::session) fn renew(&mut self) {
         self.reorder = OnceCell::new();
-        self.session_buffer = OnceCell::new();
         self.round_robin = OnceCell::new();
         self.bindings.set([None; BINDING_MEMO]);
         self.backlogs.set([None; BACKLOG_MEMO]);
@@ -210,8 +211,19 @@ impl Decision {
             let (q, g) = s.decision_etas(&fresh);
             let same = |a: Option<Eta>, b: Option<Eta>| match (a, b) {
                 (Some(a), Some(b)) => {
-                    (a.queued, a.rate, a.estimate, a.owd.to_bits())
-                        == (b.queued, b.rate, b.estimate, b.owd.to_bits())
+                    (
+                        a.queued,
+                        a.rate,
+                        a.estimate,
+                        a.owd.to_bits(),
+                        a.excess_delay.to_bits(),
+                    ) == (
+                        b.queued,
+                        b.rate,
+                        b.estimate,
+                        b.owd.to_bits(),
+                        b.excess_delay.to_bits(),
+                    )
                 }
                 (a, b) => a.is_none() && b.is_none(),
             };
@@ -240,7 +252,7 @@ impl Decision {
 }
 
 /// What `ETA_p(L)` needs of a pipe at a
-/// decision: `Q_p`, `R_p` as divided by (at least 1), `R_p` as estimated, and
+/// decision: `Q_sched(p)`, `R_p` as divided by (at least 1), `R_p` as estimated, and
 /// the one-way delay in seconds.
 #[derive(Debug, Clone, Copy)]
 pub(in crate::proto::session) struct Eta {
@@ -248,13 +260,33 @@ pub(in crate::proto::session) struct Eta {
     rate: u64,
     estimate: u64,
     owd: f64,
+    excess_delay: f64,
 }
 
 impl Eta {
     /// `ETA_p(L)` in seconds.
     pub(in crate::proto::session) fn of(&self, len: u64) -> f64 {
-        f64_of(self.queued.saturating_add(len)) / f64_of(self.rate) + self.owd
+        self.delay() + f64_of(self.queued) / f64_of(self.rate) + f64_of(len) / f64_of(self.rate)
     }
+
+    fn delay(self) -> f64 {
+        self.owd + self.excess_delay
+    }
+
+    fn residual(mut self, minimum: Option<Duration>, smoothed: Duration, open: Duration) -> Self {
+        let m = minimum.unwrap_or(crate::proto::session::pipes::INITIAL_RTT);
+        let excess = smoothed.max(open).saturating_sub(m).as_secs_f64();
+        let visible = f64_of(self.queued) / f64_of(self.rate);
+        self.excess_delay = (excess - visible).max(0.0);
+        self
+    }
+}
+
+/// The delay spread and common residual use exactly the same usable pipes.
+#[derive(Debug)]
+struct Reorder {
+    budget: f64,
+    common: f64,
 }
 
 /// What an `affinity` binding choice depends on besides the pipes.
@@ -282,6 +314,16 @@ type Backlog = (u8, Option<u64>, u64);
 const BACKLOG_MEMO: usize = 8;
 
 impl SessionCore {
+    /// Only visible wait and binding costs use this estimate. Tier backlog,
+    /// carrier room and counters always read the actual queue from the pipe.
+    fn placement_queue(o: &OutPipe) -> u64 {
+        if o.writable() {
+            o.queued()
+        } else {
+            o.queued().max(NOTSENT_LOWAT)
+        }
+    }
+
     /// How much more a pipe may reinject now: one chunk in all while its
     /// reinjection hold lasts, else no limit.
     pub(in crate::proto::session) fn reinject_room(&self, id: u64) -> u64 {
@@ -305,15 +347,34 @@ impl SessionCore {
                 rate: u64::MAX,
                 estimate: u64::MAX,
                 owd: replay.eta.as_secs_f64(),
+                excess_delay: 0.0,
             };
         }
         let rate = self.placement_rate(a, o);
         Eta {
-            queued: Self::queued(o),
+            queued: Self::placement_queue(o),
             rate: rate.max(1),
             estimate: rate,
             owd: self.owd(o).as_secs_f64(),
+            excess_delay: 0.0,
         }
+        .residual(
+            o.est().min_rtt.get(),
+            o.est().srtt,
+            o.outstanding_age(self.now)
+                .saturating_sub(self.mp.as_deref().map_or(Duration::ZERO, Mp::peer_mad)),
+        )
+    }
+
+    pub(in crate::proto::session) fn refill_horizon(&self) -> f64 {
+        self.atts
+            .iter()
+            .filter_map(|a| {
+                let o = a.out().filter(|o| o.takes_new_data())?;
+                let eta = self.eta_inputs(a, o);
+                Some(eta.owd + f64_of(self.config.spread_chunk as u64) / f64_of(eta.rate))
+            })
+            .fold(0.0, f64::max)
     }
 
     /// The ETA inputs of pipe `id`.
@@ -396,7 +457,6 @@ impl SessionCore {
             takes,
             fastest: gate.and_then(|g| self.fastest_in(&g, tier, chunk)),
             reorder: OnceCell::new(),
-            session_buffer: OnceCell::new(),
             session_pipe: OnceCell::new(),
             round_robin: OnceCell::new(),
             bindings: Cell::new([None; BINDING_MEMO]),
@@ -567,15 +627,14 @@ impl SessionCore {
         send: &SendPart,
         counted_on: Option<u64>,
     ) -> Option<u64> {
-        let sb = *d.session_buffer.get_or_init(|| self.session_send_buffer());
-        let expected = Expected::of(send).bytes(sb);
+        let expected = send.demand();
         let like = (expected, send.priority.urgency() <= 2, counted_on);
         let mut memo = d.bindings.get();
         if let Some((_, pipe)) = memo.iter().flatten().find(|(l, _)| *l == like) {
-            debug_assert_eq!(*pipe, self.binding_choice(key, sb), "unlike bindings");
+            debug_assert_eq!(*pipe, self.binding_choice(key), "unlike bindings");
             return *pipe;
         }
-        let pipe = self.binding_choice(key, sb);
+        let pipe = self.binding_choice(key);
         if let Some(free) = memo.iter_mut().find(|m| m.is_none()) {
             *free = Some((like, pipe));
             d.bindings.set(memo);
@@ -703,7 +762,6 @@ impl SessionCore {
         if all_sampled {
             self.mp_mut().affinity_mut().bindings_stale = false;
         }
-        let sb = self.session_send_buffer();
         for u in 0..self.streams.queue().levels().len() {
             for i in 0..self.streams.queue().level(u).len() {
                 let key = self.streams.queue().level(u)[i].key;
@@ -720,16 +778,16 @@ impl SessionCore {
                 };
                 let stale = all_sampled && b.epoch < epoch;
                 let target = if (provisional && b.provisional) || stale {
-                    self.binding_choice(key, sb)
+                    self.binding_choice(key)
                 } else {
                     let tier = self.att(b.pipe).map_or(top, Attachment::send_tier);
                     if tier <= top {
                         continue;
                     }
                     // Up only, to a tier that passes the test.
-                    self.passing_tier(key, sb)
+                    self.passing_tier(key)
                         .filter(|&t| t < tier)
-                        .and_then(|t| self.binding_pipe(key, sb, Some(t)))
+                        .and_then(|t| self.binding_pipe(key, Some(t)))
                 };
                 if let Some(send) = self.streams.send_mut(key) {
                     send.mp_mut().bound = Some(Binding {
@@ -752,8 +810,8 @@ impl SessionCore {
 
     /// Whether a stream direction counts as bulk for `affinity`: expected
     /// bytes of at least 256 KiB, and not urgent.
-    fn is_bulk(&self, send: &SendPart) -> bool {
-        self.expected_bytes(send) >= SMALL_STREAM && send.priority.urgency() > 2
+    fn is_bulk(send: &SendPart) -> bool {
+        send.demand() >= SMALL_STREAM && send.priority.urgency() > 2
     }
 
     /// Fair shares for bulk `affinity` directions: a bulk direction never
@@ -818,7 +876,7 @@ impl SessionCore {
             let Some(send) = self.streams.send(k) else {
                 continue;
             };
-            if let Some(b) = send.mp().bound.filter(|_| self.is_bulk(send))
+            if let Some(b) = send.mp().bound.filter(|_| Self::is_bulk(send))
                 && let Some(p) = pipes
                     .iter_mut()
                     .find(|p| p.0 == b.move_to.unwrap_or(b.pipe))
@@ -853,7 +911,7 @@ impl SessionCore {
             let mover = self.streams.queue().keys().find(|&k| {
                 matches!(self.policy_for(k), Scheduler::Affinity)
                     && self.streams.send(k).is_some_and(|s| {
-                        self.is_bulk(s)
+                        Self::is_bulk(s)
                             && s.mp()
                                 .bound
                                 .is_some_and(|b| b.pipe == donor && b.move_to.is_none())
@@ -880,22 +938,10 @@ impl SessionCore {
         self.mp_mut().affinity_mut().rebalance_scratch = pipes;
     }
 
-    /// The expected bytes E of a stream direction: what the
-    /// application has written and not yet committed to a pipe, and at
-    /// least its stream send buffer limit
-    /// while a write on it waits for send-buffer space. A bulk writer thus
-    /// counts with a whole stream buffer even when the fair share of the
-    /// session buffer gives it less (with 16 bulk streams each holds a
-    /// sixteenth, which would make every one look small and bind all of
-    /// them to the lowest-delay pipe).
-    fn expected_bytes(&self, send: &SendPart) -> u64 {
-        Expected::of(send).bytes(self.session_send_buffer())
-    }
-
     /// The most-preferred tier whose binding wait (`Q_t` + `A_t`) / `R_t` is at
     /// most the overflow delay for a stream direction, with
     /// the session send buffer `sb` in force.
-    fn passing_tier(&self, key: StreamKey, sb: u64) -> Option<u64> {
+    fn passing_tier(&self, key: StreamKey) -> Option<u64> {
         let d = self.overflow_delay().as_secs_f64();
         let views = self.views();
         let ledger = self.ledger()?;
@@ -905,8 +951,8 @@ impl SessionCore {
                 let a = self.atts.at(i);
                 if let Some(o) = a.out() {
                     wait = wait
-                        .saturating_add(Self::queued(o))
-                        .saturating_add(ledger.load(a.id(), key, sb));
+                        .saturating_add(Self::placement_queue(o))
+                        .saturating_add(ledger.load(a.id(), key));
                     rate = rate.saturating_add(o.est().rate.max(1));
                 }
             }
@@ -921,18 +967,17 @@ impl SessionCore {
     /// directions bind in the most-preferred tier, and the others where
     /// they get the largest share of capacity over all usable tiers, so
     /// that bulk directions spread in proportion to capacity and share it
-    /// fairly; such a binding is never moved for lack of room. `sb` is the
-    /// session send buffer in force.
-    fn binding_choice(&self, key: StreamKey, sb: u64) -> Option<u64> {
-        let tier = self.passing_tier(key, sb);
-        self.binding_pipe(key, sb, tier)
+    /// fairly; such a binding is never moved for lack of room.
+    fn binding_choice(&self, key: StreamKey) -> Option<u64> {
+        let tier = self.passing_tier(key);
+        self.binding_pipe(key, tier)
     }
 
     /// The pipe within `tier` (or, `None`, the fallback when no tier
     /// passes) for a stream direction.
-    fn binding_pipe(&self, key: StreamKey, sb: u64, tier: Option<u64>) -> Option<u64> {
+    fn binding_pipe(&self, key: StreamKey, tier: Option<u64>) -> Option<u64> {
         let send = self.streams.get(key)?.send.as_ref()?;
-        let expected = Expected::of(send).bytes(sb);
+        let expected = send.demand();
         let small = expected < SMALL_STREAM || send.priority.urgency() <= 2;
         let views = self.views();
         let ledger = self.ledger()?;
@@ -948,8 +993,8 @@ impl SessionCore {
                 let o = a.out()?;
                 let mut score = views.owd(o).as_secs_f64();
                 if !small {
-                    let load = Self::queued(o)
-                        .saturating_add(ledger.load(a.id(), key, sb))
+                    let load = Self::placement_queue(o)
+                        .saturating_add(ledger.load(a.id(), key))
                         .saturating_add(expected);
                     score += f64_of(load) / f64_of(o.est().rate.max(1));
                 }
@@ -998,7 +1043,7 @@ impl SessionCore {
         // ECF with the backlog f carries before this direction's last ready
         // byte.
         let u = send.priority.urgency();
-        let ready = ready.min(send.max_data.saturating_sub(send.offset));
+        let ready = send.demand().min(send.max_data.saturating_sub(send.offset));
         let share = self.round_robin_share(send).then_some(ready);
         let (backlog, beta) = self.ecf_backlog(d, u, share, chunk);
         if eta_p > (1.0 + beta) * f.of(backlog + chunk) {
@@ -1021,21 +1066,21 @@ impl SessionCore {
         send.priority.incremental() && !self.config.hooks.no_ecf_share
     }
 
-    /// BLEST: the fast pipe `f` does not stall on
-    /// the window while a chunk arrives at `eta_p` over the slower pipe.
-    /// All of F = `R_f` x (`ETA_p` - `OWD_f`) must fit the session's credit and
-    /// the reorder budget; the stream's own credit takes F / n, its share
-    /// of f among the `n` directions of its level served in turns.
-    fn blest_ok(&self, d: &Decision, f: Eta, eta_p: f64, stream_room: u64, n: u64) -> bool {
-        let need = f64_of(f.estimate) * (eta_p - f.owd).max(0.0);
-        need <= f64_of(self.blest_room(d)) && need / f64_of(n) <= f64_of(stream_room)
+    /// Both credits cover the full wait. Only bytes that can overtake the
+    /// slow chunk count against the reorder budget.
+    fn blest_need(&self, d: &Decision, fast: Eta, arrival: f64) -> Option<f64> {
+        let reorder = d.reorder.get_or_init(|| self.reorder_budget(d.gate));
+        let rate = f64_of(fast.estimate);
+        let wait = (arrival - fast.owd).max(0.0);
+        let need = rate * wait;
+        (need <= f64_of(self.streams.send_flow().room())
+            && rate * (wait - reorder.common).max(0.0) <= reorder.budget)
+            .then_some(need)
     }
 
-    /// W of BLEST but for the stream's credit: the smaller of the session's
-    /// remaining send credit and the reorder budget.
-    fn blest_room(&self, d: &Decision) -> u64 {
-        let session_room = self.streams.send_flow().room();
-        session_room.min(*d.reorder.get_or_init(|| self.reorder_budget()))
+    fn blest_ok(&self, d: &Decision, f: Eta, eta_p: f64, stream_room: u64, n: u64) -> bool {
+        self.blest_need(d, f, eta_p)
+            .is_some_and(|need| need / f64_of(n) <= f64_of(stream_room))
     }
 
     /// Whether `spread-eta` puts the directions of urgency `u` with a whole
@@ -1068,13 +1113,10 @@ impl SessionCore {
         if !ecf(None) {
             return Some(false);
         }
-        let need = f64_of(f.estimate) * (eta_p - f.owd).max(0.0);
-        let w = self.blest_room(d);
-        if need > f64_of(w) {
-            Some(false)
-        } else if need <= f64_of(w.min(whole))
-            && (self.config.hooks.no_ecf_share || ecf(Some(whole)))
-        {
+        let Some(need) = self.blest_need(d, f, eta_p) else {
+            return Some(false);
+        };
+        if need <= f64_of(whole) && (self.config.hooks.no_ecf_share || ecf(Some(whole))) {
             // The smallest backlog passes too.
             Some(true)
         } else {
@@ -1123,30 +1165,33 @@ impl SessionCore {
     }
 
     /// The reorder budget.
-    pub(in crate::proto::session) fn reorder_budget(&self) -> u64 {
+    fn reorder_budget(&self, gate: Option<Gate>) -> Reorder {
         let session_room = self.streams.send_flow().room();
         // The rate of every live pipe, the delay spread of those that take
         // new data, whatever their tier.
         let mut sum_rate = 0u64;
-        let mut min_owd: Option<Duration> = None;
-        let mut max_owd = Duration::ZERO;
-        for o in self
-            .atts
-            .iter()
-            .filter_map(|a| a.out())
-            .filter(|o| o.is_live())
-        {
+        let mut common = f64::INFINITY;
+        let mut low = f64::INFINITY;
+        let mut high = 0.0_f64;
+        for a in &self.atts {
+            let Some(o) = a.out().filter(|o| o.is_live()) else {
+                continue;
+            };
             sum_rate = sum_rate.saturating_add(o.est().rate);
-            if o.takes_new_data() {
-                let d = self.owd(o);
-                min_owd = Some(min_owd.map_or(d, |m| m.min(d)));
-                max_owd = max_owd.max(d);
+            if gate.is_some_and(|g| g.usable(a)) {
+                let eta = self.eta_inputs(a, o);
+                common = common.min(eta.excess_delay);
+                let delay = eta.delay();
+                low = low.min(delay);
+                high = high.max(delay);
             }
         }
-        let spread = max_owd.saturating_sub(min_owd.unwrap_or_default());
-        let budget =
-            2.0 * f64_of(sum_rate) * spread.as_secs_f64() + f64_of(self.config.spread_chunk as u64);
-        session_room.min(u64_sat(budget))
+        let spread = (high - low).max(0.0);
+        let budget = 2.0 * f64_of(sum_rate) * spread + f64_of(self.config.spread_chunk as u64);
+        Reorder {
+            budget: budget.min(f64_of(session_room)),
+            common: if common.is_finite() { common } else { 0.0 },
+        }
     }
 
     /// Whether a stream direction has a round-robin policy of its own (its
@@ -1566,7 +1611,7 @@ impl SessionCore {
             req.frames.push(FrameInfo {
                 stream: s.id,
                 urgency: send.priority.urgency(),
-                len: send.buf.len(),
+                len: send.demand(),
                 last_pipe: send.mp().bound.map(|b| PipeId(b.pipe)),
                 eligible_tier: Some(gate.top()),
             });
@@ -1582,11 +1627,12 @@ impl SessionCore {
             // The usable pipes: not a JOINING one while another is usable
             // (rule S1).
             let o = a.out().filter(|o| o.takes_new_data() && class.usable(a))?;
+            let rtt = self.rtt_of(Some(o));
             Some(PipeSnapshot {
                 pipe: PipeId(a.id()),
                 state: o.public_state(),
-                srtt: o.est().srtt,
-                rttvar: o.est().rttvar,
+                srtt: rtt.srtt,
+                rttvar: rtt.rttvar,
                 rate: o.est().rate,
                 unsent: o.queued(),
                 in_flight: o.in_flight(),
@@ -1709,12 +1755,7 @@ impl SessionCore {
             }
         }
         let budget = u64_sat(4.0 * sum);
-        // Capped by the `max` of `send_buffer` (no fixed cap).
-        let max = self
-            .send_buffer_limit()
-            .max(self.config.send_buffer)
-            .max(1 << 20);
-        budget.clamp(1 << 20, max)
+        budget.max(1 << 20)
     }
 }
 

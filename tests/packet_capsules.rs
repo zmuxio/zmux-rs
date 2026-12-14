@@ -26,9 +26,10 @@ use std::time::Duration;
 
 use bytes::Bytes;
 use common::{connect, duplex, eventually, paused, watchdog};
-use zmux::helpers::{PacketError, PacketOptions, PacketStream, SendPolicy, Sent};
+use zmux::PacketError;
+use zmux::helpers::{PacketOptions, PacketStream, SendPolicy, Sent};
 use zmux::{
-    Cap, ClockDomain, Config, DatagramConfig, DatagramDeadline, DatagramError, DatagramSendOptions,
+    Cap, ClockDomain, Config, DatagramConfig, DatagramDeadline, DatagramSendOptions,
     MonotonicClock, Session, StreamError, VarInt,
 };
 
@@ -278,7 +279,7 @@ fn z3_t8_a_reset_drops_the_queue_as_a_closed_flow() {
         assert_eq!(r.a.datagram_stats().capsules_dropped_send.closed_flow, 4);
         assert!(matches!(
             r.p.try_send(0, pkt(9, P)),
-            Err(PacketError::Datagram(DatagramError::ClosedStream))
+            Err(PacketError::Closed)
         ));
     });
 }
@@ -468,8 +469,10 @@ fn a_committed_unsent_capsule_takes_a_stream_entry() {
     });
 }
 
+/// Z3-T13 (Z17): under `PreferDatagram` a packet above only the carrier's
+/// record limit cannot be sent as a datagram, so it goes as a capsule.
 #[test]
-fn z3_t13_prefer_datagram_above_only_the_record_limit_is_too_large() {
+fn z3_t13_prefer_datagram_above_only_the_record_limit_is_a_capsule() {
     paused(async {
         let ((x, _), (y, _)) = duplex(1 << 20);
         let x = x.with_max_record(8192).unwrap();
@@ -479,11 +482,10 @@ fn z3_t13_prefer_datagram_above_only_the_record_limit_is_too_large() {
         send.pin_id().unwrap();
         let _far = watchdog(10, "accept", b.accept_bi()).await.unwrap();
         let mut p = PacketStream::new(send, recv);
-        let e = p.try_send(0, pkt(0, 12_000)).unwrap_err();
-        assert!(matches!(e, PacketError::TooLarge { .. }), "{e:?}");
-        assert_eq!(p.send(pkt(1, 12_000)).await.unwrap_err(), e);
+        assert_eq!(p.try_send(0, pkt(0, 12_000)), Ok(Sent::Capsule));
+        assert_eq!(p.send(pkt(1, 12_000)).await, Ok(Sent::Capsule));
         let s = p.stats();
-        assert_eq!((s.dropped_too_large, s.sent_capsules), (2, 0));
+        assert_eq!((s.dropped_too_large, s.sent_capsules), (0, 2));
         assert_eq!(p.try_send(0, pkt(2, 4000)), Ok(Sent::Datagram));
     });
 }

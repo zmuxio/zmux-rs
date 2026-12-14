@@ -5,6 +5,8 @@
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
+#[path = "common/budgets.rs"]
+mod budgets;
 #[path = "common/clock.rs"]
 #[allow(dead_code, reason = "the clock stands still here: never advanced")]
 mod clock;
@@ -13,9 +15,7 @@ use clock::ManualClock;
 use zmux::{ClockDomain, MonotonicClock};
 
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
-use zmux::shaping::{
-    Factory, ProfileLimits, RecordPlan, RecordView, RuntimeReason, ShapedPipe, Shaper,
-};
+use zmux::shaping::{Factory, RecordPlan, RecordView, RuntimeReason, ShapedPipe, Shaper};
 use zmux::{Config, Listener, ListenerConfig, PipeIo, Session};
 
 const LIMIT: Duration = Duration::from_secs(10);
@@ -62,12 +62,11 @@ async fn first_record(floor: u64) -> (usize, usize, u64) {
     config.clock_domain = domain;
     config.shaper = Some(factory);
     // The budget's deployment limits, which the local ones allow.
-    let profile = ProfileLimits::new(10, 50_000, floor, Duration::from_micros(2000));
     let mut limits = zmux::shaping::Limits::default();
-    limits.profile = Some(profile);
+    budgets::local_window(&mut limits, 10, 50_000, floor);
     config.shaping_limits = Some(Box::new(limits));
     config.shaping_budget = Some(zmux::shaping::ShapingBudget::new(move || {
-        zmux::shaping::Budget::new(None, Some(profile), false)
+        budgets::window(10, 50_000, floor, Duration::from_micros(2000))
     }));
     let listener = Listener::new(config, ListenerConfig::default()).unwrap();
     let (mut ours, theirs) = tokio::io::duplex(1 << 16);
@@ -112,9 +111,9 @@ async fn first_record(floor: u64) -> (usize, usize, u64) {
     // The padding the plan added, as the overhead ledger consumed it once
     // the carrier took the record.
     let padding = stats
-        .ledger
-        .policy
-        .map_or(0, |w| usize::try_from(w.consumed_bytes).unwrap());
+        .account("ongoing")
+        .and_then(|w| w.window_bytes)
+        .map_or(0, |w| usize::try_from(w).unwrap());
     drop(server);
     drop(client);
     relay.abort();

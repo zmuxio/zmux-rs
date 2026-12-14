@@ -123,15 +123,16 @@ impl<'a> Progress<'a> {
     }
 
     fn late(&self) -> bool {
-        if !self.sealed.load(Relaxed) {
-            return false;
-        }
-        debug_assert!(
-            false,
+        let sealed = self.sealed.load(Relaxed);
+        #[cfg(any(test, debug_assertions))]
+        assert!(
+            !sealed,
             "splice progress counted after its final notification"
         );
-        LATE.fetch_add(1, Relaxed);
-        true
+        if sealed {
+            LATE.fetch_add(1, Relaxed);
+        }
+        sealed
     }
 
     fn notify(&self, is_final: bool) {

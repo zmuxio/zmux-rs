@@ -5,8 +5,8 @@
 //!
 //! A driver object that is counted holds a [`Live`] token: it counts one
 //! when created and uncounts when dropped, so the counts follow the objects
-//! on every exit path, unwinding included. Without the feature the token is
-//! an empty type and costs nothing.
+//! on every exit path, unwinding included. The kind is a const generic, so the
+//! token is zero-sized with or without instrumentation.
 
 #[cfg(feature = "test-hooks")]
 use std::sync::atomic::{AtomicUsize, Ordering};
@@ -39,27 +39,20 @@ static COUNTS: [AtomicUsize; 7] = [const { AtomicUsize::new(0) }; 7];
 
 /// One counted resource, for as long as it lives.
 #[derive(Debug)]
-pub(crate) struct Live {
-    #[cfg(feature = "test-hooks")]
-    kind: Kind,
-}
+pub(crate) struct Live<const KIND: usize>;
 
-impl Live {
-    #[cfg_attr(not(feature = "test-hooks"), allow(unused_variables))]
-    pub(crate) fn new(kind: Kind) -> Self {
+impl<const KIND: usize> Live<KIND> {
+    pub(crate) fn new() -> Self {
         #[cfg(feature = "test-hooks")]
-        COUNTS[kind as usize].fetch_add(1, Ordering::Relaxed);
-        Self {
-            #[cfg(feature = "test-hooks")]
-            kind,
-        }
+        COUNTS[KIND].fetch_add(1, Ordering::Relaxed);
+        Self
     }
 }
 
-impl Drop for Live {
+impl<const KIND: usize> Drop for Live<KIND> {
     fn drop(&mut self) {
         #[cfg(feature = "test-hooks")]
-        COUNTS[self.kind as usize].fetch_sub(1, Ordering::Relaxed);
+        COUNTS[KIND].fetch_sub(1, Ordering::Relaxed);
     }
 }
 

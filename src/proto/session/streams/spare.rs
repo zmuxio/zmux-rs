@@ -28,7 +28,6 @@ impl Spare {
         }
     }
 
-    #[cfg(feature = "tokio")]
     pub(super) fn release_send(&mut self) {
         self.send = Vec::new();
     }
@@ -59,5 +58,7 @@ impl Spare {
     pub(super) fn heap_bytes(&self) -> usize {
         self.send.iter().map(SendBuf::capacity).sum::<usize>()
             + self.tuners.len() * size_of::<Tuner>()
+            + self.tuners.capacity() * size_of::<Box<Tuner>>()
+            + self.send.capacity() * size_of::<SendBuf>()
     }
 }

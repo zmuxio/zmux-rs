@@ -223,10 +223,11 @@ pub use proto::limit::{DatagramLimiter, LimitError, Limiter, Permit};
 pub use proto::listener::OnPipeAttached;
 pub use proto::listener::{
     DEFAULT_FIRST_RECORD_TIMEOUT, DEFAULT_SOURCE_PREFIX_V4, DEFAULT_SOURCE_PREFIX_V6, HandleError,
-    ListenerConfig, ListenerLimits, MAX_INSTANCE_ID_LEN, MemoryPressure, OnMemoryPressure,
-    OnReject, RejectAction, RejectError, RejectInfo,
+    ListenerConfig, ListenerLimits, MAX_INSTANCE_ID_LEN, OnReject, PressureEvent, RejectAction,
+    RejectError, RejectInfo,
 };
 pub use proto::listener::{SessionCarrier, SessionConfigAnswer, SessionConfigFn};
+pub use proto::memory::{Attribution, MemoryBudget, MemorySnapshot, ReserveError, SessionMemory};
 pub use proto::meter::{AppBytes, Meter};
 pub use proto::params::{DEFAULT_MAX_LANES, DEFAULT_MAX_RECORD_SIZE};
 pub use proto::params::{Role, TransportParameters};
@@ -239,6 +240,7 @@ pub use proto::prefix_auth::{
 };
 pub use proto::replay::{InvalidReplayConfig, ReplayFilter, ReplayVerdict};
 pub use proto::seal::SessionCrypto;
+pub use proto::session::PacketError;
 pub use proto::session::shaping;
 pub use proto::session::{
     AccountingPolicy, AckDelivery, CandidateOutcome, CandidateResult, Cap, CapacityFloor,
@@ -269,7 +271,7 @@ pub use proto::session::{
     Directions, JoinAuthorization, JoinFirstBatch, MemberId, MemberSnapshot, MonotonicClock,
     PathPreference, RecordMode, RecordPolicy, RecordPolicyInput, SessionPolicy, SessionPolicyError,
 };
-pub use proto::session::{Chunk, ChunkBuffer};
+pub use proto::session::{Chunk, ChunkBuffer, ChunkOwner, WeakChunk};
 pub use proto::session::{InvalidConfig, check_max_record};
 pub use proto::session::{
     PeerDelivery, PeerPhysicalLoss, PeerQualityStats, QualityObservation, QualitySource,
@@ -342,7 +344,9 @@ pub use driver::controller::{
     SessionTarget, TargetCandidate,
 };
 #[cfg(all(any(feature = "tokio", feature = "blocking"), not(loom)))]
-pub use driver::handle::{PreparedRead, StreamDatagram, Written};
+pub use driver::handle::{
+    DatagramReservation, PreparedRead, StreamDatagram, WriteOptions, WriteReservation, Written,
+};
 #[cfg(all(feature = "tokio", not(loom)))]
 pub use driver::listen::{
     AdmissionStats, AdmissionVariants, Listener, ListenerStats, PipeHint, VariantStats,
@@ -453,7 +457,7 @@ pub mod test_hooks {
 
     #[cfg(feature = "tokio")]
     pub use crate::driver::tokio::{
-        driver_work, hold_join_feedback, hold_member_rtt, inbound_silence_deadline,
+        driver_work, hold_join_feedback, hold_member_rtt, idle_layout, inbound_silence_deadline,
         peer_join_claimed, prove_replacement_stability, publish_session_baseline_rtt,
         stale_session_wake, transport_failure, update_session_rtt,
     };
@@ -810,7 +814,7 @@ pub mod test_hooks {
     /// lease slots) before its first lease.
     #[must_use]
     pub fn limit_core_read_leases(
-        core: &crate::proto::session::SessionCore,
+        core: &mut crate::proto::session::SessionCore,
         bytes: usize,
         slots: usize,
     ) -> bool {
@@ -910,7 +914,7 @@ pub mod test_hooks {
 pub mod blocking {
     pub use crate::driver::blocking::{
         Candidate, CapacityChange, CarrierOpener, ChangeAdmission, ControllerOptions, Dial,
-        HandshakeWait, OpenedCarriers, Pipe, PipeIo, RecvStream, SendStream, Session,
+        HandshakeWait, OpenedCarriers, Pipe, PipeIo, RecordRead, RecvStream, SendStream, Session,
         SessionControl, SessionController, WaitError, Watchdog,
     };
     pub use crate::driver::blocking_listen::{InboundTransform, Listener, PipeHint, Presenter};
@@ -936,3 +940,7 @@ pub mod blocking {
 #[cfg(doctest)]
 #[doc = include_str!("../README.md")]
 struct ReadmeDoctests;
+
+#[cfg(all(test, any(feature = "tokio", feature = "blocking"), not(loom)))]
+#[path = "../tests/common/clock.rs"]
+mod test_clock;

@@ -99,13 +99,12 @@ async fn tokio_refuses_sessions_beyond_the_backlog() {
 }
 
 #[test]
-fn a_memory_hook_outside_a_runtime_is_a_configuration_error() {
+fn a_budget_hook_does_not_require_a_runtime() {
     let mut l = ListenerConfig::default();
-    l.on_memory_pressure = Some(zmux::OnMemoryPressure::new(|_| {}));
-    assert!(matches!(
-        zmux::Listener::new(Config::default(), l),
-        Err(zmux::ConnectError::InvalidConfig(_))
-    ));
+    let budget = zmux::MemoryBudget::default();
+    budget.on_pressure(Some(std::sync::Arc::new(|_| {})));
+    l.memory_budget = Some(budget);
+    assert!(zmux::Listener::new(Config::default(), l).is_ok());
 }
 
 #[cfg(feature = "blocking")]

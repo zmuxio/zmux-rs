@@ -1,6 +1,7 @@
 //! Per-stream state: the sending and receiving parts of RFC 9000 Section 3
 //! with the zmux deltas (Reliable Size, preambles, early data).
 
+use crate::util::Reclaim;
 use std::cell::{Cell, RefCell};
 use std::collections::VecDeque;
 use std::num::NonZeroU16;
@@ -15,7 +16,7 @@ use super::recv_store::{ReceiveQueue, ReceiveStore, Source};
 use super::tuner::LazyTuner;
 use super::{Backing, Chunk};
 use crate::proto::frame::{Dir, Priority};
-use crate::proto::memory::{Ledger, WriteRoot};
+use crate::proto::memory::{Ledger, Reservation, WriteRoot};
 use crate::proto::meter::{Count, Meter};
 use crate::util::{CapacityPool, usize_sat};
 
@@ -81,7 +82,10 @@ const IN_FLIGHT: usize = super::DEFAULT_BATCH / CHUNK + 1;
 /// themselves keep none, so an idle stream holds only its tail.
 #[derive(Debug, Default)]
 pub(crate) struct ChunkPool {
-    free: VecDeque<SendTail>,
+    // Shared budgets keep only reclaimable blocks. A private session
+    // keeps a bounded set of charged anchors, including in-flight views.
+    anchors: Vec<SendTail>,
+    directory: Option<Box<Reservation>>,
     pub(super) domain: Option<Arc<Ledger>>,
     cap: usize,
 }
@@ -93,38 +97,110 @@ impl ChunkPool {
         self.cap = usize::try_from(bytes / CHUNK as u64)
             .unwrap_or(usize::MAX)
             .saturating_add(IN_FLIGHT);
-        self.free.truncate(self.cap);
+        self.truncate_idle(self.cap);
     }
 
-    fn put(&mut self, tail: SendTail) {
-        if self.free.len() < self.cap && tail.backing.size == CHUNK {
-            if self.free.len() == self.free.capacity() {
-                let capacity = self.free.capacity().saturating_mul(2).max(4);
-                grow_write_storage(&CHUNK_STORAGE, &mut self.free, capacity);
-            }
-            self.free.push_back(tail);
+    fn truncate_idle(&mut self, cap: usize) {
+        let n = self.anchors.len().saturating_sub(cap);
+        self.anchors.truncate(cap);
+        if n > 0
+            && let Some(d) = &self.domain
+            && d.tracks_idle_cache()
+        {
+            d.usage(|u| u.idle -= (n * CHUNK) as u64);
+        }
+        if cap == 0 && self.directory.is_some() {
+            self.return_directory();
         }
     }
 
-    /// Takes an owned anchor for a released input, once its shared views left.
+    fn return_directory(&mut self) {
+        if self.anchors.capacity() != 0 {
+            give_write_storage(&CHUNK_STORAGE, std::mem::take(&mut self.anchors).into());
+        }
+        self.directory = None;
+    }
+
+    // Pay the peak before growing, including both directory allocations.
+    // A refused optional cache entry simply releases its original root.
+    #[cold]
+    fn grow(&mut self) -> bool {
+        let capacity = self
+            .anchors
+            .capacity()
+            .saturating_mul(2)
+            .max(4)
+            .min(self.cap);
+        let bytes = (capacity * size_of::<SendTail>() + size_of::<Reservation>()) as u64;
+        if let Some(domain) = &self.domain
+            && !domain.tracks_idle_cache()
+        {
+            if let Some(grant) = &mut self.directory {
+                let overlap = (self.anchors.capacity() * size_of::<SendTail>()) as u64;
+                if !grant.resize_growth(bytes + overlap) {
+                    return false;
+                }
+            } else if let Some(grant) = domain.reserve_growth(bytes) {
+                self.directory = Some(Box::new(grant));
+            } else {
+                return false;
+            }
+        }
+        let mut queue = std::mem::take(&mut self.anchors).into();
+        grow_write_storage(&CHUNK_STORAGE, &mut queue, capacity);
+        self.anchors = queue.into();
+        if let Some(grant) = &mut self.directory {
+            assert!(grant.resize(bytes));
+        }
+        true
+    }
+
+    fn put(&mut self, mut tail: SendTail) {
+        if tail.backing.size != CHUNK
+            || self.anchors.len() >= self.cap
+            || self.domain.as_ref().is_some_and(|d| d.pressure())
+        {
+            return;
+        }
+        let private = self.domain.as_ref().is_some_and(|d| !d.tracks_idle_cache());
+        if !private && !tail.bytes.try_reclaim(CHUNK) {
+            return;
+        }
+        if self.anchors.len() == self.anchors.capacity() && !self.grow() {
+            return;
+        }
+        if !private {
+            tail.write = None;
+            if let Some(domain) = &self.domain {
+                domain.usage(|u| u.idle += CHUNK as u64);
+            }
+        }
+        self.anchors.push(tail);
+    }
+
     fn take(&mut self) -> Option<SendTail> {
-        for _ in 0..self.free.len() {
-            let mut tail = self.free.pop_front()?;
-            if tail.bytes.try_reclaim(tail.backing.size) {
-                return Some(tail);
-            }
-            self.free.push_back(tail);
+        let Some(domain) = &self.domain else {
+            return self.anchors.pop();
+        };
+        if !domain.tracks_idle_cache() {
+            // The original token stays with the anchor. Reusing it needs
+            // neither a registry lookup nor a refund/regrant window.
+            let i = self
+                .anchors
+                .iter_mut()
+                .position(|t| t.bytes.try_reclaim(CHUNK))?;
+            return Some(self.anchors.swap_remove(i));
         }
-        None
+        let mut tail = self.anchors.pop()?;
+        domain.usage(|u| u.idle -= CHUNK as u64);
+        tail.write = Some(domain.reserve_write_root(tail.backing)?);
+        Some(tail)
     }
 
     fn allocate(&mut self, size: usize) -> Option<SendTail> {
         let backing = Backing::new(size);
         let write = match &self.domain {
-            Some(domain) => Some(domain.reserve_write_root(backing).or_else(|| {
-                self.free.clear();
-                domain.reserve_write_root(backing)
-            })?),
+            Some(domain) => Some(domain.reserve_write_root(backing)?),
             None => None,
         };
         let bytes = BytesMut::with_capacity(size);
@@ -136,14 +212,70 @@ impl ChunkPool {
         })
     }
 
-    #[cfg(feature = "tokio")]
     pub(super) fn clear_idle(&mut self) {
-        self.free.clear();
+        self.truncate_idle(0);
+    }
+
+    #[cfg(feature = "test-hooks")]
+    pub(super) fn send_storage(slab: &Slab) -> (usize, usize, usize) {
+        let mut segments = 0;
+        let mut carries = 0;
+        let mut seen = std::collections::HashSet::new();
+        let mut payload = 0;
+        for send in slab.keys().filter_map(|key| slab.get(key)?.send.as_ref()) {
+            segments += send.buf.segs.capacity() * size_of::<Seg>();
+            let mp = send.mp();
+            carries += (mp.carried.capacity() + mp.copies.capacity()) * size_of::<Carry>();
+            for root in send
+                .buf
+                .segs
+                .iter()
+                .map(|s| s.bytes.backing)
+                .chain([send.buf.tail.backing])
+            {
+                if seen.insert(root.id) {
+                    payload += root.size;
+                }
+            }
+        }
+        (payload, segments, carries)
     }
 
     /// Heap bytes held.
-    pub(crate) fn memory(&self) -> usize {
-        self.free.len() * CHUNK
+    pub(super) fn memory(&self, slab: &Slab) -> usize {
+        // A suspended stream can hold a tiny slice of a large send
+        // allocation, or many pieces of one root across several streams.
+        let mut seen = std::collections::HashSet::new();
+        let mut total = self.anchors.capacity() * size_of::<SendTail>()
+            + self.directory.as_deref().map_or(0, size_of_val);
+        let mut count = |root: Backing| {
+            if root.size != 0 && seen.insert(root.id) {
+                root.size
+            } else {
+                0
+            }
+        };
+        for tail in &self.anchors {
+            total += count(tail.backing);
+        }
+        for send in slab.keys().filter_map(|key| slab.get(key)?.send.as_ref()) {
+            if let Some(a) = &send.waits.age {
+                total += size_of::<Age>() + a.marks.capacity() * size_of::<(u64, Instant)>();
+            }
+            if let Some(mp) = &send.mp {
+                total += size_of::<SendMp>()
+                    + mp.range_bytes()
+                    + mp.rr.capacity() * size_of::<(u64, f64)>()
+                    + (mp.carried.capacity() + mp.copies.capacity()) * size_of::<Carry>();
+            }
+            let buf = &send.buf;
+            total += buf.seg_space.as_deref().map_or(0, size_of_val);
+            total += buf.segs.capacity() * size_of::<Seg>() + count(buf.tail.backing);
+            for seg in &buf.segs {
+                total += count(seg.bytes.backing);
+            }
+        }
+        total
     }
 }
 
@@ -152,7 +284,8 @@ static CHUNK_STORAGE: Mutex<CapacityPool<VecDeque<SendTail>>> =
 
 impl Drop for ChunkPool {
     fn drop(&mut self) {
-        give_write_storage(&CHUNK_STORAGE, std::mem::take(&mut self.free));
+        self.clear_idle();
+        self.return_directory();
     }
 }
 
@@ -174,7 +307,7 @@ pub(crate) struct SendBuf {
     /// Frozen data (chunks, and `tail` data that was referenced), oldest
     /// first; all of it precedes `tail`.
     segs: VecDeque<Seg>,
-    seg_space: Option<crate::proto::memory::Reservation>,
+    seg_space: Option<Box<SegmentSpace>>,
     /// Data copied from `write`, after every segment: a chunk filled up to
     /// its capacity, never grown in place.
     tail: SendTail,
@@ -190,6 +323,43 @@ pub(crate) struct SendBuf {
     has_handoffs: bool,
 }
 
+#[derive(Debug)]
+struct SegmentSpace {
+    grant: Reservation,
+    leased: usize,
+    pending: bool,
+}
+
+impl SegmentSpace {
+    fn new(grant: Reservation) -> Self {
+        Self {
+            grant,
+            leased: 0,
+            pending: false,
+        }
+    }
+
+    // Only descriptors promised but not yet allocated are metadata.
+    fn activate(&mut self) {
+        if self.pending {
+            self.pending = false;
+            self.grant
+                .domain()
+                .usage(|u| u.metadata -= self.grant.bytes());
+        }
+    }
+
+    fn trim(&mut self, bytes: u64) {
+        assert!(self.grant.resize(bytes));
+    }
+}
+
+impl Drop for SegmentSpace {
+    fn drop(&mut self) {
+        self.activate();
+    }
+}
+
 #[derive(Debug, Default)]
 struct SendTail {
     bytes: BytesMut,
@@ -199,13 +369,25 @@ struct SendTail {
 
 #[derive(Debug)]
 struct Seg {
+    /// Exclusive offset in the current sequence of frozen segments.
+    /// Releasing a prefix never renumbers the remaining segments.
+    end: u64,
+    gap: Option<(u64, crate::proto::memory::GapPin)>,
     bytes: Chunk,
+    /// A full copied block cannot be reused until this segment leaves.
+    /// Keep its empty handle here so in-flight data occupies no pool slots.
+    anchor: Option<BytesMut>,
 }
 
 /// Empty segment arrays shared between writers. Each active array is charged
 /// to its session for as long as it holds that storage.
 static SEGMENT_POOL: Mutex<CapacityPool<VecDeque<Seg>>> =
     Mutex::new(CapacityPool::new(super::DEFAULT_BATCH));
+
+pub(super) fn storage_pressure(active: bool) {
+    CapacityPool::pressure(&SEGMENT_POOL, active);
+    CapacityPool::pressure(&CHUNK_STORAGE, active);
+}
 
 fn give_write_storage<T>(pool: &Mutex<CapacityPool<VecDeque<T>>>, mut array: VecDeque<T>) {
     array.clear();
@@ -260,6 +442,138 @@ impl SendBuf {
             .map_or(&self.tail.bytes[..], |s| &s.bytes[..])
     }
 
+    fn frozen_end(&self) -> u64 {
+        self.segs.back().map_or(0, |seg| seg.end)
+    }
+
+    fn floor(&self) -> u64 {
+        self.segs
+            .front()
+            .map_or(0, |seg| seg.end - seg.bytes.len() as u64)
+    }
+
+    /// Locate a byte relative to the retained prefix. An index past the
+    /// frozen segments addresses the mutable tail.
+    fn locate(&self, off: u64) -> (usize, usize) {
+        let pos = self.floor() + off;
+        let index = self.segs.partition_point(|seg| seg.end <= pos);
+        let start = if index == 0 {
+            self.floor()
+        } else {
+            self.segs[index - 1].end
+        };
+        (index, usize_sat(pos - start))
+    }
+
+    /// Cost of starting an empty buffer, including its first frozen segment.
+    pub(super) fn minimum_copy_cost(&self) -> u64 {
+        let slots = if self.funded_slots() == 0 {
+            4 * size_of::<Seg>()
+        } else {
+            0
+        };
+        (SMALL_CHUNK + slots) as u64 + Ledger::ROOT_COST
+    }
+
+    /// Increment for the next byte while retaining the existing queue.
+    #[cfg(all(any(feature = "tokio", feature = "blocking"), not(loom)))]
+    pub(super) fn next_copy_cost(&self, domain: &Ledger) -> u64 {
+        let slots = self.segs.len() + self.leased() + usize::from(!self.tail.bytes.is_empty());
+        let descriptors = if slots == self.funded_slots() {
+            (slots.saturating_mul(2).max(4) * size_of::<Seg>()) as u64
+        } else {
+            0
+        };
+        if self.tail.bytes.capacity() > self.tail.bytes.len() {
+            return if self.tail.bytes.is_empty() {
+                descriptors
+            } else {
+                0
+            };
+        }
+        let chunk = if slots == 0 && self.kept == 0 {
+            SMALL_CHUNK
+        } else {
+            CHUNK
+        };
+        let root = if domain.write_room().1 == 0 {
+            Ledger::ROOT_COST
+        } else {
+            0
+        };
+        descriptors + chunk as u64 + root
+    }
+
+    /// Quote a replacement while the old directory is still live.
+    /// A simulation can reach the address-space limit without allocating.
+    fn quote_growth(capacity: &mut usize, room: &mut u64) -> bool {
+        let next = capacity.saturating_mul(2).max(4);
+        if next > isize::MAX.cast_unsigned() / size_of::<Seg>() {
+            return false;
+        }
+        let cost = (next * size_of::<Seg>()) as u64;
+        if *room < cost {
+            return false;
+        }
+        *room -= cost - (*capacity * size_of::<Seg>()) as u64;
+        *capacity = next;
+        true
+    }
+
+    /// Compute the same segment growth and backing cost as `next_chunk`.
+    /// Most writes fit the current tail without touching the shared ledger.
+    pub(crate) fn copy_room(&self, logical: u64, domain: &Ledger) -> u64 {
+        let tail = (self.tail.bytes.capacity() - self.tail.bytes.len()) as u64;
+        // Freezing a partial tail leaves usable bytes but consumes its
+        // descriptor. A later write must fund another slot before reusing it.
+        let mut slots = self.segs.len() + self.leased();
+        let mut capacity = self.funded_slots();
+        let new_slot = self.tail.bytes.is_empty() && tail != 0;
+        if logical <= tail && (!new_slot || slots < capacity) {
+            return logical;
+        }
+        let (mut room, mut cached) = domain.write_room();
+        if new_slot && slots == capacity && !Self::quote_growth(&mut capacity, &mut room) {
+            return 0;
+        }
+        slots += usize::from(!self.tail.bytes.is_empty() || new_slot);
+        let mut available = tail;
+        while available < logical {
+            if slots == capacity && !Self::quote_growth(&mut capacity, &mut room) {
+                break;
+            }
+            // Consecutive full chunks have the same price up to the
+            // next segment growth or exhaustion of cached ownership slots.
+            let overhead = if cached == 0 { Ledger::ROOT_COST } else { 0 };
+            let price = CHUNK as u64 + overhead;
+            let blocks = crate::proto::memory::CopyBlocks {
+                tail: 0,
+                block: CHUNK as u64,
+                price,
+            };
+            let mut count =
+                (capacity - slots).min(usize_sat(blocks.room(room, u64::MAX) / CHUNK as u64));
+            if cached != 0 {
+                count = count.min(cached);
+                cached -= count;
+            }
+            if count == 0 {
+                // A first tail can be smaller than one full chunk.
+                if slots == 0 && self.kept == 0 {
+                    let bytes = room.saturating_sub(overhead);
+                    if bytes >= SMALL_CHUNK as u64 {
+                        available += 1u64 << bytes.ilog2();
+                    }
+                }
+                break;
+            }
+            available = available.saturating_add(count as u64 * CHUNK as u64);
+            room -= count as u64 * price;
+            slots += count;
+        }
+        available.min(logical)
+    }
+
     pub(crate) fn push_slice(&mut self, mut data: &[u8], pool: &mut ChunkPool) -> usize {
         let original = data.len();
         while !data.is_empty() {
@@ -269,6 +583,9 @@ impl SendBuf {
                     break;
                 }
                 continue;
+            }
+            if self.tail.bytes.is_empty() && !self.reserve_segments(1, pool) {
+                break;
             }
             let k = room.min(data.len());
             self.tail.bytes.extend_from_slice(&data[..k]);
@@ -308,7 +625,7 @@ impl SendBuf {
         true
     }
 
-    pub(crate) fn push_bytes(&mut self, mut data: Chunk, pool: &ChunkPool) -> bool {
+    pub(crate) fn push_bytes(&mut self, data: &mut Chunk, pool: &ChunkPool) -> bool {
         if data.is_empty() {
             return true;
         }
@@ -326,35 +643,170 @@ impl SendBuf {
         {
             self.has_handoffs |= data.handoff.is_some();
         }
-        self.segs.push_back(Seg { bytes: data });
+        self.segs.push_back(Seg {
+            end: self.frozen_end() + data.len() as u64,
+            gap: None,
+            bytes: std::mem::take(data),
+            anchor: None,
+        });
         true
     }
 
-    fn reserve_segments(&mut self, additional: usize, pool: &ChunkPool) -> bool {
-        let old = self.segs.capacity();
-        let needed = self.segs.len() + additional;
-        if needed <= old {
-            return true;
+    fn leased(&self) -> usize {
+        self.seg_space.as_ref().map_or(0, |s| s.leased)
+    }
+
+    // A lease can reserve descriptors before materializing a directory.
+    // No high-water array survives cancellation of unsubmitted work.
+    fn funded_slots(&self) -> usize {
+        self.seg_space
+            .as_ref()
+            .filter(|s| s.pending)
+            .map_or(self.segs.capacity(), |s| {
+                usize_sat(s.grant.bytes()) / size_of::<Seg>()
+            })
+    }
+
+    fn materialize_slots(&mut self) {
+        if let Some(space) = self.seg_space.as_mut()
+            && space.pending
+        {
+            space.activate();
+            grow_write_storage(
+                &SEGMENT_POOL,
+                &mut self.segs,
+                usize_sat(space.grant.bytes()) / size_of::<Seg>(),
+            );
         }
-        let new = needed.max(old.saturating_mul(2)).max(4);
-        let bytes = (new * size_of::<Seg>()) as u64;
-        let replacing = bytes + (old * size_of::<Seg>()) as u64;
-        if let Some(domain) = &pool.domain {
-            if let Some(grant) = &mut self.seg_space {
-                if !grant.resize_growth(replacing) {
-                    return false;
-                }
+    }
+
+    fn segment_growth(&self, additional: usize) -> Option<usize> {
+        let needed = (self.segs.len() + self.leased()).saturating_add(additional);
+        let old = self.funded_slots();
+        (needed > old).then(|| needed.max(old.saturating_mul(2)).max(4))
+    }
+
+    // A shared root must still admit a head view ahead of its outstanding
+    // lease at zero headroom. Copy reservations use the normal first tier.
+    #[cfg(all(any(feature = "tokio", feature = "blocking"), not(loom)))]
+    fn deferred_slots(&self, segments: usize, shared: bool) -> Option<usize> {
+        if self.segs.capacity() == 0 && self.tail.bytes.is_empty() && self.leased() == 0 {
+            Some(if shared {
+                segments.saturating_add(1)
             } else {
-                let Some(grant) = domain.reserve_growth(replacing) else {
-                    return false;
-                };
-                self.seg_space = Some(grant);
+                segments.max(4)
+            })
+        } else {
+            None
+        }
+    }
+
+    // The old array remains live until the replacement is populated.
+    #[cfg(all(any(feature = "tokio", feature = "blocking"), not(loom)))]
+    pub(super) fn lease_peak(&self, cost: u64, segments: usize, shared: bool) -> (u64, u64) {
+        if let Some(segments) = self.deferred_slots(segments, shared) {
+            let total =
+                cost.saturating_add((segments as u64).saturating_mul(size_of::<Seg>() as u64));
+            return (total, total);
+        }
+        let Some(new) =
+            self.segment_growth(segments.saturating_add(usize::from(!self.tail.bytes.is_empty())))
+        else {
+            return (cost, cost);
+        };
+        let old = self.funded_slots();
+        let size = size_of::<Seg>() as u64;
+        let growth = ((new - old) as u64).saturating_mul(size);
+        let retained = cost.saturating_add(growth);
+        ((new as u64).saturating_mul(size).max(retained), retained)
+    }
+
+    // The caller has secured max(replacement, payload + net growth).
+    // Move the net increment to the directory. The balance also funds
+    // overlap while the old directory is being emptied.
+    fn replace_segments(&mut self, new: usize, payment: Option<&mut Reservation>) {
+        self.materialize_slots();
+        let delta = ((new - self.segs.capacity()) * size_of::<Seg>()) as u64;
+        if let Some(payment) = payment {
+            let extra = payment.split_off(delta);
+            if let Some(space) = self.seg_space.as_mut() {
+                space.grant.absorb(extra);
+            } else {
+                self.seg_space = Some(Box::new(SegmentSpace::new(extra)));
             }
         }
         grow_write_storage(&SEGMENT_POOL, &mut self.segs, new);
-        if let Some(grant) = &mut self.seg_space {
-            assert!(grant.resize(bytes));
+    }
+
+    #[cfg(all(any(feature = "tokio", feature = "blocking"), not(loom)))]
+    pub(super) fn lease_segments(
+        &mut self,
+        segments: usize,
+        payment: &mut Reservation,
+        shared: bool,
+    ) {
+        if let Some(slots) = self.deferred_slots(segments, shared) {
+            let bytes = (slots * size_of::<Seg>()) as u64;
+            let extra = payment.split_off(bytes);
+            extra.domain().usage(|u| u.metadata += bytes);
+            let space = if let Some(space) = self.seg_space.as_mut() {
+                space.grant.absorb(extra);
+                space
+            } else {
+                self.seg_space.insert(Box::new(SegmentSpace::new(extra)))
+            };
+            space.pending = true;
+            space.leased += segments;
+            return;
         }
+        if let Some(new) = self.segment_growth(segments + usize::from(!self.tail.bytes.is_empty()))
+        {
+            self.replace_segments(new, Some(payment));
+        }
+        if segments != 0 {
+            self.seg_space.as_mut().unwrap().leased += segments;
+        }
+    }
+    #[cfg(all(any(feature = "tokio", feature = "blocking"), not(loom)))]
+    pub(super) fn return_segments(&mut self, segments: usize, submit: bool) {
+        if submit {
+            self.materialize_slots();
+        }
+        if let Some(space) = self.seg_space.as_mut() {
+            if space.pending {
+                if space.leased == segments {
+                    self.seg_space = None;
+                    return;
+                }
+                // Readiness may briefly borrow the prepaid head, then
+                // cancel. Keep it available for the write it just woke.
+                let keep = ((space.leased - segments + 1) * size_of::<Seg>()) as u64;
+                if space.leased * size_of::<Seg>() == usize_sat(space.grant.bytes())
+                    && space.grant.bytes() > keep
+                {
+                    let refund = space.grant.bytes() - keep;
+                    space.grant.domain().usage(|u| u.metadata -= refund);
+                    space.trim(keep);
+                }
+            }
+            space.leased -= segments;
+        }
+    }
+
+    pub(super) fn reserve_segments(&mut self, additional: usize, pool: &ChunkPool) -> bool {
+        let Some(new) = self.segment_growth(additional) else {
+            self.materialize_slots();
+            return true;
+        };
+        let mut payment = if let Some(domain) = &pool.domain {
+            let Some(grant) = domain.reserve_growth((new * size_of::<Seg>()) as u64) else {
+                return false;
+            };
+            Some(grant)
+        } else {
+            None
+        };
+        self.replace_segments(new, payment.as_mut());
         true
     }
 
@@ -363,11 +815,22 @@ impl SendBuf {
     fn freeze_tail(&mut self) {
         if !self.tail.bytes.is_empty() {
             let frozen = self.tail.bytes.split().freeze();
+            let backing = self.tail.backing;
+            let (anchor, write) = if backing.size == CHUNK && self.tail.bytes.capacity() == 0 {
+                let tail = std::mem::take(&mut self.tail);
+                (Some(tail.bytes), tail.write)
+            } else {
+                (None, self.tail.write.clone())
+            };
             self.segs.push_back(Seg {
+                end: self.frozen_end() + frozen.len() as u64,
+                gap: None,
+                anchor,
                 bytes: Chunk {
                     bytes: frozen,
-                    backing: self.tail.backing,
-                    write: self.tail.write.clone(),
+                    owner: std::sync::Weak::new(),
+                    backing,
+                    write,
                     #[cfg(all(feature = "tokio", not(loom)))]
                     handoff: None,
                 },
@@ -410,14 +873,10 @@ impl SendBuf {
         if !self.has_handoffs || len == 0 {
             return;
         }
-        let mut skip = usize_sat(off);
+        let (first, mut skip) = self.locate(off);
         let mut remaining = len;
-        for segment in &self.segs {
+        for segment in self.segs.range(first..) {
             let size = segment.bytes.len();
-            if skip >= size {
-                skip -= size;
-                continue;
-            }
             let count = remaining.min(size - skip);
             if let Some(handoff) = &segment.bytes.handoff {
                 visit(len - remaining, handoff.slice(skip, count));
@@ -485,8 +944,36 @@ impl SendBuf {
         self.seg_off = 0;
     }
 
+    // Only a selective acknowledgement above the contiguous floor can
+    // start a pin. Record the rightmost byte it pins in each segment.
+    pub(super) fn gap_ack(&mut self, start: u64, end: u64, pool: &ChunkPool) {
+        let Some(domain) = pool.domain.as_ref() else {
+            return;
+        };
+        if start >= end || start >= self.kept {
+            return;
+        }
+        let end = end.min(self.kept);
+        if end > self.kept - self.seg_off as u64 && self.seg == self.segs.len() {
+            self.freeze_tail();
+        }
+        let (first, _) = self.locate(start);
+        let limit = self.floor() + end;
+        for seg in self.segs.range_mut(first..) {
+            if let Some(root) = seg.bytes.write.as_ref() {
+                let pin = seg
+                    .gap
+                    .get_or_insert_with(|| (0, root.gap(domain, seg.bytes.backing.size as u64)));
+                pin.0 = pin.0.max(limit.min(seg.end));
+            }
+            if seg.end >= limit {
+                break;
+            }
+        }
+    }
+
     /// Drops `n` sent bytes from the front (acknowledged, or not needed).
-    pub(crate) fn release(&mut self, n: u64, _pool: &mut ChunkPool) {
+    pub(crate) fn release(&mut self, n: u64, pool: &mut ChunkPool) {
         let mut left = usize_sat(n.min(self.kept));
         self.kept -= left as u64;
         while left > 0 {
@@ -504,7 +991,17 @@ impl SendBuf {
             let k = left.min(front.len());
             left -= k;
             if k == front.len() {
-                self.segs.pop_front();
+                let seg = self.segs.pop_front().expect("front segment");
+                drop(seg.gap);
+                drop(seg.bytes.bytes);
+                if let Some(bytes) = seg.anchor {
+                    pool.put(SendTail {
+                        bytes,
+                        backing: seg.bytes.backing,
+                        write: seg.bytes.write,
+                    });
+                }
+                self.trim_segments();
                 if self.seg > 0 {
                     self.seg -= 1;
                 } else {
@@ -512,6 +1009,14 @@ impl SendBuf {
                 }
             } else {
                 front.advance(k);
+                let front = self.segs.front_mut().unwrap();
+                if front
+                    .gap
+                    .as_ref()
+                    .is_some_and(|(end, _)| *end <= front.end - front.bytes.len() as u64)
+                {
+                    front.gap = None;
+                }
                 if self.seg == 0 {
                     self.seg_off -= k;
                 }
@@ -519,49 +1024,66 @@ impl SendBuf {
         }
     }
 
-    /// The runs of the held (sent) bytes, oldest first.
-    fn kept_runs(&self) -> impl Iterator<Item = &[u8]> {
-        (0..=self.seg).map(move |i| {
-            let r = self.run(i);
-            if i == self.seg { &r[..self.seg_off] } else { r }
-        })
+    fn trim_segments(&mut self) {
+        let needed = self.segs.len() + self.leased() + usize::from(!self.tail.bytes.is_empty());
+        let target = crate::util::spare_target(self.segs.capacity(), needed);
+        if target < self.segs.capacity()
+            && self.segs.capacity() * size_of::<Seg>() > crate::util::SCRATCH_PAGE
+        {
+            // Reuse the smaller directory deposited on growth. Return
+            // the larger one for the next burst when possible.
+            let bytes = target * size_of::<Seg>();
+            let spare = SEGMENT_POOL
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .take(bytes..=bytes);
+            if let Some(mut spare) = spare {
+                spare.append(&mut self.segs);
+                give_write_storage(&SEGMENT_POOL, std::mem::replace(&mut self.segs, spare));
+            } else {
+                self.segs.shrink_to(target);
+            }
+            if let Some(space) = &mut self.seg_space {
+                space.trim((self.segs.capacity() * size_of::<Seg>()) as u64);
+            }
+        }
     }
 
-    /// Copies `dst.len()` unsent bytes starting `off` bytes after the cursor, leaving them
-    /// unsent (a first batch). Returns `false` when there are too few.
+    fn copy_range(&self, off: u64, mut dst: &mut [u8]) -> bool {
+        let (first, mut skip) = self.locate(off);
+        for i in first..=self.segs.len() {
+            if dst.is_empty() {
+                break;
+            }
+            let run = &self.run(i)[skip..];
+            let count = run.len().min(dst.len());
+            dst[..count].copy_from_slice(&run[..count]);
+            dst = &mut dst[count..];
+            skip = 0;
+        }
+        dst.is_empty()
+    }
+
+    /// Copies unsent bytes after the cursor, leaving them unsent (a first batch).
     pub(crate) fn peek_unsent(&self, off: u64, dst: &mut [u8]) -> bool {
-        if off + dst.len() as u64 > self.len {
-            return false;
-        }
-        let runs = (self.seg..=self.segs.len()).map(|index| self.run(index));
-        copy_runs(runs, usize_sat(off) + self.seg_off, dst)
+        off <= self.len
+            && dst.len() as u64 <= self.len - off
+            && self.copy_range(self.kept + off, dst)
     }
 
-    /// Copies `dst.len()` sent bytes starting `off` bytes after the first
-    /// one held (reinjection). Returns `false` when they are not held.
+    /// Copies retained bytes for reinjection.
     pub(crate) fn copy_kept(&self, off: u64, dst: &mut [u8]) -> bool {
-        if off + dst.len() as u64 > self.kept {
-            return false;
-        }
-        copy_runs(self.kept_runs(), usize_sat(off), dst)
+        off <= self.kept && dst.len() as u64 <= self.kept - off && self.copy_range(off, dst)
     }
 
-    /// The sent bytes at `off..off + len` after the first one held, without
-    /// copying, when they lie in one frozen segment.
+    /// Shares the sent range when it lies in one frozen segment.
     pub(crate) fn shared_kept(&self, off: u64, len: usize) -> Option<Chunk> {
-        if off + len as u64 > self.kept {
+        if off > self.kept || len as u64 > self.kept - off {
             return None;
         }
-        let mut skip = usize_sat(off);
-        for seg in self.segs.iter().take(self.seg + 1).map(|s| &s.bytes) {
-            let l = seg.len();
-            if skip >= l {
-                skip -= l;
-                continue;
-            }
-            return (skip + len <= l).then(|| seg.slice(skip..skip + len));
-        }
-        None
+        let (index, skip) = self.locate(off);
+        let bytes = &self.segs.get(index)?.bytes;
+        (len <= bytes.len() - skip).then(|| bytes.slice(skip..skip + len))
     }
 
     /// Drops all data, sent and unsent; the buffers keep their capacity
@@ -569,15 +1091,15 @@ impl SendBuf {
     pub(crate) fn clear(&mut self) {
         self.segs.clear();
         self.tail.bytes.clear();
+        self.trim_segments();
         self.len = 0;
         self.kept = 0;
         self.seg = 0;
         self.seg_off = 0;
     }
 
-    #[cfg(feature = "tokio")]
     pub(super) fn release_idle(&mut self) {
-        if self.len == 0 && self.kept == 0 {
+        if self.len == 0 && self.kept == 0 && self.leased() == 0 {
             *self = Self::default();
         }
     }
@@ -601,23 +1123,11 @@ impl SendBuf {
             self.clear();
             return;
         }
-        // Walk from the cursor, keeping `keep` bytes.
-        let mut left = usize_sat(keep);
-        let mut i = self.seg;
-        let mut off = self.seg_off;
-        while left > 0 {
-            let avail = self.run(i).len() - off;
-            let k = avail.min(left);
-            left -= k;
-            off += k;
-            if left > 0 {
-                i += 1;
-                off = 0;
-            }
-        }
+        let (i, off) = self.locate(self.kept + keep);
         // Run `i` keeps its first `off` bytes; later ones go.
         if i < self.segs.len() {
             if off > 0 {
+                self.segs[i].end = self.floor() + self.kept + keep;
                 self.segs[i].bytes.truncate(off);
                 self.segs.truncate(i + 1);
             } else {
@@ -674,12 +1184,68 @@ pub(crate) struct Waits {
     pub(crate) age: Option<Box<Age>>,
 }
 
+/// A continuous episode of queue limitation. Handoffs are measured in
+/// application offsets, so retransmits cannot contribute to service.
+#[derive(Debug)]
+pub(crate) struct Refill {
+    start: Instant,
+    committed: u64,
+    handed: u64,
+    accepted: u64,
+    intervals: u64,
+    replenished: u64,
+    pub(crate) prediction: u64,
+}
+impl Refill {
+    pub(crate) fn new(start: Instant, committed: u64) -> Self {
+        Self {
+            start,
+            committed,
+            handed: 0,
+            accepted: 0,
+            intervals: 0,
+            replenished: 0,
+            prediction: 0,
+        }
+    }
+    pub(crate) fn handoff(&mut self, done: u64) {
+        if done > self.committed {
+            self.handed += done - self.committed;
+            self.committed = done;
+            self.intervals += 1;
+        }
+    }
+    pub(crate) fn accept(&mut self, n: u64) {
+        let room = self.handed - self.accepted;
+        if room > 0 && n > 0 {
+            self.accepted += room.min(n);
+            if self.accepted == self.handed {
+                self.replenished = self.intervals;
+            }
+        }
+    }
+    pub(crate) fn limited(&mut self, now: Instant, horizon: f64) {
+        let elapsed = now.saturating_duration_since(self.start).as_secs_f64();
+        self.prediction = if elapsed > 0.0 && self.replenished >= 2 {
+            crate::util::u64_sat(
+                crate::util::f64_of(self.accepted.min(self.handed)) * horizon.min(elapsed)
+                    / elapsed,
+            )
+        } else {
+            0
+        };
+    }
+}
+
 /// The ages of a multipath sending part's waiting data.
 #[derive(Debug, Default)]
 pub(crate) struct Age {
+    pub(crate) refill: Option<Refill>,
+    pub(crate) pending: u64,
     /// Write marks of uncommitted bytes: (end, in application bytes
     /// written; when the bytes started to wait). Oldest first.
     pub(crate) marks: VecDeque<(u64, Instant)>,
+    pub(crate) space: Option<Reservation>,
     /// Since when the current (or last) write waited for space.
     pub(crate) wait_start: Option<Instant>,
     /// When the last waiting write completed.
@@ -757,6 +1323,7 @@ pub(crate) struct SendPart {
 /// and waits.
 #[derive(Debug, Clone)]
 pub(crate) struct SendCold {
+    pub(crate) reserved: u64,
     pub(crate) reset: Option<LocalReset>,
     /// The peer's `STOP_SENDING` code.
     pub(crate) stopped: Option<u64>,
@@ -773,6 +1340,7 @@ pub(crate) struct SendCold {
 
 impl SendCold {
     const NONE: Self = Self {
+        reserved: 0,
         reset: None,
         stopped: None,
         reliable_boundary: None,
@@ -836,6 +1404,7 @@ pub(crate) struct SendMp {
     /// order, the copies (reinjected, opportunistic and redundant) in order of their ends,
     /// and the end of the first transmissions logged.
     pub(crate) carried: VecDeque<Carry>,
+    carry_space: Option<Reservation>,
     pub(crate) copies: VecDeque<Carry>,
     pub(crate) logged_to: u64,
     /// The longest copy logged: a copy that carried byte `x` ends within
@@ -860,13 +1429,35 @@ pub(crate) struct Carry {
 }
 
 impl SendMp {
+    pub(super) fn range_bytes(&self) -> usize {
+        self.acked.memory() + self.lost.memory() + self.copied.memory()
+    }
+
     /// Logs a STREAM frame sent on a pipe.
-    pub(crate) fn carry(&mut self, c: Carry) {
+    pub(crate) fn carry(&mut self, c: Carry, domain: Option<&Arc<Ledger>>) {
         if c.end <= c.off {
             return;
         }
-        if c.off >= self.logged_to {
+        let first = c.off >= self.logged_to;
+        if first {
             self.logged_to = c.end;
+        }
+        // This reverse index is only a shortcut for opportunistic copies.
+        // ACK, loss and reinjection always use the complete pipe log.
+        let q = if first {
+            &mut self.carried
+        } else {
+            &mut self.copies
+        };
+        if q.len() == q.capacity()
+            && let Some(domain) = domain
+            && !domain.grow_observations::<Carry>(&mut self.carry_space, q.capacity(), |n| {
+                q.reserve_exact(n);
+            })
+        {
+            return;
+        }
+        if first {
             self.carried.push_back(c);
         } else {
             // Redundant copies come in offset order and go at the back.
@@ -939,14 +1530,20 @@ impl SendMp {
     pub(crate) fn release_below(&mut self, floor: u64) {
         debug_assert!(self.acked.contains(self.buf_floor.min(floor), floor));
         self.acked.remove_below(floor);
+        self.acked.trim_spare();
+        self.lost.trim_spare();
         self.copied.remove_below(floor);
+        self.copied.trim_spare();
         self.drop_carried(floor);
     }
 
     /// Forgets every acknowledged and copied range.
     pub(crate) fn clear_ranges(&mut self) {
         self.acked.clear();
+        self.acked.trim_spare();
+        self.lost.trim_spare();
         self.copied.clear();
+        self.copied.trim_spare();
         self.copies_unacked = 0;
     }
 
@@ -957,6 +1554,14 @@ impl SendMp {
         }
         while self.copies.front().is_some_and(|c| c.end <= floor) {
             self.copies.pop_front();
+        }
+    }
+
+    fn release_idle_index(&mut self) {
+        if self.carried.is_empty() && self.copies.is_empty() && self.carry_space.is_some() {
+            self.carried = VecDeque::new();
+            self.copies = VecDeque::new();
+            self.carry_space = None;
         }
     }
 
@@ -983,6 +1588,7 @@ impl SendMp {
         open_pipe: None,
         open_acked: false,
         carried: VecDeque::new(),
+        carry_space: None,
         copies: VecDeque::new(),
         logged_to: 0,
         copy_span: 0,
@@ -1212,6 +1818,19 @@ impl SendPart {
     /// retransmit budget bounds. Bytes held
     /// only because an earlier byte is unacknowledged do not count.
     pub(crate) fn unacked(&self) -> u64 {
+        self.count_unacked(true)
+    }
+
+    /// Stream statistics count application payload only.
+    pub(crate) fn unacked_payload(&self) -> u64 {
+        self.count_unacked(false)
+    }
+
+    pub(crate) fn flight(&self) -> (u64, u64) {
+        (self.unacked(), self.unacked_payload())
+    }
+
+    fn count_unacked(&self, include_preamble: bool) -> u64 {
         // Nothing is retained without multipath state.
         let Some(m) = self.mp.as_deref() else {
             return 0;
@@ -1221,7 +1840,7 @@ impl SendPart {
         }
         let kept = self.buf.kept();
         let mut n = kept - m.acked.covered(m.buf_floor, m.buf_floor + kept);
-        if self.preamble.is_some() && !m.preamble_acked {
+        if include_preamble && self.preamble.is_some() && !m.preamble_acked {
             let sent = self.base - self.preamble_left as u64;
             n += sent - m.acked.covered(0, sent);
         }
@@ -1334,6 +1953,9 @@ pub(crate) struct RecvPart {
     /// `set_receive_window`), or no limit under an automatic cap, which the
     /// session's memory allowance bounds instead.
     pub(crate) max_window: u64,
+    /// A lone arrival (often just the opening preamble) starts the
+    /// first rate interval without needing the filters or credit FIFO.
+    pub(super) first_arrival: Option<(Instant, u64)>,
     /// Receive-window auto-tuning.
     pub(crate) tuner: LazyTuner,
     /// A `MAX_STREAM_DATA` update is owed.
@@ -1345,7 +1967,7 @@ pub(crate) struct RecvPart {
     /// Application bytes returned to the application.
     pub(crate) app_read: u64,
     /// The part of a local bidirectional stream counts in the session's
-    /// `local_recv_open` until it is terminal.
+    /// `local_recv_window` until it is terminal.
     pub(crate) counts_open: bool,
     /// The rarely used state of a receiving part: resets, `STOP_SENDING`, blocked reports.
     cold: Option<Box<RecvCold>>,
@@ -1385,6 +2007,15 @@ impl RecvCold {
 }
 
 impl RecvPart {
+    pub(super) fn ensure_tuner(&mut self, spare: impl FnOnce() -> Box<super::tuner::Tuner>) {
+        if self.tuner.is_empty() {
+            self.tuner.install(spare());
+            if let Some((at, offset)) = self.first_arrival.take() {
+                self.tuner.on_data(offset, at, None, None);
+            }
+        }
+    }
+
     pub(crate) fn preamble_size(&self) -> Option<u64> {
         self.preamble_size.map(|size| u64::from(size.get()))
     }
@@ -1396,8 +2027,7 @@ impl RecvPart {
         self.preamble_size = Some(NonZeroU16::new(size).expect("preamble includes its length"));
     }
 
-    /// Whether the auto-tuning cap is automatic: no fixed cap of its own,
-    /// the session's memory allowance (with the 64 MiB floor) bounds it.
+    /// An automatic cap uses the funded session window without a fixed ceiling.
     pub(crate) fn automatic_cap(&self) -> bool {
         self.max_window == crate::proto::varint::MAX
     }
@@ -1419,6 +2049,7 @@ impl RecvPart {
             limit: window,
             window,
             initial_window: window,
+            first_arrival: None,
             tuner: LazyTuner::default(),
             update_pending: false,
             cold: None,
@@ -1448,7 +2079,7 @@ impl RecvPart {
     /// arrived for the first time below the range a reset released: the
     /// bytes whose session credit is handled now.
     /// Bytes beyond a gap are not counted before they arrive.
-    pub(crate) fn arrive(&mut self, start: u64, end: u64) -> u64 {
+    pub(crate) fn arrive(&mut self, store: &mut ReceiveStore, start: u64, end: u64) -> u64 {
         let end = end.min(self.cold().released_from.unwrap_or(u64::MAX));
         let start = start.max(self.arrived_to);
         if start >= end {
@@ -1461,18 +2092,18 @@ impl RecvPart {
         }
         let stopped = self.cold().stopped.is_some();
         let arrived = self.gaps.get_or_insert_with(|| {
-            Box::new(if stopped {
-                Arrived::missing(self.arrived_to)
+            if stopped {
+                Box::new(Arrived::missing(self.arrived_to))
             } else {
-                Arrived::default()
-            })
+                store.take_evidence().unwrap_or_default()
+            }
         });
         let fresh = arrived.insert(start, end, self.arrived_to);
         if let Some(e) = arrived.advance(self.arrived_to) {
             self.arrived_to = e;
         }
         if arrived.is_empty() {
-            self.gaps = None;
+            store.reuse_evidence(self.gaps.take().unwrap());
         }
         fresh
     }
@@ -1673,8 +2304,8 @@ pub(crate) struct Stream {
     /// asked for them ([`super::SessionCore::stream_meter`]).
     pub(crate) meter: Option<Arc<Meter>>,
     /// Where the statistics go when the stream is discarded, once a driver
-    /// asked for it ([`super::SessionCore::stream_final`]).
-    pub(crate) final_snapshot: Option<Arc<std::sync::OnceLock<super::StreamFinal>>>,
+    /// asked for it ([`super::SessionCore::observe_stream`]).
+    pub(crate) final_snapshot: Option<std::sync::Weak<super::StreamView>>,
     /// Queued for a control frame.
     pub(crate) ctrl_queued: bool,
     /// Pending readiness notifications.
@@ -1725,30 +2356,9 @@ impl StreamExtra {
     };
 }
 
-fn copy_runs<'a>(
-    runs: impl Iterator<Item = &'a [u8]>,
-    mut skip: usize,
-    mut dst: &mut [u8],
-) -> bool {
-    for run in runs {
-        if dst.is_empty() {
-            break;
-        }
-        if skip >= run.len() {
-            skip -= run.len();
-            continue;
-        }
-        let count = (run.len() - skip).min(dst.len());
-        let (head, rest) = dst.split_at_mut(count);
-        head.copy_from_slice(&run[skip..skip + count]);
-        dst = rest;
-        skip = 0;
-    }
-    dst.is_empty()
-}
-
 #[derive(Debug)]
 pub(super) struct QueuedStreamDatagram {
+    pub(super) order: u64,
     pub(super) context: u64,
     pub(super) data: Chunk,
     pub(super) at: Instant,
@@ -1766,8 +2376,6 @@ pub(crate) struct StreamDatagrams {
     pub(super) expiry: Option<Instant>,
     /// The queue's delay bound ([`Config::datagram_queue_delay`](super::Config::datagram_queue_delay)).
     pub(crate) codel: super::codel::Codel,
-    /// Payload bytes in `queue` ([`super::DatagramConfig::stream_receive_bytes`]).
-    pub(crate) bytes: usize,
     /// Counts.
     pub(crate) counts: DatagramCounts,
     /// The packet stream's send state, from its first packet.
@@ -1916,12 +2524,32 @@ pub(crate) struct Slab {
     free: Vec<u32>,
     /// Slots handed out so far.
     next: u32,
-    len: usize,
+    // New pages start above every key ever handed out on a retired page.
+    retired_generation: u32,
+    /// One past the last occupied or generation-exhausted slot. Avoid
+    /// rescanning a sparse upper half on every removal.
+    occupied_end: u32,
+    len: u32,
+    local_sends: u32,
     track: bool,
     touched: RefCell<Vec<StreamKey>>,
 }
 
 impl Slab {
+    // The id map includes control bytes and a move at its load limit.
+    // Free and touched lists can double with the old storage still live.
+    pub(super) const SEND: usize = size_of::<Entry>()
+        + size_of::<SegmentSpace>()
+        + 4 * (size_of::<(u64, StreamKey)>() + 1)
+        + 3 * (size_of::<u32>() + size_of::<StreamKey>());
+    pub(super) const MULTIPATH: usize = size_of::<SendMp>() + size_of::<Age>() + super::ledger::Ledger::SLOT
+        // ACK, loss and copies can outlive the source log pages.
+        + 3 * RangeSet::WARM_BYTES;
+    pub(super) const SLOT: usize = Self::SEND + size_of::<super::tuner::Tuner>();
+    pub(super) const FIRST_PAGE: usize = PAGE
+        * (size_of::<Entry>() + size_of::<u32>() + size_of::<StreamKey>())
+        + 4 * size_of::<Box<[Entry]>>();
+
     fn entry(&self, slot: u32) -> Option<&Entry> {
         let slot = slot as usize;
         self.pages.get(slot / PAGE).map(|p| &p[slot % PAGE])
@@ -1934,17 +2562,25 @@ impl Slab {
 
     pub(crate) fn insert(&mut self, stream: Stream) -> StreamKey {
         self.len += 1;
+        self.local_sends += u32::from(stream.local && stream.dir == Dir::Uni);
         let slot = if let Some(slot) = self.free.pop() {
             slot
         } else {
             let slot = self.next;
             self.next += 1;
             if slot as usize / PAGE == self.pages.len() {
-                self.pages
-                    .push((0..PAGE).map(|_| Entry::default()).collect());
+                self.pages.push(
+                    (0..PAGE)
+                        .map(|_| Entry {
+                            generation: self.retired_generation,
+                            ..Entry::default()
+                        })
+                        .collect(),
+                );
             }
             slot
         };
+        self.occupied_end = self.occupied_end.max(slot + 1);
         let entry = self.entry_mut(slot).expect("slot allocated");
         // A slot whose generations are used up is never freed (`remove`).
         entry.generation += 1;
@@ -1997,11 +2633,59 @@ impl Slab {
             self.free.push(key.slot);
         }
         self.len -= 1;
+        self.local_sends -= u32::from(s.local && s.dir == Dir::Uni);
+        if self.occupied_end == key.slot + 1 {
+            while self.occupied_end > 0
+                && self
+                    .entry(self.occupied_end - 1)
+                    .is_some_and(|e| e.stream.is_none() && e.generation != u32::MAX)
+            {
+                self.occupied_end -= 1;
+            }
+        }
+        if self.len() <= self.pages.len() * PAGE / 4 {
+            self.reclaim_pages();
+        }
         Some(s)
     }
 
+    pub(super) fn reclaim_pages(&mut self) {
+        let mut keep = self.pages.len();
+        while keep > 1 && self.len() <= keep * PAGE / 4 {
+            let half = keep.div_ceil(2);
+            if self.occupied_end as usize > half * PAGE {
+                break;
+            }
+            keep = half;
+        }
+        if keep == self.pages.len() {
+            return;
+        }
+        let retired = self.pages[keep..]
+            .iter()
+            .flatten()
+            .map(|e| e.generation)
+            .max()
+            .unwrap_or(0);
+        self.retired_generation = self.retired_generation.max(retired);
+        self.pages.truncate(keep);
+        self.pages.reclaim();
+        self.next = u32::try_from(keep * PAGE).expect("smaller slab");
+        self.free.retain(|&slot| slot < self.next);
+        self.free.reclaim();
+    }
+
     pub(crate) fn len(&self) -> usize {
-        self.len
+        self.len as usize
+    }
+
+    // Control admission pays for the partial page. A high numbered key can
+    // pin every preceding page even after the other streams have closed.
+    pub(super) fn slot_counts(&self) -> (u64, u64) {
+        (
+            u64::from(self.local_sends),
+            self.pages.len().saturating_sub(1) as u64 * PAGE as u64,
+        )
     }
 
     #[allow(
@@ -2050,10 +2734,18 @@ impl Slab {
             }
             f(key, e.and_then(|e| e.stream.as_ref()));
         }
+        touched.reclaim();
         touched.clear();
     }
 
-    #[cfg(feature = "tokio")]
+    pub(super) fn discard_growth_samples(&mut self) {
+        for entry in self.pages.iter_mut().flatten() {
+            if let Some(recv) = entry.stream.as_mut().and_then(|s| s.recv.as_mut()) {
+                recv.tuner.pressure();
+            }
+        }
+    }
+
     pub(crate) fn release_idle_sends(&mut self) {
         for entry in self.pages.iter_mut().flat_map(|page| page.iter_mut()) {
             if let Some(send) = entry
@@ -2062,6 +2754,9 @@ impl Slab {
                 .and_then(|stream| stream.send.as_mut())
             {
                 send.buf.release_idle();
+                if let Some(mp) = &mut send.mp {
+                    mp.release_idle_index();
+                }
             }
         }
     }
@@ -2097,6 +2792,259 @@ pub(crate) const fn make_id(index: u64, dir: Dir, client: bool) -> u64 {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(all(any(feature = "tokio", feature = "blocking"), not(loom)))]
+    #[test]
+    fn shared_leases_prepay_an_independent_head_until_submission() {
+        let bytes = size_of::<Seg>() as u64;
+        let budget = crate::MemoryBudget::new(Some(3 * bytes));
+        let domain = budget.0.session();
+        let mut buf = SendBuf::default();
+        for submit in [false, true] {
+            for (n, price) in [(2, 3 * bytes), (1, 0)] {
+                assert_eq!(buf.lease_peak(0, n, true), (price, price));
+                buf.lease_segments(n, &mut domain.reserve(price).unwrap(), true);
+            }
+            assert_eq!(buf.segs.capacity(), 0);
+            assert_eq!(budget.snapshot().metadata_reserve, 3 * bytes);
+            assert_eq!(budget.snapshot().live_unique_backing, 0);
+            assert_eq!(buf.copy_room(1, &domain), 0);
+            buf.return_segments(1, false);
+            assert_eq!(budget.used(), 3 * bytes);
+            assert_eq!(buf.lease_peak(0, 1, true), (0, 0));
+            buf.lease_segments(1, &mut domain.reserve(0).unwrap(), true);
+            buf.return_segments(1, false);
+            assert_eq!(buf.lease_peak(0, 1, true), (0, 0));
+            buf.return_segments(2, submit);
+            assert_eq!(budget.snapshot().metadata_reserve, 0);
+            assert_eq!(
+                budget.snapshot().live_unique_backing,
+                if submit { 3 * bytes } else { 0 }
+            );
+        }
+        drop(buf);
+        assert_eq!(budget.used(), 0);
+    }
+
+    #[test]
+    fn copied_prefix_accounts_for_rounded_tail_blocks() {
+        let budget = crate::MemoryBudget::new(None);
+        let domain = budget.0.session();
+        let buf = SendBuf::default();
+        let min = buf.minimum_copy_cost();
+        for (extra, expected) in [(0, 1024), (1023, 1024), (1024, 2048)] {
+            budget.set_limit(Some(min + extra)).unwrap();
+            assert_eq!(buf.copy_room(4096, &domain), expected);
+        }
+    }
+
+    #[test]
+    fn directory_growth_stops_at_the_address_space_limit() {
+        let max = isize::MAX.cast_unsigned() / size_of::<Seg>();
+        let mut slots = max / 2 + 1;
+        let mut room = u64::MAX;
+        assert!(!SendBuf::quote_growth(&mut slots, &mut room));
+        assert_eq!((slots, room), (max / 2 + 1, u64::MAX));
+    }
+
+    #[test]
+    fn tls_exporter_split_client_echo_needs_a_slot_after_each_partial_freeze() {
+        let budget = crate::MemoryBudget::new(None);
+        let domain = budget.0.session();
+        let mut pool = ChunkPool::default();
+        pool.domain = Some(domain.clone());
+        let mut buf = SendBuf::default();
+        // TestInteropTLSExporterSplitClient: the peer echoes short reads
+        // from a 64 KiB buffer while multipath keeps the unacked segments.
+        // Force four distinct sends before any ACK, independent of timing.
+        for _ in 0..4 {
+            assert_eq!(buf.push_slice(&[1], &mut pool), 1);
+            drop(buf.take_shared(1, true, &mut pool));
+        }
+        assert_eq!(buf.segs.len(), buf.segs.capacity());
+        assert!(buf.tail.bytes.is_empty() && buf.tail.bytes.capacity() > 0);
+        assert_eq!(buf.copy_room(64 << 10, &domain), 64 << 10);
+        budget.set_limit(Some(budget.used())).unwrap();
+        assert_eq!(buf.copy_room(1, &domain), 0);
+        assert_eq!(buf.copy_room(CHUNK as u64, &domain), 0);
+        assert_eq!(buf.push_slice(&[2], &mut pool), 0);
+        budget.set_limit(None).unwrap();
+        assert_eq!(buf.copy_room(CHUNK as u64, &domain), CHUNK as u64);
+        assert_eq!(buf.push_slice(&[2], &mut pool), 1);
+        assert_eq!(&buf.take_shared(1, true, &mut pool)[..], &[2]);
+        assert_eq!(buf.segs.len(), 5);
+        drop(buf);
+        assert_eq!(budget.used(), 0);
+    }
+
+    #[test]
+    fn z19_gap_capacity_and_idle_cache_return_once() {
+        let budget = crate::MemoryBudget::new(None);
+        let mut pool = ChunkPool::default();
+        pool.domain = Some(budget.0.session());
+        pool.set_limit(CHUNK as u64);
+        let mut buf = SendBuf::default();
+        assert_eq!(buf.push_slice(&vec![8; CHUNK * 2], &mut pool), CHUNK * 2);
+        for _ in 0..2 {
+            drop(buf.take_shared(CHUNK, true, &mut pool));
+        }
+        let n = CHUNK as u64;
+        assert!(
+            budget.snapshot().live_unique_backing
+                >= 2 * n + (buf.segs.capacity() * size_of::<Seg>()) as u64
+        );
+        buf.gap_ack(n, n + 1, &pool);
+        buf.gap_ack(n + 1, n + 2, &pool);
+        assert_eq!(budget.snapshot().gap_pinned, n);
+        buf.release(n + 1, &mut pool);
+        assert_eq!(budget.snapshot().gap_pinned, n);
+        assert_eq!(budget.snapshot().idle_cache, n);
+        buf.release(n - 1, &mut pool);
+        assert_eq!(budget.snapshot().gap_pinned, 0);
+        assert_eq!(budget.snapshot().idle_cache, n * 2);
+        pool.clear_idle();
+        drop(buf);
+        assert_eq!((budget.snapshot().idle_cache, budget.used()), (0, 0));
+    }
+
+    #[test]
+    fn private_anchor_stays_paid_until_idle_without_rebuying_the_root() {
+        let ledger = Ledger::private().session();
+        let mut pool = ChunkPool::default();
+        pool.domain = Some(ledger.clone());
+        pool.set_limit(CHUNK as u64);
+        let mut tail = pool.allocate(CHUNK).unwrap();
+        tail.bytes.resize(CHUNK, 1);
+        let view = tail.bytes.split().freeze();
+        pool.put(tail);
+        let (generation, committed, ..) = ledger.session_cut();
+        assert!(
+            committed
+                >= CHUNK as u64 + Ledger::ROOT_COST + pool.directory.as_ref().unwrap().bytes()
+        );
+        assert!(pool.take().is_none());
+        drop(view);
+        let mut reused = pool.take().unwrap();
+        assert_eq!(ledger.session_cut().0, generation);
+        assert_eq!(ledger.session_cut().1, committed);
+        reused.bytes.resize(CHUNK, 2);
+        drop(reused.bytes.split());
+        pool.put(reused);
+        pool.clear_idle();
+        assert_eq!(ledger.session_cut().1, 0);
+    }
+
+    #[test]
+    fn private_pool_reuses_only_retired_roots_in_release_order() {
+        let mut pool = ChunkPool::default();
+        pool.domain = Some(Ledger::private().session());
+        pool.set_limit(64 * CHUNK as u64);
+        let mut buf = SendBuf::default();
+        let block = vec![7; CHUNK];
+        let mut held = Vec::new();
+        for _ in 0..pool.cap {
+            assert_eq!(buf.push_slice(&block, &mut pool), CHUNK);
+            held.push(buf.take_shared(CHUNK, false, &mut pool));
+        }
+        assert_eq!(pool.anchors.len(), pool.cap);
+        assert!(pool.anchors.iter().all(|t| t.write.is_some()));
+        assert!(pool.take().is_none());
+        let last = held.pop().unwrap();
+        let id = last.backing;
+        let alias = last.slice(1..);
+        drop(last);
+        assert!(pool.take().is_none());
+        std::thread::spawn(move || drop(alias)).join().unwrap();
+        let tail = pool.take().unwrap();
+        assert_eq!(tail.backing, id);
+        assert_eq!(tail.bytes.capacity(), CHUNK);
+        assert!(pool.take().is_none());
+        pool.clear_idle();
+        drop(held);
+        assert!(pool.take().is_none());
+    }
+
+    #[test]
+    fn segment_offsets_survive_partial_release_wrap_truncate_and_rewind() {
+        let budget = crate::MemoryBudget::new(None);
+        let mut pool = ChunkPool::default();
+        pool.domain = Some(budget.0.session());
+        let mut buf = SendBuf::default();
+        let push = |buf: &mut SendBuf, byte| {
+            assert!(buf.push_bytes(&mut Chunk::from(vec![byte; 3]), &pool));
+        };
+        for byte in 0..4 {
+            push(&mut buf, byte);
+        }
+        let mut data = [0; 12];
+        assert_eq!(buf.copy_to(&mut data, true, &mut pool), 12);
+        buf.release(7, &mut pool);
+        for byte in 4..6 {
+            assert!(buf.push_bytes(&mut Chunk::from(vec![byte; 3]), &pool));
+        }
+        assert_eq!(buf.push_slice(&[6; 3], &mut pool), 3);
+        assert!(buf.peek_unsent(5, &mut data[..4]));
+        assert_eq!(&data[..4], &[5, 6, 6, 6]);
+        buf.truncate(5);
+        assert!(buf.push_bytes(&mut Chunk::from(vec![7; 2]), &pool));
+        buf.rewind();
+        assert_eq!(buf.copy_to(&mut data, true, &mut pool), 12);
+        assert_eq!(data, [2, 2, 3, 3, 3, 4, 4, 4, 5, 5, 7, 7]);
+        assert_eq!(&buf.shared_kept(8, 2).unwrap()[..], &[5, 5]);
+        assert!(buf.shared_kept(9, 2).is_none());
+        assert!(buf.copy_kept(9, &mut data[..2]));
+        assert_eq!(&data[..2], &[5, 7]);
+        buf.gap_ack(9, 11, &pool);
+        assert_eq!(budget.snapshot().gap_pinned, 5);
+        buf.release(10, &mut pool);
+        assert_eq!(budget.snapshot().gap_pinned, 2);
+        buf.release(1, &mut pool);
+        assert_eq!(budget.snapshot().gap_pinned, 0);
+    }
+
+    #[test]
+    fn memory_full_send_blocks_enter_the_pool_on_release() {
+        let mut pool = ChunkPool::default();
+        pool.set_limit(CHUNK as u64);
+        let mut buf = SendBuf::default();
+        let block = vec![7; CHUNK];
+        for _ in 0..2 * pool.cap {
+            assert_eq!(buf.push_slice(&block, &mut pool), CHUNK);
+            assert_eq!(buf.take_shared(CHUNK, true, &mut pool).len(), CHUNK);
+        }
+        assert!(pool.anchors.is_empty());
+        let first = buf.segs.front().unwrap().bytes.backing;
+        buf.release(CHUNK as u64, &mut pool);
+        assert_eq!(pool.anchors.len(), 1);
+        assert_eq!(buf.push_slice(&block, &mut pool), CHUNK);
+        assert_eq!(buf.tail.backing, first);
+        assert!(pool.anchors.is_empty());
+    }
+
+    #[test]
+    fn memory_reclaims_retired_pages_without_reusing_keys() {
+        let mut slab = Slab::default();
+        let keys: Vec<_> = (0..PAGE * 8)
+            .map(|_| slab.insert(Stream::new(Dir::Bidi, true)))
+            .collect();
+        for key in keys[2 * PAGE + 1..].iter().rev() {
+            slab.remove(*key).unwrap();
+        }
+        assert_eq!(slab.pages.len(), 8);
+        slab.remove(keys[2 * PAGE]).unwrap();
+        assert_eq!(slab.pages.len(), 4);
+        for _ in 0..8 {
+            let key = slab.insert(Stream::new(Dir::Bidi, true));
+            slab.remove(key).unwrap();
+            assert_eq!(slab.pages.len(), 4);
+        }
+        for _ in 0..6 * PAGE {
+            slab.insert(Stream::new(Dir::Bidi, true));
+        }
+        for key in &keys[2 * PAGE..] {
+            assert!(slab.get(*key).is_none());
+        }
+    }
 
     /// A first batch said to carry more than the buffer holds stops at
     /// what it holds instead of looping, and counts only that as sent.

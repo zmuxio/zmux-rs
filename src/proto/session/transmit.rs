@@ -145,7 +145,7 @@ impl RecordWrite {
         let extra_head = self.extra_header(messages);
         let pad_at = head + u64::from(self.extra_start);
         let count = |prefix: u64| {
-            let growth = prefix.min(head).saturating_sub(head - extra_head);
+            let growth = prefix.min(extra_head);
             let (start, len) = self.stream_header_extra;
             let stream = prefix
                 .saturating_sub(head + u64::from(start))
@@ -170,15 +170,51 @@ pub(super) struct CoverWrite {
     pub(super) owner: u32,
 }
 
+/// Cover may grow the header of a record that also has a record-plan payment.
+/// Its receipt follows its own byte positions, independently of that payment.
+#[derive(Debug)]
+pub(super) struct CoverPayment {
+    pub(super) write: CoverWrite,
+    pub(super) payment: super::shape_accounts::Payment,
+    pub(super) record_start: u64,
+    pub(super) header_extra: u64,
+    pub(super) envelope: u64,
+}
+
+impl CoverPayment {
+    pub(super) fn proved(&self, prefix: u64) -> u64 {
+        let header = prefix
+            .saturating_sub(self.record_start)
+            .min(self.header_extra);
+        let padding = prefix
+            .saturating_sub(self.write.start)
+            .min(self.write.len as u64);
+        let envelope = if padding == self.write.len as u64 {
+            self.envelope
+        } else {
+            0
+        };
+        header + padding + envelope
+    }
+}
+
 #[derive(Debug)]
 pub(super) struct ShapeWrite {
     pub(super) generation: Option<u64>,
-    pub(super) covers: Vec<CoverWrite>,
+    pub(super) covers: Vec<CoverPayment>,
     pub(super) provisional: Option<u32>,
-    pub(super) dispatch: super::shape_ledger::Dispatch,
+    pub(super) payment: super::shape_accounts::Payment,
     pub(super) observation: Option<super::shape::ObservationDispatch>,
     pub(super) overhead: u64,
-    pub(super) extra_overhead: u64,
+}
+
+impl ShapeWrite {
+    pub(super) fn commit(&mut self, accounts: &mut super::shape_accounts::Accounts, second: u64) {
+        accounts.commit(&mut self.payment, second);
+        for cover in &mut self.covers {
+            accounts.commit(&mut cover.payment, second);
+        }
+    }
 }
 
 /// Ordinary output only needs its original dispatch time and framing attribution.
@@ -305,6 +341,10 @@ pub struct TransmitBuf {
 // Larger batches return only their empty descriptor array here. Small
 // batches continue to reuse their complete storage together.
 static PART_STORAGE: Mutex<CapacityPool<Vec<Part>>> = Mutex::new(CapacityPool::new(DEFAULT_BATCH));
+
+pub(super) fn storage_pressure(active: bool) {
+    CapacityPool::pressure(&PART_STORAGE, active);
+}
 
 fn give_parts(mut parts: Vec<Part>) {
     parts.clear();
@@ -474,8 +514,9 @@ impl TransmitBuf {
         }
         let (overhead, extra_overhead) = self.plain_write.map_or_else(
             || {
-                self.shape_write()
-                    .map_or((0, 0), |w| (w.overhead, w.extra_overhead))
+                self.shape_write().map_or((0, 0), |w| {
+                    (w.overhead, w.covers.last().map_or(0, |c| c.envelope))
+                })
             },
             |w| (u64::from(w.overhead), 0),
         );
@@ -520,7 +561,11 @@ impl TransmitBuf {
 
     /// Divides the ordinary plaintext batch into independently receipted delivery times.
     /// Only arena bytes are copied. Chunk views and handoffs move with their record.
-    pub(super) fn deliveries(&mut self, now: Instant) -> VecDeque<(Instant, Self)> {
+    pub(super) fn deliveries(
+        &mut self,
+        now: Instant,
+        accounts: &mut super::shape_accounts::Accounts,
+    ) -> VecDeque<(Instant, Self)> {
         let mut deliveries = VecDeque::new();
         let mut at = now;
         let mut records = std::mem::take(&mut self.records).into_iter();
@@ -577,29 +622,28 @@ impl TransmitBuf {
             }
             let original = self.shape_write_mut().expect("shaped batch");
             let mut selected = Vec::new();
-            while let Some(mut cover) = covers.next_if(|c| c.start < stream + dst.stream_len) {
-                cover.start -= stream;
+            while let Some(mut cover) = covers.next_if(|c| c.write.start < stream + dst.stream_len)
+            {
+                cover.write.start -= stream;
+                cover.record_start -= stream;
                 selected.push(cover);
             }
-            let last_overhead = if records.len() == 0 {
-                original.extra_overhead
-            } else {
-                0
-            };
             let extra = dst
                 .records
                 .iter()
                 .map(|r| r.extra(dst.is_records()) + u64::from(r.split_write) * original.overhead)
                 .sum::<u64>()
-                + last_overhead;
+                - selected
+                    .iter()
+                    .map(|c| c.header_extra + c.write.len as u64)
+                    .sum::<u64>();
             dst.set_shape_write(ShapeWrite {
                 generation: original.generation,
                 covers: selected,
                 provisional: original.provisional,
-                dispatch: original.dispatch.take_prefix(extra),
+                payment: accounts.take_prefix(&mut original.payment, extra),
                 observation: None,
                 overhead: original.overhead,
-                extra_overhead: last_overhead,
             });
             stream += dst.stream_len;
             wire += bytes;
@@ -612,14 +656,15 @@ impl TransmitBuf {
 
     /// Materializes an admitted cover in ordinary plaintext immediately before
     /// handoff. Shared STREAM pieces and record-relative handoffs stay in place.
-    pub(super) fn insert_cover(&mut self, index: usize, insert: usize, pad: usize) -> u64 {
+    pub(super) fn insert_cover(&mut self, index: usize, insert: usize, pad: usize) -> (u64, u64) {
         if index == self.records.len() {
-            let start = self.stream_len + varint::len(pad as u64) as u64;
+            let record_start = self.stream_len;
+            let start = record_start + varint::len(pad as u64) as u64;
             self.begin_record(pad);
             self.grow(pad).fill(0);
             self.end_record();
             self.attribute_record(0, false, false, pad, 0, pad);
-            return start;
+            return (record_start, start);
         }
         let old = self.records[index];
         let before = old.body as usize;
@@ -667,7 +712,7 @@ impl TransmitBuf {
             record.end += growth;
         }
         self.stream_len += growth;
-        start + (size + insert) as u64
+        (start, start + (size + insert) as u64)
     }
 
     /// Record boundaries and protocol-owned byte attribution.
@@ -804,6 +849,9 @@ impl TransmitBuf {
         }
         let want = if total <= FIRST_COPY {
             FIRST_COPY
+        } else if total <= DEFAULT_BATCH / 8 {
+            // Leave room for descriptors within the fixed record allowance.
+            total.max(COPY_THRESHOLD).next_power_of_two()
         } else {
             // Grown as the batch needs, never reserved up to a large limit
             // at once.
@@ -885,6 +933,22 @@ impl TransmitBuf {
         })
     }
 
+    /// Copy directly into the carrier's funded record workspace.
+    #[cfg(all(feature = "tokio", not(loom)))]
+    pub(crate) fn copy_range(
+        &self,
+        cursor: &mut PieceCursor,
+        offset: usize,
+        len: usize,
+        dst: &mut bytes::BytesMut,
+    ) {
+        let copied = self.walk(cursor, offset, len, |i, skip, n| {
+            dst.extend_from_slice(&self.part_bytes(&self.parts[i])[skip..skip + n]);
+            n
+        });
+        debug_assert_eq!(copied, len);
+    }
+
     /// The `len` bytes from byte `offset` on as one slice: borrowed when
     /// one part holds them (a message of a single piece), else copied into
     /// `scratch`. `cursor` as for [`TransmitBuf::take_pieces`].
@@ -904,6 +968,12 @@ impl TransmitBuf {
             if n == len {
                 single = Some(s);
             } else {
+                if scratch.capacity() < len {
+                    scratch.reserve_exact(
+                        len.next_power_of_two()
+                            .min(crate::proto::receive::FRAMED_RECORD),
+                    );
+                }
                 scratch.extend_from_slice(s);
             }
             n

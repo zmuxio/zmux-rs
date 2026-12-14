@@ -6,12 +6,13 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use zmux::proto::params::MAX_PREAMBLE_FIELD;
-use zmux::shaping::{Factory, HandshakeShaper, ShapedPipe, Shaper, ShapingBudget, UnitPlan};
+use zmux::shaping::{ChargeId, ShapingBudget};
+use zmux::shaping::{Factory, HandshakeShaper, ShapedPipe, Shaper, UnitPlan};
 use zmux::{CarrierKind, Role};
 
 use crate::error::{Error, err};
 use crate::json::{Json, known, parse};
-use crate::limits::{direction_budget, switch};
+use crate::limits::{Names, directions, switch};
 use crate::machine::{MachineFactory, Options, compile, parse_machines};
 use crate::pool::PoolSpec;
 use crate::value::{FREE_SCOPES, Family, Reader, Sampler, Value, parse_value, to_usize};
@@ -38,6 +39,7 @@ struct Entry {
     pad_multiple: Option<Value>,
     pad: Option<Value>,
     delay: Option<Value>,
+    charge: Option<ChargeId>,
 }
 
 impl Entry {
@@ -53,13 +55,13 @@ impl Entry {
 
 type Plans = BTreeMap<(String, String), Entry>;
 
-fn parse_handshakes(x: &Json, tables: &Reader<'_>) -> Result<Plans, Error> {
+fn parse_handshakes(x: &Json, tables: &Reader<'_>, names: &Names<'_>) -> Result<Plans, Error> {
     let Json::Obj(m) = x else {
         return Err(err("type", "handshakes"));
     };
     let mut out = Plans::new();
     for (hs, v) in m {
-        let Some((_, names)) = MESSAGES.iter().find(|(n, _)| n == hs) else {
+        let Some((_, messages)) = MESSAGES.iter().find(|(n, _)| n == hs) else {
             continue;
         };
         if matches!(v, Json::Null) {
@@ -69,18 +71,14 @@ fn parse_handshakes(x: &Json, tables: &Reader<'_>) -> Result<Plans, Error> {
             return Err(err("type", hs.clone()));
         };
         for (msg, e) in msgs {
-            if !names.contains(&msg.as_str()) || matches!(e, Json::Null) {
+            if !messages.contains(&msg.as_str()) || matches!(e, Json::Null) {
                 continue;
             }
-            let Json::Obj(fields) = e else {
-                return Err(err("type", "message"));
-            };
-            if let Some((k, _)) = fields
-                .iter()
-                .find(|(k, _)| !["pad_to", "pad_multiple", "pad", "delay"].contains(&k.as_str()))
-            {
-                return Err(err("unknown_member", format!("message.{k}")));
-            }
+            known(
+                e,
+                &["pad_to", "pad_multiple", "pad", "delay", "charge"],
+                "message",
+            )?;
             let read = |k: &str, fam| {
                 e.get(k)
                     .map(|x| parse_value(x, fam, tables, FREE_SCOPES, k))
@@ -93,6 +91,7 @@ fn parse_handshakes(x: &Json, tables: &Reader<'_>) -> Result<Plans, Error> {
                     pad_multiple: read("pad_multiple", Family::Length)?,
                     pad: read("pad", Family::Length)?,
                     delay: read("delay", Family::Time)?,
+                    charge: e.get("charge").map(|c| names.charge(c)).transpose()?,
                 },
             );
         }
@@ -119,7 +118,12 @@ impl std::fmt::Debug for Compiled {
 }
 
 impl Compiled {
-    fn new(c: &Json, tables: Option<&Json>, options: &Options) -> Result<Self, Error> {
+    fn new(
+        c: &Json,
+        tables: Option<&Json>,
+        options: &Options,
+        names: &Names<'_>,
+    ) -> Result<Self, Error> {
         known(
             c,
             &[
@@ -134,12 +138,12 @@ impl Compiled {
         let tables = Reader::new(tables, options.limits);
         let mut plans = c
             .get("handshakes")
-            .map(|h| parse_handshakes(h, &tables))
+            .map(|h| parse_handshakes(h, &tables, names))
             .transpose()?
             .unwrap_or_default();
         let machines = c
             .get("machines")
-            .map(|x| parse_machines(x, &tables))
+            .map(|x| parse_machines(x, &tables, names))
             .transpose()?;
         let mut pool = c
             .get("pool")
@@ -193,7 +197,9 @@ impl Compiled {
         let pad_multiple = to_usize(draw(&e.pad_multiple));
         let pad = to_usize(draw(&e.pad));
         let delay = Duration::from_micros(draw(&e.delay));
-        Some(UnitPlan::new(pad_to, pad_multiple, pad).with_delay(delay))
+        let mut plan = UnitPlan::new(pad_to, pad_multiple, pad).with_delay(delay);
+        plan.charge = e.charge;
+        Some(plan)
     }
 
     /// The machines' factory; `None` without machines.
@@ -230,12 +236,24 @@ impl Compiled {
     }
 }
 
+type Kinds = BTreeMap<&'static str, (usize, Compiled)>;
+
+/// The longest certified gate wait of the machines of `kinds`.
+fn gate_wait(kinds: &Kinds, preamble: u64) -> Duration {
+    kinds
+        .values()
+        .filter_map(|(_, c)| c.factory())
+        .map(|factory| factory.required_gate_wait(preamble))
+        .max()
+        .unwrap_or_default()
+}
+
 /// A configuration bundle: the kinds this reader chose a candidate for, compiled.
 #[derive(Debug)]
 pub struct Bundle {
-    kinds: BTreeMap<&'static str, (usize, Compiled)>,
-    up: Option<ShapingBudget>,
-    down: Option<ShapingBudget>,
+    kinds: Kinds,
+    up: ShapingBudget,
+    down: ShapingBudget,
     unshaped: Vec<&'static str>,
 }
 
@@ -277,12 +295,11 @@ impl Bundle {
         if kinds.get("default").is_none() {
             return Err(err("no_default", "kinds.default"));
         }
-        let mut bundle = Self {
-            kinds: BTreeMap::new(),
-            unshaped: Vec::new(),
-            up: None,
-            down: None,
-        };
+        let budgets = Reader::new(tables, options.limits);
+        let [mut up, mut down] = directions(doc.get("session_budget"), &budgets)?;
+        let names = Names::new(&up.budget, &down.budget);
+        let mut chosen_kinds = BTreeMap::new();
+        let mut unshaped = Vec::new();
         for &kind in KINDS {
             let Some(list) = kinds.get(kind) else {
                 continue;
@@ -310,47 +327,37 @@ impl Bundle {
                         continue;
                     }
                 }
-                chosen = Some((i, Compiled::new(c, tables, options)?));
+                chosen = Some((i, Compiled::new(c, tables, options, &names)?));
                 break;
             }
             match chosen {
                 Some(c) => {
-                    bundle.kinds.insert(kind, c);
+                    chosen_kinds.insert(kind, c);
                 }
-                None if options.allow_unshaped => bundle.unshaped.push(kind),
+                None if options.allow_unshaped => unshaped.push(kind),
                 None => return Err(err("no_candidate", kind)),
             }
         }
-        let budgets = doc.get("session_budget");
-        if let Some(budgets) = budgets {
-            known(budgets, &["up", "down"], "session_budget")?;
+        let required = gate_wait(&chosen_kinds, MAX_PREAMBLE_FIELD);
+        for (dir, budget) in [("up", &up.budget), ("down", &down.budget)] {
+            if required > budget.max_added_delay {
+                return Err(err(
+                    "conflict",
+                    format!(
+                        "session_budget.{dir}: rate and burst require {required:?} of added delay"
+                    ),
+                ));
+            }
         }
-        let required = bundle.required_gate_wait(MAX_PREAMBLE_FIELD);
-        let reader = Reader::new(tables, options.limits);
-        let budget = |dir| {
-            direction_budget(
-                budgets.and_then(|b| b.get(dir)),
-                dir,
-                &reader,
-                options,
-                required,
-            )
-        };
-        bundle.up = budget("up")?;
-        bundle.down = budget("down")?;
-        Ok(bundle)
-    }
-
-    /// The sending budget for a resolved session role (client sends up, server sends down).
-    /// Each call to the returned source samples the session-scoped wire values.
-    /// An unresolved role or a direction with neither settings nor a rate gate returns `None`.
-    #[must_use]
-    pub fn direction_budget(&self, role: Role) -> Option<ShapingBudget> {
-        match role {
-            Role::Client => self.up.clone(),
-            Role::Server => self.down.clone(),
-            Role::Auto => None,
-        }
+        names.check()?;
+        up.budget.required_gate_wait = required;
+        down.budget.required_gate_wait = required;
+        Ok(Self {
+            kinds: chosen_kinds,
+            up: up.source(options),
+            down: down.source(options),
+            unshaped,
+        })
     }
 
     /// The index of the candidate chosen for `kind`.
@@ -400,15 +407,19 @@ impl Factory for Bundle {
     }
 
     fn required_gate_wait(&self, preamble: u64) -> Duration {
-        self.kinds
-            .values()
-            .filter_map(|(_, c)| c.factory())
-            .map(|factory| factory.required_gate_wait(preamble))
-            .max()
-            .unwrap_or_default()
+        gate_wait(&self.kinds, preamble)
     }
 
+    /// The sending budget for a resolved session role (client sends up, server sends
+    /// down); `None` for an unresolved role. Each call to the returned source samples the
+    /// session-scoped values. A direction without a budget has the built-in one. The
+    /// machines and handshake plans of this bundle name accounts and charges by their
+    /// positions in these budgets.
     fn direction_budget(&self, role: Role) -> Option<ShapingBudget> {
-        Self::direction_budget(self, role)
+        match role {
+            Role::Client => Some(self.up.clone()),
+            Role::Server => Some(self.down.clone()),
+            Role::Auto => None,
+        }
     }
 }

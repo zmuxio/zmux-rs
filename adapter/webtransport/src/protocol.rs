@@ -14,6 +14,7 @@ use http::{HeaderMap, StatusCode};
 use quinn::{Connection, RecvStream, SendStream, VarInt};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::sync::{Mutex, mpsc, watch};
+use tokio::time::{Instant, timeout_at};
 use url::{Host, Url};
 
 use crate::h3;
@@ -687,7 +688,7 @@ struct State {
     id: u64,
     request: ConnectRequest,
     incoming: SessionStreams,
-    close: watch::Sender<Option<(u32, String)>>,
+    close: watch::Sender<Option<CloseRequest>>,
     end: watch::Receiver<Option<SessionEnd>>,
     drained: watch::Receiver<bool>,
     peer_draining: watch::Receiver<bool>,
@@ -1048,7 +1049,7 @@ impl Session {
             if close.is_some() {
                 return false;
             }
-            *close = Some((code, reason));
+            *close = Some((code, reason, Instant::now()));
             true
         });
     }
@@ -1115,6 +1116,8 @@ async fn associate(send: SendStream, ty: u64, id: u64) -> io::Result<SendStream>
     Ok(guard.0.take().expect("associated stream"))
 }
 
+type CloseRequest = (u32, String, Instant);
+
 struct Lifecycle {
     end: watch::Sender<Option<SessionEnd>>,
     drained: watch::Sender<bool>,
@@ -1126,7 +1129,7 @@ struct Lifecycle {
 async fn drive_session(
     mut dedicated: Option<(Dedicated, H3)>,
     (mut send, mut recv): Bidi,
-    mut close: watch::Receiver<Option<(u32, String)>>,
+    mut close: watch::Receiver<Option<CloseRequest>>,
     life: Lifecycle,
 ) {
     let mut capsules = Capsules::default();
@@ -1147,11 +1150,14 @@ async fn drive_session(
                 let _ = recv.stop(WT_SESSION_GONE);
                 return;
             };
-            let (code, reason) = requested.clone().expect("requested close");
+            let (code, reason, started) = requested.clone().expect("requested close");
+            capsules.close_started = Some(started);
             Ok(SessionEnd::Closed { code, reason, remote: false })
         }
         failed = control => failed.map(|()| SessionEnd::Finished),
     };
+    // The adapter must release the connection even if the session clock has stopped.
+    let deadline = capsules.close_started.unwrap_or_else(Instant::now) + zmux::adapter::DRAIN_LIMIT;
     life.streams.abort();
     let end = outcome.unwrap_or_else(|error| SessionEnd::Failed(error.to_string()));
     life.end.send_replace(Some(end.clone()));
@@ -1172,7 +1178,7 @@ async fn drive_session(
         h3::put(&mut body, reason.len() as u64 + 4);
         body.extend_from_slice(&code.to_be_bytes());
         body.extend_from_slice(reason.as_bytes());
-        let flushed = tokio::time::timeout(zmux::adapter::DRAIN_LIMIT, async {
+        let flushed = timeout_at(deadline, async {
             h3::write_frame(&mut send, h3::DATA, body).await?;
             send.finish().map_err(io::Error::other)?;
             send.stopped().await.map_err(io::Error::other)?;
@@ -1191,7 +1197,7 @@ async fn drive_session(
     match end {
         SessionEnd::Finished | SessionEnd::Closed { remote: true, .. } => {
             if send.finish().is_ok() {
-                let _ = tokio::time::timeout(zmux::adapter::DRAIN_LIMIT, send.stopped()).await;
+                let _ = timeout_at(deadline, send.stopped()).await;
             }
         }
         SessionEnd::Failed(_) => {
@@ -1217,6 +1223,8 @@ async fn drive_session(
 #[derive(Default)]
 struct Capsules {
     remaining: u64,
+    // The peer's FIN and our acknowledgement share the CLOSE deadline.
+    close_started: Option<Instant>,
 }
 
 impl Capsules {
@@ -1286,11 +1294,12 @@ impl Capsules {
                     self.exact(recv, &mut reason).await?;
                     // The CLOSE capsule is the last body payload; the peer follows it with FIN.
                     let mut extra = [0];
-                    let read = tokio::time::timeout(
-                        zmux::adapter::DRAIN_LIMIT,
-                        self.read(recv, &mut extra),
-                    )
-                    .await??;
+                    let started = Instant::now();
+                    self.close_started = Some(started);
+                    let deadline = started + zmux::adapter::DRAIN_LIMIT;
+                    let read = timeout_at(deadline, self.read(recv, &mut extra))
+                        .await
+                        .map_err(|_| io::ErrorKind::TimedOut)??;
                     if read != 0 {
                         return Err(h3::invalid("payload after WebTransport CLOSE capsule"));
                     }

@@ -21,7 +21,7 @@ thread_local! {
 /// Neither `Send` nor `Sync`: it unmarks the thread that created it.
 #[derive(Debug)]
 pub(crate) struct DriverThread {
-    _live: Option<super::resources::Live>,
+    _live: Option<super::resources::Live<{ super::resources::Kind::Thread as usize }>>,
     _not_send: PhantomData<*const ()>,
 }
 
@@ -29,7 +29,7 @@ impl DriverThread {
     pub(crate) fn enter() -> Self {
         DRIVER.set(DRIVER.get() + 1);
         Self {
-            _live: Some(super::resources::Live::new(super::resources::Kind::Thread)),
+            _live: Some(super::resources::Live::new()),
             _not_send: PhantomData,
         }
     }

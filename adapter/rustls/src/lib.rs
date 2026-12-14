@@ -391,10 +391,11 @@ pub async fn serve(listener: Listener, tcp: TcpListener, tls: Arc<ServerConfig>)
                         adapter.count_setup_failure();
                         return Err(());
                     };
-                    let entry = adapter.enter(peer, Some(source)).ok_or(())?;
+                    let mut entry = adapter.enter(peer, Some(source)).ok_or(())?;
                     // A failed handshake counts with the entry dropped.
                     let (stream, presenter) =
                         accept_presenting(conn, &entry, tls).await.map_err(drop)?;
+                    entry.handshake_complete();
                     Ok((stream, presenter, entry))
                 }
             },

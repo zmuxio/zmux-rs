@@ -89,6 +89,7 @@ async fn bootstrap() -> (Session, Pipe, DuplexStream, u64, u64) {
 
 async fn send_parameters(peer: &mut DuplexStream) {
     let tp = TransportParameters {
+        zmux_family: true,
         zmux_pipe_ack: true,
         initial_max_data: Some(16384),
         initial_max_stream_data_bidi_remote: Some(4096),

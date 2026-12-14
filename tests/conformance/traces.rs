@@ -201,8 +201,7 @@ fn check_references(rel: &str, trace: &Trace) {
                         "HANDSHAKE_TIMEOUT",
                         "HANDSHAKE_FAILED",
                         "IDLE_TIMEOUT",
-                        "PIPES_LOST",
-                        "EARLY_DATA_REJECTED"
+                        "PIPES_LOST"
                     ]
                     .contains(&name.as_str()),
                     "{rel} step {n}: local reason {name}"

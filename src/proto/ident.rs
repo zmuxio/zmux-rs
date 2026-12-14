@@ -334,24 +334,26 @@ pub fn alpn_matches(configured: &[u8], offered: &[u8]) -> bool {
         .is_some_and(|[prefix, suffix]| offered.strip_prefix(prefix) == Some(suffix))
 }
 
-/// Server-side ALPN selection: the first identifier in the client's offer
-/// that matches a configured one, in the client's order of preference.
+/// Server-side ALPN selection: the first configured identifier, in the server's
+/// own order, that the client offered as it is or as its draft-01 alias; the
+/// identifier as it is when both were offered. The result is the offered form.
 #[allow(
     clippy::needless_pass_by_value,
-    reason = "public signature: a cloneable iterable, walked once per offer"
+    reason = "public signature: a cloneable iterable, walked once per configured identifier"
 )]
 pub fn select_alpn<'a, C, O>(configured: C, offered: O) -> Option<&'a [u8]>
 where
-    C: IntoIterator<Item = &'a [u8]> + Clone,
-    O: IntoIterator<Item = &'a [u8]>,
+    C: IntoIterator<Item = &'a [u8]>,
+    O: IntoIterator<Item = &'a [u8]> + Clone,
 {
-    offered
-        .into_iter()
-        .find(|o| configured.clone().into_iter().any(|c| alpn_matches(c, o)))
+    configured.into_iter().find_map(|c| {
+        let exact = offered.clone().into_iter().find(|o| *o == c);
+        exact.or_else(|| offered.clone().into_iter().find(|o| alpn_matches(c, o)))
+    })
 }
 
 /// The most bytes [`classify_first_bytes`] needs.
-pub const MAX_FIRST_BYTES: usize = 5;
+pub const MAX_FIRST_BYTES: usize = 9;
 
 /// What [`classify_first_bytes`] tells about a carrier's first bytes.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -369,7 +371,8 @@ pub enum FirstBytes {
 /// message-framed carrier, the start of the first message), can begin a
 /// first record or is a Join Hello's first byte `02`: on a byte stream a
 /// Size of at least 9 and at most [`ZMUX_MAX_RECORD_SIZE`] as a
-/// variable-length integer of 1, 2 or 4 bytes, then a first frame type; in a
+/// variable-length integer of 1, 2, 4 or 8 bytes, shortest or not (as the
+/// incremental check of [`Classifier`] accepts it), then a first frame type; in a
 /// message, the first frame type at once.
 ///
 /// It judges the syntax of a prefix only, not the limits of a receiver,
@@ -396,7 +399,11 @@ pub fn classify_first_bytes(b: &[u8], framing: Framing) -> FirstBytes {
         return judged(first);
     }
     let width = 1usize << (first >> 6);
-    if width == 8 || (width == 1 && first < 9) || (width == 4 && b.get(1).is_some_and(|&x| x != 0))
+    // A Size of 4 or 8 bytes fits the record limit only when every byte above its
+    // last two is zero: a non-zero one already received decides `other`.
+    let high = b.len().min(width.saturating_sub(2));
+    if (width == 1 && first < 9)
+        || (width >= 4 && (first & 0x3f != 0 || b[1..high].iter().any(|&x| x != 0)))
     {
         return FirstBytes::Other;
     }
@@ -500,5 +507,13 @@ mod tests {
         let configured: [&[u8]; 1] = [b"qmux-02"];
         let offered: [&[u8]; 2] = [b"h2", b"qmux-01"];
         assert_eq!(select_alpn(configured, offered), Some(&b"qmux-01"[..]));
+        // The server's order decides, not the client's: configured [a-02, b-02]
+        // and offered [b-02, a-01] select a-01.
+        let configured: [&[u8]; 2] = [b"a-02", b"b-02"];
+        let offered: [&[u8]; 2] = [b"b-02", b"a-01"];
+        assert_eq!(select_alpn(configured, offered), Some(&b"a-01"[..]));
+        let offered: [&[u8]; 3] = [b"b-02", b"a-01", b"a-02"];
+        assert_eq!(select_alpn(configured, offered), Some(&b"a-02"[..]));
+        assert_eq!(select_alpn(configured, [&b"c-02"[..]]), None);
     }
 }

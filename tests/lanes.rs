@@ -21,6 +21,9 @@
 
 use std::time::{Duration, Instant};
 
+#[path = "common/budgets.rs"]
+mod budgets;
+
 use zmux::proto::frame::Dir;
 use zmux::proto::record::Framing;
 use zmux::proto::session::{
@@ -537,8 +540,6 @@ impl zmux::shaping::Shaper for DelayAll {
 /// carries the plan's PADDING.
 #[test]
 fn a_lane_first_record_is_shaped_and_held_with_its_pipe() {
-    use zmux::shaping::{Budget, ProfileLimits};
-
     let mut p = LanePair::new(Config::default(), Config::default());
     const STREAMS: usize = 4;
     const LEN: usize = 128 * 1024;
@@ -558,16 +559,7 @@ fn a_lane_first_record_is_shaped_and_held_with_its_pipe() {
         Some(std::sync::Arc::new(|_: &zmux::shaping::ShapedPipe| {
             Some(Box::new(DelayAll) as Box<dyn zmux::shaping::Shaper>)
         })),
-        Budget::new(
-            None,
-            Some(ProfileLimits::new(
-                10,
-                50_000,
-                4096,
-                Duration::from_millis(5),
-            )),
-            false,
-        ),
+        budgets::window(10, 50_000, 4096, Duration::from_millis(5)),
     )
     .unwrap();
     assert!(p.a.wants_write(first_lane));

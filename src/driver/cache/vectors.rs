@@ -258,7 +258,7 @@ fn an_rtt_sample_carries_its_time_and_expiry() {
     let report = |at, valid_for| {
         let observation = CarrierObservation {
             at: Some(at),
-            rtt: Duration::from_millis(50),
+            rtt: Some(Duration::from_millis(50)),
             valid_for,
             ..CarrierObservation::default()
         };

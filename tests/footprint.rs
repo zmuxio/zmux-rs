@@ -1,18 +1,16 @@
-//! Regression baselines of the idle footprint rows: the live heap of idle
-//! sessions, streams and multipath
-//! sessions, counted by a global allocator by the requested layout sizes
-//! (independent of the allocator's size classes). Each row fails above its
-//! bound (the specification's, except where its constant says otherwise) and, on the platforms whose baseline is recorded
-//! here (64-bit Apple and Linux targets), above this implementation's own baseline by more
-//! than the run-to-run variation; an improvement moves the baseline down
-//! here. Elsewhere the rows are reported and checked against the bounds.
+//! Idle live heap measured by requested layout size, independent of the
+//! allocator's size classes. IMPLEMENTATION §9.3 fixes the first valid
+//! measurement for each platform and method. Improvements leave that
+//! anchor intact. A full Linux run requires a matching calibration.
+//! Diagnostic subsets report their absolute bounds separately.
 //!
 //! Release builds only (futures are larger in debug builds): CI runs
-//! `cargo test --release --test footprint`. Measurement: N sessions after a
+//! `cargo test --release --all-features --test footprint`. N sessions after a
 //! warm-up, both ends in this process, the carrier's user-space state
 //! included (in-memory pipes' buffers, or TCP sockets on loopback), no idle
 //! timeout or keep-alive, after the idle pipes gave their buffers back, as
-//! the floor of the heap over a window ([`settled`]).
+//! the floor of the heap over a window ([`settled`]). The public two-pipe
+//! gate steps a manual clock and takes one cut after the barrier.
 
 // A global allocator can only be implemented with unsafe code.
 #![allow(unsafe_code)]
@@ -26,8 +24,11 @@
     reason = "short conventional names in scenario code"
 )]
 
+#[path = "common/clock.rs"]
+mod clock;
 #[path = "common/core_pair.rs"]
 mod core_pair;
+use zmux::{ClockDomain, MonotonicClock};
 
 use std::alloc::{GlobalAlloc, Layout, System};
 use std::sync::Arc;
@@ -48,29 +49,37 @@ use zmux::{
 struct Counting;
 
 static LIVE: AtomicI64 = AtomicI64::new(0);
+static SIZES: [AtomicI64; 16384] = [const { AtomicI64::new(0) }; 16384];
+fn charge(size: usize, change: i64) {
+    LIVE.fetch_add(change * size as i64, Relaxed);
+    if let Some(count) = SIZES.get(size) {
+        count.fetch_add(change, Relaxed);
+    }
+}
 
 // SAFETY: forwards to the system allocator unchanged.
 unsafe impl GlobalAlloc for Counting {
     unsafe fn alloc(&self, l: Layout) -> *mut u8 {
-        LIVE.fetch_add(l.size() as i64, Relaxed);
+        charge(l.size(), 1);
         // SAFETY: forwarded unchanged.
         unsafe { System.alloc(l) }
     }
 
     unsafe fn alloc_zeroed(&self, l: Layout) -> *mut u8 {
-        LIVE.fetch_add(l.size() as i64, Relaxed);
+        charge(l.size(), 1);
         // SAFETY: forwarded unchanged.
         unsafe { System.alloc_zeroed(l) }
     }
 
     unsafe fn dealloc(&self, p: *mut u8, l: Layout) {
-        LIVE.fetch_sub(l.size() as i64, Relaxed);
+        charge(l.size(), -1);
         // SAFETY: forwarded unchanged.
         unsafe { System.dealloc(p, l) }
     }
 
     unsafe fn realloc(&self, p: *mut u8, l: Layout, n: usize) -> *mut u8 {
-        LIVE.fetch_add(n as i64 - l.size() as i64, Relaxed);
+        charge(l.size(), -1);
+        charge(n, 1);
         // SAFETY: forwarded unchanged.
         unsafe { System.realloc(p, l, n) }
     }
@@ -85,44 +94,110 @@ fn live() -> i64 {
     LIVE.load(Relaxed) - zmux::test_hooks::read_pool_idle_bytes() as i64
 }
 
-/// A footprint row: the specification's bound, this implementation's baseline
-/// on this platform when recorded, and its run-to-run variation.
+/// The public gates use exact batch totals. The two internal diagnostics
+/// retain their original per-end regression checks as well.
 struct Row {
     name: &'static str,
-    bound: f64,
-    baseline: Option<f64>,
-    /// Relative variation between runs of one version.
-    noise: f64,
+    bound: Option<u64>,
+    per_end: Option<u64>,
+    calibration: Calibration,
+}
+
+/// Five independent all-feature release runs of 0a324c79 with this harness,
+/// System allocator, Tokio current-thread driver with paused time for
+/// public rows, equal warm-up and the populations and barriers below.
+/// Sample zero is the immutable batch anchor, including fractional means.
+/// The allowance is the observed range in bytes for the entire batch.
+/// Diagnostic runs using different runtimes or carriers are uncalibrated.
+struct Calibration {
+    count: usize,
+    totals: [u64; 5],
+    allowance: u64,
+}
+
+impl Calibration {
+    fn reference(&self, count: usize) -> Option<(u64, u64)> {
+        static MATCHES: std::sync::LazyLock<bool> = std::sync::LazyLock::new(|| {
+            cfg!(all(
+                target_os = "linux",
+                target_arch = "x86_64",
+                target_env = "gnu",
+                target_pointer_width = "64",
+                feature = "blocking",
+                feature = "seal-chacha"
+            )) && include_str!("../Cargo.lock").contains("name = \"tokio\"\nversion = \"1.54.2\"")
+                && std::process::Command::new("timeout")
+                    .args(["-k", "1s", "10s", "rustc", "-V"])
+                    .output()
+                    .is_ok_and(|v| {
+                        v.status.success() && v.stdout == b"rustc 1.100.0 (0ef1bc386 2026-11-09)\n"
+                    })
+        });
+        assert_eq!(count, self.count);
+        if [
+            "FOOTPRINT_SESSIONS_ONLY",
+            "FOOTPRINT_PUBLIC_ONLY",
+            "FOOTPRINT_MP_ONLY",
+        ]
+        .iter()
+        .any(|key| std::env::var_os(key).is_some())
+        {
+            return None;
+        }
+        if !cfg!(target_os = "linux") {
+            return None;
+        }
+        assert!(
+            *MATCHES,
+            "missing footprint calibration for this Linux configuration"
+        );
+        assert_eq!(
+            self.allowance,
+            self.totals.iter().max().unwrap() - self.totals.iter().min().unwrap()
+        );
+        Some((self.totals[0], self.allowance))
+    }
 }
 
 impl Row {
-    fn check(&self, measured: f64) {
+    fn check(&self, bytes: i64, count: usize) {
+        let total = u64::try_from(bytes).expect("positive live heap increment");
+        let n = count as u64;
+        let reference = self.calibration.reference(count);
+        let anchor = reference.map(|(first, _)| first);
+        let spread = reference.map_or(0, |(_, range)| range);
         println!(
-            "FOOTPRINT {} measured={measured:.0} B baseline={:?} B bound={:.0} B",
-            self.name, self.baseline, self.bound
-        );
-        if std::env::var_os("FOOTPRINT_REPORT").is_some() {
-            return;
-        }
-        assert!(
-            measured <= self.bound,
-            "{}: {measured:.0} B above the bound of {:.0} B",
+            "FOOTPRINT {} total={total} B N={n} mean={} B anchor={anchor:?} spread={spread} B bound={:?}",
             self.name,
+            total as f64 / n as f64,
             self.bound
         );
-        if let Some(baseline) = self.baseline {
+        if let Some(limit) = self.bound {
             assert!(
-                // Two bytes for allocations of other threads meanwhile.
-                measured <= baseline * (1.0 + self.noise) + 2.0,
-                "{}: {measured:.0} B, a regression from the baseline of {baseline:.0} B",
-                self.name,
+                total <= limit * n,
+                "{} exceeds its absolute bound",
+                self.name
+            );
+        }
+        if let Some(per_end) = self.per_end {
+            assert!(
+                total <= per_end * n + spread,
+                "{} exceeds its per-end baseline",
+                self.name
+            );
+        }
+        if let Some(first) = anchor {
+            assert!(
+                total <= first + spread,
+                "{} exceeds its regression anchor and spread",
+                self.name
             );
         }
     }
 }
 
-/// Recorded baselines for 64-bit Apple and Linux targets.
-const fn base(apple: f64, linux_arm64: f64, linux_x86_64: f64) -> Option<f64> {
+/// Original anchors for 64-bit Apple and Linux targets.
+const fn anchor(apple: u64, linux_arm64: u64, linux_x86_64: u64) -> Option<u64> {
     if cfg!(target_vendor = "apple") {
         Some(apple)
     } else if cfg!(all(target_os = "linux", target_arch = "aarch64")) {
@@ -139,31 +214,45 @@ const fn base(apple: f64, linux_arm64: f64, linux_x86_64: f64) -> Option<f64> {
 /// Datagram scheduler state is allocated separately when negotiated.
 /// The Linux x86-64 measurement includes the live receive-credit grants,
 /// send backing domain and ACK delivery evidence. Receive arenas and the
-/// write registry are allocated only when used.
+/// write registry are allocated only when used. Z19 tracks per-session
+/// totals separately from the shared budget (96 B on Linux x86-64).
+/// Private budgets keep public scheduling and reporting state lazy.
 const CORE: Row = Row {
     name: "idle core per session",
-    bound: f64::INFINITY,
-    baseline: base(4120.0, 4120.0, 4200.0),
-    noise: 0.0,
+    bound: None,
+    per_end: anchor(4120, 4120, 4296),
+    calibration: Calibration {
+        count: 1_000,
+        totals: [4_295_821, 4_295_933, 4_295_764, 4_296_287, 4_296_039],
+        allowance: 523,
+    },
 };
 
 /// An idle stream, per end (both ends: bound 1.5 KiB).
 const STREAM: Row = Row {
     name: "idle stream per end",
-    bound: 768.0,
-    baseline: base(701.0, 701.0, 701.0),
-    noise: 0.01,
+    bound: Some(768),
+    per_end: anchor(701, 701, 671),
+    calibration: Calibration {
+        count: 19_998,
+        totals: [12_977_361, 12_977_358, 12_977_366, 12_977_362, 12_977_360],
+        allowance: 8,
+    },
 };
 
 /// An idle session, both ends, over an in-memory pipe (its buffers
-/// counted), N = 200 after a warm-up. Variation within a version <= 30 B.
-/// The x86-64 Linux baseline includes the established carrier, credit
+/// counted), N = 200 after a warm-up.
+/// The x86-64 Linux anchor includes the established carrier, credit
 /// state and shaping-byte history from the bootstrap.
 const PAIR_MEMORY: Row = Row {
     name: "idle session pair, in-memory pipe",
-    bound: 17_408.0,
-    baseline: base(16_920.0, 16_483.0, 17_326.0),
-    noise: 0.005,
+    bound: Some(17_408),
+    per_end: None,
+    calibration: Calibration {
+        count: 200,
+        totals: [3_399_600; 5],
+        allowance: 0,
+    },
 };
 
 /// The same over loopback TCP (the sockets' user-space state counted).
@@ -172,22 +261,30 @@ const PAIR_MEMORY: Row = Row {
 /// from the first round trip rather than after the acknowledgement delay.
 const PAIR_TCP: Row = Row {
     name: "idle session pair, loopback TCP",
-    bound: 17_408.0,
-    baseline: base(17_010.0, 16_231.0, 17_216.0),
-    noise: 0.01,
+    bound: Some(17_408),
+    per_end: None,
+    calibration: Calibration {
+        count: 200,
+        totals: [3_273_952; 5],
+        allowance: 0,
+    },
 };
 
 /// An idle multipath session, both ends, two pipe pairs (the second
-/// standby) after the join, over in-memory pipes, N = 200 after a warm-up,
-/// measured after releasing the single-pipe sessions. The specification
-/// allows 48 KiB. The x86-64 Linux baseline includes the current Join and
+/// standby) over loopback TCP, 200 pairs after releasing 200 pairs, measured
+/// after stepping a shared clock through the busy period. The specification
+/// allows 48 KiB. The x86-64 Linux anchor includes the current Join and
 /// per-direction delivery evidence, with empty incremental scheduling
 /// tables allocated only when needed.
 const MULTIPATH: Row = Row {
     name: "idle multipath session pair, two pipes",
-    bound: 49_152.0,
-    baseline: base(47_728.0, 45_308.0, 48_961.0),
-    noise: 0.02,
+    bound: Some(49_152),
+    per_end: None,
+    calibration: Calibration {
+        count: MP_PAIRS,
+        totals: [9_136_565, 9_141_648, 9_146_590, 9_178_164, 9_172_784],
+        allowance: 41_599,
+    },
 };
 
 /// One configuration for every session, as an application with many
@@ -197,9 +294,18 @@ fn config() -> Arc<Config> {
         let mut c = Config::default();
         c.max_idle_timeout = None;
         c.liveness.keep_alive_period = None;
+        // Keep the usual eight-byte parameter ID and the mean payload
+        // length (uniform from 0 to 16) identical across both populations.
+        c.test_hooks().grease_tp = Some((31 * (1 << 31) + 27, vec![0; 8]));
         Arc::new(c)
     });
     C.clone()
+}
+
+fn mp_clock() -> &'static (clock::ManualClock, ClockDomain) {
+    static CLOCK: std::sync::LazyLock<(clock::ManualClock, ClockDomain)> =
+        std::sync::LazyLock::new(|| clock::ManualClock::domain(Duration::ZERO));
+    &CLOCK
 }
 
 fn mp_config() -> Arc<Config> {
@@ -207,6 +313,7 @@ fn mp_config() -> Arc<Config> {
         let mut c = Config::default();
         c.max_idle_timeout = None;
         c.liveness.keep_alive_period = None;
+        c.clock_domain = mp_clock().1.clone();
         c.session_policy.limits.steady_attachments = 8;
         c.pipe_auth = PipeAuth::psk(*b"footprint-psk---0123456789abcdef").with_end_to_end();
         c.probation = None;
@@ -218,7 +325,7 @@ fn mp_config() -> Arc<Config> {
     C.clone()
 }
 
-fn core_rows() {
+fn core_rows() -> (i64, i64, usize) {
     let n = 1000;
     let config = Arc::new(Config::default());
     let now = Instant::now();
@@ -229,7 +336,7 @@ fn core_rows() {
         s.attach_pipe(PipeId::new(0), Framing::ByteStream, now);
         v.push(s);
     }
-    CORE.check((live() - before) as f64 / n as f64);
+    let core = live() - before;
     drop(v);
 
     let mut config = Config::default();
@@ -259,7 +366,59 @@ fn core_rows() {
     while let Ok(Some(k)) = p.b.accept(Dir::Bidi) {
         accepted.push(k);
     }
-    STREAM.check((live() - before) as f64 / (opened.len() + accepted.len()) as f64);
+    (core, live() - before, opened.len() + accepted.len())
+}
+
+/// Keep both public halves at each end. As in the core row, the
+/// application's storage for the handles is allocated before the sample.
+async fn stream_population<const N: usize>() -> i64 {
+    let mut cfg = Config::default();
+    cfg.max_incoming_streams = 20_000;
+    cfg.max_idle_timeout = None;
+    cfg.liveness.keep_alive_period = None;
+    let cfg = Arc::new(cfg);
+    let (a, b) = tokio::io::duplex(1 << 20);
+    let (client, server) = tokio::join!(
+        Session::connect(PipeIo::new(a), cfg.clone()),
+        Session::accept(PipeIo::new(b), cfg)
+    );
+    let (client, server) = (client.unwrap(), server.unwrap());
+    let mut handles = Vec::with_capacity(N);
+    let idle = Duration::from_millis(1500);
+    tokio::join!(client.wait_quiescent(), server.wait_quiescent());
+    let before = settled(idle).await;
+    for _ in 0..N {
+        let (mut send, recv) = client.open_bi().await.unwrap();
+        tokio::io::AsyncWriteExt::flush(&mut send).await.unwrap();
+        let peer = server.accept_bi().await.unwrap();
+        let observers = (send.handle(), peer.0.handle());
+        handles.push((send, recv, peer, observers));
+    }
+    tokio::join!(client.wait_quiescent(), server.wait_quiescent());
+    let bytes = settled(idle).await - before;
+    assert_eq!(client.stats().streams_active, N as u64);
+    assert_eq!(server.stats().streams_active, N as u64);
+    drop(handles);
+    bytes
+}
+
+async fn public_streams() {
+    const N: usize = 10_000;
+    stream_population::<N>().await;
+    quiesce().await;
+    let bytes = stream_population::<N>().await;
+    quiesce().await;
+    Row {
+        name: "idle public stream, both ends",
+        bound: Some(1536),
+        per_end: None,
+        calibration: Calibration {
+            count: 10_000,
+            totals: [13_917_862, 13_917_868, 13_917_861, 13_917_863, 13_917_865],
+            allowance: 7,
+        },
+    }
+    .check(bytes, N);
 }
 
 /// Reads one complete byte-stream record, leaving its size prefix intact.
@@ -321,10 +480,26 @@ fn bootstrap_idle_memory(crossed: bool) -> usize {
     })
 }
 
-async fn tcp_pair(l: &tokio::net::TcpListener) -> (PipeIo, PipeIo) {
-    let addr = l.local_addr().unwrap();
-    let (a, b) = tokio::join!(tokio::net::TcpStream::connect(addr), l.accept());
-    (PipeIo::from_tcp(a.unwrap()), PipeIo::from_tcp(b.unwrap().0))
+async fn tcp_pair(
+    l: &tokio::net::TcpListener,
+    connect: impl Future<Output = std::io::Result<tokio::net::TcpStream>>,
+) -> std::io::Result<(PipeIo, PipeIo)> {
+    // A failed connect leaves no peer for accept. Propagate either error
+    // immediately, even while the measurement keeps the clock paused.
+    let (a, (b, _)) = tokio::try_join!(connect, l.accept())?;
+    Ok((PipeIo::from_tcp(a), PipeIo::from_tcp(b)))
+}
+
+// Keep the release measurement alone with the process-wide counting allocator.
+#[cfg(debug_assertions)]
+#[tokio::test(start_paused = true)]
+async fn failed_connect_does_not_wait_for_accept() {
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let failed = std::future::ready(Err(std::io::ErrorKind::AddrInUse.into()));
+    let result = tokio::time::timeout(Duration::from_secs(1), tcp_pair(&listener, failed))
+        .await
+        .expect("an unsuccessful connect leaves no peer to accept");
+    assert!(matches!(result, Err(e) if e.kind() == std::io::ErrorKind::AddrInUse));
 }
 
 /// Idle single-pipe session pairs over in-memory pipes or loopback TCP.
@@ -332,50 +507,61 @@ async fn pairs(n: usize, tcp: Option<&tokio::net::TcpListener>) -> Vec<(Session,
     let mut v = Vec::with_capacity(n);
     for _ in 0..n {
         let (a, b) = if let Some(l) = tcp {
-            tcp_pair(l).await
+            let connect = tokio::net::TcpStream::connect(l.local_addr().unwrap());
+            tcp_pair(l, connect).await.expect("loopback TCP pair")
         } else {
             let (a, b) = tokio::io::duplex(1 << 20);
             (PipeIo::new(a), PipeIo::new(b))
         };
-        let server = tokio::spawn(Session::accept(b, config()));
-        let client = Session::connect(a, config()).await.unwrap();
-        v.push((client, server.await.unwrap().unwrap()));
+        let (client, server) =
+            tokio::join!(Session::connect(a, config()), Session::accept(b, config()));
+        v.push((client.unwrap(), server.unwrap()));
     }
+    for (a, b) in &v {
+        tokio::join!(a.wait_quiescent(), b.wait_quiescent());
+    }
+    assert_eq!(zmux::test_hooks::resources().session_tasks, 2 * n);
     v
 }
 
-/// The heap per idle pair of `make`'s sessions, after a warm-up (the
-/// runtime's and the read pool's process-wide state is not theirs) and
-/// after the idle pipes gave their buffers back.
-async fn per_pair<F, Fut, T>(n: usize, settle: Duration, make: F) -> f64
-where
-    F: Fn(usize) -> Fut,
-    Fut: Future<Output = Vec<T>>,
-{
-    let warm = make(n).await;
-    tokio::time::sleep(Duration::from_millis(1500)).await;
-    drop(warm);
-    quiesce().await;
-    let before = live();
-    let v = make(n).await;
-    let heap = (settled(settle).await - before) as f64 / n as f64;
+/// Keep the paused reactor running until both ends of every connection
+/// have finished the handshake. Otherwise a TCP wake can lose a race
+/// with the runtime jumping ahead to a handshake deadline.
+fn keep_time_paused() -> tokio::task::JoinHandle<()> {
+    tokio::spawn(async {
+        loop {
+            tokio::task::yield_now().await;
+        }
+    })
+}
+
+async fn pair_population(n: usize, tcp: Option<&tokio::net::TcpListener>) -> i64 {
+    let pump = keep_time_paused();
+    let v = pairs(n, tcp).await;
+    pump.abort();
+    let _ = pump.await;
+    let heap = settled(Duration::from_millis(1500)).await;
     drop(v);
     quiesce().await;
     heap
 }
 
-/// Waits `at_least`, then returns the least live heap seen over
-/// [`WINDOW`]. What a session holds for good is the floor of its heap;
-/// above it come transient buffers whose timing varies run to run: the
-/// read buffer and queues of an exchange in progress (a multipath session's
-/// pipes are probed every 15 s, so 200 of them are never all still) and the
-/// idle releases still due within a second of a session's last activity.
-/// The floor over a window longer than that release time leaves them out.
+async fn per_pair(row: &Row, tcp: Option<&tokio::net::TcpListener>) {
+    let n = row.calibration.count;
+    assert!(n >= 200);
+    pair_population(n, tcp).await;
+    let before = settled(Duration::from_millis(1500)).await;
+    let after = pair_population(n, tcp).await;
+    row.check(after - before, n);
+}
+
+/// Advance through the idle release deadline and take the heap floor
+/// over [`WINDOW`] to exclude transient workspaces from the single-pipe cuts.
 async fn settled(at_least: Duration) -> i64 {
     tokio::time::sleep(at_least).await;
-    let end = Instant::now() + WINDOW;
+    let end = tokio::time::Instant::now() + WINDOW;
     let mut least = live();
-    while Instant::now() < end {
+    while tokio::time::Instant::now() < end {
         tokio::time::sleep(Duration::from_millis(10)).await;
         least = least.min(live());
     }
@@ -389,13 +575,23 @@ const WINDOW: Duration = Duration::from_secs(2);
 /// Waits until every session of the process is gone (closing sessions
 /// free their state over their linger time) and the heap is still.
 async fn quiesce() {
-    let deadline = Instant::now() + Duration::from_secs(20);
-    while zmux::test_hooks::resources().sessions > 0 {
-        assert!(Instant::now() < deadline, "sessions did not end");
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(20);
+    while {
+        let resources = zmux::test_hooks::resources();
+        resources.sessions != 0 || resources.session_tasks != 0 || resources.pipes != 0
+    } {
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "session drivers did not end"
+        );
         tokio::time::sleep(Duration::from_millis(20)).await;
     }
     let mut last = live();
     loop {
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "heap did not settle"
+        );
         tokio::time::sleep(Duration::from_millis(100)).await;
         let now = live();
         if now == last {
@@ -405,45 +601,44 @@ async fn quiesce() {
     }
 }
 
-/// Multipath session pairs over in-memory pipes: the bootstrap pipe and a
+/// Public multipath session pairs with the bootstrap pipe and a
 /// standby pipe pair joined through a listener.
 async fn mp_pairs(
     listener: &Listener,
     n: usize,
-    tcp: Option<&tokio::net::TcpListener>,
+    tcp: Option<std::net::SocketAddr>,
 ) -> Vec<(Session, Session)> {
-    let carriers = async || {
-        if let Some(l) = tcp {
-            tcp_pair(l).await
+    let connect = async || {
+        if let Some(addr) = tcp {
+            zmux::PipeIo::from_tcp(tokio::net::TcpStream::connect(addr).await.unwrap())
         } else {
             let (a, b) = tokio::io::duplex(64 * 1024);
-            (PipeIo::new(a), PipeIo::new(b))
+            let l = listener.clone();
+            tokio::spawn(async move {
+                l.handle_pipe(PipeIo::new(b), PipeHint::default())
+                    .await
+                    .unwrap();
+            });
+            PipeIo::new(a)
         }
     };
     let mut v = Vec::with_capacity(n);
     for _ in 0..n {
-        let (a, b) = carriers().await;
-        let l = listener.clone();
-        let bootstrap = tokio::spawn(async move { l.handle_pipe(b, PipeHint::default()).await });
-        let client = Session::connect(a, mp_config()).await.unwrap();
-        bootstrap
+        let client = Session::connect(connect().await, mp_config())
             .await
-            .unwrap()
-            .expect("multipath bootstrap handoff");
+            .unwrap();
         let server = listener.accept().await.unwrap();
-        let (c, d) = carriers().await;
-        let l = listener.clone();
-        let accepted = tokio::spawn(async move { l.handle_pipe(d, PipeHint::default()).await });
+        let c = connect().await;
         let mut opts = PipeOptions::default();
         opts.send_standby = zmux::Change::Set(true);
         opts.receive_standby = zmux::Change::Set(true);
-        let pipe = client.test_begin_join(c, opts).unwrap();
-        tokio::time::timeout(Duration::from_secs(120), async {
-            accepted.await.unwrap().unwrap();
-            pipe.attached().await.unwrap();
-        })
-        .await
-        .expect("standby Join did not complete");
+        let pipe = client.add_pipe(c, opts).await.unwrap();
+        assert!(
+            client
+                .members()
+                .iter()
+                .any(|m| m.complete && m.pipes.contains(&pipe.id()))
+        );
         assert_eq!(
             pipe.stats().and_then(|stats| stats.outbound),
             Some(OutboundState::Active)
@@ -453,47 +648,179 @@ async fn mp_pairs(
     v
 }
 
+const MP_PAIRS: usize = 200;
+
+async fn active_mp(tcp: bool) -> i64 {
+    const N: usize = MP_PAIRS;
+    let mut cfg = ListenerConfig::default();
+    cfg.memory_budget = Some(zmux::MemoryBudget::new(None));
+    let listener = Listener::new(mp_config(), cfg).unwrap();
+    let socket = if tcp {
+        let tcp = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = tcp.local_addr().unwrap();
+        tokio::spawn(listener.clone().serve(tcp));
+        Some(addr)
+    } else {
+        None
+    };
+    assert_eq!(zmux::test_hooks::resources().sessions, 0);
+    // Keep the paused runtime from skipping past ACK or suspect deadlines.
+    let pump = keep_time_paused();
+    let sizes: Vec<_> = SIZES.iter().map(|s| s.load(Relaxed)).collect();
+    let before = live();
+    let v = mp_pairs(&listener, N, socket).await;
+    let mut last = 0;
+    for step in 1..=180 {
+        mp_clock().0.advance(Duration::from_millis(100));
+        tokio::time::advance(Duration::from_millis(100)).await;
+        // Let the reactor cycle through the whole fleet between ticks.
+        // The Active/Open checks below reject a missed ACK or timeout.
+        for _ in 0..(N / 4) {
+            tokio::task::yield_now().await;
+        }
+        if step % 50 == 0 {
+            let bytes = (live() - before) / N as i64;
+            println!("step={step} heap={bytes} delta={}", bytes - last);
+            last = bytes;
+        }
+    }
+    for (a, b) in &v {
+        tokio::join!(a.wait_quiescent(), b.wait_quiescent());
+    }
+    let mut active = 0;
+    let mut core = [0; 2];
+    let mut layout = [[0; 26]; 2];
+    let mut workspace = 0;
+    for (a, b) in &v {
+        for (i, s) in [a, b].into_iter().enumerate() {
+            let stats = s.pipe_stats();
+            assert_eq!(stats.len(), 2);
+            for p in stats {
+                assert_eq!(p.outbound, Some(OutboundState::Active));
+                assert_eq!(p.inbound, Some(zmux::InboundState::Open));
+                active += 1;
+            }
+            let sizes = zmux::test_hooks::idle_layout(s);
+            if i == 0 {
+                assert_eq!(sizes[2], 0, "a completed add_pipe kept join control");
+                assert_eq!(sizes[3], 1, "one live member binding");
+            }
+            assert_eq!(sizes[25], 0, "outstanding capacity work");
+            for (sum, bytes) in layout[i].iter_mut().zip(sizes) {
+                *sum += bytes;
+            }
+            core[i] += s.debug_tables().memory_usage;
+            workspace += s.stats().memory.workspace_in_use;
+        }
+    }
+    assert_eq!(active, 4 * N);
+    assert_eq!(workspace, 0);
+    let measured = live() - before;
+    println!(
+        "Z19 active MP tcp={tcp} active={active} workspace={workspace} total={measured} core={:?}",
+        core.map(|n| n / N)
+    );
+    for (i, sizes) in layout.into_iter().enumerate() {
+        println!(
+            "end={i} core/mp/control/members/binding_bytes/attachments, twice [inline/heap/est/batches/limiter/out_mp], shared/task/timer/pipe/read/write/control/transactions {:?}",
+            sizes.map(|n| n as f64 / N as f64)
+        );
+    }
+    for (size, (n, old)) in SIZES.iter().zip(sizes).enumerate() {
+        let count = (n.load(Relaxed) - old) as f64 / N as f64;
+        if count.abs() * size as f64 > 18.0 {
+            println!(
+                "layout {size} count={count:.2} sum={:.1}",
+                count * size as f64
+            );
+        }
+    }
+    assert_eq!(zmux::test_hooks::resources().session_tasks, 2 * N);
+    pump.abort();
+    listener.close();
+    drop((v, listener));
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(20);
+    while zmux::test_hooks::resources().sessions != 0 {
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "multipath sessions did not end"
+        );
+        mp_clock().0.advance(Duration::from_millis(100));
+        tokio::time::advance(Duration::from_millis(100)).await;
+    }
+    quiesce().await;
+    measured
+}
+
+fn measure_mp(tcp: bool) -> i64 {
+    tokio::runtime::Builder::new_current_thread()
+        .start_paused(true)
+        .enable_all()
+        .build()
+        .unwrap()
+        .block_on(async {
+            active_mp(tcp).await;
+            active_mp(tcp).await
+        })
+}
+
 #[test]
 #[cfg_attr(debug_assertions, ignore = "release builds only")]
 fn idle_footprint_stays_within_its_bounds_and_baselines() {
-    let sequential = bootstrap_idle_memory(false);
-    let crossed = bootstrap_idle_memory(true);
-    println!("BOOTSTRAP idle core bytes sequential={sequential} crossed={crossed}");
-    assert_eq!(sequential, crossed);
-    let sizes = zmux::test_hooks::attachment_footprint(|| LIVE.load(Relaxed));
-    println!(
-        "ATTACHMENT bytes idle={} worker={} split_adopt={}",
-        sizes[0], sizes[1], sizes[2]
-    );
-    core_rows();
-    let rt = tokio::runtime::Builder::new_multi_thread()
-        .worker_threads(2)
+    if std::env::var_os("FOOTPRINT_MP_ONLY").is_some() {
+        return MULTIPATH.check(
+            measure_mp(std::env::var_os("FOOTPRINT_DUPLEX").is_none()),
+            MP_PAIRS,
+        );
+    }
+    let sessions_only = std::env::var_os("FOOTPRINT_SESSIONS_ONLY").is_some();
+    if std::env::var_os("FOOTPRINT_PUBLIC_ONLY").is_some() {
+        return tokio::runtime::Builder::new_current_thread()
+            .start_paused(true)
+            .enable_time()
+            .build()
+            .unwrap()
+            .block_on(public_streams());
+    }
+    if !sessions_only {
+        let sequential = bootstrap_idle_memory(false);
+        let crossed = bootstrap_idle_memory(true);
+        println!("BOOTSTRAP idle core bytes sequential={sequential} crossed={crossed}");
+        assert_eq!(sequential, crossed);
+        let sizes = zmux::test_hooks::attachment_footprint(|| LIVE.load(Relaxed));
+        println!(
+            "ATTACHMENT bytes idle={} worker={} split_adopt={}",
+            sizes[0], sizes[1], sizes[2]
+        );
+        core_rows();
+        let (core, streams, ends) = core_rows();
+        CORE.check(core, 1000);
+        STREAM.check(streams, ends);
+    }
+    tokio::runtime::Builder::new_current_thread()
+        .start_paused(true)
+        .enable_time()
+        .build()
+        .unwrap()
+        .block_on(public_streams());
+    // Reproduce the in-memory rows without sockets or wall-clock waits.
+    let paused = std::env::var_os("FOOTPRINT_PAUSED").is_some();
+    let rt = tokio::runtime::Builder::new_current_thread()
+        .start_paused(true)
         .enable_all()
         .build()
         .unwrap();
     rt.block_on(async {
-        // Idle pipes free their read and write buffers after a second.
-        let idle = Duration::from_millis(1500);
-        PAIR_MEMORY.check(per_pair(200, idle, |n| pairs(n, None)).await);
-        let l = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-        PAIR_TCP.check(per_pair(200, idle, |n| pairs(n, Some(&l))).await);
-        // Quiet-session probing ends 15 s after the join.
-        // Each round with its own listener, made before it is measured.
-        let mut listener_config = ListenerConfig::default();
-        // Fund all 200 bootstrap reservations and their standby Joins.
-        listener_config.limits.memory_budget = Some(4 * zmux::DEFAULT_MEMORY_BUDGET);
-        let warm = Listener::new(mp_config(), listener_config.clone())
-            .expect("valid listener configuration");
-        let v = mp_pairs(&warm, 200, None).await;
-        tokio::time::sleep(idle).await;
-        drop((v, warm));
-        quiesce().await;
-        let listener =
-            Listener::new(mp_config(), listener_config).expect("valid listener configuration");
-        let before = live();
-        let v = mp_pairs(&listener, 200, None).await;
-        // Quiet-session probing ends 15 s after the join.
-        let heap = settled(Duration::from_secs(16)).await;
-        MULTIPATH.check((heap - before) as f64 / v.len() as f64);
+        if !sessions_only {
+            per_pair(&PAIR_MEMORY, None).await;
+        }
+        if !paused {
+            let l = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            per_pair(&PAIR_TCP, Some(&l)).await;
+        }
     });
+    drop(rt);
+    if !paused {
+        MULTIPATH.check(measure_mp(true), MP_PAIRS);
+    }
 }

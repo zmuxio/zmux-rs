@@ -6,14 +6,16 @@
 use std::sync::Arc;
 use std::time::Duration;
 
+#[path = "common/budgets.rs"]
+mod budgets;
 #[path = "common/mp_net.rs"]
 mod mp_net;
 
 use mp_net::{A, B, MpNet};
 use zmux::proto::session::{Config, PipeAuth, PipeOptions, State};
 use zmux::shaping::{
-    Account, Budget, Caps, Effects, Event, EventKind, Factory, Injection, InjectionAmount,
-    Placement, ProfileLimits, ShapedPipe, Shaper,
+    Balance, Budget, Caps, Effects, Event, EventKind, Factory, Injection, InjectionAmount,
+    Placement, ShapedPipe, Shaper,
 };
 
 type Net = MpNet<(), ()>;
@@ -61,15 +63,9 @@ fn factory() -> Arc<dyn Factory> {
 }
 
 fn budget(initial: u64) -> Budget {
-    Budget::new(
-        Some(Account::new(1 << 40, initial, 0, PER_SEC)),
-        Some(ProfileLimits::new(
-            10,
-            50_000,
-            30_000,
-            Duration::from_micros(2000),
-        )),
-        false,
+    budgets::window_with_cover(
+        (10, 50_000, 30_000, Duration::from_micros(2000)),
+        Balance::new(1 << 40, initial).with_per_sec(PER_SEC),
     )
 }
 
@@ -80,7 +76,10 @@ fn config() -> Config {
     c.max_idle_timeout = None;
     c.resume_timeout = Some(Duration::from_secs(60));
     let mut limits = zmux::shaping::Limits::default();
-    limits.wire = Some(Account::new(1 << 40, 1 << 40, 0, 1 << 40));
+    budgets::local_cover(
+        &mut limits,
+        Balance::new(1 << 40, 1 << 40).with_per_sec(1 << 40),
+    );
     c.shaping_limits = Some(Box::new(limits));
     c
 }
@@ -97,6 +96,8 @@ fn the_cover_budget_is_continuous_across_the_pipe_lifecycle() {
     let mut b = config();
     b.test_hooks().locator = b"server".to_vec();
     let mut n = Net::new(config(), b, ());
+    // Cover is spent when the carrier proves it.
+    n.prove_writes = true;
     for _ in 0..10 {
         n.step(usize::MAX);
     }
@@ -107,18 +108,29 @@ fn the_cover_budget_is_continuous_across_the_pipe_lifecycle() {
         .unwrap();
     let mut spent = 0;
     let mut check = |n: &Net, step: &str, spends: bool| {
-        let m = n.ends[A].shaping_meters();
+        let cover = budgets::reading(&n.ends[A].shaping_stats(), "cover");
         let earned = n.now.duration_since(origin).as_secs() * PER_SEC;
+        let left = cover.left.expect("a balance");
+        // Bytes in flight are reserved until the carrier proves them; nothing is void
+        // under a ceiling this high.
+        assert_eq!(cover.credited_bytes, INITIAL + earned, "{step}: {cover:?}");
         assert_eq!(
-            m.wire_left + m.wire_spent,
+            left + cover.reserved_bytes + cover.consumed_bytes + cover.unresolved_bytes,
             INITIAL + earned,
-            "{step}: {m:?}"
+            "{step}: {cover:?}"
         );
         assert!(
-            !spends || m.wire_spent > spent,
-            "{step}: nothing drawn, {m:?}"
+            !spends || cover.consumed_bytes > spent,
+            "{step}: nothing drawn, {cover:?}"
         );
-        spent = m.wire_spent;
+        spent = cover.consumed_bytes;
+        // What a shaper reads of the session's account is the same balance.
+        let m = n.ends[A].shaping_meters().account(budgets::COVER);
+        assert_eq!(
+            (m.left, m.consumed),
+            (left, cover.consumed_bytes),
+            "{step}: {m:?} {cover:?}"
+        );
     };
     check(&n, "installed", false);
     seconds(&mut n, 3);
@@ -148,11 +160,15 @@ fn the_cover_budget_is_continuous_across_the_pipe_lifecycle() {
     check(&n, "resumed", false);
     seconds(&mut n, 3);
     check(&n, "cover after resume", true);
-    let before = n.ends[A].shaping_meters().wire_left;
+    let before = budgets::reading(&n.ends[A].shaping_stats(), "cover")
+        .left
+        .unwrap();
     n.ends[A]
         .set_shaper_budgeted(Some(factory()), budget(4 * INITIAL))
         .unwrap();
-    let after = n.ends[A].shaping_meters().wire_left;
+    let after = budgets::reading(&n.ends[A].shaping_stats(), "cover")
+        .left
+        .unwrap();
     assert!(
         after <= before,
         "re-installing re-granted: {before} -> {after}"

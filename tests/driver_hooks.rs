@@ -323,7 +323,7 @@ impl zmux::Tracer for Traces {
 }
 
 /// A window answer that has not come does not hold the session's trace delivery back, and
-/// the answer, when it comes, is still applied.
+/// fresh approvals still grow the window after the path changes.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_pending_window_answer_does_not_hold_the_tracer_back() {
     use tokio::sync::{mpsc, oneshot};
@@ -341,7 +341,9 @@ async fn a_pending_window_answer_does_not_hold_the_tracer_back() {
         async move {
             match held {
                 Some(held) => held.await.unwrap_or(false),
-                None => false,
+                // The join or elapsed RTTs can invalidate the held evidence.
+                // Approve subsequent proposals against their fresh samples.
+                None => true,
             }
         }
     }));

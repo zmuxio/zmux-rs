@@ -156,7 +156,9 @@ impl zmux::Decide for PendingDecision {
 fn limited_listener(admission: Admission, options: &Options) -> Listener {
     let mut config = ListenerConfig::default();
     config.limits.max_pending = Some(1);
-    config.limits.memory_budget = Some(options.windows.receive_window());
+    config.memory_budget = Some(zmux::MemoryBudget::new(Some(
+        options.windows.receive_window(),
+    )));
     config.handshake_timeout = Duration::from_secs(60);
     config.admission = Some(admission.with_peek_timeout(Duration::from_secs(60)));
     Listener::new(Config::default(), config).unwrap()

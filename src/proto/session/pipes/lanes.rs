@@ -14,10 +14,11 @@
 //! Each lane maps its unacknowledged batches to the send order, and keeps
 //! the frames it carried, acknowledged by its own position.
 
+use super::fifo::FrameLog;
 use std::collections::{HashMap, VecDeque};
 use std::time::{Duration, Instant};
 
-use super::{QueuedCopy, SentFrame};
+use super::QueuedCopy;
 use crate::proto::record::Framing;
 use crate::proto::session::stream::StreamKey;
 
@@ -104,6 +105,16 @@ impl LaneTx {
         Some(s.order + self.acked.saturating_sub(start))
     }
 
+    /// One past the send-order number of byte `pos - 1` of the lane, the
+    /// byte from whose arrival the peer counts the entry's ACK Delay
+    /// (MULTIPATH.md Section 6.2); `None` outside the map.
+    fn top(&self, pos: u64) -> Option<u64> {
+        self.segs
+            .iter()
+            .find(|s| s.lane_end - s.len < pos && pos <= s.lane_end)
+            .map(|s| s.order + pos - (s.lane_end - s.len))
+    }
+
     /// The position advanced to `pos` (not beyond the bytes written):
     /// whether it moved.
     fn ack(&mut self, pos: u64) -> bool {
@@ -159,7 +170,7 @@ pub(crate) struct OutLane {
     first_owed: bool,
     /// The frames it carried that are retained, with the send-order
     /// position after their record.
-    log: VecDeque<(u64, SentFrame)>,
+    log: FrameLog,
     /// The carrier stream takes bytes, and what it holds unsent.
     writable: bool,
     unsent: u64,
@@ -172,6 +183,7 @@ pub(crate) struct OutLane {
     /// its last batch; the stream failed or ended under us.
     shutdown_reported: bool,
     out_closed: bool,
+    funding: Option<crate::proto::memory::Reservation>,
 }
 
 /// The lanes of an outbound pipe, lane 0's lane-side state included.
@@ -330,7 +342,7 @@ impl OutLanes {
             + self
                 .lanes
                 .iter()
-                .map(|l| l.tx.heap_bytes() + l.log.capacity() * size_of::<(u64, SentFrame)>())
+                .map(|l| l.tx.heap_bytes() + l.log.heap_bytes())
                 .sum::<usize>()
             + self.lane_of.capacity() * (size_of::<(StreamKey, u64)>() + 1)
             + self.by_lane.capacity() * size_of::<Vec<(StreamKey, u64)>>()
@@ -407,6 +419,13 @@ impl OutLanes {
             .map(|(i, l)| (i as u64 + 1, l))
     }
 
+    pub(crate) const CONTROL: usize =
+        size_of::<Self>() + 4 * size_of::<OutLane>() + FrameLog::MINIMUM + 4 * size_of::<Seg>();
+
+    pub(crate) fn fund_last(&mut self, grant: Option<crate::proto::memory::Reservation>) {
+        self.lanes.last_mut().unwrap().funding = grant;
+    }
+
     /// Requests the next lane of the driver: its number.
     pub(crate) fn request(&mut self) -> u64 {
         self.lanes.push(OutLane {
@@ -414,13 +433,14 @@ impl OutLanes {
             framing: Framing::ByteStream,
             tx: LaneTx::default(),
             first_owed: false,
-            log: VecDeque::new(),
+            log: FrameLog::default(),
             writable: true,
             unsent: 0,
             writing: 0,
             refused_since: None,
             shutdown_reported: false,
             out_closed: false,
+            funding: None,
         });
         self.lanes.len() as u64
     }
@@ -551,6 +571,11 @@ impl OutLanes {
         moved
     }
 
+    /// One past the send-order number of byte `pos - 1` of lane `n`.
+    pub(crate) fn top(&self, n: u64, pos: u64) -> Option<u64> {
+        self.tx(n).and_then(|t| t.top(pos))
+    }
+
     /// The send-order number of lane `n`'s oldest unacknowledged byte, if
     /// any.
     pub(crate) fn floor_of(&self, n: u64) -> Option<u64> {
@@ -572,19 +597,25 @@ impl OutLanes {
         self.tx(n).map_or(0, LaneTx::unacked)
     }
 
-    pub(crate) fn log_mut(&mut self, n: u64) -> Option<&mut VecDeque<(u64, SentFrame)>> {
+    pub(super) fn log_mut(&mut self, n: u64) -> Option<&mut FrameLog> {
         self.get_mut(n).map(|l| &mut l.log)
     }
 
     /// Every lane's retained frames, lane 0 excluded.
-    pub(crate) fn logs(&self) -> impl Iterator<Item = (u64, &VecDeque<(u64, SentFrame)>)> {
+    pub(super) fn logs(&self) -> impl Iterator<Item = (u64, &FrameLog)> {
         self.iter().map(|(n, l)| (n, &l.log))
+    }
+
+    pub(super) fn release_spare(&mut self) {
+        for lane in &mut self.lanes {
+            lane.log.shrink_to_fit();
+        }
     }
 
     /// The pipe failed: the retained state goes.
     pub(crate) fn forget(&mut self) {
         for l in &mut self.lanes {
-            l.log = VecDeque::new();
+            l.log = FrameLog::default();
             l.tx.forget();
         }
         self.zero.forget();

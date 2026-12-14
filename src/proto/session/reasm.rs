@@ -1,14 +1,12 @@
 //! Arrival evidence for connection credit, including discarded data.
+use crate::proto::receive;
 
 use std::collections::VecDeque;
 
-use super::ranges::RangeSet;
+use super::ranges::{FEW_RANGES, RangeSet};
 
 /// Bookkeeping of one range of an arrival set in range mode.
 const ARRIVAL_RANGE_COST: u64 = 16;
-
-/// Ranges are cheap below this many, whatever the span.
-const FEW_RANGES: usize = 8;
 
 // The common small range set can coexist with its bitmap replacement.
 // Each bitmap also has a word at either edge and allocation rounding.
@@ -24,6 +22,10 @@ pub(crate) struct Bits {
 }
 
 impl Bits {
+    pub(super) fn recycle(&mut self, owner: Option<&crate::proto::memory::Ledger>) {
+        receive::return_map(std::mem::take(&mut self.words), owner);
+    }
+
     fn word_of(&self, at: u64) -> Option<usize> {
         at.checked_sub(self.first)
             .map(|d| (d / 64) as usize)
@@ -37,6 +39,20 @@ impl Bits {
         }
         if self.words.is_empty() {
             self.first = start & !63;
+        }
+        // Allocate the final width once, even for reverse arrivals.
+        // Keep each map within 9/8 of its span. One map can move while
+        // the other remains live. Two edge words are direction metadata.
+        let base = self.first.min(start & !63);
+        let width = (self.first + self.words.len() as u64 * 64).max(end) - base;
+        let words = crate::util::usize_sat(width.div_ceil(64));
+        if words > self.words.capacity() {
+            let limit = super::receive_capacity(words);
+            if self.words.is_empty() {
+                self.words = receive::take_map(words, limit);
+            } else {
+                self.words.reserve_exact(limit - self.words.len());
+            }
         }
         while start < self.first {
             self.words.push_front(0);
@@ -100,8 +116,9 @@ impl Bits {
         while self.words.back() == Some(&0) {
             self.words.pop_back();
         }
-        if self.words.capacity() / 4 > self.words.len() {
-            self.words.shrink_to_fit();
+        if self.words.capacity() > super::receive_capacity(self.words.len()) {
+            self.words
+                .shrink_to(self.words.len() + self.words.len() / 16);
         }
     }
 
@@ -202,17 +219,34 @@ impl Offsets {
         match self {
             Self::Ranges(r) => {
                 let added = r.insert(start, end);
-                let span = r.end().unwrap_or(floor).saturating_sub(floor);
-                if r.len() > FEW_RANGES && r.len() as u64 * ARRIVAL_RANGE_COST > span / 8 {
-                    let mut bits = Bits::default();
-                    for (lo, hi) in r.iter() {
-                        bits.insert(lo, hi);
-                    }
-                    *self = Self::Bits(bits);
-                }
+                self.normalize_ranges(floor);
                 added
             }
             Self::Bits(b) => b.insert(start, end),
+        }
+    }
+
+    // An insertion can merge many ranges. Removing evidence can also
+    // split a hole after STOP or shorten the span after RESET. Restore
+    // the same density bound before returning credit in all three cases.
+    fn normalize_ranges(&mut self, floor: u64) {
+        let Self::Ranges(r) = self else { return };
+        r.trim_spare();
+        let span = r.end().unwrap_or(floor).saturating_sub(floor);
+        if r.len() > FEW_RANGES && r.len() as u64 * ARRIVAL_RANGE_COST > span / 32 {
+            // Allocate the replacement once. The old range directory
+            // and a separate presence map can both still be live.
+            let first = r.first().unwrap().0 & !63;
+            let n = crate::util::usize_sat((r.end().unwrap() - first).div_ceil(64));
+            let mut bits = Bits {
+                first,
+                words: receive::take_map(n, super::receive_capacity(n)),
+                ones: 0,
+            };
+            for (lo, hi) in r.iter() {
+                bits.insert(lo, hi);
+            }
+            *self = Self::Bits(bits);
         }
     }
 
@@ -234,7 +268,8 @@ impl Offsets {
         match self {
             Self::Ranges(r) => {
                 r.remove(start, end);
-                r.trim_spare();
+                let floor = r.first().map_or(0, |(lo, _)| lo);
+                self.normalize_ranges(floor);
             }
             Self::Bits(b) => {
                 b.remove(start, end);
@@ -273,6 +308,16 @@ struct Missing {
 }
 
 impl Arrived {
+    pub(super) fn reset(&mut self, owner: Option<&crate::proto::memory::Ledger>) {
+        debug_assert!(self.is_empty());
+        self.missing = None;
+        if let Offsets::Bits(bits) = &mut self.offsets {
+            bits.recycle(owner);
+            self.offsets = Offsets::default();
+        }
+        debug_assert!(self.memory() <= EVIDENCE_MARGIN);
+    }
+
     pub(crate) fn is_empty(&self) -> bool {
         self.offsets.is_empty()
     }
@@ -367,7 +412,22 @@ impl Arrived {
 
 #[cfg(test)]
 mod tests {
-    use super::Offsets;
+    use super::{Arrived, EVIDENCE_MARGIN, Offsets};
+
+    #[test]
+    fn filling_alternate_holes_after_stop_keeps_evidence_at_bitmap_density() {
+        let mut evidence = Arrived::missing(0);
+        let end = 16 * 1024;
+        assert_eq!(evidence.insert(end, end + 1, 0), 1);
+        for i in (1..end).step_by(2) {
+            assert_eq!(evidence.insert(i, i + 1, 0), 1);
+        }
+        assert!(evidence.memory() <= 6 * usize::try_from(end).unwrap() / 8 + EVIDENCE_MARGIN);
+        assert_eq!(evidence.covered(0, end), end / 2);
+        evidence.remove_from(64);
+        assert_eq!(evidence.covered(0, 64), 32);
+        assert!(evidence.memory() <= EVIDENCE_MARGIN);
+    }
 
     #[test]
     fn an_empty_range_above_stale_holes_keeps_the_span_nonnegative() {

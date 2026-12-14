@@ -2,6 +2,8 @@
 //! outlive them, what ended it is no authentication failure, and nothing starts on a carrier
 //! whose Confirm was written after the end.
 
+#[path = "common/budgets.rs"]
+mod budgets;
 #[path = "common/clock.rs"]
 mod clock;
 
@@ -767,17 +769,26 @@ async fn an_expired_join_cannot_be_revived_by_a_late_confirm() {
             .find(|p| p.id().get() != 0)
             .unwrap();
         tokio::time::advance(Duration::from_secs(2)).await;
-        let timed_out = |r| {
-            matches!(
-                r,
-                Err(zmux::PipeError::Failed(zmux::PipeFailure::JoinTimedOut))
-            )
+        let check_timeout = |r| {
+            assert!(
+                matches!(
+                    r,
+                    Err(zmux::PipeError::Failed(zmux::PipeFailure::JoinTimedOut))
+                ),
+                "{r:?}"
+            );
         };
-        assert!(timed_out(adding.await.unwrap().map(|_| ())));
-        assert!(timed_out(pipe.attached().await));
+        assert!(matches!(
+            adding.await.unwrap(),
+            Err(zmux::ChangeError::Attempt {
+                reason: zmux::AttemptReason::Deadline,
+                ..
+            })
+        ));
+        check_timeout(pipe.attached().await);
         gate.release();
         assert!(handler.await.unwrap().is_err());
-        assert!(timed_out(pipe.attached().await));
+        check_timeout(pipe.attached().await);
         assert_eq!(server.pipe_stats().len(), 1);
     }
 }
@@ -956,19 +967,22 @@ async fn g4_cancelled_join_settles_only_a_submitted_adapters_late_prefix() {
                 );
 
             entered.await.unwrap();
-            let reserved = server.shaping_stats().handshake_reserved_bytes;
+            let reserved = budgets::reading(&server.shaping_stats(), "handshake").reserved_bytes;
             assert!(reserved > 0);
             clock.advance(wait);
             assert_eq!(handle.await.unwrap(), Err(HandleError::TimedOut));
             let before = server.shaping_stats();
             if late_bytes.is_some() {
-                assert_eq!(before.handshake_reserved_bytes, reserved);
+                assert_eq!(
+                    budgets::reading(&before, "handshake").reserved_bytes,
+                    reserved
+                );
                 release.send(()).unwrap();
             }
             let accepted = u64::try_from(finished.await.unwrap()).unwrap();
             let stats = server.shaping_stats();
-            assert_eq!(stats.handshake_reserved_bytes, 0);
-            assert_eq!(stats.handshake_unresolved_bytes, 0);
+            assert_eq!(budgets::reading(&stats, "handshake").reserved_bytes, 0);
+            assert_eq!(budgets::reading(&stats, "handshake").unresolved_bytes, 0);
             let proved = match late_bytes {
                 None => {
                     assert_eq!(accepted, 0);
@@ -984,10 +998,8 @@ async fn g4_cancelled_join_settles_only_a_submitted_adapters_late_prefix() {
                     reserved
                 }
             };
-            assert_eq!(stats.handshake_measured_bytes, proved);
-            assert!(
-                stats.ledger.baseline_bytes - before.ledger.baseline_bytes >= accepted - proved
-            );
+            assert_eq!(budgets::consumed(&stats, "handshake"), proved);
+            assert!(stats.baseline_bytes - before.baseline_bytes >= accepted - proved);
             assert_eq!(server.pipe_stats().len(), 1);
         }
     })

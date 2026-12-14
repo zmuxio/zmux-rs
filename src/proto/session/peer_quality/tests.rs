@@ -1,3 +1,4 @@
+use std::collections::VecDeque;
 use std::sync::Arc;
 
 use super::*;
@@ -260,6 +261,7 @@ fn quality_core(
     }
     core.attach_pipe(PipeId(0), Framing::ByteStream, now);
     let peer = TransportParameters {
+        zmux_family: true,
         zmux_pipe_ack: true,
         zmux_peer_quality: true,
         zmux_ack_time: timed,
@@ -414,15 +416,16 @@ fn a_report_in_early_data_is_discarded() {
     assert_eq!(core.stats().peer_quality.discards, 1);
 }
 
-/// In early data the report is dropped and its record's other frames still
-/// apply; once the carrier's handshake completes a report is taken.
+/// In early data the report is dropped and its record's other permitted
+/// frames still apply; once the carrier's handshake completes a report is
+/// taken.
 #[test]
 fn early_data_drops_only_the_report() {
     let (mut core, now) = quality_core_with_attachment();
     core.set_carrier_early_data(true);
     let frames = [
         Frame::PipeQuality(PipeQuality::new(1, &REPORT)),
-        Frame::PipeAck(PipeAck::new(&ACK)),
+        Frame::Padding(crate::proto::frame::Padding { len: 3 }),
     ];
     deliver(&mut core, 0, &frames, now);
     assert!(core.error().is_none());
@@ -430,4 +433,89 @@ fn early_data_drops_only_the_report() {
     core.set_carrier_early_data(false);
     deliver(&mut core, 0, &report_frames(&REPORT, &ACK), now);
     assert_eq!(core.stats().peer_quality.discards, 1);
+}
+
+#[test]
+fn timing_prepaid_until_expiry_reset_retirement_or_close() {
+    let budget = crate::MemoryBudget::new(Some(1 << 30));
+    let mut config = quality_config();
+    config.memory_budget = Some(budget.clone());
+    let window = Duration::from_micros(100);
+    config.queue_delay_window = window;
+    let (mut core, zero) = quality_core(config, true, None);
+    let at = |us| zero + Duration::from_micros(us);
+    let push = |core: &mut SessionCore, us, stamp| {
+        deliver(
+            core,
+            0,
+            &[Frame::PipeAck(PipeAck::new(&ACK).with_ack_time(stamp))],
+            at(us),
+        );
+    };
+    let base = budget.snapshot().live_unique_backing;
+    push(&mut core, 10, 10);
+    push(&mut core, 20, 19);
+    push(&mut core, 30, 28);
+    assert_eq!(
+        budget.snapshot().live_unique_backing,
+        base + 2 * TIMING_COST as u64
+    );
+    assert_eq!(core.timing_deadline(), Some(at(110)));
+    core.handle_timeout(at(110));
+    assert_eq!(
+        budget.snapshot().live_unique_backing,
+        base + TIMING_COST as u64
+    );
+    core.handle_timeout(at(120));
+    assert_eq!(budget.snapshot().live_unique_backing, base);
+    assert_eq!(core.timing_deadline(), None);
+
+    push(&mut core, 125, 120);
+    assert!(budget.used() > 0 && core.timing_deadline().is_some());
+    push(&mut core, 130, 1);
+    assert_eq!(budget.snapshot().live_unique_backing, base);
+    push(&mut core, 140, 10);
+    assert!(core.timing_deadline().is_some());
+    core.peer_quality_retired(0);
+    assert_eq!(budget.snapshot().live_unique_backing, base);
+    push(&mut core, 150, 20);
+    push(&mut core, 160, 29);
+    assert!(core.timing_deadline().is_some());
+    core.closed_now();
+    assert_eq!(core.timing_deadline(), None);
+    assert!(budget.snapshot().live_unique_backing <= base);
+}
+
+#[test]
+fn denied_minimum_does_not_stop_ack_or_publish_a_partial_window() {
+    let budget = crate::MemoryBudget::new(Some(1 << 30));
+    let mut config = quality_config();
+    config.memory_budget = Some(budget.clone());
+    config.queue_delay_window = Duration::from_micros(100);
+    let (mut core, zero) = quality_core(config, true, None);
+    let at = |us| zero + Duration::from_micros(us);
+    let push = |core: &mut SessionCore, us, stamp| {
+        deliver(
+            core,
+            0,
+            &[Frame::PipeAck(PipeAck::new(&ACK).with_ack_time(stamp))],
+            at(us),
+        );
+    };
+    push(&mut core, 10, 10);
+    let base = budget.used();
+    budget.set_limit(Some(base + TIMING_COST as u64)).unwrap();
+    push(&mut core, 20, 19);
+    assert_eq!(budget.used(), base);
+    assert!(!budget.snapshot().pressure);
+    budget.set_limit(Some(1 << 30)).unwrap();
+    push(&mut core, 30, 28);
+    let q = &core.peer_quality.as_ref().unwrap().received[&0].lanes[&0];
+    assert_eq!(q.previous, Some(at(20)));
+    let window = core.queue_delay_window();
+    assert!(q.projection(0, at(109), window).is_none());
+    assert_eq!(
+        q.projection(0, at(110), window).unwrap().value.delay,
+        Duration::from_micros(1)
+    );
 }

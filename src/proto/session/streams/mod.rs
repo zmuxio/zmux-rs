@@ -12,6 +12,7 @@ mod flow;
 mod share;
 mod spare;
 
+use crate::util::Reclaim;
 use std::collections::{HashMap, VecDeque};
 use std::hash::BuildHasherDefault;
 
@@ -22,10 +23,42 @@ use crate::util::IdHasher;
 
 use flow::RemoteStage;
 pub(super) use flow::{LocalDir, RecvFlow, RemoteDir, SendFlow, Stopped};
-pub(super) use share::{SHARE_FLOOR, SendBuffer};
+pub(super) use share::SHARE_FLOOR;
 use spare::Spare;
 
 type IdMap = HashMap<u64, StreamKey, BuildHasherDefault<IdHasher>>;
+
+/// Index, queues and recycled buffers that only exist once a stream is used.
+#[derive(Debug, Default)]
+struct StreamIndex {
+    /// Sum before clipping to u64, so closing a large window is exact.
+    local_recv_window: u128,
+    ids: IdMap,
+    /// Streams with control frames to send, each once (its `ctrl_queued`
+    /// tells): changed only through [`Streams::queue_ctrl`] and
+    /// [`Streams::pop_ctrl`].
+    ctrl: VecDeque<StreamKey>,
+    /// Peer streams opened above a GOAWAY watermark, to reject once the
+    /// frame that opened them is processed.
+    pending_rejects: Vec<StreamKey>,
+    /// Buffers of discarded streams for the next ones.
+    spare: Spare,
+    /// Pinned local streams whose opening frame is not written yet, per type
+    /// in identifier order; later streams of the type wait for them.
+    pinned: [VecDeque<StreamKey>; 2],
+}
+
+impl StreamIndex {
+    fn heap_bytes(&self) -> usize {
+        let keys = self.pending_rejects.capacity()
+            + self.ctrl.capacity()
+            + self.pinned.iter().map(VecDeque::capacity).sum::<usize>();
+        size_of::<Self>()
+            + self.spare.heap_bytes()
+            + self.ids.capacity() * (size_of::<(u64, StreamKey)>() + 1)
+            + keys * size_of::<StreamKey>()
+    }
+}
 
 /// The stream layer's state.
 #[derive(Debug)]
@@ -35,34 +68,18 @@ pub(crate) struct Streams {
     /// Streams that owe a `MAX_STREAM_DATA` update.
     stream_updates: usize,
     slab: Slab,
-    ids: IdMap,
+    index: Option<Box<StreamIndex>>,
     local_dirs: [LocalDir; 2],
     remote_dirs: [RemoteDir; 2],
     recv_flow: RecvFlow,
     send_flow: SendFlow,
-    /// Streams with control frames to send, each once (its `ctrl_queued`
-    /// tells): changed only through [`Streams::queue_ctrl`] and
-    /// [`Streams::pop_ctrl`].
-    ctrl: VecDeque<StreamKey>,
     /// Streams with data to send, per urgency: their membership changes
     /// only through [`Streams::enqueue`] and the `dequeue` methods, which
     /// keep each stream's `queued` level with it.
     sched: SendQueue,
-    /// Peer streams opened above a GOAWAY watermark, to reject once the
-    /// frame that opened them is processed.
-    pending_rejects: Vec<StreamKey>,
-    /// Buffers of discarded streams for the next ones.
-    spare: Spare,
-    /// Pinned local streams whose opening frame is not written yet, per type
-    /// in identifier order; later streams of the type wait for them.
-    pinned: [VecDeque<StreamKey>; 2],
     /// Every queued stream waits for session credit: nothing to send until
     /// `MAX_DATA` or a new stream.
     session_stalled: bool,
-    /// Local bidirectional streams whose receiving part is open (the
-    /// `n_local` term of the buffer cap): those
-    /// whose part `counts_open`.
-    local_recv_open: u64,
     /// Streams waiting for send-buffer room, in the order they began to
     /// wait. An entry is current while its stream's `waiter` names it;
     /// `waiters_gone` counts the others, dropped when they are many, and
@@ -71,13 +88,13 @@ pub(crate) struct Streams {
     waiters_gone: usize,
     waking: bool,
     wake_scratch: Vec<u32>,
-    /// Stream directions that hold written-but-unreleased bytes or have a
+    /// Stream directions that hold unsent bytes or have a
     /// write waiting (the n of the fair share).
     send_holders: u64,
     /// Bytes held by the directions within their floor (the water-filling
     /// of the fair share).
     small_held: u64,
-    /// Memory pressure: new peer streams are rejected and session credit is
+    /// Memory pressure: advertised stream slots remain valid, session credit is
     /// released only on consumption.
     memory_pressure: bool,
     /// Sending parts waiting for send capacity
@@ -98,34 +115,32 @@ impl Streams {
     pub(super) fn new(
         send_buffer: u64,
         stream_limits: [u64; 2],
+        targets: [u64; 2],
         staged_uni: bool,
         window: u64,
     ) -> Self {
         let mut chunks = ChunkPool::default();
         chunks.set_limit(send_buffer);
         let mut remote_dirs = stream_limits.map(RemoteDir::new);
+        for (remote, target) in remote_dirs.iter_mut().zip(targets) {
+            remote.target = target;
+        }
         if staged_uni {
             let uni = &mut remote_dirs[super::UNI];
             uni.stage = RemoteStage::WaitingForAccept;
             uni.target = config::STAGED_UNI_STREAMS.1;
-            uni.floor = uni.target;
         }
         Self {
             chunks,
             stream_updates: 0,
             slab: Slab::default(),
-            ids: IdMap::default(),
+            index: None,
             local_dirs: Default::default(),
             remote_dirs,
             recv_flow: RecvFlow::new(window),
             send_flow: SendFlow::default(),
-            ctrl: VecDeque::new(),
             sched: SendQueue::default(),
-            pending_rejects: Vec::new(),
-            spare: Spare::default(),
-            pinned: Default::default(),
             session_stalled: false,
-            local_recv_open: 0,
             send_waiters: Vec::new(),
             waiters_gone: 0,
             waking: false,
@@ -193,13 +208,17 @@ impl Streams {
     /// The stream with this identifier.
     #[inline]
     pub(super) fn key_of(&self, id: u64) -> Option<StreamKey> {
-        self.ids.get(&id).copied()
+        self.index.as_ref()?.ids.get(&id).copied()
     }
 
     /// Streams held.
     #[inline]
     pub(super) fn len(&self) -> usize {
         self.slab.len()
+    }
+
+    pub(super) fn slot_counts(&self) -> (u64, u64) {
+        self.slab.slot_counts()
     }
 
     /// The keys of the streams held, in slot order.
@@ -254,9 +273,18 @@ impl Streams {
         &self.send_flow
     }
 
-    /// Local bidirectional streams whose receiving part is open.
-    pub(super) fn local_recv_open(&self) -> u64 {
-        self.local_recv_open
+    pub(super) fn local_recv_window(&self) -> u64 {
+        self.index.as_ref().map_or(0, |i| {
+            u64::try_from(i.local_recv_window).unwrap_or(u64::MAX)
+        })
+    }
+
+    pub(super) fn grow_stream_window(&mut self, key: StreamKey, window: u64) {
+        let r = self.recv_mut(key).expect("receiving stream");
+        let old = std::mem::replace(&mut r.window, window);
+        if r.counts_open {
+            self.index.as_mut().expect("open stream").local_recv_window += u128::from(window - old);
+        }
     }
 
     /// Whether memory pressure is set.
@@ -266,6 +294,16 @@ impl Streams {
 
     /// Sets memory pressure; `false` when it was so already.
     pub(super) fn set_memory_pressure(&mut self, on: bool) -> bool {
+        if on && !self.memory_pressure {
+            self.recv_flow.tuner.pressure();
+            self.slab.discard_growth_samples();
+            self.slab.reclaim_pages();
+            if let Some(index) = &mut self.index {
+                index.ids.shrink_to_fit();
+                index.ctrl.shrink_to_fit();
+            }
+            self.wake_scratch = Vec::new();
+        }
         std::mem::replace(&mut self.memory_pressure, on) != on
     }
 
@@ -313,19 +351,27 @@ impl Streams {
         &mut self,
         domain: Option<std::sync::Arc<crate::proto::memory::Ledger>>,
     ) {
+        if let Some(d) = &domain {
+            d.update(|g| g.outstanding_credit += self.recv_flow.unbacked_credit());
+        }
         self.chunks.domain = domain;
     }
 
-    #[cfg(feature = "tokio")]
+    pub(super) fn clear_free_chunks(&mut self) {
+        self.chunks.clear_idle();
+    }
+
     pub(super) fn release_idle_write_roots(&mut self) {
         self.slab.release_idle_sends();
         self.chunks.clear_idle();
-        self.spare.release_send();
+        if let Some(index) = &mut self.index {
+            index.spare.release_send();
+        }
     }
 
     /// A sending part with stream credit `max_data`, on a spare buffer.
     pub(super) fn new_send_part(&mut self, max_data: u64) -> SendPart {
-        SendPart::with_buf(max_data, self.spare.send())
+        SendPart::with_buf(max_data, self.index.get_or_insert_default().spare.send())
     }
 
     /// Takes stream credit for a new local stream of type `d`: `false`
@@ -343,32 +389,32 @@ impl Streams {
 
     /// Holds a new local stream.
     pub(super) fn insert(&mut self, s: Stream) -> StreamKey {
-        if s.recv.as_ref().is_some_and(|r| r.counts_open) {
-            self.local_recv_open += 1;
+        if let Some(r) = s.recv.as_ref().filter(|r| r.counts_open) {
+            self.index.get_or_insert_default().local_recv_window += u128::from(r.window);
         }
         self.slab.insert(s)
     }
 
     /// Holds a new peer stream `s` with identifier `id`. Streams at or
-    /// above a GOAWAY watermark already sent are rejected, and so is every
-    /// new stream under memory pressure: never offered,
+    /// above a GOAWAY watermark already sent are rejected, never offered,
     /// whatever frame opened them; [`Self::take_reject`] hands them out.
     pub(super) fn insert_peer(&mut self, id: u64, d: usize, mut s: Stream) -> StreamKey {
-        let reject = self.memory_pressure || self.remote_dirs[d].above_goaway(stream::index(id));
+        let reject = self.remote_dirs[d].above_goaway(stream::index(id));
         if reject {
             s.offer = Offer::Rejected;
         }
         let key = self.slab.insert(s);
-        self.ids.insert(id, key);
+        let index = self.index.get_or_insert_default();
+        index.ids.insert(id, key);
         if reject {
-            self.pending_rejects.push(key);
+            index.pending_rejects.push(key);
         }
         key
     }
 
     /// The next peer stream opened above a GOAWAY watermark, to reject.
     pub(super) fn take_reject(&mut self) -> Option<StreamKey> {
-        self.pending_rejects.pop()
+        self.index.as_mut()?.pending_rejects.pop()
     }
 
     /// The index of the next peer stream of type `d` to open implicitly
@@ -391,21 +437,24 @@ impl Streams {
         let id = stream::make_id(ld.next_index, s.dir, client);
         ld.next_index += 1;
         s.id = Some(id);
-        self.ids.insert(id, key);
+        self.index.get_or_insert_default().ids.insert(id, key);
         Some(s)
     }
 
     /// A local bidirectional stream's receiving part leaves `n_local` of
     /// the buffer cap once it is terminal, not
     /// when the stream is discarded.
-    pub(super) fn settle_local_recv(&mut self, key: StreamKey) {
+    pub(super) fn settle_local_recv(&mut self, key: StreamKey) -> bool {
         if let Some(r) = self.recv_mut(key)
             && r.counts_open
             && r.state.is_terminal()
         {
             r.counts_open = false;
-            self.local_recv_open -= 1;
+            let window = r.window;
+            self.index.as_mut().expect("open stream").local_recv_window -= u128::from(window);
+            return true;
         }
+        false
     }
 
     /// Takes a stream out of the layer: out of the identifiers, the owed
@@ -435,7 +484,9 @@ impl Streams {
             }
         }
         if let Some(id) = s.id {
-            self.ids.remove(&id);
+            let ids = &mut self.index.as_mut().expect("assigned stream identifier").ids;
+            ids.remove(&id);
+            ids.reclaim();
         }
         Some(s)
     }
@@ -443,14 +494,16 @@ impl Streams {
     /// Keeps the buffers of a removed stream for the next ones; a local
     /// receiving part still open leaves `n_local`.
     pub(super) fn recycle(&mut self, s: Stream) {
-        if s.local && s.recv.as_ref().is_some_and(|r| r.counts_open) {
-            self.local_recv_open -= 1;
+        if let Some(r) = s.recv.as_ref().filter(|r| r.counts_open) {
+            let window = r.window;
+            self.index.as_mut().expect("open stream").local_recv_window -= u128::from(window);
         }
+        let spare = &mut self.index.get_or_insert_default().spare;
         if let Some(send) = s.send {
-            self.spare.put_send(send.buf);
+            spare.put_send(send.buf);
         }
         if let Some(mut recv) = s.recv {
-            self.spare.put_tuner(recv.tuner.take());
+            spare.put_tuner(recv.tuner.take());
             debug_assert_eq!(recv.held(), 0);
         }
     }
@@ -494,26 +547,30 @@ impl Streams {
         let s = self.slab.get_mut(key)?;
         s.pinned = true;
         s.open_pending = true;
-        self.pinned[di(s.dir)].push_back(key);
+        self.index.get_or_insert_default().pinned[di(s.dir)].push_back(key);
         Some(())
     }
 
     /// The pinned streams of type `d` whose opening frame is owed, in
     /// identifier order.
     pub(super) fn pinned(&self, d: usize) -> &VecDeque<StreamKey> {
-        &self.pinned[d]
+        static EMPTY: VecDeque<StreamKey> = VecDeque::new();
+        self.index.as_ref().map_or(&EMPTY, |index| &index.pinned[d])
     }
 
     /// Whether any type has a pinned stream whose opening frame is owed.
     pub(super) fn pinned_fronts(&self) -> impl Iterator<Item = StreamKey> + '_ {
-        self.pinned.iter().filter_map(|q| q.front().copied())
+        self.index
+            .iter()
+            .flat_map(|i| &i.pinned)
+            .filter_map(|q| q.front().copied())
     }
 
     /// The first pinned stream of type `d` opened (or left): its control
     /// state set before the opening goes out now. `false` when the stream
     /// is gone.
     pub(super) fn unpin_first(&mut self, d: usize) -> bool {
-        let Some(key) = self.pinned[d].pop_front() else {
+        let Some(key) = self.index.as_mut().and_then(|i| i.pinned[d].pop_front()) else {
             return false;
         };
         let Some(s) = self.slab.get_mut(key) else {
@@ -526,18 +583,10 @@ impl Streams {
 
     /// A pinned stream of type `d` never opens.
     pub(super) fn unpin(&mut self, d: usize, key: StreamKey) {
-        self.pinned[d].retain(|&p| p != key);
+        self.index.get_or_insert_default().pinned[d].retain(|&p| p != key);
     }
 
     // ---- peer streams --------------------------------------------------------
-
-    pub(super) fn fund_peer_streams_in_batches(&mut self, targets: [u64; 2]) {
-        self.reuse_receive_credit_on_consumption();
-        for (remote, target) in self.remote_dirs.iter_mut().zip(targets) {
-            remote.floor = remote.initial;
-            remote.target = target;
-        }
-    }
 
     pub(super) fn committed_peer_direction(&self, d: usize) -> u64 {
         let r = &self.remote_dirs[d];
@@ -684,15 +733,18 @@ impl Streams {
         }
     }
 
+    #[cfg(feature = "test-hooks")]
+    pub(super) fn send_storage(&self) -> (usize, usize, usize) {
+        ChunkPool::send_storage(&self.slab)
+    }
+
     // ---- memory --------------------------------------------------------------
 
     /// Heap bytes held by the layer: the stream table and the streams'
     /// slots, the pools, the identifiers and the lists.
     pub(super) fn heap_bytes(&self) -> usize {
-        let keys = self.pending_rejects.capacity()
-            + self.send_waiters.capacity()
+        let keys = self.send_waiters.capacity()
             + self.capacity_waiters.capacity()
-            + self.pinned.iter().map(VecDeque::capacity).sum::<usize>()
             + self
                 .remote_dirs
                 .iter()
@@ -700,10 +752,9 @@ impl Streams {
                 .sum::<usize>();
         self.recv_flow.tuner.memory()
             + self.slab.memory()
-            + self.spare.heap_bytes()
-            + self.chunks.memory()
-            + self.ids.capacity() * (size_of::<(u64, StreamKey)>() + 1)
-            + self.queues_heap_bytes()
+            + self.index.as_deref().map_or(0, StreamIndex::heap_bytes)
+            + self.chunks.memory(&self.slab)
+            + self.sched.heap_bytes()
             + self.wake_scratch.capacity() * size_of::<u32>()
             + keys * size_of::<StreamKey>()
     }
@@ -802,7 +853,9 @@ impl SendQueue {
     }
 
     fn remove_at(&mut self, u: usize, i: usize) -> Option<StreamKey> {
-        let k = self.levels.as_deref_mut()?[u].remove(i)?;
+        let queue = &mut self.levels.as_deref_mut()?[u];
+        let k = queue.remove(i)?;
+        queue.reclaim();
         self.len -= 1;
         Some(k.key)
     }
@@ -886,13 +939,13 @@ impl Streams {
             && !s.ctrl_queued
         {
             s.ctrl_queued = true;
-            self.ctrl.push_back(key);
+            self.index.get_or_insert_default().ctrl.push_back(key);
         }
     }
 
     /// Takes the next stream with control frames to send.
     pub(super) fn pop_ctrl(&mut self) -> Option<StreamKey> {
-        let key = self.ctrl.pop_front()?;
+        let key = self.index.as_mut()?.ctrl.pop_front()?;
         if let Some(s) = self.slab.get_mut(key) {
             s.ctrl_queued = false;
         }
@@ -905,18 +958,13 @@ impl Streams {
             && !s.ctrl_queued
         {
             s.ctrl_queued = true;
-            self.ctrl.push_front(key);
+            self.index.get_or_insert_default().ctrl.push_front(key);
         }
     }
 
     /// Some stream has control frames to send.
     pub(super) fn ctrl_pending(&self) -> bool {
-        !self.ctrl.is_empty()
-    }
-
-    /// Heap bytes of the queues.
-    fn queues_heap_bytes(&self) -> usize {
-        self.ctrl.capacity() * size_of::<StreamKey>() + self.sched.heap_bytes()
+        self.index.as_ref().is_some_and(|i| !i.ctrl.is_empty())
     }
 
     /// Every queued part waits for session credit, when any is queued.
@@ -927,6 +975,22 @@ impl Streams {
     fn clear_queued(&mut self, key: StreamKey) {
         if let Some(send) = self.slab.get_mut(key).and_then(|s| s.send.as_mut()) {
             send.queued = None;
+        }
+    }
+}
+
+impl Drop for Streams {
+    fn drop(&mut self) {
+        if let Some(domain) = &self.chunks.domain {
+            domain.update(|g| {
+                g.outstanding_credit -= self.recv_flow.unbacked_credit();
+                g.recv_buffered -= self.recv_flow.buffered;
+                g.send_buffered -= self.send_flow.buffered;
+                g.preamble_unsent -= self.send_flow.preamble_unsent;
+                g.flight_bytes -= self.send_flow.flight.0;
+                g.retained -= self.send_flow.flight.1;
+                g.preamble_in_flight = g.flight_bytes - g.retained;
+            });
         }
     }
 }

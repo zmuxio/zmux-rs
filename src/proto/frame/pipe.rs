@@ -341,8 +341,7 @@ impl PipeStatus {
 
 /// `PIPE_STATUS` (0x227b2811) with Status 2, held (MULTIPATH Section 9.1):
 /// the sender holds the attachment, and both directions carry only
-/// keep-alive frames until it releases it with a later Status 0 or 1. Valid
-/// only when `zmux_pipe_hold` is negotiated ([`super::Frame::check_hold`]);
+/// keep-alive frames until it releases it with a later Status 0 or 1.
 /// Priority is ignored.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 #[non_exhaustive]

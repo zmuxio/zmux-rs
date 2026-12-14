@@ -86,7 +86,7 @@ enum Step {
         key: Option<[String; 3]>,
         at: Option<String>,
         #[serde(default)]
-        rtt_ns: u64,
+        rtt_ns: Option<u64>,
         #[serde(default)]
         rate_bytes_per_second: u64,
     },
@@ -245,7 +245,7 @@ impl<'a> Harness<'a> {
                     let source = self.cache.register_report_source(key, kind, variant);
                     let observation = CarrierObservation::measured(
                         observed_at,
-                        Duration::from_nanos(*rtt_ns),
+                        rtt_ns.map(Duration::from_nanos),
                         *rate_bytes_per_second,
                     );
                     assert!(

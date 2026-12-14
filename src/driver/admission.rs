@@ -1184,7 +1184,7 @@ mod tests {
                 Some(crate::shaping::EstablishReceipt {
                     at: Instant::now(),
                     baseline: 20,
-                    allowance: 3,
+                    charge: None,
                     extra: 3,
                     delay: Duration::ZERO,
                 }),

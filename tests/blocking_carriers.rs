@@ -316,7 +316,7 @@ fn add_pipe_releases_a_failed_carrier_once() {
         let (io, c) = counted(x);
         assert!(matches!(
             client.add_pipe(io, PipeOptions::default()).err(),
-            Some(WaitError::Failed(PipeError::NotNegotiated))
+            Some(WaitError::Failed(zmux::ChangeError::NotNegotiated))
         ));
         released(&c, "add_pipe without multipath");
         client.close();
@@ -347,9 +347,10 @@ fn add_pipe_releases_a_failed_carrier_once() {
         let (io, c) = counted(x);
         assert!(matches!(
             client.add_pipe(io, PipeOptions::default()).err(),
-            Some(WaitError::Failed(PipeError::Failed(
-                zmux::PipeFailure::JoinTimedOut
-            )))
+            Some(WaitError::Failed(zmux::ChangeError::Attempt {
+                reason: zmux::AttemptReason::Deadline,
+                ..
+            }))
         ));
         released(&c, "add_pipe: the join timed out");
         // No live pipe stays behind (a failed one awaits its retirement).

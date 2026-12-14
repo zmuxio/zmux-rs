@@ -1268,17 +1268,12 @@ impl Options {
     /// these, in order, that the client offered as it is or as its alias;
     /// the identifier as it is when both were offered.
     pub(crate) fn select(&self, offered: &[String]) -> Option<String> {
-        self.protocols.iter().find_map(|p| {
-            offered
-                .iter()
-                .find(|o| o.as_str() == p.as_str())
-                .or_else(|| {
-                    offered
-                        .iter()
-                        .find(|o| zmux::proto::ident::alpn_matches(p.as_bytes(), o.as_bytes()))
-                })
-                .cloned()
-        })
+        zmux::proto::ident::select_alpn(
+            self.protocols.iter().map(String::as_bytes),
+            offered.iter().map(String::as_bytes),
+        )
+        .and_then(|chosen| offered.iter().find(|o| o.as_bytes() == chosen))
+        .cloned()
     }
 }
 

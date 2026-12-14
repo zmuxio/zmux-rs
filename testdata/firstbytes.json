@@ -200,9 +200,23 @@
   {
    "hex": "c0",
    "framing": "stream",
+   "class": "need_more",
+   "need": 9,
+   "note": "8-byte Size"
+  },
+  {
+   "hex": "c000000000000009ff",
+   "framing": "stream",
+   "class": "record",
+   "need": 0,
+   "note": "8-byte Size (non-shortest)"
+  },
+  {
+   "hex": "c0000001",
+   "framing": "stream",
    "class": "other",
    "need": 0,
-   "note": "8-byte Size"
+   "note": "8-byte Size above 65535, told at 4 bytes"
   },
   {
    "hex": "09",

@@ -345,23 +345,14 @@ fn e8_none_is_unlimited_and_default_is_4096() {
 }
 
 #[test]
-fn e10_pruning_and_empty_removal_share_the_removal_path() {
-    let (mut config, clock) = config(10);
-    config.max_age = Some(Duration::from_secs(60));
-    let cache = CarrierCache::new(config).unwrap();
-    let mut events = cache.subscribe_cooldown();
-    report(&cache, "a", CacheOutcome::Usable);
-    clock.advance(Duration::from_secs(61));
+fn e10_an_empty_entry_is_removed_uncounted() {
+    let (cache, _) = new_cache(10);
     report(&cache, "b", CacheOutcome::Usable);
-    assert_eq!(resident(&cache), ["b"]);
-    assert_eq!(cache.stats().evictions, 1);
-    assert_eq!(evicted(&mut events), []);
-    check(&cache);
     // An attempt that never started leaves an empty entry, removed uncounted.
     let permit = cache.begin("empty", &candidate(), false, None).unwrap();
     drop(permit);
     assert_eq!(resident(&cache), ["b"]);
-    assert_eq!(cache.stats().evictions, 1);
+    assert_eq!(cache.stats().evictions, 0);
     check(&cache);
 }
 

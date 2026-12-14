@@ -74,6 +74,14 @@ impl Value {
         self.low
     }
 
+    /// The value every draw gives, when it is one: no draw takes from the source.
+    pub(crate) fn fixed(&self) -> Option<u64> {
+        match &*self.segments {
+            [one] if one.lo == one.hi => Some(one.lo),
+            _ => None,
+        }
+    }
+
     pub(crate) fn reachable(&self) -> impl Iterator<Item = (u64, u64)> + '_ {
         let mut previous = 0;
         self.segments.iter().filter_map(move |segment| {

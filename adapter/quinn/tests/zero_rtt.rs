@@ -171,7 +171,9 @@ fn settled(report: &zmux_quinn::ZeroRtt, accepts: bool) {
 async fn resumed_connections_send_and_accept_0rtt() {
     let t = tls();
     let memory = ParameterMemory::new();
-    let opts = Options::default().with_zero_rtt(memory.clone());
+    let opts = Options::default()
+        .with_zero_rtt(memory.clone())
+        .with_plain_qmux_resumption();
     let (ep, listener, serving) = server(&t, &opts, plain_early);
     let addr = ep.local_addr().unwrap();
     let c_ep = client(&t, &opts);
@@ -208,7 +210,9 @@ async fn zmux_family_cannot_authorize_0rtt() {
     let t = tls();
     for config in [early, early_multipath, early_resume] {
         let memory = ParameterMemory::new();
-        let opts = Options::default().with_zero_rtt(memory.clone());
+        let opts = Options::default()
+            .with_zero_rtt(memory.clone())
+            .with_plain_qmux_resumption();
         let (ep, listener, serving) = server(&t, &opts, config);
         let addr = ep.local_addr().unwrap();
         let c_ep = client(&t, &opts);
@@ -231,7 +235,9 @@ async fn zmux_family_cannot_authorize_0rtt() {
 async fn rejected_0rtt_sent_again(cfg: fn() -> Config) {
     let t = tls();
     let memory = ParameterMemory::new();
-    let opts = Options::default().with_zero_rtt(memory.clone());
+    let opts = Options::default()
+        .with_zero_rtt(memory.clone())
+        .with_plain_qmux_resumption();
     let (ep, listener, serving) = server(&t, &opts, cfg);
     let addr = ep.local_addr().unwrap();
     let c_ep = client(&t, &opts);
@@ -350,7 +356,9 @@ async fn a_resumed_session_whose_0rtt_is_refused_carries_early_streams_once() {
 /// A server that resumes the TLS session but refuses its early data.
 async fn refused_carries_early_streams_once(cfg: fn() -> Config) {
     let t = tls();
-    let opts = Options::default().with_zero_rtt(ParameterMemory::new());
+    let opts = Options::default()
+        .with_zero_rtt(ParameterMemory::new())
+        .with_plain_qmux_resumption();
     let ([(a_ep, a), (b_ep, b)], resumed) = sharing_servers(&t, &opts, cfg);
     let c_ep = client(&t, &opts);
     let first = zmux_quinn::connect(&c_ep, a_ep.local_addr().unwrap(), "localhost", &opts, cfg())
@@ -487,7 +495,9 @@ async fn prefix_ticket_adoption_reports_missing_early_data_tracking() {
 async fn prefix_ticket_refuses_quic_early_data_after_the_handshake() {
     tokio::time::timeout(Duration::from_secs(12), async {
         let t = tls();
-        let opts = Options::default().with_zero_rtt(ParameterMemory::new());
+        let opts = Options::default()
+            .with_zero_rtt(ParameterMemory::new())
+            .with_plain_qmux_resumption();
         let (endpoint, plain, serving) = server(&t, &opts, plain_early);
         let addr = endpoint.local_addr().unwrap();
         let client_ep = client(&t, &opts);
@@ -575,7 +585,9 @@ async fn prefix_ticket_refuses_quic_early_data_after_the_handshake() {
 async fn the_session_configuration_sees_sni_and_alpn_in_0rtt() {
     let t = tls();
     let memory = ParameterMemory::new();
-    let opts = Options::default().with_zero_rtt(memory.clone());
+    let opts = Options::default()
+        .with_zero_rtt(memory.clone())
+        .with_plain_qmux_resumption();
     let mut server_tls = server_tls(&t);
     server_tls.alpn_protocols = vec![b"zmux".to_vec()];
     let endpoint = quinn::Endpoint::server(

@@ -1,9 +1,8 @@
 //! Datagrams on a carrier's datagram channel.
 //!
 //! A pipe carrier may have an unreliable datagram service of its own: QUIC
-//! datagrams of the connection a QUIC stream pipe belongs to, the HTTP
-//! Datagrams of an HTTP/3 request stream, the datagrams of a WebTransport
-//! session. The driver tells the core about it
+//! datagrams of the connection a QUIC stream pipe belongs to or datagrams
+//! of a WebTransport session. The driver tells the core about it
 //! ([`SessionCore::set_pipe_channel`]); when both endpoints negotiated
 //! `zmux_carrier_datagrams`, the core decides per DATAGRAM frame whether it
 //! goes on the channel of the pipe it would otherwise go to (it fits the
@@ -22,6 +21,7 @@ use bytes::{BufMut, Bytes, BytesMut};
 
 use super::datagram::{DatagramDrop, DatagramRoute, ReplicaDegradation};
 use super::pipes::{Channel, InState};
+use super::shape_accounts::Payment;
 use super::shaping::{DatagramView, RuntimeReason, UnitPlan};
 use super::{CoreEvent, PipeId, SessionCore, State, StreamKey};
 use crate::proto::frame::{DatagramPrefix, FrameType, channel};
@@ -58,7 +58,7 @@ pub struct NativeDatagramOutcome {
     queue_bytes: usize,
     wire_len: usize,
     pad: usize,
-    dispatch: super::shape_ledger::Dispatch,
+    payment: Payment,
     observation: Option<super::shape::ObservationDispatch>,
     replica: bool,
     generation: Option<u64>,
@@ -80,7 +80,8 @@ pub(super) struct NativePlan {
     unit: UnitPlan,
     ready: Instant,
     generation: u64,
-    reserved: super::shape_ledger::Reservation,
+    /// The padding the plan reserved, kept through the hold.
+    reserved: Payment,
 }
 
 #[derive(Debug, Default)]
@@ -118,8 +119,8 @@ impl NativeDatagram {
     fn new(
         route_prefix: channel::Prefix,
         prefix: DatagramPrefix,
-        data: &Bytes,
-        (pad, dispatch): (usize, super::shape_ledger::Dispatch),
+        data: &[u8],
+        (pad, payment): (usize, Payment),
         generation: Option<u64>,
         expiry: Option<Instant>,
         replica: bool,
@@ -152,7 +153,7 @@ impl NativeDatagram {
                 queue_bytes: data.len(),
                 wire_len: size - route_prefix.outer_bytes(),
                 pad,
-                dispatch,
+                payment,
                 observation: None,
                 replica,
                 generation,
@@ -341,18 +342,17 @@ impl SessionCore {
         let stream = packet.flow.map(|(id, _)| id);
         let (len, expiry, prior) = (packet.data.len(), packet.deadline, packet.shape_held);
         let base = channel::datagram_len(ch.prefix.id(), prefix.encoded_len() + len);
-        let Some(pad) = self.native_padding(pipe, ch, key, base, expiry, prior) else {
+        let Some((pad, payment)) = self.native_padding(pipe, ch, key, base, expiry, prior) else {
             return;
         };
-        self.dgram_mut().send.begin_native(stream, len);
+        self.dgram_mut().send.protect(stream, len);
         let packet = self.take_send_datagram(i).expect("selected flow head");
         let generation = self.shape_instance(pipe.0);
-        let dispatch = self.commit_shape_bytes(pipe.0, pad as u64);
         let mut datagram = NativeDatagram::new(
             ch.prefix,
             prefix,
             &packet.data,
-            (pad, dispatch),
+            (pad, payment),
             generation,
             expiry,
             false,
@@ -385,17 +385,9 @@ impl SessionCore {
         let handoff = copy.handoff.clone();
         let base = channel::datagram_len(ch.prefix.id(), prefix.encoded_len() + data.len());
         let key = NativeUnit::Replica(sequence);
-        if let Some(pad) = self.native_padding(pipe, ch, key, base, expiry, prior) {
-            let dispatch = self.commit_shape_bytes(pipe.0, pad as u64);
-            let mut datagram = NativeDatagram::new(
-                ch.prefix,
-                prefix,
-                &data,
-                (pad, dispatch),
-                None,
-                expiry,
-                true,
-            );
+        if let Some((pad, payment)) = self.native_padding(pipe, ch, key, base, expiry, prior) {
+            let mut datagram =
+                NativeDatagram::new(ch.prefix, prefix, &data, (pad, payment), None, expiry, true);
             datagram.outcome.observation =
                 self.observe_dispatch(pipe.0, datagram.outcome.wire_len as u64);
             #[cfg(all(feature = "tokio", not(loom)))]
@@ -406,10 +398,8 @@ impl SessionCore {
         true
     }
 
-    #[allow(
-        clippy::too_many_arguments,
-        reason = "one selected datagram and its shaping context"
-    )]
+    /// The padding of the selected unit and its committed payment; `None` while the unit
+    /// waits for its plan's delay.
     fn native_padding(
         &mut self,
         pipe: PipeId,
@@ -418,9 +408,9 @@ impl SessionCore {
         base: usize,
         expiry: Option<Instant>,
         prior: Duration,
-    ) -> Option<usize> {
+    ) -> Option<(usize, Payment)> {
         let Some(generation) = self.native_shaper_instance(pipe.0) else {
-            return Some(0);
+            return Some((0, self.unshaped_payment()));
         };
         let now = self.now;
         let frame_room = channel::max_padded_frame_len() + channel::header_len(ch.prefix.id()) - 1;
@@ -428,31 +418,29 @@ impl SessionCore {
         let outer = ch.prefix.outer_bytes();
         let base = base - outer;
         let padding = self.features.carrier_datagram_padding;
-        if !padding {
+        let no_padding = self.shaping_rules().no_padding;
+        if !padding || no_padding {
             room = 0;
         }
-        let unit = if let Some(p) = self.native_plan(pipe.0) {
+        let (unit, held) = if self.native_plan(pipe.0).is_some_and(|p| now < p.ready) {
+            return None;
+        } else if let Some(p) = self.take_native_plan(pipe.0) {
             debug_assert_eq!(p.key, key);
-            if now < p.ready {
-                return None;
-            }
-            let unit = p.unit;
-            self.clear_native_plan(pipe.0);
-            unit
+            (p.unit, Some(p.reserved))
         } else {
             let mut view = DatagramView::new(pipe, 0, base, ch.capacity - outer, ch.room - outer);
-            view.padding = padding && room > 0 && !self.shaping_limits_in_force().no_padding;
+            view.padding = room > 0;
             view.replica = matches!(key, NativeUnit::Replica(_));
             let Some(unit) = self.shape_native_plan(view) else {
-                return Some(0);
+                return Some((0, self.unshaped_payment()));
             };
             let bounded = self.bounded_native_delay(unit.delay, prior);
             let delay = expiry.map_or(bounded, |at| bounded.min(at.saturating_duration_since(now)));
             if !delay.is_zero() {
+                // The unit's padding is reserved at its plan and kept through the hold.
                 let ready = super::shape::later(now, delay);
-                let want = unit.pad_for(base).saturating_sub(base);
-                let reserved = (want.min(room) as u64).min(self.shape_overhead_room());
-                let reserved = self.hold_shape_bytes(pipe.0, reserved);
+                let want = unit.pad_for(base).saturating_sub(base).min(room);
+                let (_, reserved) = self.hold_native_shape(pipe.0, want, unit.charge);
                 self.dgram_mut()
                     .native_plans
                     .get_or_insert_default()
@@ -467,16 +455,21 @@ impl SessionCore {
                 self.constrain_native_flow(pipe.0);
                 return None;
             }
-            unit
+            (unit, None)
         };
         let want = unit.pad_for(base).saturating_sub(base);
-        let no_padding = self.shaping_limits_in_force().no_padding;
-        if no_padding {
-            room = 0;
-        }
-        let pad = want
-            .min(room)
-            .min(crate::util::usize_sat(self.shape_overhead_room()));
+        let (pad, mut payment) = match held {
+            // What the hold reserved pays, cut to the room the unit has now.
+            Some(reserved) if reserved.bytes() <= want.min(room) as u64 => {
+                (crate::util::usize_sat(reserved.bytes()), reserved)
+            }
+            Some(reserved) => {
+                self.release_shape_bytes(reserved);
+                self.hold_native_shape(pipe.0, want.min(room), unit.charge)
+            }
+            None => self.hold_native_shape(pipe.0, want.min(room), unit.charge),
+        };
+        self.commit_shape_bytes(&mut payment);
         if pad < want {
             self.note_shape_clip(if !padding {
                 RuntimeReason::UnsupportedCapability
@@ -488,7 +481,7 @@ impl SessionCore {
                 RuntimeReason::ClippedRoom
             });
         }
-        Some(pad)
+        Some((pad, payment))
     }
 
     pub(super) fn reserved_native_pipe(&self, tag: u64) -> Option<u64> {
@@ -605,13 +598,22 @@ impl SessionCore {
         }
     }
 
-    pub(super) fn clear_native_plan(&mut self, pipe: u64) {
-        if let Some(plan) = self
-            .dgram
+    /// The payment of a unit without optional bytes: its dispatch second.
+    fn unshaped_payment(&mut self) -> Payment {
+        let mut payment = Payment::default();
+        self.commit_shape_bytes(&mut payment);
+        payment
+    }
+
+    fn take_native_plan(&mut self, pipe: u64) -> Option<NativePlan> {
+        self.dgram
             .as_deref_mut()
             .and_then(|d| d.native_plans.as_mut())
             .and_then(|plans| plans.remove(pipe))
-        {
+    }
+
+    pub(super) fn clear_native_plan(&mut self, pipe: u64) {
+        if let Some(plan) = self.take_native_plan(pipe) {
             self.release_shape_bytes(plan.reserved);
             self.channel_kick();
         }
@@ -654,9 +656,7 @@ impl SessionCore {
                 Flow::Session => None,
                 Flow::Stream { stream_id, .. } => Some(stream_id),
             };
-            self.dgram_mut()
-                .send
-                .finish_native(stream, outcome.queue_bytes);
+            self.dgram_mut().send.unprotect(stream, outcome.queue_bytes);
         }
         self.datagram_room_returned(was_full);
         self.channel_kick();
@@ -668,9 +668,9 @@ impl SessionCore {
             handoff.handed_off(super::splice_handoff::Medium::Native);
         }
         if accepted {
-            self.settle_native_shape(outcome.dispatch, outcome.wire_len, outcome.pad);
+            self.settle_native_shape(pipe.0, outcome.payment, outcome.wire_len, outcome.pad);
         } else {
-            self.finish_shape_bytes(outcome.dispatch, result == NativeDatagramResult::Unresolved);
+            self.finish_shape_bytes(outcome.payment, result == NativeDatagramResult::Unresolved);
         }
         self.settle_native_dispatch(pipe, outcome.sequence, accepted);
         self.dgram_mut()
@@ -709,7 +709,7 @@ impl SessionCore {
         } else if !outcome.replica {
             self.datagram_sent(Some(outcome.flow), outcome.bytes);
             self.dgram_mut().counters.sent_channel += 1;
-            self.shaping_earn(outcome.bytes);
+            self.shaping_earn(pipe.0, outcome.bytes);
             self.shape_outbound(
                 pipe.0,
                 0,

@@ -730,7 +730,7 @@ async fn bidi(session: Session, mut send: SendStream, mut recv: RecvStream) {
             for _ in 0..n {
                 match recv.read_datagram().await {
                     Ok(d) => {
-                        if send.send_datagram(d.context + 1, d.payload).is_err() {
+                        if send.try_send_datagram(d.context + 1, d.payload).is_err() {
                             break;
                         }
                     }

@@ -6,43 +6,11 @@ mod core_pair;
 use std::sync::Arc;
 use std::time::Duration;
 
-use zmux::shaping::{Caps, Effects, Event, EventKind, InjectionAmount, Shaper};
+use zmux::shaping::{
+    Budget, Caps, Effects, Event, EventKind, Factory, InjectionAmount, RecordView, Shaper, Transfer,
+};
 use zmux::{PipeId, Role};
 use zmux_shaping::{Bundle, MachineFactory, Options, parse_limits};
-
-#[test]
-fn limits_and_budget_require_a_bounded_account() {
-    let limits = parse_limits(
-        br#"{"wire":{"ceiling":100,"initial":20},"profile":{
-        "window_seconds":10,"floor_bytes":540,"extra_bytes_ppm":50000,"max_added_delay":250}}"#,
-    )
-    .unwrap();
-    assert_eq!(limits.wire.unwrap().ceiling, 100);
-    assert_eq!(
-        limits.profile.unwrap().max_added_delay,
-        Duration::from_micros(250)
-    );
-    assert!(parse_limits(br#"{"wire":{"initial":1}}"#).is_err());
-    assert!(parse_limits(br#"{"wire":{"ceiling":0,"initial":1}}"#).is_err());
-
-    let invalid = br#"{"kinds":{"default":[{}]},"session_budget":{"up":{"wire":{
-        "ceiling":{"t":[[1,2,3]],"scope":"session"},"initial":{"t":[[1,1,3]],"scope":"session"}}}}}"#;
-    assert_eq!(
-        Bundle::from_json(invalid, &Options::default())
-            .unwrap_err()
-            .class(),
-        "range"
-    );
-    let valid = br#"{"kinds":{"default":[{}]},"session_budget":{"up":{"wire":{
-        "ceiling":100,"initial":{"t":[[1,20,20]],"scope":"session"}}}}}"#;
-    let bundle = Bundle::from_json(valid, &Options::default()).unwrap();
-    let budget = bundle
-        .direction_budget(Role::Client)
-        .unwrap()
-        .ask()
-        .unwrap();
-    assert_eq!(budget.wire.unwrap().initial, 20);
-}
 
 #[test]
 fn outbound_and_native_planning_use_distinct_machine_entrances() {
@@ -118,10 +86,58 @@ fn a_rate_conflict_preserves_the_published_policy() {
     assert_eq!(pair.a.shaping_stats(), prior);
 }
 
+fn budget(max_added_delay: u64) -> serde_json::Value {
+    serde_json::json!({
+        "max_added_delay": max_added_delay,
+        "accounts": {
+            "burst": {"scope": "direction", "kind": "balance", "ceiling": 9, "gated": true},
+            "ongoing": {"scope": "direction", "kind": "window",
+                        "window_seconds": 10, "extra_bytes_ppm": 50_000, "floor_bytes": 540},
+        },
+        "charges": {"head": [["burst", "ongoing"]]},
+        "defaults": {"record": "head"},
+    })
+}
+
+/// A session takes its budget from the bundle by the direction its role sends, unless the
+/// configuration gives one.
+#[test]
+fn a_session_takes_the_budget_of_the_direction_its_role_sends() {
+    let cover = |ceiling: u64| {
+        let mut budget = budget(2000);
+        budget["accounts"]["cover"] = serde_json::json!({
+            "scope": "direction", "kind": "balance", "ceiling": ceiling, "initial": ceiling});
+        budget
+    };
+    let raw = serde_json::json!({"kinds": {"default": [{}]},
+        "session_budget": {"up": cover(23), "down": cover(29)}});
+    let bundle =
+        Arc::new(Bundle::from_json(raw.to_string().as_bytes(), &Options::default()).unwrap());
+    let mut config = zmux::Config::default();
+    config.shaper = Some(bundle);
+    let balance = |core: &zmux::proto::session::SessionCore| {
+        core.shaping_stats().account("cover").unwrap().balance
+    };
+    let pair = core_pair::CorePair::new(config.clone(), config.clone());
+    assert_eq!(balance(&pair.a), Some(23), "a client sends up");
+    assert_eq!(balance(&pair.b), Some(29), "a server sends down");
+
+    // An explicit budget wins over the bundle's.
+    let mut explicit = config;
+    let mut own = Budget::lightweight();
+    own.add_account(zmux::shaping::Account::new(
+        "cover",
+        zmux::shaping::Scope::Direction,
+        zmux::shaping::AccountKind::Balance(zmux::shaping::Balance::new(41, 41)),
+    ));
+    explicit.shaping_budget = Some(zmux::shaping::ShapingBudget::new(move || own.clone()));
+    let pair = core_pair::CorePair::new(explicit.clone(), explicit);
+    assert_eq!(balance(&pair.a), Some(41));
+    assert_eq!(balance(&pair.b), Some(41));
+}
+
 #[test]
 fn direction_budgets_carry_the_gate_certificate_even_without_settings() {
-    use zmux::shaping::{Limits, ProfileLimits};
-
     let mut raw = serde_json::json!({"kinds":{
         "default": [{}],
         "quic": [{"machines":[{"start":0,"states":[{"enter":[{"op":"rate","rate":4_080_000,"burst":64}]}]}]}]
@@ -130,64 +146,65 @@ fn direction_budgets_carry_the_gate_certificate_even_without_settings() {
         Bundle::from_json(raw.to_string().as_bytes(), &Options::default())
     };
     let bundle = compile(&raw).unwrap();
+    let mut built_in = Budget::lightweight();
+    built_in.required_gate_wait = Duration::from_micros(2000);
     for role in [Role::Client, Role::Server] {
         let budget = bundle.direction_budget(role).unwrap().ask().unwrap();
-        assert_eq!(budget.required_gate_wait, Duration::from_micros(2000));
-        assert!(budget.profile.is_none() && budget.wire.is_none());
+        assert_eq!(budget, built_in);
     }
     assert!(bundle.direction_budget(Role::Auto).is_none());
 
     raw["kinds"]["quic"][0]["machines"][0]["states"][0]["enter"][0]["rate"] = 4_079_999.into();
     assert_eq!(compile(&raw).unwrap_err().class(), "conflict");
-    let settings = serde_json::json!({"profile":{"window_seconds":10,"extra_bytes_ppm":50_000,"floor_bytes":540,"max_added_delay":2001}});
-    raw["session_budget"] = serde_json::json!({"up":settings});
+    raw["session_budget"] = serde_json::json!({"up": budget(2001)});
     assert_eq!(compile(&raw).unwrap_err().class(), "conflict");
-    raw["session_budget"]["down"] = settings;
-    let bundle = Arc::new(compile(&raw).unwrap());
-    let mut config = zmux::Config::default();
-    config.shaper = Some(bundle.clone());
-    config.shaping_budget = bundle.direction_budget(Role::Client);
-    let budget = config.shaping_budget.as_ref().unwrap().ask().unwrap();
+    raw["session_budget"]["down"] = budget(2001);
+    let source = compile(&raw).unwrap().direction_budget(Role::Client);
+    let budget = source.unwrap().ask().unwrap();
     assert_eq!(budget.required_gate_wait, Duration::from_micros(2001));
 
-    let mut limits = Limits::default();
-    limits.profile = Some(ProfileLimits::LIGHTWEIGHT);
-    config.shaping_limits = Some(Box::new(limits));
-    assert!(
-        config
-            .prepare_establish_shaping(Role::Client)
-            .unwrap_err()
-            .reason()
-            .contains("conflict")
-    );
-    let mut pair = core_pair::CorePair::new(zmux::Config::default(), zmux::Config::default());
-    pair.a.set_shaper_budgeted(Some(bundle), budget).unwrap();
-    assert!(
-        pair.a
-            .set_shaping_limits(limits)
-            .unwrap_err()
-            .reason()
-            .contains("conflict")
-    );
+    let limits = parse_limits(br#"{"max_added_delay":2000}"#).unwrap();
+    let rejected = budget.validate_under(&limits).unwrap_err();
+    assert!(rejected.reason().contains("conflict"));
 }
 
+/// A machine holds one position for a name, whichever direction its session sends.
 #[test]
-fn a_bundle_without_a_budget_takes_the_direction_of_the_role() {
-    let raw = br#"{"kinds":{"default":[{}]},"session_budget":{
-        "up":{"wire":{"ceiling":23,"initial":23}},"down":{"wire":{"ceiling":29,"initial":29}}}}"#;
-    let bundle = Arc::new(Bundle::from_json(raw, &Options::default()).unwrap());
-    let mut config = zmux::Config::default();
-    config.shaper = Some(bundle.clone());
-    let pair = core_pair::CorePair::new(config.clone(), config.clone());
-    assert_eq!(pair.a.shaping_meters().wire_left, 23, "a client sends up");
-    assert_eq!(pair.b.shaping_meters().wire_left, 29, "a server sends down");
-
-    // An explicit budget wins over the bundle's.
-    let mut explicit = config.clone();
-    let own =
-        zmux::shaping::Budget::new(Some(zmux::shaping::Account::new(41, 41, 0, 0)), None, false);
-    explicit.shaping_budget = Some(zmux::shaping::ShapingBudget::new(move || own));
-    let pair = core_pair::CorePair::new(explicit.clone(), explicit);
-    assert_eq!(pair.a.shaping_meters().wire_left, 41);
-    assert_eq!(pair.b.shaping_meters().wire_left, 41);
+fn a_name_has_one_position_in_both_directions() {
+    let mut down = budget(2000);
+    down["accounts"]["a"] = serde_json::json!({"scope": "pipe", "kind": "open"});
+    down["charges"]["a"] = serde_json::json!([["a"]]);
+    let raw = serde_json::json!({
+        "session_budget": {"up": budget(2000), "down": down},
+        "kinds": {"default": [{"machines": [{"start": 0, "states": [{
+            "record": {"charge": "head"},
+            "enter": [{"op": "release", "account": "burst", "len": 1, "for": 1}],
+        }]}]}]},
+    });
+    let bundle = Bundle::from_json(raw.to_string().as_bytes(), &Options::default()).unwrap();
+    let mut shaper = bundle
+        .resolve("default")
+        .unwrap()
+        .factory()
+        .unwrap()
+        .shaper();
+    let mut effects = Effects::default();
+    shaper.on_event(
+        &Event::new(EventKind::Start, PipeId::new(0), 0),
+        &mut effects,
+    );
+    shaper.begin_records();
+    let plan = shaper.sample_record(&RecordView::new(PipeId::new(0), 0, 0, 8192, 0));
+    shaper.finish_records(1);
+    for role in [Role::Client, Role::Server] {
+        let budget = bundle.direction_budget(role).unwrap().ask().unwrap();
+        assert_eq!(plan.charge, budget.charge("head"));
+        let burst = budget.account("burst").unwrap();
+        let release = Transfer::Release {
+            account: burst,
+            len: 1,
+            for_us: 1,
+        };
+        assert_eq!(effects.transfers, [release]);
+    }
 }

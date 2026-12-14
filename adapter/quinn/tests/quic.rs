@@ -157,7 +157,7 @@ async fn default_memory_budget_admits_sixty_four_full_receive_windows() {
         // FIN on the same ordered lane establishes that the window arrived.
         config.max_lanes = std::num::NonZeroU64::MIN;
         let limits = ListenerConfig::default();
-        assert_eq!(limits.limits.memory_budget, Some(1 << 30));
+        assert!(limits.memory_budget.is_none());
         let listener = Listener::new(config.clone(), limits).unwrap();
 
         let payload = vec![42; WINDOW];

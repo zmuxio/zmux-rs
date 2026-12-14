@@ -255,8 +255,9 @@ impl Dispatches {
     }
 
     fn observe(dispatch: &mut Dispatch, timing: &mut Option<Timing>, report: Report) {
-        let elapsed = report.at.saturating_duration_since(dispatch.at);
-        if elapsed >= OBSERVATION_WINDOW {
+        // An acknowledgement stamped before the dispatch still counts as arrival, but times nothing.
+        let elapsed = report.at.checked_duration_since(dispatch.at);
+        if elapsed.is_some_and(|elapsed| elapsed >= OBSERVATION_WINDOW) {
             return;
         }
         match &mut dispatch.state {
@@ -267,11 +268,10 @@ impl Dispatches {
             DispatchState::Awaiting => dispatch.state = DispatchState::Arrived,
             DispatchState::Refused | DispatchState::Arrived => return,
         }
-        let Some(sample) = report
-            .delay
-            .and_then(|delay| elapsed.checked_sub(delay))
+        let Some(sample) = elapsed
+            .zip(report.delay)
+            .and_then(|(elapsed, delay)| elapsed.checked_sub(delay))
             .and_then(|rtt| i64::try_from(rtt.as_micros()).ok())
-            .filter(|&sample| sample > 0)
         else {
             return;
         };
@@ -1131,6 +1131,17 @@ mod tests {
             3
         ));
         assert!(!evaluate(&mut feedback, retry + Duration::from_micros(1)));
+    }
+
+    #[test]
+    fn timing_keeps_a_zero_remainder() {
+        let now = Instant::now() + Duration::from_micros(7);
+        let mut dispatches = Dispatches::default();
+        ack(&mut dispatches, 0, now, 0);
+        let timing = dispatches.timing.unwrap();
+        assert_eq!(timing.samples, 1);
+        assert_eq!(timing.rtt, 0);
+        assert_eq!(timing.at(), now);
     }
 
     #[test]

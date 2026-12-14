@@ -31,13 +31,13 @@ use std::pin::pin;
 use std::sync::{Arc, Mutex, MutexGuard};
 use std::task::{Context, Poll, Waker};
 
-use crate::helpers::SpliceHandoffs;
+use crate::helpers::{SendPolicy, SpliceHandoffs};
 use crate::proto::limit::Permit;
 use crate::proto::session::splice_handoff::Prepayment;
 
 use super::handle::{Upstream, WaitSlot};
 use crate::proto::limit::Limiter;
-use crate::proto::session::StreamError;
+use crate::proto::session::{SessionError, StreamError};
 use crate::proto::{ApplicationErrorCode, VarInt};
 use crate::{RecvStream, SendStream};
 
@@ -98,6 +98,12 @@ pub struct SpliceOptions {
     pub a_to_b_datagrams: crate::DatagramSendOptions,
     /// Local outgoing datagram settings on the B to A hop.
     pub b_to_a_datagrams: crate::DatagramSendOptions,
+    /// How A to B datagrams are represented by a packet splice.
+    /// Defaults to [`SendPolicy::PreferDatagram`].
+    pub a_to_b_packets: SendPolicy,
+    /// How B to A datagrams are represented by a packet splice.
+    /// Defaults to [`SendPolicy::PreferDatagram`].
+    pub b_to_a_packets: SendPolicy,
     /// Ends the splice with a chosen code when aborted ([`SpliceAbort`]).
     pub abort: Option<SpliceAbort>,
     /// Maximum payload size of a datagram or DATAGRAM capsule.
@@ -117,6 +123,8 @@ impl Default for SpliceOptions {
             b_to_a: None,
             a_to_b_datagrams: crate::DatagramSendOptions::default(),
             b_to_a_datagrams: crate::DatagramSendOptions::default(),
+            a_to_b_packets: SendPolicy::default(),
+            b_to_a_packets: SendPolicy::default(),
             abort: None,
             max_packet_payload: crate::helpers::DEFAULT_MAX_PACKET,
             max_opaque_value: crate::helpers::DEFAULT_MAX_PACKET,
@@ -133,6 +141,8 @@ impl fmt::Debug for SpliceOptions {
             .field("b_to_a", &self.b_to_a.is_some())
             .field("a_to_b_datagrams", &self.a_to_b_datagrams)
             .field("b_to_a_datagrams", &self.b_to_a_datagrams)
+            .field("a_to_b_packets", &self.a_to_b_packets)
+            .field("b_to_a_packets", &self.b_to_a_packets)
             .field("abort", &self.abort)
             .field("max_packet_payload", &self.max_packet_payload)
             .field("max_opaque_value", &self.max_opaque_value)
@@ -190,6 +200,11 @@ impl SpliceOptions {
                 .map(|(datagram, opaque)| datagram.max(opaque))
                 .ok_or(invalid)?
         } else {
+            if self.a_to_b_packets != SendPolicy::default()
+                || self.b_to_a_packets != SendPolicy::default()
+            {
+                return Err(invalid);
+            }
             self.chunk.max(self.max_packet_payload)
         };
         let limits = limits.resolve(unit).ok_or(invalid)?;
@@ -220,12 +235,13 @@ pub enum SpliceEnd {
     /// was stopped with it. A downstream stream refused after the peer's
     /// GOAWAY counts as stopped with `ZMUX_REJECTED`.
     Stopped(VarInt),
-    /// The upstream session ended: the downstream part was reset with
-    /// `ZMUX_CARRIER_FAILED`.
-    UpstreamLost,
+    /// The upstream session ended: the downstream part was reset with this
+    /// code, the session's nonzero application close code
+    /// (`CONNECTION_CLOSE` 0x1d from either end), else `ZMUX_CARRIER_FAILED`.
+    UpstreamLost(VarInt),
     /// The downstream session ended: the upstream part was stopped with
-    /// `ZMUX_CARRIER_FAILED`.
-    DownstreamLost,
+    /// this code, chosen as for [`SpliceEnd::UpstreamLost`].
+    DownstreamLost(VarInt),
     /// The splice was aborted with this code ([`SpliceAbort::abort`]): the
     /// downstream part was reset and the upstream part stopped with it.
     Cancelled(VarInt),
@@ -251,8 +267,8 @@ impl SpliceEnd {
             Self::Finished => "finished",
             Self::Reset(_) => "reset",
             Self::Stopped(_) => "stopped",
-            Self::UpstreamLost => "upstream_lost",
-            Self::DownstreamLost => "downstream_lost",
+            Self::UpstreamLost(_) => "upstream_lost",
+            Self::DownstreamLost(_) => "downstream_lost",
             Self::Cancelled(_) => "cancelled",
             Self::LimiterFailed => "limiter_failed",
             Self::HookReset(_) => "hook_reset",
@@ -269,7 +285,9 @@ impl SpliceEnd {
             Self::Reset(code)
             | Self::Stopped(code)
             | Self::Cancelled(code)
-            | Self::HookReset(code) => Some(code),
+            | Self::HookReset(code)
+            | Self::UpstreamLost(code)
+            | Self::DownstreamLost(code) => Some(code),
             _ => None,
         }
     }
@@ -383,14 +401,12 @@ pub struct SpliceDirection {
     /// Value bytes of non-DATAGRAM capsules, without any capsule header and
     /// without the datagrams carried as capsules.
     pub bytes: u64,
-    /// Payload bytes of the stream datagrams completed: admitted to the
-    /// downstream send queue, or, carried as a DATAGRAM capsule (forwarded
-    /// or produced by fallback), once the capsule's last byte was taken;
-    /// without Type, Length and Context ID.
+    /// Payload bytes of completed datagrams. Counts stream datagrams at
+    /// downstream queue admission and DATAGRAM capsules once the downstream
+    /// stream takes the last byte. Excludes Type, Length and Context ID.
     pub datagram_bytes: u64,
     /// Stream datagrams a packet relay forwarded as DATAGRAM capsules on
-    /// the downstream stream because they did not fit a datagram there,
-    /// counted once written whole; counted in `datagram_bytes` too.
+    /// the downstream stream. Also counted in `datagram_bytes` once written whole.
     /// Always 0 for [`splice`].
     pub datagrams_as_capsules: u64,
     /// Inputs admitted on the transformation/control path.
@@ -501,7 +517,7 @@ pub struct SpliceResult {
 pub enum SpliceError {
     /// A direction would forward a stream into itself.
     SameStream,
-    /// The chunk, hook lists or budgets are invalid for this splice mode.
+    /// The forwarding options, hook lists or budgets are invalid for this splice mode.
     InvalidOptions,
 }
 
@@ -536,7 +552,7 @@ impl std::error::Error for SpliceError {}
 /// | FIN read upstream | finish downstream after the data before it |
 /// | upstream reset (code c, Reliable Size s) | the bytes below s are forwarded without waiting for capacity, made reliable downstream, and the downstream part reset with c; towards a peer without `RESET_STREAM_AT`, once they were passed to its carrier |
 /// | downstream stopped with c | stop upstream with c |
-/// | either session ends | reset and stop the other side's stream with `ZMUX_CARRIER_FAILED` |
+/// | either session ends | reset and stop the other side's stream with the session's nonzero application close code, else `ZMUX_CARRIER_FAILED` |
 /// | the future is dropped | reset both streams with `ZMUX_CANCELLED` and stop them with code 0 |
 /// | [`SpliceOptions::abort`] aborted with c | reset both streams and stop them with c; the result reports [`SpliceEnd::Cancelled`] |
 /// | the direction's limiter fails | reset downstream and stop upstream with `ZMUX_CANCELLED`; the result reports [`SpliceEnd::LimiterFailed`] |
@@ -561,6 +577,7 @@ impl std::error::Error for SpliceError {}
 /// # Errors
 ///
 /// A direction forwards a stream to itself, or the supplied options are invalid.
+/// Both packet policies must have their default values for a byte splice.
 pub async fn splice(
     a: (SendStream, RecvStream),
     b: (SendStream, RecvStream),
@@ -576,9 +593,21 @@ pub async fn splice(
 /// limiters and results are those of [`splice`]; what differs is how
 /// packets cross:
 ///
-/// Capsules preserve their boundaries, including unknown types. Stream
-/// datagrams may be converted to DATAGRAM capsules at a reliable boundary
-/// when the next hop does not support their datagram representation.
+/// Capsules preserve their boundaries, including unknown types.
+/// [`SpliceOptions::a_to_b_packets`] and [`SpliceOptions::b_to_a_packets`]
+/// select how each direction forwards stream datagrams.
+///
+/// - [`SendPolicy::PreferDatagram`] sends datagrams that fit the next hop's
+///   current datagram payload limit. If the payload is too large or datagrams
+///   are unavailable, it can convert them to DATAGRAM capsules at a capsule
+///   boundary.
+/// - [`SendPolicy::DatagramOnly`] sends datagrams and drops those above the
+///   next hop's limit, counting them in [`SpliceDrops::dropped_too_large`].
+/// - [`SendPolicy::StreamOnly`] converts datagrams to DATAGRAM capsules at a
+///   capsule boundary.
+///
+/// After the source's FIN, its direction uses [`SendPolicy::DatagramOnly`].
+/// The outgoing datagram carriage options still apply.
 ///
 /// A limiter reserves exactly the encoded size of each reliable capsule.
 /// Datagram admission uses a nonblocking exact reservation. A capsule
@@ -586,7 +615,7 @@ pub async fn splice(
 ///
 /// # Errors
 ///
-/// As [`splice`].
+/// A direction forwards a stream to itself, or the supplied options are invalid.
 pub async fn splice_packets(
     a: (SendStream, RecvStream),
     b: (SendStream, RecvStream),
@@ -783,7 +812,7 @@ fn forward_prepaid_datagram(
         context,
         std::slice::from_ref(payload),
         options,
-        crate::helpers::SendPolicy::DatagramOnly,
+        SendPolicy::DatagramOnly,
         Some(&mut payment),
     )?;
     allowance.commit();
@@ -1165,10 +1194,10 @@ fn upstream_end(e: &StreamError) -> (SpliceEnd, VarInt) {
             let c = code(ApplicationErrorCode::ZMUX_REJECTED);
             (c, SpliceEnd::Reset(c))
         }
-        _ => (
-            code(ApplicationErrorCode::ZMUX_CARRIER_FAILED),
-            SpliceEnd::UpstreamLost,
-        ),
+        _ => {
+            let c = lost_code(e);
+            (c, SpliceEnd::UpstreamLost(c))
+        }
     };
     (end, c)
 }
@@ -1180,10 +1209,26 @@ fn downstream_end(e: &StreamError) -> (SpliceEnd, VarInt) {
             let c = code(ApplicationErrorCode::ZMUX_REJECTED);
             (c, SpliceEnd::Stopped(c))
         }
-        _ => (
-            code(ApplicationErrorCode::ZMUX_CARRIER_FAILED),
-            SpliceEnd::DownstreamLost,
-        ),
+        _ => {
+            let c = lost_code(e);
+            (c, SpliceEnd::DownstreamLost(c))
+        }
     };
     (end, c)
+}
+
+/// The code a splice ends the other side with when `e`, the end of a
+/// session of it, comes (EXTENSIONS.md Section 10.3): the nonzero
+/// `CONNECTION_CLOSE` code of an application close (local or remote),
+/// `ZMUX_CARRIER_FAILED` for any other end (a close without error, a
+/// transport error, an idle timeout, the carrier's loss).
+fn lost_code(e: &StreamError) -> VarInt {
+    match e {
+        StreamError::SessionLost(SessionError::ApplicationClosed { code: c, .. })
+            if c.into_inner() != 0 =>
+        {
+            *c
+        }
+        _ => code(ApplicationErrorCode::ZMUX_CARRIER_FAILED),
+    }
 }

@@ -71,6 +71,7 @@ fn poll_write(w: &mut Writer, cx: &mut Context<'_>, chunk: &mut Chunk) -> Poll<i
             .as_mut()
             .poll_write_chunks(cx, std::slice::from_mut(chunk)),
         Writer::Io(w) => poll_slice(w.as_mut(), cx, chunk),
+        Writer::Tcp(w) => poll_slice(Pin::new(w), cx, chunk),
         Writer::Sealed(w) => poll_slice(w.as_mut(), cx, chunk),
         Writer::Stream(_) => panic!("a stream carrier is not an adapter's"),
     }

@@ -1089,7 +1089,9 @@ fn deliberate_fragmentation_is_bounded_by_the_span() {
         const WINDOW: u64 = 4096;
         const STREAMS: u64 = 4;
         let mut n = net_with_b(Scheduler::SpreadEta, false, |c| {
-            c.initial_stream_receive_window = WINDOW;
+            // A quarter window must fund all four bidi slots before
+            // the first batch of deliberately out-of-order frames.
+            c.initial_stream_receive_window = 4 * 512 * STREAMS;
             c.initial_connection_receive_window = WINDOW * STREAMS;
         });
         let p1 = n.add_pipe(&PipeOptions::default()).expect("second pipe");
@@ -1804,4 +1806,120 @@ fn ack_capacity_requires_continuous_unrestricted_demand() {
         assert!(measured);
         assert_eq!(backlogged, unpaced);
     }
+}
+
+#[test]
+fn retained_excludes_preamble_while_flight_includes_it_until_ack() {
+    for payload in [b"".as_slice(), b"data"] {
+        let mut n = net(Scheduler::Affinity, false);
+        let preamble = zmux::Preamble::new().with_info("destination");
+        let key = n.ends[A].open_with(Dir::Bidi, &preamble).unwrap();
+        assert_eq!(n.ends[A].write(key, payload).unwrap(), payload.len());
+        n.ends[A].finish(key).unwrap();
+        assert_eq!(n.ends[A].stream_stats(key).unwrap().retained, 0);
+
+        // Both ends transmit before delivery, so the ACK cannot arrive yet.
+        n.step(usize::MAX);
+        let bytes = payload.len() as u64;
+        let stats = n.ends[A].stream_stats(key).unwrap();
+        assert_eq!(stats.bytes_sent, bytes);
+        assert_eq!(stats.retained, bytes);
+        let session = n.ends[A].stats();
+        assert_eq!(session.retained, bytes);
+        assert!(session.memory.preamble_in_flight > 0);
+        assert_eq!(
+            session.memory.flight_bytes,
+            bytes + session.memory.preamble_in_flight
+        );
+
+        n.advance(100);
+        n.step(usize::MAX);
+        assert_eq!(n.ends[A].stream_stats(key).unwrap().retained, 0);
+        let session = n.ends[A].stats();
+        assert_eq!(session.retained, 0);
+        assert_eq!(session.memory.preamble_in_flight, 0);
+        assert_eq!(session.memory.flight_bytes, 0);
+    }
+}
+
+#[test]
+fn embedded_shared_budget() {
+    const LIMIT: u64 = 24 << 20;
+    let budget = zmux::MemoryBudget::new(Some(LIMIT));
+    let mut a = config(Scheduler::SpreadRoundRobin, true);
+    a.memory_budget = Some(budget.clone());
+    a.max_incoming_streams = 8;
+    a.max_incoming_uni_streams = zmux::UniCredit::Limit(0);
+    a.initial_stream_receive_window = 32 << 10;
+    a.initial_connection_receive_window = 256 << 10;
+    a.max_connection_receive_window = zmux::Cap::Fixed(8 << 20);
+    a.max_stream_receive_window = zmux::Cap::Fixed(4 << 20);
+    a.send_buffer = 1 << 20;
+    let mut b = a.clone();
+    b.test_hooks().locator = b"server".to_vec();
+    let mut n = Net::new(a, b, Book::default());
+    for _ in 0..10 {
+        n.step(usize::MAX);
+    }
+    let second = n.add_pipe(&PipeOptions::default()).unwrap();
+    for _ in 0..20 {
+        n.step(usize::MAX);
+        n.advance(1);
+    }
+    let first = n.ends[A].open(Dir::Bidi).unwrap();
+    n.ends[A].stream_id(first).unwrap();
+    for _ in 0..10 {
+        n.step(usize::MAX);
+    }
+    let other = n.ends[B].accept(Dir::Bidi).unwrap().unwrap();
+    let keys = [first, other];
+    let mut read = [0; 2];
+    let mut sent = [0; 2];
+    let mut buf = [0; 16384];
+    for round in 0..128 {
+        for side in [A, B] {
+            let len = n.ends[side]
+                .write(keys[side], &[side as u8; 16384])
+                .unwrap();
+            sent[side] += len;
+        }
+        if round == 0 {
+            let used = budget.used();
+            assert!(budget.set_limit(Some(used - 1)).is_err());
+            assert_eq!(budget.limit(), Some(LIMIT));
+            budget.set_limit(Some(used)).unwrap();
+            assert!(budget.pressure());
+            let extra = n.ends[A].open(Dir::Bidi);
+            assert!(extra.is_err());
+            assert_eq!(n.ends[A].poll_write_room(first), Ok(0));
+            assert_eq!(n.ends[A].write(first, b"x"), Ok(0));
+            n.step(usize::MAX);
+            assert_eq!(n.ends[A].stats().send_buffered, 0);
+            assert!(n.ends[A].stats().retained > 0);
+            budget.set_limit(Some(LIMIT)).unwrap();
+        }
+        if round == 64 {
+            n.fail(0);
+            n.fail(second);
+            assert_eq!(n.ends[A].state(), State::Suspended);
+            n.add_pipe(&PipeOptions::default()).unwrap();
+        }
+        for _ in 0..4 {
+            n.step(usize::MAX);
+            n.advance(1);
+            for side in [A, B] {
+                while let Some((len, _)) = n.ends[side].read(keys[side], &mut buf).unwrap() {
+                    assert!(len > 0);
+                    assert!(buf[..len].iter().all(|&b| b == (1 - side) as u8));
+                    read[1 - side] += len;
+                }
+            }
+            assert!(budget.used() <= LIMIT);
+        }
+    }
+    assert_eq!(read, sent);
+    assert!(read.iter().all(|&bytes| bytes > 1 << 20));
+    println!("embedded sent={sent:?} used={}", budget.used());
+    drop(n);
+    assert_eq!(budget.used(), 0);
 }

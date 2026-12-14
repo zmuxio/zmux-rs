@@ -13,9 +13,9 @@ use std::time::Duration;
 use crate::Unhandled;
 use bytes::{Buf, Bytes, BytesMut};
 use http::{Request, Response, header};
+use std::time::Instant;
 use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
 use tokio::sync::Notify;
-use tokio::time::Instant;
 use zmux::adapter::MemoryCharge;
 use zmux::adapter::{Admit, Entry};
 use zmux::{Listener, PipeHint, PipeIo};
@@ -107,10 +107,11 @@ impl Table {
         }
     }
 
-    fn remember(&mut self, id: CarrierId, until: Instant, most: Option<usize>) {
+    fn remember(&mut self, id: CarrierId, now: Instant, memory: Duration, most: Option<usize>) {
+        let until = now + memory;
         self.gone.insert(id, until);
         self.order.push_back((id, until));
-        self.prune(Instant::now(), most);
+        self.prune(now, most);
     }
 }
 
@@ -587,7 +588,7 @@ impl Shared {
         let o = &self.options;
         let lookup = {
             let mut t = lock(&self.table);
-            t.prune(Instant::now(), o.max_carriers);
+            t.prune(self.listener.adapter().clock_domain().now(), o.max_carriers);
             match t.live.get(&h.cid) {
                 Some(c) => Lookup::Live(c.clone()),
                 None if t.gone.contains_key(&h.cid) => Lookup::Gone,
@@ -681,8 +682,8 @@ impl Shared {
                 if let Some((e, _)) = entry {
                     e.release();
                 }
-                let until = Instant::now() + o.gone_memory;
-                lock(&self.table).remember(h.cid, until, o.max_carriers);
+                let now = self.listener.adapter().clock_domain().now();
+                lock(&self.table).remember(h.cid, now, o.gone_memory, o.max_carriers);
                 return Err(Answer::flags(0));
             }
             // Arrived at a closed listener, which takes no new carrier.
@@ -799,6 +800,7 @@ struct Limits {
 
 /// One carrier of the server.
 struct Carrier {
+    clock: zmux::ClockDomain,
     cid: CarrierId,
     key: Key,
     server: Weak<Shared>,
@@ -1017,7 +1019,7 @@ impl State {
             return (Step::Answer(piece_answer(p)), none());
         }
         // The coalescing delay runs only while a request is held.
-        let held_at = deadline - l.hold;
+        let held_at = deadline.checked_sub(l.hold).expect("hold start");
         if self.ready(n, now, held_at, l) || now >= deadline {
             let (p, fx) = self.assign(n, now, l);
             return (Step::Answer(piece_answer(&p)), fx);
@@ -1110,6 +1112,7 @@ impl Carrier {
             .saturating_mul(o.down_window.max(1).saturating_add(2));
         let memory = listener.adapter().reserve_memory(up.saturating_add(down))?;
         Ok(Self {
+            clock: listener.adapter().clock_domain().clone(),
             worker: std::sync::OnceLock::new(),
             cid,
             key,
@@ -1126,7 +1129,7 @@ impl Carrier {
             },
             _memory: memory,
             state: Mutex::new(State {
-                last_request: Some(Instant::now()),
+                last_request: Some(listener.adapter().clock_domain().now()),
                 ..State::default()
             }),
             changed: Notify::new(),
@@ -1166,8 +1169,12 @@ impl Carrier {
                 {
                     t.live.remove(&self.cid);
                 }
-                let until = Instant::now() + self.limits.gone_memory;
-                t.remember(self.cid, until, self.limits.max_carriers);
+                t.remember(
+                    self.cid,
+                    self.clock.now(),
+                    self.limits.gone_memory,
+                    self.limits.max_carriers,
+                );
             }
         }
     }
@@ -1180,7 +1187,7 @@ impl Carrier {
 
     /// Processes an authentic request of `kind`.
     async fn request(&self, kind: Kind, req: &Header, data: &Bytes) -> Answer {
-        let now = Instant::now();
+        let now = self.clock.now();
         match self.request_now(kind, req, data, now) {
             Ok(a) => a,
             Err((n, ticket)) => self.hold(n, ticket, now + self.limits.hold).await,
@@ -1274,7 +1281,7 @@ impl Carrier {
             notified.as_mut().enable();
             let step = {
                 let mut st = self.lock();
-                let (step, fx) = st.down_step(n, ticket, Instant::now(), deadline, &self.limits);
+                let (step, fx) = st.down_step(n, ticket, self.clock.now(), deadline, &self.limits);
                 self.apply(st, fx);
                 step
             };
@@ -1283,7 +1290,7 @@ impl Carrier {
                 Step::Wait(at) => {
                     tokio::select! {
                         () = notified => {}
-                        () = tokio::time::sleep_until(at) => {}
+                        () = self.clock.sleep_until(Some(at)) => {}
                     }
                 }
             }
@@ -1299,11 +1306,11 @@ impl Carrier {
                 if st.retired {
                     return;
                 }
-                st.last_request.unwrap_or_else(Instant::now) + self.limits.idle
+                st.last_request.unwrap_or_else(|| self.clock.now()) + self.limits.idle
             };
             tokio::select! {
                 () = self.ended.notified() => {}
-                () = tokio::time::sleep_until(at) => {}
+                () = self.clock.sleep_until(Some(at)) => {}
             }
             let mut st = self.lock();
             if st.retired {
@@ -1311,7 +1318,7 @@ impl Carrier {
             }
             if st
                 .last_request
-                .is_some_and(|t| t + self.limits.idle <= Instant::now())
+                .is_some_and(|t| t + self.limits.idle <= self.clock.now())
             {
                 let fx = if st.up_eof() && st.down_fin.is_some() {
                     Effects {
@@ -1405,7 +1412,7 @@ impl AsyncWrite for DownWriter {
         }
         let n = room.min(buf.len());
         if st.pending.is_empty() {
-            st.pending_since = Some(Instant::now());
+            st.pending_since = Some(c.clock.now());
         }
         st.pending.extend_from_slice(&buf[..n]);
         let fx = Effects {
@@ -1450,13 +1457,6 @@ impl Drop for DownWriter {
         self.0.apply(st, fx);
     }
 }
-
-#[cfg(test)]
-use zmux::{ClockDomain, MonotonicClock};
-
-#[cfg(test)]
-#[path = "../../../../tests/common/clock.rs"]
-mod test_clock;
 
 #[cfg(test)]
 mod tests {
@@ -1750,7 +1750,7 @@ mod tests {
     #[tokio::test]
     async fn the_body_is_unread_when_its_workspace_cannot_be_reserved() {
         let mut limits = zmux::ListenerConfig::default();
-        limits.limits.memory_budget = Some(1);
+        limits.memory_budget = Some(zmux::MemoryBudget::new(Some(1)));
         let listener = Listener::new(zmux::Config::default(), limits).unwrap();
         let server =
             ExchangeServer::new(&listener, ExchangeOptions::default().with_psk(*b"test PSK"))
@@ -1765,7 +1765,7 @@ mod tests {
     #[tokio::test]
     async fn a_slice_keeps_its_full_workspace_reserved() {
         let mut limits = zmux::ListenerConfig::default();
-        limits.limits.memory_budget = Some(128);
+        limits.memory_budget = Some(zmux::MemoryBudget::new(Some(128)));
         let listener = Listener::new(zmux::Config::default(), limits).unwrap();
         let adapter = listener.adapter();
         let bytes = held_bytes(
@@ -1977,7 +1977,7 @@ mod tests {
     #[tokio::test]
     async fn failures_after_authentication_are_400() {
         let wait = Duration::from_secs(65);
-        let (clock, domain) = test_clock::ManualClock::domain(Duration::from_secs(120));
+        let (clock, domain) = crate::test_clock::ManualClock::domain(Duration::from_secs(120));
         let mut timers = clock.registrations();
         let mut limits = zmux::ListenerConfig::default();
         limits.handshake_timeout = wait;
@@ -2123,7 +2123,7 @@ mod tests {
     #[tokio::test]
     async fn a_late_header_is_handed_back() {
         let wait = Duration::from_secs(60);
-        let (clock, domain) = test_clock::ManualClock::domain(Duration::from_secs(120));
+        let (clock, domain) = crate::test_clock::ManualClock::domain(Duration::from_secs(120));
         let mut timers = clock.registrations();
         let deadline = domain.now() + wait;
         let mut limits = zmux::ListenerConfig::default();
@@ -2464,6 +2464,35 @@ mod tests {
         listener.close();
     }
 
+    #[tokio::test]
+    async fn idle_carrier_expires_on_listener_time() {
+        let (clock, domain) = crate::test_clock::ManualClock::domain(Duration::ZERO);
+        let mut timers = clock.registrations();
+        let mut config = zmux::Config::default();
+        config.clock_domain = domain.clone();
+        let listener = Listener::new(config, zmux::ListenerConfig::default()).unwrap();
+        let options = ExchangeOptions::default().with_psk(*b"test PSK");
+        let cid = [3; 16];
+        let carrier = Arc::new(
+            Carrier::new(
+                cid,
+                Key::new(b"test PSK", &cid),
+                Weak::new(),
+                &options,
+                &listener,
+            )
+            .unwrap(),
+        );
+        let idle = tokio::spawn(carrier.clone().watch_idle());
+        assert_eq!(
+            timers.recv().await.unwrap(),
+            domain.now() + options.idle_timeout
+        );
+        clock.advance(options.idle_timeout);
+        idle.await.unwrap();
+        assert!(carrier.lock().failed);
+    }
+
     /// The downlink's count follows the bytes zmux wrote that no piece
     /// holds: it grows with each write, falls when a request assigns the
     /// piece, and is empty after a failure.
@@ -2495,7 +2524,7 @@ mod tests {
         // A request assigns piece 0: handed to the response.
         let (piece, _) = {
             let mut st = carrier.lock();
-            st.assign(0, Instant::now(), &carrier.limits)
+            st.assign(0, carrier.clock.now(), &carrier.limits)
         };
         assert_eq!(piece.data.len(), 64);
         assert_eq!(count(), 0);

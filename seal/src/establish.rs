@@ -5,8 +5,8 @@ use std::{fmt, io};
 
 use zmux::proto::seal::{Framing, RecordMode, cut_unit};
 use zmux::shaping::{
-    EstablishReceipt, HandshakeShaper, HandshakeView, Limits, PlanAnswer, ProfileLimits, UnitPlan,
-    ask_handshake, establish_hello_len, fit_item, item_size, message_len,
+    AccountId, Budget, EstablishReceipt, HandshakeShaper, HandshakeView, Limits, PlanAnswer,
+    UnitPlan, ask_handshake, establish_hello_len, fit_item, item_size, message_len,
 };
 use zmux::{CarrierKind, PipeIo};
 use zmux_seal_proto::{Error, Initiator, InitiatorConfig, KeyId, Profile};
@@ -22,6 +22,25 @@ use crate::{
     handshake_payload, message_items, proof_placeholder,
 };
 
+/// The shaping an Establish writes under: the selected session's budget, the built-in one
+/// when none was selected, and the local limits.
+#[derive(Clone, Copy)]
+pub(crate) struct Shaping<'a> {
+    pub(crate) budget: Option<&'a Budget>,
+    pub(crate) limits: Option<&'a Limits>,
+}
+
+impl Shaping<'_> {
+    fn with<T>(self, f: impl FnOnce(&Budget, &Limits) -> T) -> T {
+        let budget = self.budget.map_or_else(
+            || std::borrow::Cow::Owned(Budget::lightweight()),
+            std::borrow::Cow::Borrowed,
+        );
+        let none = Limits::default();
+        f(&budget, self.limits.unwrap_or(&none))
+    }
+}
+
 /// Asks the hook about a message and waits as it says.
 /// Each handshake family has its own name: a plan made for the lengths of one is never
 /// applied to another.
@@ -29,15 +48,15 @@ pub(crate) async fn plan_of<C: Carrier>(
     wait: &C::Wait,
     kind: Option<CarrierKind>,
     (shaper, profile): (Option<&HandshakeShaper>, Profile),
-    limits: Option<&Limits>,
+    shaping: Shaping<'_>,
     message: &'static str,
 ) -> UnitPlan {
     let Some(shaper) = shaper else {
         return UnitPlan::default();
     };
     let view = HandshakeView::new(kind, profile.handshake_name(), message);
-    let none = Limits::default();
-    let PlanAnswer::Plan(plan) = ask_handshake(shaper, &view, limits.unwrap_or(&none)) else {
+    let rules = shaping.with(|budget, limits| limits.rules_under(budget));
+    let PlanAnswer::Plan(plan) = ask_handshake(shaper, &view, &rules) else {
         return UnitPlan::default();
     };
     if !plan.delay.is_zero() {
@@ -46,51 +65,64 @@ pub(crate) async fn plan_of<C: Carrier>(
     plan
 }
 
-pub(crate) fn session_shaping_limits(
+/// Resolves the selected session's budget and its local limits, tightened by `local`.
+pub(crate) fn session_shaping(
     session: &mut zmux::Config,
     role: zmux::Role,
-    local: Option<Limits>,
-) -> Result<Limits, zmux::InvalidConfig> {
+    local: Option<&Limits>,
+) -> Result<(Budget, Limits), zmux::InvalidConfig> {
     if let Some(local) = local {
         local.validate()?;
     }
-    let mut limits = session.prepare_establish_shaping(role)?;
+    let (budget, mut limits) = session.prepare_establish_shaping(role)?;
     if let Some(local) = local {
         limits.no_padding |= local.no_padding;
         limits.no_pause |= local.no_pause;
-        if let Some(bound) = local
-            .profiles()
-            .map(|profile| profile.max_added_delay)
-            .min()
-        {
-            let mut profile = limits.profile.unwrap_or(ProfileLimits::LIGHTWEIGHT);
-            profile.max_added_delay = limits.max_added_delay().min(bound);
-            limits.profile = Some(profile);
-        }
+        limits.no_injection |= local.no_injection;
+        limits.max_added_delay = match (limits.max_added_delay, local.max_added_delay) {
+            (Some(a), Some(b)) => Some(a.min(b)),
+            (a, b) => a.or(b),
+        };
+        // The local accounts follow the session's, their requirements with them.
+        let base = u8::try_from(limits.accounts.len()).unwrap_or(u8::MAX);
+        limits.accounts.extend(local.accounts.iter().cloned());
+        limits.require.extend(local.require.iter().map(|r| {
+            let mut r = *r;
+            r.account = AccountId(base.saturating_add(r.account.0));
+            r
+        }));
+        limits.validate()?;
+        budget.validate_under(&limits)?;
     }
-    Ok(limits)
+    Ok((budget, limits))
 }
 
-/// The outgoing payload and the receipt for this unit's chosen layout.
+/// The outgoing payload and the receipt for this unit's chosen layout, after the
+/// `earlier` messages of the same Establish.
 pub(crate) fn shaped_payload(
     plan: &UnitPlan,
     (seq, profile): (usize, Profile),
     items: &[(u64, &[u8])],
     (head, over): (impl Fn(usize) -> usize, usize),
+    (shaping, earlier): (Shaping<'_>, &[EstablishReceipt]),
 ) -> Result<(Vec<u8>, EstablishReceipt), Error> {
     let noise = profile.empty_message_len(seq) + zmux::proto::seal::encode_payload(items).len();
     let baseline = head(noise).saturating_sub(over);
     let room = zmux::proto::seal::MAX_UNIT
         .saturating_sub(noise)
         .min(zmux::proto::seal::HANDSHAKE_MESSAGE_FLOOR.saturating_sub(baseline));
-    let allowance = plan.handshake_room(baseline + over, room);
+    let admitted =
+        shaping.with(|budget, limits| budget.establish_room(limits, earlier, plan.charge));
+    let allowance = plan
+        .handshake_room(baseline + over, room)
+        .min(usize::try_from(admitted).unwrap_or(usize::MAX));
     let value = fit_item(allowance);
     let random = seq == 0 && !has_psk(profile);
     let payload = handshake_payload(value, items, random)?;
     let receipt = EstablishReceipt {
         at: std::time::Instant::now(),
         baseline: baseline as u64,
-        allowance: allowance as u64,
+        charge: plan.charge,
         extra: value.map_or(0, |v| item_size(v) as u64),
         delay: plan.delay,
     };
@@ -286,6 +318,8 @@ pub struct ClientConfig {
     pub signer: Option<Arc<dyn Signer>>,
     /// Plans the handshake's messages; unset: none.
     pub shaper: Option<HandshakeShaper>,
+    /// The budget the handshake's optional bytes pay under; unset: the built-in one.
+    pub shaping_budget: Option<Budget>,
     /// Bounds each outbound handshake plan before it is written.
     pub shaping_limits: Option<Limits>,
     /// How long the client waits for message 2 before it fails with [`NoReply`] (default
@@ -311,6 +345,7 @@ impl Default for ClientConfig {
             require_pq_auth: false,
             signer: None,
             shaper: None,
+            shaping_budget: None,
             shaping_limits: None,
             reply_timeout: Some(DEFAULT_REPLY_TIMEOUT),
         }
@@ -318,8 +353,9 @@ impl Default for ClientConfig {
 }
 
 impl ClientConfig {
-    /// Uses the selected session's shaping limits for Hello and Finish.
-    /// Use the same session configuration when attaching the established carrier.
+    /// Uses the selected session's shaping budget and limits for Hello and Finish, the
+    /// local [`Self::shaping_limits`] tightening them. Use the same session configuration
+    /// when attaching the established carrier.
     ///
     /// # Errors
     ///
@@ -328,11 +364,10 @@ impl ClientConfig {
         &mut self,
         session: &mut zmux::Config,
     ) -> Result<(), zmux::InvalidConfig> {
-        self.shaping_limits = Some(session_shaping_limits(
-            session,
-            zmux::Role::Client,
-            self.shaping_limits,
-        )?);
+        let (budget, limits) =
+            session_shaping(session, zmux::Role::Client, self.shaping_limits.as_ref())?;
+        self.shaping_budget = Some(budget);
+        self.shaping_limits = Some(limits);
         Ok(())
     }
 }
@@ -512,16 +547,16 @@ pub(crate) async fn run_client<C: Carrier>(
         Vec::new()
     };
     let shaper = (cfg.shaper.as_ref(), profile);
-    let limits = cfg.shaping_limits.as_ref();
+    let shaping = Shaping {
+        budget: cfg.shaping_budget.as_ref(),
+        limits: cfg.shaping_limits.as_ref(),
+    };
     let stream = framing == Framing::ByteStream;
     let over = usize::from(p.overhead());
     let clock = zmux::ClockDomain::default();
-    let plan = plan_of::<C>(&p.wait(&clock), p.kind(), shaper, limits, "hello").await;
+    let plan = plan_of::<C>(&p.wait(&clock), p.kind(), shaper, shaping, "hello").await;
     let handle = psk;
-    let mut items = message_items(&[], &early, &[], &[]);
-    if psk {
-        items.push((zmux::proto::seal::ACCEPT_FIRST_BYTES, &[]));
-    }
+    let items = message_items(&[], &early, &[], &[]);
     let (payload, mut hello_receipt) = shaped_payload(
         &plan,
         (0, profile),
@@ -530,6 +565,7 @@ pub(crate) async fn run_client<C: Carrier>(
             |noise| establish_hello_len(profile.value(), handle, stream, noise, over),
             over,
         ),
+        (shaping, &[]),
     )
     .map_err(invalid)?;
     let (hello, wait) = init.write_hello(&payload).map_err(invalid)?;
@@ -613,12 +649,13 @@ pub(crate) async fn run_client<C: Carrier>(
     .map_err(refused)?;
     let value = credential_value(cfg.credential.as_ref());
     let proof = proof_placeholder(cfg.signer.as_ref());
-    let plan = plan_of::<C>(&p.wait(&clock), p.kind(), shaper, limits, "finish").await;
+    let plan = plan_of::<C>(&p.wait(&clock), p.kind(), shaper, shaping, "finish").await;
     let (payload, mut finish_receipt) = shaped_payload(
         &plan,
         (2, profile),
         &message_items(&value, &late, &[], &proof),
         (|noise| message_len(stream, noise, over), over),
+        (shaping, &[hello_receipt]),
     )
     .map_err(invalid)?;
     let finish = verify.accept();

@@ -42,6 +42,8 @@ mod codel;
 mod config;
 mod credit;
 mod datagram;
+mod receive_queue;
+use receive_queue::Queue;
 mod datagram_feedback;
 mod deadline;
 mod early;
@@ -56,7 +58,7 @@ mod limiter;
 mod memory;
 #[cfg(all(any(feature = "tokio", feature = "blocking"), not(loom)))]
 pub(crate) use memory::JoinWork;
-#[cfg(all(any(feature = "tokio", feature = "blocking"), not(loom)))]
+#[cfg(test)]
 pub(crate) use memory::minimum_listener_admission;
 mod output;
 mod pacing;
@@ -65,9 +67,15 @@ mod path;
 pub use hold::HoldSource;
 use path::{ack, epoch, hold, join, ledger, mpath, opp, redundancy, resume, sched, tier};
 pub use tier::PipeUpdate;
+mod accounts;
 pub(crate) mod peer_quality;
 mod pipe_ack;
 mod pipes;
+pub(crate) fn storage_pressure(active: bool) {
+    pipes::page_pressure(active);
+    stream::storage_pressure(active);
+    transmit::storage_pressure(active);
+}
 mod policy;
 mod preamble;
 mod quality;
@@ -77,8 +85,16 @@ mod recv_buf;
 mod recv_store;
 mod rtt;
 mod shape;
-mod shape_account;
-mod shape_ledger;
+#[cfg(feature = "test-hooks")]
+#[doc(hidden)]
+pub mod shape_accounts;
+#[cfg(not(feature = "test-hooks"))]
+#[allow(
+    unreachable_pub,
+    reason = "public to the host-contract runner with test-hooks"
+)]
+mod shape_accounts;
+mod shape_gate;
 pub mod shaping;
 mod share;
 #[cfg(all(feature = "tokio", not(loom)))]
@@ -98,6 +114,8 @@ use bytes::Bytes;
 use crate::proto::frame::{Dir, Priority};
 use crate::proto::ident::Classifier;
 use crate::proto::memory::Ledger as MemoryLedger;
+#[cfg(all(any(feature = "tokio", feature = "blocking"), not(loom)))]
+use crate::proto::memory::Reservation;
 use crate::proto::meter::{Count, Meter};
 pub use crate::proto::params::Role;
 use crate::proto::params::{Features, TransportParameters};
@@ -111,6 +129,8 @@ pub use accounting::{
 #[cfg(all(feature = "test-hooks", feature = "tokio", not(loom)))]
 pub use api::SpliceReceiveState;
 pub use api::{SendCapacity, SendOutcomeKind};
+#[cfg(all(any(feature = "tokio", feature = "blocking"), not(loom)))]
+pub(crate) use api::{WriteInput, WriteLease};
 pub use app_event::{
     CandidateOutcome, CandidateResult, CarrierKind, GoAway, SessionEvent, SessionId, Support,
     TraceRecord, Tracer,
@@ -120,7 +140,7 @@ pub use capacity::{
     PathPreference, SessionPolicy, SessionPolicyError,
 };
 pub use channel::{NativeDatagram, NativeDatagramOutcome, NativeDatagramResult};
-pub use chunk::{Chunk, ChunkBuffer};
+pub use chunk::{Chunk, ChunkBuffer, ChunkOwner, WeakChunk};
 #[cfg(all(any(feature = "tokio", feature = "blocking"), not(loom)))]
 pub(crate) use clock::ClockWait;
 pub use clock::{ClockDomain, MonotonicClock};
@@ -144,7 +164,7 @@ pub use config::{
 };
 pub(crate) use config::{Period, STAGED_UNI_STREAMS};
 pub(crate) use datagram::PacketRepresentation;
-#[cfg(all(feature = "tokio", not(loom)))]
+#[cfg(all(any(feature = "tokio", feature = "blocking"), not(loom)))]
 pub(crate) use datagram::ResolvedDatagramOptions;
 pub use datagram::{
     DatagramCarrier, DatagramConfig, DatagramCopyPolicy, DatagramDeadline, DatagramDispatchStats,
@@ -171,6 +191,7 @@ pub use early::EarlyDataState;
 pub use epoch::{
     DEFAULT_EPOCH_JOINS, DEFAULT_EPOCH_PERIOD, EPOCH_RETENTION, EpochPolicy, MAX_JOIN_DEADLINE,
 };
+pub use error::PacketError;
 pub use error::{
     DatagramError, InvalidConfig, JoinMissing, OpenError, PipeError, PipeFailure, SessionError,
     StreamError,
@@ -412,8 +433,8 @@ pub enum State {
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 #[non_exhaustive]
 pub struct SessionStats {
-    /// How ongoing shaping overhead was funded.
-    pub grants: shaping::GrantStats,
+    /// Memory commitment and payload at the same session cut.
+    pub memory: crate::SessionMemory,
     /// Cover requests committed.
     pub injection_accepted_requests: u64,
     /// Optional record boundaries admitted by shaping.
@@ -430,8 +451,8 @@ pub struct SessionStats {
     pub injection_rejected_rate_limit: u64,
     /// Cover requests refused because the available room was insufficient.
     pub injection_rejected_clipped_room: u64,
-    /// Cover requests refused because cover credit was insufficient.
-    pub injection_rejected_insufficient_cover_credit: u64,
+    /// Cover requests refused because their charge had too little credit.
+    pub injection_rejected_insufficient_credit: u64,
     /// Cover requests refused because of the overhead limit.
     pub injection_rejected_overhead_limit: u64,
     /// The carrier kind a carrier mode chose, the
@@ -475,6 +496,10 @@ pub struct SessionStats {
     pub datagrams_dropped_send: u64,
     /// Received datagrams dropped from full queues or for closed streams.
     pub datagrams_dropped_recv: u64,
+    /// Send attempts rejected for insufficient physical funding.
+    pub packet_resource_refusals: u64,
+    /// Subset of receive losses denied backing or descriptor capacity.
+    pub datagrams_dropped_resource: u64,
     /// Datagrams dropped by a datagram limiter, sent or received.
     pub datagrams_dropped_limit: u64,
     /// Requested extra datagram copies not dispatched for the shared copy
@@ -594,6 +619,9 @@ struct DatagramCounters {
     sent: u64,
     received: u64,
     dropped_recv: u64,
+    dropped_resource: u64,
+    resource_refusals: u64,
+    byte_wait: bool,
     dropped_limit: u64,
     sent_channel: u64,
     received_channel: u64,
@@ -650,6 +678,30 @@ impl Default for StreamSettings {
     }
 }
 
+/// The handles share these two lazy slots. The stream retains only a
+/// weak reference, so an unobserved terminal stream needs no snapshot.
+#[derive(Default, Debug)]
+pub(crate) struct StreamView {
+    #[cfg(all(any(feature = "tokio", feature = "blocking"), not(loom)))]
+    pub(crate) meter: std::sync::OnceLock<Arc<Meter>>,
+    pub(crate) last: std::sync::OnceLock<Box<StreamFinal>>,
+}
+
+#[cfg(all(any(feature = "tokio", feature = "blocking"), not(loom)))]
+impl StreamView {
+    pub(crate) fn final_meter(&self) -> Arc<Meter> {
+        let m = Meter::new();
+        if let Some(last) = self.last.get() {
+            let s = &last.stats;
+            m.add(Count::Written, s.bytes_written);
+            m.add(Count::Read, s.bytes_read);
+            m.add(Count::DatagramSent, s.datagram_bytes_sent);
+            m.add(Count::DatagramReceived, s.datagram_bytes_received);
+        }
+        Arc::new(m)
+    }
+}
+
 /// What a stream held when the session discarded it, for the handles that
 /// outlive it: its statistics and its settings.
 #[derive(Debug, Clone, Default)]
@@ -695,7 +747,11 @@ pub struct StreamStats {
     /// Payload bytes of the stream's datagrams returned to the
     /// application.
     pub datagram_bytes_received: u64,
-    /// Written-but-unreleased bytes (unsent; unacknowledged in multipath).
+    /// Distinct payload bytes awaiting acknowledgement, excluding the preamble.
+    pub retained: u64,
+    /// Acknowledged payload pinned by an earlier gap.
+    pub pinned: u64,
+    /// Unsent application bytes.
     pub send_buffered: u64,
     /// Received bytes not yet read.
     pub recv_buffered: u64,
@@ -792,6 +848,111 @@ pub struct DriverWork {
     pub empty_path_scans: u64,
     /// Receive-only legs whose silence dependency reached its deadline.
     pub dependency_deadline_fires: u64,
+    /// Stream reservation payload accepted by retaining the supplied root.
+    pub adopted_bytes: u64,
+    /// Stream reservation payload accepted by filling a private allocation.
+    pub copied_bytes: u64,
+}
+
+// Test state lives outside every production allocation. The per-session
+// ledger is stable even if the core moves. ReceiveCredit unregisters it
+// before that address can be reused.
+#[cfg(all(feature = "test-hooks", feature = "tokio", not(loom)))]
+mod probes {
+    use super::{DriverWork, MemoryLedger, SessionCore};
+    use std::collections::HashMap;
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::sync::{LazyLock, Mutex, PoisonError};
+
+    #[derive(Default)]
+    struct Probe {
+        work: Option<DriverWork>,
+        splice: Option<(u64, u64)>,
+        quiesce: bool,
+        revision: Option<tokio::sync::watch::Sender<()>>,
+    }
+
+    static ACTIVE: AtomicBool = AtomicBool::new(false);
+    static PROBES: LazyLock<Mutex<HashMap<usize, Probe>>> = LazyLock::new(Mutex::default);
+
+    fn probe<T>(domain: &MemoryLedger, create: bool, f: impl FnOnce(&mut Probe) -> T) -> Option<T> {
+        if !create && !ACTIVE.load(Ordering::Acquire) {
+            return None;
+        }
+        let id = std::ptr::from_ref(domain).addr();
+        let mut map = PROBES.lock().unwrap_or_else(PoisonError::into_inner);
+        let p = if create {
+            ACTIVE.store(true, Ordering::Release);
+            map.entry(id).or_default()
+        } else {
+            map.get_mut(&id)?
+        };
+        let result = f(p);
+        if p.work.is_none() && p.splice.is_none() && p.revision.is_none() && !p.quiesce {
+            map.remove(&id);
+            if map.is_empty() {
+                *map = HashMap::new();
+                ACTIVE.store(false, Ordering::Release);
+            }
+        }
+        Some(result)
+    }
+
+    pub(super) fn forget(domain: &MemoryLedger) {
+        drop(probe(domain, false, std::mem::take));
+    }
+
+    impl SessionCore {
+        pub(crate) fn revisions(&self) -> tokio::sync::watch::Receiver<()> {
+            probe(self.write_domain().unwrap(), true, |p| {
+                p.revision.get_or_insert_default().subscribe()
+            })
+            .unwrap()
+        }
+
+        pub(crate) fn notify_revision(&self) {
+            if let Some(Some(tx)) =
+                probe(self.write_domain().unwrap(), false, |p| p.revision.clone())
+            {
+                let _ = tx.send(());
+            }
+        }
+
+        pub(crate) fn work(&self) -> DriverWork {
+            probe(self.write_domain().unwrap(), true, |p| {
+                *p.work.get_or_insert_default()
+            })
+            .unwrap()
+        }
+
+        pub(crate) fn count_work(&self, count: impl FnOnce(DriverWork) -> DriverWork) {
+            if let Some(domain) = self.write_domain() {
+                probe(domain, false, |p| p.work = p.work.map(count));
+            }
+        }
+
+        pub(in crate::proto::session) fn splice_probe(
+            &self,
+            f: impl FnOnce(&mut (u64, u64)),
+        ) -> (u64, u64) {
+            probe(self.write_domain().unwrap(), true, |p| {
+                let counters = p.splice.get_or_insert_default();
+                f(counters);
+                *counters
+            })
+            .unwrap()
+        }
+
+        pub(crate) fn quiescing(&self, request: Option<bool>) -> bool {
+            probe(self.write_domain().unwrap(), request == Some(true), |p| {
+                if let Some(set) = request {
+                    p.quiesce = set;
+                }
+                p.quiesce
+            })
+            .unwrap_or(false)
+        }
+    }
 }
 
 impl SessionCore {
@@ -816,13 +977,10 @@ pub(super) struct DatagramState {
     /// Outgoing datagrams.
     send: datagram::SendDatagrams,
     /// Received session datagrams and when each was queued.
-    recv: VecDeque<(Bytes, Instant)>,
+    recv: VecDeque<(Chunk, Instant, u64)>,
     /// The session queue's delay bound ([`Config::datagram_queue_delay`]).
     recv_codel: codel::Codel,
-    /// Bytes held in the session queue and, with an entry cost each, for
-    /// streams not opened yet (`waiting`): what
-    /// [`Config::datagram_receive_bytes`] bounds.
-    recv_bytes: usize,
+    index: receive_queue::Index,
     /// Bytes held in every stream's queue together, each bounded by its own
     /// limits: for the memory accounting only.
     stream_bytes: usize,
@@ -830,18 +988,14 @@ pub(super) struct DatagramState {
     /// Backing bytes of every stream's queued capsules, for the memory
     /// accounting only.
     capsule_bytes: usize,
+    capsules: datagram::QueueCharge,
     /// The streams with queued capsules.
     capsule_streams: Vec<StreamKey>,
     /// Received datagrams held for the receive limiter, which the driver
     /// asks outside the lock.
-    held: VecDeque<ReceivedDatagram>,
-    /// Bytes of the datagrams waiting for the limiter: `held`, and those
-    /// the driver took and has not handed back yet. With `recv_bytes` they
-    /// stay within the session's datagram bytes.
-    held_bytes: usize,
-    /// Received datagrams of peer streams within the limit that have not
-    /// been opened yet, in arrival order, until the stream opens or their deadline. Their bytes,
-    /// with an entry cost each, are in `recv_bytes`.
+    held: std::collections::BTreeMap<u64, HeldDatagram>,
+    unoffered: BTreeSet<u64>,
+    /// Received datagrams of unopened streams.
     waiting: datagram::WaitingDatagrams,
     /// [`SessionCore::channel_generation`].
     channel_gen: u64,
@@ -857,12 +1011,79 @@ pub(super) struct DatagramState {
     counters: DatagramCounters,
 }
 
+/// All decisions for one admitted datagram, including its pinned Flow.
+/// The send queue protects the slot until commit or cancellation.
+#[cfg(all(any(feature = "tokio", feature = "blocking"), not(loom)))]
+pub(crate) struct PacketGrant {
+    pub(crate) bound: Option<Chunk>,
+    flow: Option<(u64, u64)>,
+    len: usize,
+    options: ResolvedDatagramOptions,
+    payment: Option<Reservation>,
+}
+
+#[cfg(all(any(feature = "tokio", feature = "blocking"), not(loom)))]
+impl PacketGrant {
+    pub(crate) const DESCRIPTOR: u64 = (size_of::<OutDatagram>()
+        + size_of::<crate::proto::memory::PacketView>()
+        + 2 * size_of::<usize>()) as u64;
+
+    fn release_pending(&self, paid: &Reservation, cancel: bool) {
+        paid.domain().usage(|u| {
+            if self.bound.is_some() {
+                u.continuing -= Self::DESCRIPTOR;
+                if cancel {
+                    u.metadata -= Self::DESCRIPTOR;
+                }
+                return;
+            }
+            u.packet_roots -= self.len as u64;
+            u.continuing -= SessionCore::packet_cost(self.len);
+            if cancel {
+                u.metadata -= Self::DESCRIPTOR + MemoryLedger::ROOT_COST;
+            }
+        });
+    }
+
+    pub(crate) fn adopt(&mut self, data: &mut Chunk) -> bool {
+        let Some(payment) = &mut self.payment else {
+            return true;
+        };
+        if self.bound.is_none() && !data.adopt(payment, self.len) {
+            return false;
+        }
+        if let Some(view) = &self.bound {
+            *data = view.clone().submit(data);
+        }
+        let mut paid = self.payment.take().expect("funded packet");
+        self.release_pending(&paid, false);
+        self.bound = None;
+        let descriptor = paid.split_off(Self::DESCRIPTOR);
+        let root = data.write.as_ref().expect("admitted packet root");
+        data.bytes = root.packet_view(
+            std::mem::take(&mut data.bytes),
+            data.backing.size,
+            descriptor,
+        );
+        true
+    }
+}
+
+#[cfg(all(any(feature = "tokio", feature = "blocking"), not(loom)))]
+impl Drop for PacketGrant {
+    fn drop(&mut self) {
+        if let Some(payment) = &self.payment {
+            self.release_pending(payment, true);
+        }
+    }
+}
+
 /// A datagram in the send queue.
 #[derive(Debug)]
 struct OutDatagram {
     /// The flow prefix: stream ID and context, `None` for the session.
     flow: Option<(u64, u64)>,
-    data: Bytes,
+    data: Chunk,
     /// When it was queued ([`Config::datagram_queue_delay`]).
     at: Instant,
     deadline: Option<Instant>,
@@ -897,6 +1118,8 @@ pub(crate) enum SpliceDatagram {
 /// A received datagram held for a peer stream not opened yet.
 #[derive(Debug)]
 struct WaitingDatagram {
+    at: Instant,
+    order: u64,
     sequence: Option<u64>,
     stream_id: u64,
     context: u64,
@@ -904,11 +1127,6 @@ struct WaitingDatagram {
     /// It arrived on a carrier's datagram channel.
     channel: bool,
 }
-
-/// What a datagram held for a stream not opened yet counts in the
-/// session's datagram bytes besides its payload: its entry, so that the
-/// byte limit bounds the number of tiny ones too.
-const WAITING_COST: usize = 64;
 
 /// How long an application close waits for the carriers to take
 /// `CONNECTION_CLOSE` before the session ends locally.
@@ -918,15 +1136,10 @@ const WAITING_COST: usize = 64;
 #[doc(hidden)]
 pub const CLOSE_HANDOFF_LIMIT: Duration = Duration::from_secs(1);
 
-impl WaitingDatagram {
-    fn cost(&self) -> usize {
-        self.data.len() + WAITING_COST
-    }
-}
-
 impl DatagramState {
     fn release_waiting_slot(&mut self, old: &WaitingDatagram) {
-        debit(&mut self.recv_bytes, old.cost());
+        self.index
+            .remove(Queue::Unopened(old.stream_id), old.order, old.data.len());
         datagram::occupy_window(&mut self.window, old.sequence, false);
     }
 
@@ -943,15 +1156,13 @@ impl DatagramState {
                 .copies
                 .as_deref()
                 .map_or(0, datagram::PendingCopies::heap_bytes)
-            + self.recv.capacity() * size_of::<(Bytes, Instant)>()
-            + self.held.capacity() * size_of::<ReceivedDatagram>()
+            + self.recv.capacity() * size_of::<(Chunk, Instant, u64)>()
+            + self.held.len() * size_of::<HeldDatagram>()
             + self.waiting.heap_bytes()
-            + self.recv_bytes
-            + self.stream_bytes
+            + self.index.total
             + self.capsule_bytes
             + self.capsule_streams.capacity() * size_of::<StreamKey>()
             + self.stream_expiry.len() * 2 * size_of::<(Instant, StreamKey)>()
-            + self.held_bytes
             + self
                 .window
                 .as_ref()
@@ -964,13 +1175,14 @@ static NO_DGRAM: DatagramState = DatagramState {
     send: datagram::SendDatagrams::new(),
     recv: VecDeque::new(),
     recv_codel: codel::Codel::new(),
-    recv_bytes: 0,
+    index: receive_queue::Index::new(),
     stream_bytes: 0,
     stream_expiry: BTreeSet::new(),
     capsule_bytes: 0,
+    capsules: datagram::QueueCharge::EMPTY,
     capsule_streams: Vec::new(),
-    held: VecDeque::new(),
-    held_bytes: 0,
+    held: std::collections::BTreeMap::new(),
+    unoffered: BTreeSet::new(),
     waiting: datagram::WaitingDatagrams::new(),
     channel_gen: 0,
     native_plans: None,
@@ -988,6 +1200,9 @@ static NO_DGRAM: DatagramState = DatagramState {
         sent: 0,
         received: 0,
         dropped_recv: 0,
+        dropped_resource: 0,
+        resource_refusals: 0,
+        byte_wait: false,
         dropped_limit: 0,
         sent_channel: 0,
         received_channel: 0,
@@ -1000,7 +1215,13 @@ impl SessionCore {
     }
 
     fn dgram_mut(&mut self) -> &mut DatagramState {
-        self.dgram.get_or_insert_with(Box::default)
+        if self.dgram.is_none() {
+            let mut d = Box::<DatagramState>::default();
+            d.send.ledger = self.write_domain().cloned();
+            d.index.ledger.clone_from(&d.send.ledger);
+            self.dgram = Some(d);
+        }
+        self.dgram.as_deref_mut().unwrap()
     }
 }
 
@@ -1013,18 +1234,25 @@ impl SessionCore {
 /// with [`SessionCore::admit_datagrams`].
 #[derive(Debug)]
 pub struct ReceivedDatagram {
+    order: u64,
+    len: usize,
+    granted: Option<u64>,
+}
+
+#[derive(Debug)]
+struct HeldDatagram {
+    at: Instant,
     sequence: Option<u64>,
     /// The stream and context, `None` for the session.
     stream: Option<(StreamKey, u64)>,
     data: Chunk,
-    /// The receive limiter's grant; `None`: refused (the default).
-    granted: Option<u64>,
 }
 
 impl ReceivedDatagram {
     /// The payload bytes, what the limiter is asked for.
+    #[must_use]
     pub fn payload_len(&self) -> usize {
-        self.data.len()
+        self.len
     }
 
     /// Records the limiter's grant (`try_acquire(n, n)`); a datagram
@@ -1101,7 +1329,18 @@ struct RecvRefs {
     referenced_at_least: usize,
 }
 
+// Use the bitmap allocator's growth factor across representations. The
+// reserve must still cover out-of-order data after it is promoted and
+// retained as immutable spans, including moves of both maps.
+const fn receive_capacity(live: usize) -> usize {
+    live.saturating_add(live / 8)
+}
+
 impl RecvRefs {
+    fn retired_bound(live: usize) -> usize {
+        receive_capacity(live)
+    }
+
     fn heap_bytes(&self) -> usize {
         self.current.capacity() * size_of::<(LaneId, Backing)>()
             + self.tally.borrow().capacity() * size_of::<(u64, usize, usize)>()
@@ -1117,7 +1356,7 @@ impl RecvRefs {
     fn consumed(&mut self, n: u64) -> bool {
         let n = usize::try_from(n).unwrap_or(usize::MAX);
         self.referenced_at_least = self.referenced_at_least.saturating_sub(n);
-        self.retired_at_most > 2 * self.referenced_at_least
+        self.retired_at_most > Self::retired_bound(self.referenced_at_least)
     }
 }
 
@@ -1204,8 +1443,6 @@ struct ClosingFrame {
 )]
 #[derive(Debug)]
 pub struct SessionCore {
-    #[cfg(all(feature = "test-hooks", feature = "tokio", not(loom)))]
-    pub(crate) driver_work: std::cell::Cell<DriverWork>,
     /// Shared by the sessions of a listener; `set_scheduler` copies it.
     config: Arc<Config>,
     auth_generation: u64,
@@ -1253,12 +1490,7 @@ pub struct SessionCore {
     /// A bidirectional open found no receive funding.
     memory_opener: bool,
     receive_credit: Option<memory::ReceiveCredit>,
-    #[cfg(all(any(feature = "tokio", feature = "blocking"), not(loom)))]
     read_loans: std::sync::OnceLock<Arc<recv_buf::ReadLoans>>,
-    /// Receive roots a splice took without copying, and the takes its
-    /// bounds refused (`test_hooks::splice_receive_state`).
-    #[cfg(all(feature = "test-hooks", feature = "tokio", not(loom)))]
-    splice_roots: (u64, u64),
     /// The outbound pipe whose batch is being built.
     tx: u64,
     /// The lane of `tx` the batch is for, and whether `tx` has lanes.
@@ -1307,6 +1539,7 @@ pub struct SessionCore {
     /// The carrier's RTT estimate, from the driver.
     carrier_rtt: Option<Duration>,
     /// The credit-loop minimum RTT over 300 s, `QX_PING` samples included.
+    independent_min: filter::MinFilter,
     loop_min: filter::MinFilter,
     /// `allow_connection_window_increase` proposals.
     window_increase: Option<Box<credit::IncreaseState>>,
@@ -1387,12 +1620,11 @@ pub struct SessionCore {
     join_shaping: JoinShaping,
     /// Time 0 of the session clock shapers see.
     started: Instant,
-    /// The shaping configuration's budget of this session.
-    shape_budget: Option<Box<shaping::Budget>>,
-    /// The bytes this endpoint sent of its own: no padding, injections or copies.
-    earn_bytes: u64,
-    /// Send-direction shaping byte ledger.
-    shape_ledger: shape_ledger::Ledger,
+    /// The budget in force for the sending direction; `None`: shaping is disabled.
+    shape_budget: Option<shape_accounts::Storage<shaping::Budget>>,
+    /// The accounts of the sending direction until the shaping state exists, which then
+    /// owns them.
+    shape_accounts: shape_accounts::Accounts,
 }
 
 const BIDI: usize = 0;
@@ -1479,66 +1711,45 @@ impl SessionCore {
             n
         });
         let lane_key = config.hooks.lane_key.unwrap_or_else(random_key);
-        let shared_budget = ledger
-            .as_ref()
-            .is_some_and(|ledger| ledger.snapshot().limit.is_some());
-        let ledger = ledger.or_else(|| {
-            config
-                .memory_budget()
-                .map(|limit| MemoryLedger::new(Some(limit), None))
-        });
+        let ledger = ledger
+            .or_else(|| config.memory_budget.as_ref().map(|budget| budget.0.clone()))
+            .unwrap_or_else(MemoryLedger::private)
+            .session();
         let mut local_tp = config.transport_parameters(role_nonce, session_nonce, lane_key);
         if let Some(value) = local_tp.initial_max_data.as_mut() {
             *value = (*value).min(recv_store::ReceiveStore::MAX_POSITIONS);
         }
+        // Admission sums the two counts. Validate replay overrides before sizing.
+        local_tp.validate().map_err(|_| {
+            InvalidConfig::new("Config", "gives transport parameters that are not valid")
+        })?;
         let requested_streams = [
             local_tp.initial_max_streams_bidi.unwrap_or(0),
             local_tp.initial_max_streams_uni.unwrap_or(0),
         ];
-        let stream_limits = if shared_budget {
-            let [bidi, uni] = memory::listener_stream_limits(
-                requested_streams,
-                config.max_incoming_uni_streams == UniCredit::Staged,
-            );
-            if local_tp.initial_max_streams_bidi.is_some() {
-                local_tp.initial_max_streams_bidi = Some(bidi);
-            }
-            if local_tp.initial_max_streams_uni.is_some() {
-                local_tp.initial_max_streams_uni = Some(uni);
-            }
-            [bidi, uni]
-        } else {
-            requested_streams
-        };
-        let staged_uni = config.max_incoming_uni_streams == UniCredit::Staged
-            && stream_limits[UNI] < STAGED_UNI_STREAMS.1;
-        let remote_uni = if staged_uni {
-            STAGED_UNI_STREAMS.1
-        } else {
-            stream_limits[UNI]
-        };
-        let peer_directions = [
-            stream_limits[BIDI],
-            if shared_budget {
-                stream_limits[UNI]
+        let staged = config.max_incoming_uni_streams == UniCredit::Staged;
+        let (mut receive_credit, window) = memory::ReceiveCredit::admit(
+            &ledger,
+            local_tp.initial_max_data.unwrap_or(0),
+            carrier_memory,
+            memory::send_price(&config),
+            // TRACES.md fixes the wire parameters for protocol replay.
+            // Fund the specified slots, while normal configuration uses
+            // the initial batches of IMPLEMENTATION 6.3.1.
+            if config.hooks.transport_parameters.is_some() {
+                requested_streams
             } else {
-                remote_uni
+                memory::batches(requested_streams, config.initial_stream_receive_window)
             },
-        ];
-        let receive_credit = if let Some(ledger) = &ledger {
-            let requested = local_tp.initial_max_data.unwrap_or(0);
-            let (credit, admitted) =
-                memory::ReceiveCredit::admit(ledger, requested, carrier_memory, peer_directions)?;
-            if admitted < requested {
-                local_tp.initial_max_data = Some(admitted);
-            }
-            Some(credit)
-        } else {
-            None
-        };
-        local_tp.validate().map_err(|_| {
-            InvalidConfig::new("Config", "gives transport parameters that are not valid")
-        })?;
+        )?;
+        receive_credit.set_descriptor_capacity(Self::descriptor_capacity(&config));
+        let stream_limits = receive_credit.initial_stream_limits();
+        local_tp.initial_max_data = local_tp.initial_max_data.map(|_| window);
+        local_tp.initial_max_streams_bidi = local_tp
+            .initial_max_streams_bidi
+            .map(|_| stream_limits[BIDI]);
+        local_tp.initial_max_streams_uni =
+            local_tp.initial_max_streams_uni.map(|_| stream_limits[UNI]);
         let local = tp::LocalTp::of(&local_tp);
         let grease = config.grease_parameter(random_u64());
         let transport_role = transport_role.or(match role {
@@ -1546,12 +1757,16 @@ impl SessionCore {
             Role::Server => Some(Role::Server),
             Role::Auto => None,
         });
-        let window = local_tp.initial_max_data.unwrap_or(0);
-        let mut streams = Streams::new(config.send_buffer, stream_limits, staged_uni, window);
-        streams.set_write_domain(ledger);
-        if shared_budget {
-            streams.fund_peer_streams_in_batches([requested_streams[BIDI], remote_uni]);
-        }
+        let mut streams = Streams::new(
+            config.send_buffer,
+            stream_limits,
+            requested_streams,
+            staged && stream_limits[UNI] < STAGED_UNI_STREAMS.1,
+            window,
+        );
+        let mut receive = recv_store::ReceiveStore::default();
+        receive.owner = Some(ledger.clone());
+        streams.set_write_domain(Some(ledger));
         let ping_start = config.hooks.ping_seq_start.unwrap_or(0);
         let srtt = config.hooks.rtt;
         let hold = config.early_data.hold_first_flight;
@@ -1563,6 +1778,7 @@ impl SessionCore {
             .into());
         }
         let start_timeout = now.checked_add(config.handshake_wait());
+        let shape_accounts = shape_accounts::Accounts::builtin(config.shaping_limits.as_deref());
         let mut session = Self {
             auth_generation: 0,
             early: None,
@@ -1584,20 +1800,15 @@ impl SessionCore {
             pipe_ack: None,
             clock_epoch: now,
             rx: 0,
-            #[cfg(all(feature = "test-hooks", feature = "tokio", not(loom)))]
-            driver_work: std::cell::Cell::default(),
             rx_lane: 0,
             rx_channel: false,
             recv_refs: RecvRefs::default(),
-            receive: recv_store::ReceiveStore::default(),
-            receive_credit,
+            receive,
+            receive_credit: Some(receive_credit),
             memory_blocked_at: None,
             memory_writers: Vec::new(),
             memory_opener: false,
-            #[cfg(all(any(feature = "tokio", feature = "blocking"), not(loom)))]
             read_loans: std::sync::OnceLock::new(),
-            #[cfg(all(feature = "test-hooks", feature = "tokio", not(loom)))]
-            splice_roots: (0, 0),
             tx: 0,
             tx_lane: 0,
             tx_lanes: false,
@@ -1626,6 +1837,7 @@ impl SessionCore {
             grease_tlv_used: false,
             srtt,
             carrier_rtt: None,
+            independent_min: filter::MinFilter::default(),
             loop_min: filter::MinFilter::default(),
             window_increase: None,
             send_rate: filter::IntervalRate::default(),
@@ -1657,14 +1869,14 @@ impl SessionCore {
             shape_pending: None,
             join_shaping: JoinShaping::default(),
             started: now,
-            shape_budget: None,
-            earn_bytes: 0,
-            shape_ledger: shape_ledger::Ledger::default(),
+            shape_budget: Some(shape_accounts::Storage::Shared(&shape_accounts::BUILTIN)),
+            shape_accounts,
         };
         if let Some(factory) = session.config.shaper.clone() {
             let budget = session.config.ask_shaping_budget(role)?;
             session.set_shaper_budgeted(Some(factory), budget)?;
         }
+        session.settle_receive();
         Ok(session)
     }
 
@@ -1672,6 +1884,8 @@ impl SessionCore {
     /// A driver also calls it before a statistics snapshot, so that the
     /// durations since an event are current.
     pub(crate) fn tick(&mut self, now: Instant) {
+        self.refresh_pressure();
+        self.retry_held();
         if now > self.now {
             self.advance_shaping_waits(now);
             self.now = now;
@@ -1844,13 +2058,17 @@ impl SessionCore {
             .unwrap_or(pipes::INITIAL_RTT)
     }
 
-    /// Sets or clears memory pressure, as a listener's memory budget
-    /// decides. Under
-    /// pressure new peer streams are rejected with `ZMUX_REJECTED` without
-    /// receive buffers (`MAX_STREAMS` keeps flowing as they are discarded),
-    /// session credit is released only as data is consumed, and windows
-    /// stop growing.
-    pub fn set_memory_pressure(&mut self, on: bool) {
+    fn refresh_pressure(&mut self) -> bool {
+        let pressure = self.memory_pressure();
+        if self.streams.memory_pressure() == pressure {
+            return false;
+        }
+        self.set_memory_pressure(pressure);
+        true
+    }
+
+    /// Apply the budget's pressure state without withdrawing advertised credit.
+    fn set_memory_pressure(&mut self, on: bool) {
         if !self.streams.set_memory_pressure(on) {
             return;
         }
@@ -1862,7 +2080,8 @@ impl SessionCore {
             }
             let floor = self.streams.recv_flow().initial_window;
             self.streams.set_session_window(floor);
-            self.reclaim_receive_space(false);
+            self.settle_receive();
+            self.release_idle();
         } else {
             // Held bytes are released at once below the cap.
             self.credit_consumed(0);
@@ -1871,7 +2090,7 @@ impl SessionCore {
 
     /// Whether memory pressure is set.
     pub fn memory_pressure(&self) -> bool {
-        self.streams.memory_pressure()
+        self.write_domain().is_some_and(|d| d.pressure())
     }
 
     /// A snapshot of a stream's statistics; `None` once
@@ -1900,7 +2119,12 @@ impl SessionCore {
             } else {
                 first
             };
-            st.send_buffered = send.held(mp);
+            st.send_buffered = send.buf.len();
+            st.retained = send.unacked_payload();
+            if mp {
+                let m = send.mp();
+                st.pinned = m.acked.covered(m.buf_floor, m.buf_floor + send.buf.kept());
+            }
             st.pipe = send.mp().bound.map(|b| PipeId(b.pipe));
         }
         if let Some(r) = &s.recv {
@@ -1943,20 +2167,11 @@ impl SessionCore {
         Some(m.clone())
     }
 
-    /// The slot that receives a stream's statistics and settings as they are
-    /// when the stream is discarded, created on the first call; `None` once
-    /// the core no longer holds the stream. A handle that outlives the
-    /// stream reads them there.
-    pub fn stream_final(
-        &mut self,
-        key: StreamKey,
-    ) -> Option<Arc<std::sync::OnceLock<StreamFinal>>> {
-        let s = self.streams.get_mut(key)?;
-        Some(
-            s.final_snapshot
-                .get_or_insert_with(Default::default)
-                .clone(),
-        )
+    #[cfg(all(any(feature = "tokio", feature = "blocking"), not(loom)))]
+    pub(crate) fn observe_stream(&mut self, key: StreamKey, view: &Arc<StreamView>) {
+        if let Some(s) = self.streams.get_mut(key) {
+            s.final_snapshot = Some(Arc::downgrade(view));
+        }
     }
 
     /// Receive storage held for the application, including reassembly
@@ -2237,12 +2452,17 @@ impl SessionCore {
 
     /// Frees unused event and batch queue storage once the session has
     /// been idle for a second. Active queues keep their storage.
-    #[cfg(feature = "tokio")]
     pub(crate) fn release_idle(&mut self) {
         if self.events.is_empty() {
             self.events = VecDeque::new();
         }
         self.reclaim_receive_space(true);
+        if let Some(domain) = self.write_domain() {
+            domain.release_idle_index();
+        }
+        if self.shape_pending.is_none() {
+            self.accounts_mut().release_idle();
+        }
         self.streams.release_idle_write_roots();
         for o in self.atts.outs_mut() {
             o.release_idle();
@@ -2319,6 +2539,7 @@ impl SessionCore {
             self.goaway().phase_two_at,
             self.pacing_deadline(),
             self.quality_deadline(),
+            self.timing_deadline(),
             self.shape_deadline(),
             self.native_shape_deadline(),
             self.waiting_deadline(),
@@ -2338,6 +2559,7 @@ impl SessionCore {
         self.native_shape_timeout();
         // Last: the quality reports read the estimates and pipe views as
         // the other timers left them.
+        self.expire_timing(now);
         self.quality_timeout(now);
         self.health_timeouts();
     }
@@ -2716,6 +2938,7 @@ impl SessionCore {
             return;
         }
         self.state = State::Closing;
+        self.clear_timing();
         self.sync_all_pipe_health();
         self.write_failure = None;
         self.wipe_exporter();
@@ -2890,6 +3113,30 @@ impl SessionCore {
             self.set_error(SessionError::PipesLost { last: None });
         }
         self.state = State::Closed;
+        self.clear_timing();
+        let keys: Vec<_> = self.streams.keys().collect();
+        for key in keys {
+            if let Some(send) = self.streams.send_mut(key) {
+                let unsent = send.buf.len();
+                let retained = send.flight();
+                send.buf = stream::SendBuf::default();
+                // Retire flight history without losing settings observed
+                // through live handles or the eventual final snapshot.
+                if let Some(mp) = send.mp.as_deref_mut() {
+                    if mp.scheduler.is_some() || mp.redundant.is_some() {
+                        let scheduler = mp.scheduler.take();
+                        let redundant = mp.redundant;
+                        *mp = stream::SendMp::default();
+                        mp.scheduler = scheduler;
+                        mp.redundant = redundant;
+                    } else {
+                        send.mp = None;
+                    }
+                }
+                self.drop_unsent(key, unsent);
+                self.flight_change(retained, (0, 0));
+            }
+        }
         self.sync_all_pipe_health();
         self.write_failure = None;
         self.pacing_timers = None;
@@ -3124,13 +3371,7 @@ impl SessionCore {
     // ---- establishment -------------------------------------------------
 
     /// Processes the peer's transport parameters.
-    /// `peer_hold`: the block held `zmux_pipe_hold`.
-    fn on_peer_parameters(
-        &mut self,
-        tp: &TransportParameters,
-        peer_hold: bool,
-        now: Instant,
-    ) -> Result<(), Error> {
+    fn on_peer_parameters(&mut self, tp: &TransportParameters, now: Instant) -> Result<(), Error> {
         // The parameters this endpoint sends (or sent) offer E only with
         // the bootstrap exporter.
         self.offer_exporter_only_with_one();
@@ -3138,9 +3379,10 @@ impl SessionCore {
         let role =
             crate::proto::params::resolve_role(local.zmux_role, tp.zmux_role, self.transport_role)?;
         self.role = role;
-        // `zmux_pipe_hold` is sent whenever `zmux_multipath` is.
-        self.features = Features::negotiate(&local, tp)
-            .with_pipe_hold(local.zmux_multipath.is_some(), peer_hold);
+        // The secret source and its errors are settled before any feature
+        // is enabled (MULTIPATH Section 9).
+        self.check_secret_flags(&local, tp)?;
+        self.features = Features::negotiate(&local, tp);
         self.early_outcome(tp)?;
         self.keep_to_remember(tp);
         let protocol = match (&self.config.protocols, &tp.application_protocols) {

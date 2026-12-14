@@ -365,7 +365,17 @@ fn pipe_closed_waits_for_lane_worker_exit() {
         let _server = server.await.unwrap().unwrap();
         let pipe = client.pipe(zmux::PipeId::new(0)).unwrap();
         let (mut send, _recv) = client.open_bi().await.unwrap();
-        tokio::spawn(async move { send.write_all(&vec![7; 4 << 20]).await });
+        // The opener needs an acknowledged position on lane zero. Keep
+        // the sender alive: dropping an unfinished stream resets its queue
+        // even if write_all already accepted the entire burst.
+        send.write_all(b"lane zero").await.unwrap();
+        watchdog(5, "lane zero acknowledged", pipe.wait_first_rtt())
+            .await
+            .unwrap();
+        let writer = tokio::spawn(async move {
+            let _ = send.write_all(&vec![7; 4 << 20]).await;
+            send
+        });
         watchdog(5, "lane opened", started).await.unwrap();
         pipe.abort().unwrap();
         watchdog(5, "opener retiring", stopping).await.unwrap();
@@ -377,6 +387,7 @@ fn pipe_closed_waits_for_lane_worker_exit() {
                 .is_pending()
         );
         release.send(()).unwrap();
+        drop(writer);
         assert!(matches!(
             watchdog(5, "lane worker released", closed).await,
             Err(zmux::PipeError::Failed(_))

@@ -135,9 +135,12 @@ impl SessionCore {
             return LaneAccept::Violation;
         }
         let max = self.local_tp().max_record_size();
+        let Ok(grant) = self.reserve_work(super::pipes::InPipe::LANE_CONTROL as u64) else {
+            return LaneAccept::Refused;
+        };
         let added = self
             .inp_mut(pipe)
-            .and_then(|p| p.add_lane(number, framing, max, now));
+            .and_then(|p| p.add_lane(number, framing, max, now, grant));
         if added.is_none() {
             self.protocol_error(
                 Error::protocol_violation(ty, "PIPE_LANE for a lane already open"),
@@ -253,10 +256,18 @@ impl SessionCore {
             return;
         }
         let now = self.now;
-        let Some(o) = self.out_mut(pipe).filter(|o| o.may_open_lane(max, now)) else {
+        if !self
+            .out_ref(pipe)
+            .is_some_and(|o| o.may_open_lane(max, now))
+        {
+            return;
+        }
+        let Ok(grant) = self.reserve_work(OutLanes::CONTROL as u64) else {
             return;
         };
+        let o = self.out_mut(pipe).unwrap();
         let n = o.request_lane();
+        o.lanes_mut().unwrap().fund_last(grant);
         self.push_event(CoreEvent::OpenLane(super::PipeId(pipe).lane(n)));
     }
 
@@ -402,6 +413,9 @@ impl SessionCore {
                 .peer_tp
                 .as_ref()
                 .is_some_and(|tp| o.may_open_lane(tp.max_lanes(), self.now))
+            && self
+                .write_domain()
+                .is_none_or(|d| d.write_room().0 >= OutLanes::CONTROL as u64)
     }
 
     /// Where direction `key` writes on `o` now ([`Self::lane_for`]), or

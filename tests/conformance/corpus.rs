@@ -24,11 +24,9 @@ pub fn gates_of(entry: &Value) -> Gates {
         match name.as_str().expect("gate name") {
             "reset_stream_at" => g.reset_stream_at = true,
             "max_datagram_frame_size" => g.max_datagram_frame_size = u64::MAX,
-            "zmux_datagram_family" => same_family = true,
-            // The channel codec handles the first two independently of
-            // record gates; `Frame::check_hold` checks the third per frame
-            // ([`hold_of`]).
-            "zmux_carrier_datagrams" | "zmux_carrier_datagram_padding" | "zmux_pipe_hold" => (),
+            "zmux_family" => same_family = true,
+            // The channel codec handles these independently of record gates.
+            "zmux_carrier_datagrams" | "zmux_carrier_datagram_padding" => (),
             "zmux_goaway" => g.goaway = true,
             "zmux_priority" => g.priority = true,
             "zmux_multipath" => g.multipath = true,
@@ -50,13 +48,58 @@ pub fn gates_of(entry: &Value) -> Gates {
     g
 }
 
-/// Whether an entry's gates negotiate held attachments.
-pub fn hold_of(entry: &Value) -> bool {
-    entry["gates"]
-        .as_array()
-        .expect("gates")
-        .iter()
-        .any(|g| g == "zmux_pipe_hold")
+/// A `first_bytes` entry: `hex` fed byte by byte to the incremental
+/// first-record check decides `expect` after exactly `decided_at` bytes, and
+/// the coarse dispatch of the secure carrier agrees on the whole input.
+fn check_first_bytes(id: &str, e: &Value) {
+    use zmux::proto::ident::{Classifier, FirstRecord, Verdict};
+    use zmux::proto::seal::{Dispatch, dispatch};
+    let bytes = hex(e["hex"].as_str().unwrap());
+    let lanes = e["accept_lane"].as_bool().unwrap();
+    let want = e["expect"].as_str().unwrap();
+    let decided_at = e["decided_at"].as_u64().unwrap() as usize;
+    let mut c = Classifier::bootstrap(max_record_size(e));
+    if lanes {
+        c = c.with_lanes();
+    }
+    for (i, b) in bytes.iter().enumerate() {
+        let v = c.push(&[*b]);
+        if i + 1 < decided_at {
+            assert_eq!(
+                v,
+                Verdict::NeedMore,
+                "{id}: decided before byte {decided_at}"
+            );
+            continue;
+        }
+        let got = match v {
+            Verdict::Accept(FirstRecord::Session) => "session",
+            Verdict::Accept(FirstRecord::Lane) => "lane",
+            Verdict::Reject { .. } => "reject",
+            other => panic!("{id}: {other:?} after {decided_at} bytes"),
+        };
+        assert_eq!(got, want, "{id}: verdict");
+        break;
+    }
+    // The coarse dispatch knows no lane gate: what a check that accepts
+    // lanes accepts is a record there, and anything else (a rejected Size
+    // or a foreign first byte) is not.
+    let record = matches!(
+        Classifier::bootstrap(max_record_size(e))
+            .with_lanes()
+            .push(&bytes),
+        Verdict::Accept(_)
+    );
+    let want_coarse = if record {
+        Dispatch::Record
+    } else {
+        Dispatch::Other
+    };
+    assert_eq!(
+        dispatch(Framing::ByteStream, &bytes),
+        want_coarse,
+        "{id}: coarse dispatch"
+    );
 }
 
 fn max_record_size(entry: &Value) -> u64 {
@@ -192,17 +235,19 @@ fn corpus(path: &str) -> Vec<Value> {
 #[test]
 fn valid_cases_round_trip() {
     let entries = corpus("wire/valid.ndjson");
-    let mut counts = [0usize; 4];
+    let mut counts = [0usize; 5];
     for e in &entries {
         let id = e["id"].as_str().unwrap();
+        if e["kind"] == "first_bytes" {
+            check_first_bytes(id, e);
+            counts[4] += 1;
+            continue;
+        }
         let gates = gates_of(e);
         match e["kind"].as_str().unwrap() {
             "frame" => {
                 let bytes = hex(e["hex"].as_str().unwrap());
                 let (frame, n) = Frame::decode(&bytes, &gates)
-                    .unwrap_or_else(|err| panic!("{id}: rejected: {err}"));
-                frame
-                    .check_hold(hold_of(e))
                     .unwrap_or_else(|err| panic!("{id}: rejected: {err}"));
                 assert_eq!(n, bytes.len(), "{id}: trailing bytes");
                 json_subset(&e["frame"], &wire::frame_json(&frame), id).unwrap();
@@ -305,12 +350,13 @@ fn valid_cases_round_trip() {
         }
     }
     eprintln!(
-        "valid corpus: {} cases ({} frames, {} records, {} message sets, {} channel datagrams)",
+        "valid corpus: {} cases ({} frames, {} records, {} message sets, {} channel datagrams, {} first bytes)",
         entries.len(),
         counts[0],
         counts[1],
         counts[2],
-        counts[3]
+        counts[3],
+        counts[4]
     );
     assert_eq!(counts.iter().sum::<usize>(), entries.len());
 }
@@ -325,9 +371,7 @@ fn invalid_cases_fail_with_their_error() {
         let errors: Vec<Error> = match e["kind"].as_str().unwrap() {
             "frame" => {
                 let bytes = hex(e["hex"].as_str().unwrap());
-                let r = Frame::decode(&bytes, &gates)
-                    .and_then(|(f, _)| f.check_hold(hold_of(e)).map(|()| f.frame_type()));
-                vec![r.expect_err(id)]
+                vec![Frame::decode(&bytes, &gates).expect_err(id)]
             }
             "record" => {
                 let bytes = hex(e["hex"].as_str().unwrap());

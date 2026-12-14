@@ -2,15 +2,11 @@
 //! sending parts.
 //!
 //! **Fair sharing** (by water-filling). The
-//! session `send_buffer` bounds the written-but-unreleased bytes of all
-//! stream directions together (unsent on a single pipe, unacknowledged in a
-//! multipath session, where the buffer grows to the retransmit budget up to
-//! `send_buffer_max`). A direction can use its 64 KiB floor while the
-//! aggregate remains below the configured maximum. A direction
+//! session `send_buffer` shares unsent bytes across directions. A direction
 //! within that floor and with no write waiting keeps what it holds; the
 //! other n directions share the rest: each may hold max(64 KiB,
 //! (`send_buffer` - the small holdings) / n). A message of up to 64 KiB is
-//! eligible before bulk traffic below the hard cap, and a small message
+//! eligible before bulk traffic within its physical grant, and a small message
 //! stream does not halve a bulk stream's share.
 //!
 //! **Waiting data** (the age test of tier
@@ -21,6 +17,7 @@
 //! wait); data that waited for credit dates from when the credit arrived;
 //! reinjected information from when it was queued.
 
+use crate::util::Reclaim;
 use std::collections::VecDeque;
 use std::time::{Duration, Instant};
 
@@ -44,27 +41,18 @@ pub(in super::super) const SHARE_FLOOR: u64 = 64 * 1024;
 /// Writes this close together share one mark.
 const MARK_MERGE: Duration = Duration::from_millis(1);
 
-/// The session send buffer the fair share divides: its size in force, and
-/// in a multipath session the retained (sent, unacknowledged) bytes it
-/// holds besides the unsent ones.
-#[derive(Debug, Clone, Copy)]
-pub(in super::super) struct SendBuffer {
-    pub(in super::super) total: u64,
-    pub(in super::super) hard: u64,
-    pub(in super::super) retained: Option<u64>,
-}
-
-impl SendBuffer {
-    fn mp(self) -> bool {
-        self.retained.is_some()
-    }
-}
-
 impl SendPart {
-    /// Written-but-unreleased bytes: unsent, plus unacknowledged ones in a
-    /// multipath session.
-    pub(crate) fn held(&self, mp: bool) -> u64 {
-        self.buf.len() + if mp { self.unacked() } else { 0 }
+    /// Completion estimates include only the outstanding part of a blocked write.
+    pub(crate) fn demand(&self) -> u64 {
+        let pending = self
+            .waits
+            .age
+            .as_ref()
+            .filter(|_| self.outcome.is_none())
+            .map_or(0, |a| {
+                a.pending.max(a.refill.as_ref().map_or(0, |r| r.prediction))
+            });
+        (self.buf.len() + self.preamble_left as u64).saturating_add(pending)
     }
 
     /// Application bytes committed to a pipe (taken out of the unsent
@@ -113,8 +101,20 @@ impl SendPart {
         let Some(a) = self.waits.age.as_deref_mut() else {
             return;
         };
+        if let Some(r) = &mut a.refill {
+            r.handoff(done);
+        }
+        if self.buf.is_empty() {
+            a.refill = None;
+        }
         while a.marks.front().is_some_and(|&(e, _)| e <= done) {
             a.marks.pop_front();
+        }
+        if a.marks.capacity() * size_of::<(u64, Instant)>() > crate::util::SCRATCH_PAGE
+            && a.marks.is_empty()
+        {
+            a.marks = VecDeque::new();
+            a.space = None;
         }
         if !lost {
             a.lost_at = None;
@@ -127,7 +127,7 @@ impl Streams {
 
     /// Room for new data on a stream direction, within its own limit, its
     /// fair share and the session buffer (with the 64 KiB floor).
-    pub(in super::super) fn send_room(&self, key: StreamKey, buffer: SendBuffer) -> u64 {
+    pub(in super::super) fn send_room(&self, key: StreamKey, buffer: u64) -> u64 {
         #[cfg(debug_assertions)]
         if self.slab.len() <= 64 {
             self.check_holders();
@@ -135,8 +135,8 @@ impl Streams {
         let Some(send) = self.send(key) else {
             return 0;
         };
-        let total = buffer.total;
-        let held = send.held(buffer.mp());
+        let total = buffer;
+        let held = send.buf.len() + send.cold().reserved;
         // Water-filling (max-min): directions within the floor keep what
         // they hold; the rest of the buffer is shared by the others, this
         // one counted among them as it asks for more.
@@ -145,30 +145,20 @@ impl Streams {
         let share = SHARE_FLOOR.max(total.saturating_sub(small) / n.max(1));
         let own = send.cold().send_limit.unwrap_or(total);
         let stream_room = own.min(share).saturating_sub(held);
-        let session_held = self.session_held(buffer);
+        let session_held = self.send_flow.buffered + self.send_flow.reserved;
         let session_room = total.saturating_sub(session_held);
         let floor_room = SHARE_FLOOR.min(own).saturating_sub(held);
-        stream_room
-            .min(session_room.max(floor_room))
-            .min(buffer.hard.saturating_sub(session_held))
-    }
-
-    /// Written-but-unreleased bytes of the session.
-    fn session_held(&self, buffer: SendBuffer) -> u64 {
-        self.send_flow.buffered + buffer.retained.unwrap_or(0)
+        stream_room.min(session_room.max(floor_room))
     }
 
     /// The bytes below which a waiting writer that counts in the fair share
     /// and has no limit of its own has room (see [`Self::send_room`]):
     /// its share, and its floor while the session buffer is full.
-    pub(in super::super) fn room_below(&self, buffer: SendBuffer) -> u64 {
-        let total = buffer.total;
-        if self.session_held(buffer) >= buffer.hard {
-            return 0;
-        }
+    pub(in super::super) fn room_below(&self, buffer: u64) -> u64 {
+        let total = buffer;
         let n = self.send_holders.max(1);
         let share = SHARE_FLOOR.max(total.saturating_sub(self.small_held) / n);
-        match total.saturating_sub(self.session_held(buffer)) {
+        match total.saturating_sub(self.send_flow.buffered + self.send_flow.reserved) {
             0 => SHARE_FLOOR.min(total),
             _ => share.min(total),
         }
@@ -181,10 +171,10 @@ impl Streams {
     }
 
     /// Updates whether a direction counts in the fair share: it holds
-    /// more written-but-unreleased bytes than its floor, or has a write
+    /// more unsent bytes than its floor, or has a write
     /// waiting. `true` when it left the fair share: a larger share for the
     /// others, whose writers are to be woken.
-    pub(in super::super) fn sync_holder(&mut self, key: StreamKey, mp: bool) -> bool {
+    pub(in super::super) fn sync_holder(&mut self, key: StreamKey) -> bool {
         let Some(send) = self.send(key) else {
             return false;
         };
@@ -194,7 +184,7 @@ impl Streams {
         let held = if send.state.is_terminal() {
             0
         } else {
-            send.held(mp)
+            send.buf.len() + send.cold().reserved
         };
         let holding = held > SHARE_FLOOR || (send.waits.waiting && !send.state.is_terminal());
         let small = if holding { 0 } else { held };
@@ -286,6 +276,8 @@ impl Streams {
 
     /// Keeps the scratch list for the next wake.
     pub(in super::super) fn put_wake_scratch(&mut self, v: Vec<u32>) {
+        let mut v = v;
+        v.reclaim();
         self.wake_scratch = v;
     }
 
@@ -294,7 +286,7 @@ impl Streams {
     pub(in super::super) fn wake_at(
         &mut self,
         at: u32,
-        buffer: SendBuffer,
+        buffer: u64,
         events: &mut VecDeque<CoreEvent>,
     ) -> bool {
         let key = self.send_waiters[at as usize];
@@ -305,7 +297,7 @@ impl Streams {
         &mut self,
         key: StreamKey,
         at: u32,
-        buffer: SendBuffer,
+        buffer: u64,
         events: &mut VecDeque<CoreEvent>,
     ) -> bool {
         let Some(send) = self.send(key) else {
@@ -320,18 +312,14 @@ impl Streams {
         self.waiters_gone += 1;
         // Waking re-syncs the part's standing; a share that grew wakes no
         // one more while writers are being woken.
-        self.sync_holder(key, buffer.mp());
+        self.sync_holder(key);
         self.notify_writable(key, events);
         true
     }
 
     /// Looks at every entry, wakes the writers with room, and drops the
     /// entries that are no longer current.
-    pub(in super::super) fn wake_every(
-        &mut self,
-        buffer: SendBuffer,
-        events: &mut VecDeque<CoreEvent>,
-    ) {
+    pub(in super::super) fn wake_every(&mut self, buffer: u64, events: &mut VecDeque<CoreEvent>) {
         let mut waiters = std::mem::take(&mut self.send_waiters);
         let mut kept = 0;
         for at in 0..waiters.len() {
@@ -353,6 +341,7 @@ impl Streams {
             waiters.push(k);
         }
         self.waiters_gone = 0;
+        waiters.reclaim();
         self.send_waiters = waiters;
     }
 
@@ -370,7 +359,7 @@ impl Streams {
     /// Whether the writer of entry `at` would be woken now (debug builds
     /// check the ledger's candidates against it).
     #[cfg(debug_assertions)]
-    pub(in super::super) fn has_room_at(&self, at: usize, buffer: SendBuffer) -> bool {
+    pub(in super::super) fn has_room_at(&self, at: usize, buffer: u64) -> bool {
         let k = self.send_waiters[at];
         self.send(k).is_some_and(|s| {
             s.waiter == Some(entry(at)) && (s.outcome.is_some() || self.send_room(k, buffer) > 0)
@@ -401,9 +390,11 @@ impl Streams {
         {
             return;
         }
-        let Some(send) = self.send_mut(key) else {
+        let domain = self.chunks.domain.as_ref();
+        let Some(send) = self.slab.get_mut(key).and_then(|s| s.send.as_mut()) else {
             return;
         };
+        let send_was_waiting = send.waits.waiting;
         let started = waiting && !send.waits.waiting;
         let ended = !waiting && send.waits.waiting;
         send.waits.waiting = waiting;
@@ -414,6 +405,16 @@ impl Streams {
         let end = send.written;
         let done = send.committed();
         let a = send.waits.age_mut();
+        a.pending = a.pending.saturating_sub(n);
+        if !send_was_waiting
+            && a.wait_end
+                .is_some_and(|end| now.saturating_duration_since(end) > MARK_MERGE)
+        {
+            a.refill = None;
+        }
+        if let Some(r) = &mut a.refill {
+            r.accept(n);
+        }
         // A wait that began before the session became multipath (a writer
         // blocked since before establishment) has no start yet: it starts
         // now rather than never.
@@ -441,12 +442,27 @@ impl Streams {
         while a.marks.front().is_some_and(|&(e, _)| e <= done) {
             a.marks.pop_front();
         }
-        match a.marks.back_mut() {
-            Some(back) if at.saturating_duration_since(back.1) <= MARK_MERGE && back.1 <= at => {
+        if let Some(back) = a.marks.back_mut()
+            && at.saturating_duration_since(back.1) <= MARK_MERGE
+            && back.1 <= at
+        {
+            back.0 = end;
+            return;
+        }
+        if a.marks.len() == a.marks.capacity()
+            && let Some(domain) = domain
+            && !domain.grow_observations::<(u64, Instant)>(&mut a.space, a.marks.capacity(), |n| {
+                a.marks.reserve_exact(n);
+            })
+        {
+            // Preserve the oldest waiting timestamp if the optional
+            // finer-grained timing sample cannot be funded.
+            if let Some(back) = a.marks.back_mut() {
                 back.0 = end;
             }
-            _ => a.marks.push_back((end, at)),
+            return;
         }
+        a.marks.push_back((end, at));
     }
 
     // ---- capacity waits ------------------------------------------------------

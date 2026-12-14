@@ -6,7 +6,10 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
 use tokio::time::Instant;
-use zmux::{Config, PipeIo, Session};
+use zmux::{ClockDomain, Config, MonotonicClock, PipeIo, Session};
+
+#[path = "common/clock.rs"]
+mod clock;
 
 /// What a drain holds (the connection, in an adapter): `gone` once it is
 /// dropped, `ran` once the drain was polled.
@@ -195,14 +198,20 @@ async fn joined_drains_each_keep_their_limit() {
         .with_drain(endless(&short), Duration::from_secs(1))
         .with_drain(endless(&long), LIMIT);
     let server = tokio::spawn(Session::accept(PipeIo::new(b), Config::default()));
-    let client = Session::connect(a, Config::default()).await.unwrap();
+    let (clock, domain) = clock::ManualClock::domain(Duration::ZERO);
+    clock.advance(Duration::from_hours(1));
+    let mut config = Config::default();
+    config.clock_domain = domain;
+    let client = Session::connect(a, config).await.unwrap();
     let server = server.await.unwrap().unwrap();
     client.close().await;
     client.closed().await;
     let ended = Instant::now();
-    wait_gone(&short).await;
+    tokio::time::timeout(LIMIT, wait_gone(&short))
+        .await
+        .unwrap();
     let first = ended.elapsed();
-    wait_gone(&long).await;
+    tokio::time::timeout(LIMIT, wait_gone(&long)).await.unwrap();
     let second = ended.elapsed();
     assert!(short.ran.load(Ordering::SeqCst) && long.ran.load(Ordering::SeqCst));
     assert!(

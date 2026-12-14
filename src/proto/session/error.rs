@@ -16,20 +16,15 @@
 //! `is_retryable` means one thing on every type: the peer did not act on
 //! the operation, so repeating it cannot duplicate anything. Where it must
 //! be repeated depends on the error: on the same session (credit,
-//! `ZMUX_REJECTED`, a pipe operation before establishment) or on a new one
-//! (GOAWAY, and [`SessionError::EarlyDataRejected`], where the new session
-//! must not send early data). A session that ended for any other reason is
-//! not retryable: the peer may have processed some of its data.
+//! `ZMUX_REJECTED`, a pipe operation before establishment) or on another
+//! one (GOAWAY). A session that ended is not retryable: the peer may have
+//! processed some of its data.
 //!
 //! Through [`io::Error`], every session end but a lost or failed
 //! resumption is [`io::ErrorKind::ConnectionAborted`], the timeouts that
-//! end a session and a rejection of early data included (never
-//! [`io::ErrorKind::TimedOut`]: that is a blocking call's own bound);
-//! [`SessionError::in_io`] finds the session
-//! error inside an [`io::Error`] made from any of these types, so
-//! `SessionError::in_io(&e).is_some_and(SessionError::is_early_data_rejected)`
-//! tells a caller that only sees [`io::Error`]s to retry without early
-//! data.
+//! end a session included (never [`io::ErrorKind::TimedOut`]: that is a
+//! blocking call's own bound); [`SessionError::in_io`] finds the session
+//! error inside an [`io::Error`] made from any of these types.
 //!
 //! A blocking call's timeout and its refusal on a thread that drives
 //! sessions are not variants of these types: the std driver's
@@ -138,14 +133,6 @@ pub enum SessionError {
     /// it completed: no session existed, nothing of the peer's early input
     /// was processed, and no `CONNECTION_CLOSE` was sent.
     HandshakeFailed,
-    /// The endpoint sent early data and the peer's parameters show that it
-    /// cannot take it (not a zmux endpoint, or no bidirectional streams
-    /// accepted): the peer processed none of it. The streams may be opened
-    /// again on a new session without early data; this is the one
-    /// termination that [`SessionError::is_retryable`] reports. Through
-    /// [`io::Error`] it is [`io::ErrorKind::ConnectionAborted`]: see
-    /// [`SessionError::in_io`].
-    EarlyDataRejected,
     /// The resume grace period expired while the session was suspended, or a listener limit ended
     /// the suspended session: `CONNECTION_CLOSE(ZMUX_RESUME_TIMEOUT)` when a pipe remains.
     /// A peer's `ZMUX_RESUME_TIMEOUT` is [`SessionError::TransportClosed`].
@@ -237,32 +224,22 @@ impl SessionError {
             | Self::ResumeFailed { remote, .. } => *remote,
             Self::HandshakeTimeout
             | Self::HandshakeFailed
-            | Self::EarlyDataRejected
             | Self::ResumeTimeout { .. }
             | Self::PipesLost { .. } => false,
         }
     }
 
-    /// The peer could not take this session's early data and processed
-    /// none of it: the same streams may be opened again on a new session
-    /// without early data.
-    pub fn is_early_data_rejected(&self) -> bool {
-        matches!(self, Self::EarlyDataRejected)
-    }
-
-    /// Whether what was in flight may be repeated on a new session: only
-    /// for [`SessionError::EarlyDataRejected`] (without early data then),
-    /// since after any other end the peer may have processed some of it.
-    pub fn is_retryable(&self) -> bool {
-        self.is_early_data_rejected()
+    /// Whether what was in flight may be repeated: never, since after any
+    /// end of a session the peer may have processed some of it.
+    pub const fn is_retryable(&self) -> bool {
+        false
     }
 
     /// The session error inside an [`io::Error`] converted from a
     /// [`SessionError`], [`StreamError`], [`OpenError`], [`DatagramError`],
     /// [`PipeError`] or [`ConnectError`](crate::ConnectError), when it holds
-    /// one: how a caller that only sees [`io::Error`]s tells, for example,
-    /// a rejection of early data ([`SessionError::is_early_data_rejected`])
-    /// from other failures.
+    /// one: how a caller that only sees [`io::Error`]s tells how the session
+    /// ended.
     #[must_use]
     pub fn in_io(e: &io::Error) -> Option<&SessionError> {
         let inner = e.get_ref()?;
@@ -301,8 +278,7 @@ impl SessionError {
             Self::IdleTimeout { .. }
             | Self::HandshakeTimeout
             | Self::HandshakeFailed
-            | Self::ResumeTimeout { .. }
-            | Self::EarlyDataRejected => io::ErrorKind::ConnectionAborted,
+            | Self::ResumeTimeout { .. } => io::ErrorKind::ConnectionAborted,
             Self::PipesLost { .. } | Self::ResumeFailed { .. } => io::ErrorKind::ConnectionReset,
         }
     }
@@ -343,9 +319,6 @@ impl fmt::Display for SessionError {
             Self::IdleTimeout { remote } => write!(f, "idle timeout ({})", side(*remote)),
             Self::HandshakeTimeout => f.write_str("handshake timeout"),
             Self::HandshakeFailed => f.write_str("carrier handshake failed"),
-            Self::EarlyDataRejected => f.write_str(
-                "early data rejected: the peer processed none of it; retry on a new session without early data",
-            ),
             Self::ResumeTimeout { last } => {
                 f.write_str("resume timeout")?;
                 last.map_or(Ok(()), |l| write!(f, " (last pipe: {l})"))
@@ -465,7 +438,7 @@ pub enum StreamError {
     /// This direction was already closed locally (finished, reset or
     /// stopped).
     ClosedLocally,
-    /// A setting's argument is not valid (a receive window below 4 KiB, or
+    /// A setting's argument is not valid (a receive window of 0, or
     /// whose nonzero maximum is below its initial window); nothing was
     /// changed.
     InvalidArgument,
@@ -480,23 +453,20 @@ pub enum StreamError {
     Blocked,
     /// An external read lease could not be reserved. No bytes were consumed.
     BorrowLimit,
-    /// The backing to write is larger than the memory domain can hold.
-    MemoryBudget,
+    /// A write could not obtain its physical grant.
+    MemoryBudget {
+        /// No independent release can fund even the minimum unit.
+        permanent: bool,
+    },
     /// The session ended.
     SessionLost(SessionError),
 }
 
 impl StreamError {
     /// Whether the stream may be opened again, its data unprocessed by the
-    /// peer: `ZMUX_REJECTED`, a GOAWAY (on another session), or a session
-    /// lost to [`SessionError::EarlyDataRejected`] (on a new session
-    /// without early data).
+    /// peer: `ZMUX_REJECTED` or a GOAWAY (on another session).
     pub fn is_retryable(&self) -> bool {
-        match self {
-            Self::Rejected | Self::GoingAway => true,
-            Self::SessionLost(e) => e.is_retryable(),
-            _ => false,
-        }
+        matches!(self, Self::Rejected | Self::GoingAway)
     }
 
     fn kind(&self) -> io::ErrorKind {
@@ -505,9 +475,8 @@ impl StreamError {
             Self::Rejected | Self::GoingAway => io::ErrorKind::ConnectionRefused,
             Self::ClosedLocally | Self::NotEstablished => io::ErrorKind::NotConnected,
             Self::NotNegotiated => io::ErrorKind::Unsupported,
-            Self::PreambleTooLarge { .. } | Self::InvalidArgument | Self::MemoryBudget => {
-                io::ErrorKind::InvalidInput
-            }
+            Self::MemoryBudget { .. } => io::ErrorKind::OutOfMemory,
+            Self::PreambleTooLarge { .. } | Self::InvalidArgument => io::ErrorKind::InvalidInput,
             Self::Blocked | Self::BorrowLimit => io::ErrorKind::WouldBlock,
             Self::SessionLost(e) => e.kind(),
         }
@@ -528,7 +497,7 @@ impl fmt::Display for StreamError {
             Self::NotEstablished => f.write_str("session not established"),
             Self::Blocked => f.write_str("waiting for stream credit"),
             Self::BorrowLimit => f.write_str("stream read lease limit reached"),
-            Self::MemoryBudget => f.write_str("stream write backing exceeds the memory budget"),
+            Self::MemoryBudget { .. } => f.write_str("insufficient stream write memory"),
             Self::SessionLost(e) => write!(f, "session lost: {e}"),
         }
     }
@@ -584,15 +553,10 @@ pub enum OpenError {
 }
 
 impl OpenError {
-    /// Whether opening may succeed later (credit), on another session
-    /// (GOAWAY), or on a new session without early data
-    /// ([`SessionError::EarlyDataRejected`]).
+    /// Whether opening may succeed later (credit) or on another session
+    /// (GOAWAY).
     pub fn is_retryable(&self) -> bool {
-        match self {
-            Self::Blocked | Self::GoingAway => true,
-            Self::SessionLost(e) => e.is_retryable(),
-            _ => false,
-        }
+        matches!(self, Self::Blocked | Self::GoingAway)
     }
 }
 
@@ -641,6 +605,8 @@ impl From<OpenError> for io::Error {
 #[derive(Debug, Clone, PartialEq, Eq)]
 #[non_exhaustive]
 pub enum DatagramError {
+    /// No physical grant was available. No queued packet was evicted.
+    ResourceExhausted,
     /// The effective options are incompatible or exceed the owner clock.
     InvalidOptions(InvalidConfig),
     /// Local admission dropped the original for this reason.
@@ -666,11 +632,11 @@ pub enum DatagramError {
 }
 
 impl DatagramError {
-    /// Whether sending may succeed if retried: only on a new session after
-    /// a session lost to [`SessionError::EarlyDataRejected`] (the queue
-    /// drops the oldest datagram instead of refusing a new one).
-    pub fn is_retryable(&self) -> bool {
-        matches!(self, Self::SessionLost(e) if e.is_retryable())
+    /// Whether sending may succeed if retried: never (the queue drops the
+    /// oldest datagram instead of refusing a new one, and a session that
+    /// ended is not retryable).
+    pub const fn is_retryable(&self) -> bool {
+        false
     }
 }
 
@@ -678,6 +644,7 @@ impl fmt::Display for DatagramError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             Self::InvalidOptions(e) => e.fmt(f),
+            Self::ResourceExhausted => f.write_str("insufficient datagram memory"),
             Self::Dropped(reason) => write!(f, "datagram dropped: {reason:?}"),
             Self::NotNegotiated => f.write_str("datagrams not negotiated with the peer"),
             Self::SequenceExhausted => f.write_str("datagram sequence space exhausted"),
@@ -702,6 +669,7 @@ impl std::error::Error for DatagramError {
 impl From<DatagramError> for io::Error {
     fn from(e: DatagramError) -> Self {
         let kind = match &e {
+            DatagramError::ResourceExhausted => io::ErrorKind::OutOfMemory,
             DatagramError::NotNegotiated => io::ErrorKind::Unsupported,
             DatagramError::Dropped(reason) => match reason {
                 super::DatagramDrop::Deadline => io::ErrorKind::TimedOut,
@@ -814,17 +782,15 @@ impl PipeError {
     /// Whether the operation may succeed if retried: once the session is
     /// established ([`PipeError::NotEstablished`]), after the join backoff
     /// ([`PipeError::Deferred`]), once the join keys are in place
-    /// ([`PipeError::JoinPending`]), or as the session error says
-    /// ([`PipeError::SessionLost`]).
+    /// ([`PipeError::JoinPending`]).
     pub fn is_retryable(&self) -> bool {
-        match self {
+        matches!(
+            self,
             Self::NotEstablished
-            | Self::Deferred
-            | Self::JoinPending(_)
-            | Self::NoDirectionCoverage => true,
-            Self::SessionLost(e) => e.is_retryable(),
-            _ => false,
-        }
+                | Self::Deferred
+                | Self::JoinPending(_)
+                | Self::NoDirectionCoverage
+        )
     }
 }
 
@@ -901,27 +867,6 @@ mod tests {
     use super::*;
     use crate::proto::Error;
 
-    /// A rejection of early data is retryable on every error type and found
-    /// again inside the [`io::Error`]s they convert into.
-    #[test]
-    fn early_data_rejected_is_retryable_through_io() {
-        let rejected = SessionError::EarlyDataRejected;
-        assert!(rejected.is_retryable());
-        assert!(!SessionError::HandshakeTimeout.is_retryable());
-        assert!(StreamError::SessionLost(rejected.clone()).is_retryable());
-        assert!(OpenError::SessionLost(rejected.clone()).is_retryable());
-        assert!(crate::ConnectError::SessionLost(rejected.clone()).is_retryable());
-        for e in [
-            io::Error::from(rejected.clone()),
-            io::Error::from(StreamError::SessionLost(rejected.clone())),
-            io::Error::from(OpenError::SessionLost(rejected.clone())),
-            io::Error::from(crate::ConnectError::SessionLost(rejected)),
-        ] {
-            assert!(SessionError::in_io(&e).is_some_and(SessionError::is_early_data_rejected));
-        }
-        assert!(SessionError::in_io(&io::Error::other("x")).is_none());
-    }
-
     /// A Reason Phrase's diagnostic line is split off when it parses;
     /// unknown keys are ignored, and a last line that does not parse leaves
     /// the phrase plain text.
@@ -959,5 +904,95 @@ mod tests {
         let (reason, details) = split_reason(Bytes::from(e.reason_phrase()));
         assert_eq!(&reason[..], b"out of order");
         assert_eq!(details, e.details().collect::<Vec<_>>());
+    }
+}
+
+/// Why a packet operation failed.
+#[derive(Debug, Clone, PartialEq, Eq)]
+#[non_exhaustive]
+pub enum PacketError {
+    /// Protected entries prevent logical admission.
+    QueueOverflow,
+    /// The physical commitment would exceed the live budget.
+    ResourceExhausted,
+    /// The stream or session is closed.
+    Closed,
+    /// The payload is larger than `max`: the stream's packet bound, or for
+    /// [`super::SendPolicy::DatagramOnly`] the stream's largest datagram now.
+    TooLarge {
+        /// The largest payload.
+        max: usize,
+    },
+    /// The Context ID is not below 2^62.
+    InvalidContext,
+    /// [`super::SendPolicy::DatagramOnly`] without datagrams on the session.
+    NotNegotiated,
+    /// The peer's bytes were malformed (a capsule above the bound, or the
+    /// stream ended inside one): the stream was reset and stopped with
+    /// `ZMUX_PACKET_ERROR`.
+    Malformed,
+    /// The stream failed.
+    Stream(StreamError),
+    /// The stream's datagram could not be sent.
+    Datagram(DatagramError),
+}
+
+impl fmt::Display for PacketError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::QueueOverflow => f.write_str("datagram queue full"),
+            Self::ResourceExhausted => f.write_str("insufficient packet memory"),
+            Self::Closed => f.write_str("packet stream closed"),
+            Self::TooLarge { max } => write!(f, "packet larger than {max} bytes"),
+            Self::InvalidContext => f.write_str("context ID out of range"),
+            Self::NotNegotiated => f.write_str("datagrams not in use on the session"),
+            Self::Malformed => f.write_str("malformed packet stream"),
+            Self::Stream(e) => write!(f, "stream: {e}"),
+            Self::Datagram(e) => write!(f, "datagram: {e}"),
+        }
+    }
+}
+
+impl std::error::Error for PacketError {
+    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+        match self {
+            Self::Stream(e) => Some(e),
+            Self::Datagram(e) => Some(e),
+            _ => None,
+        }
+    }
+}
+
+impl From<StreamError> for PacketError {
+    fn from(e: StreamError) -> Self {
+        Self::Stream(e)
+    }
+}
+
+impl From<PacketError> for io::Error {
+    fn from(e: PacketError) -> Self {
+        match e {
+            PacketError::Stream(s) => s.into(),
+            PacketError::Datagram(d) => d.into(),
+            PacketError::ResourceExhausted => Self::new(io::ErrorKind::OutOfMemory, e),
+            PacketError::Closed => Self::new(io::ErrorKind::NotConnected, e),
+            PacketError::QueueOverflow => Self::new(io::ErrorKind::WouldBlock, e),
+            PacketError::Malformed => Self::new(io::ErrorKind::InvalidData, e),
+            PacketError::NotNegotiated => Self::new(io::ErrorKind::Unsupported, e),
+            _ => Self::new(io::ErrorKind::InvalidInput, e),
+        }
+    }
+}
+
+impl From<DatagramError> for PacketError {
+    fn from(e: DatagramError) -> Self {
+        match e {
+            DatagramError::ResourceExhausted => Self::ResourceExhausted,
+            DatagramError::Dropped(super::DatagramDrop::QueueOverflow) => Self::QueueOverflow,
+            DatagramError::ClosedStream | DatagramError::SessionLost(_) => Self::Closed,
+            DatagramError::TooLarge { max } => Self::TooLarge { max },
+            DatagramError::NotNegotiated => Self::NotNegotiated,
+            other => Self::Datagram(other),
+        }
     }
 }

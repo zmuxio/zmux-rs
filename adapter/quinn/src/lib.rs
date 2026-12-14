@@ -265,6 +265,10 @@ pub struct Options {
     /// [`zmux::adapter::DIAL_TIMEOUT`], 10 s); one not done within it fails
     /// with `TimedOut`.
     pub timeout: std::time::Duration,
+    /// Server with [`Options::with_zero_rtt`]: the 0-RTT data it accepts is
+    /// bound to a plain QMux resumption context (off by default;
+    /// [`Options::with_plain_qmux_resumption`]).
+    pub plain_qmux_resumption: bool,
 }
 
 impl Default for Options {
@@ -274,6 +278,7 @@ impl Default for Options {
             zero_rtt: None,
             carrier_credential: None,
             timeout: zmux::adapter::DIAL_TIMEOUT,
+            plain_qmux_resumption: false,
         }
     }
 }
@@ -481,6 +486,19 @@ impl Options {
     #[must_use]
     pub fn with_zero_rtt(mut self, memory: ParameterMemory) -> Self {
         self.zero_rtt = Some(memory);
+        self
+    }
+
+    /// Server with [`Options::with_zero_rtt`]: every ticket this server
+    /// issues, and so all the 0-RTT data it accepts, belongs to a plain
+    /// QMux resumption context: the endpoint serves plain QMux clients
+    /// alone under its ticket keys. This is the carrier's evidence that lets
+    /// a plain QMux client open streams in 0-RTT (SPEC.md Section 6.1);
+    /// without it the context is unknown and 0-RTT data carries no
+    /// application frame, closing the session with `PROTOCOL_VIOLATION`.
+    #[must_use]
+    pub fn with_plain_qmux_resumption(mut self) -> Self {
+        self.plain_qmux_resumption = true;
         self
     }
 
@@ -783,9 +801,12 @@ async fn establish(
     memory: Option<ParameterMemory>,
     server_name: &str,
 ) -> Result<Session, ConnectError> {
-    let wait = config.handshake_wait();
+    let deadline = config
+        .clock_domain
+        .now()
+        .checked_add(config.handshake_wait());
     let session = Session::connect(pipe, config).await?;
-    remember(&session, memory, server_name, wait);
+    remember(&session, memory, server_name, deadline);
     Ok(session)
 }
 
@@ -796,7 +817,7 @@ fn remember(
     session: &Session,
     memory: Option<ParameterMemory>,
     server_name: &str,
-    wait: std::time::Duration,
+    deadline: Option<std::time::Instant>,
 ) {
     let Some(memory) = memory else {
         return;
@@ -805,10 +826,12 @@ fn remember(
         memory.set(server_name, tp);
         return;
     }
+    let clock = session.clock_domain();
     let (session, name) = (session.clone(), server_name.to_owned());
     tokio::spawn(async move {
         // Bounded by the handshake timeout; ends with the session.
-        if let Ok(Ok(())) = tokio::time::timeout(wait, session.established()).await
+        if let Some(Ok(())) =
+            zmux::adapter::while_open(clock.sleep_until(deadline), session.established()).await
             && let Some(tp) = session.adapter().parameters_to_remember()
         {
             memory.set(&name, tp);
@@ -877,41 +900,55 @@ pub async fn serve(listener: Listener, endpoint: Endpoint, options: Options) {
         move || async move { endpoint.accept().await.map(Ok) },
         move |incoming: quinn::Incoming| {
             let entry = listener.adapter().enter(incoming.remote_address(), None);
+            let clock = listener.adapter().clock_domain().clone();
             let charge = entry
                 .as_ref()
                 .and_then(|_| listener.adapter().reserve_memory(window).ok());
             async move {
                 // Refused at its source's limit: dropped, the incoming
                 // connection is refused.
-                let entry = entry.ok_or(())?;
+                let mut entry = entry.ok_or(())?;
                 let Some(charge) = charge else {
                     entry.release();
                     return Err(());
                 };
                 let connecting = incoming.accept().map_err(drop)?;
-                if zero_rtt {
-                    return match connecting.into_0rtt() {
-                        Ok((conn, done)) => {
-                            let (tx, rx) = tokio::sync::watch::channel(false);
-                            let watched = conn.clone();
-                            tokio::spawn(async move {
-                                // On a server it resolves with whether 0-RTT
-                                // was accepted, and false when the handshake
-                                // failed, the connection closing then: only
-                                // the close tells the two apart. A failed
-                                // handshake leaves the value false.
-                                if done.await || watched.close_reason().is_none() {
-                                    let _ = tx.send(true);
+                let conn = if zero_rtt {
+                    match connecting.into_0rtt() {
+                        Ok((conn, mut done)) => {
+                            // Keep the original setup budget until the handshake finishes,
+                            // even when the first stream can already send parameters.
+                            tokio::select! {
+                                biased;
+                                accepted = &mut done => {
+                                    if !accepted && conn.close_reason().is_some() {
+                                        return Err(());
+                                    }
                                 }
-                            });
-                            Ok::<_, ()>((conn, Some(rx), entry, charge))
+                                first = conn.accept_bi() => {
+                                    let first = first.map_err(drop)?;
+                                    let (tx, rx) = tokio::sync::watch::channel(None);
+                                    let watched = conn.clone();
+                                    let deadline = entry.setup_deadline();
+                                    tokio::spawn(async move {
+                                        if let Some(accepted) = zmux::adapter::while_open(clock.sleep_until(deadline), done).await
+                                            && (accepted || watched.close_reason().is_none())
+                                        {
+                                            tx.send_replace(Some(clock.now()));
+                                        }
+                                    });
+                                    return Ok((conn, Some((rx, first)), entry, charge));
+                                }
+                            }
+                            conn
                         }
-                        Err(connecting) => {
-                            Ok((connecting.await.map_err(drop)?, None, entry, charge))
-                        }
-                    };
-                }
-                Ok::<_, ()>((connecting.await.map_err(drop)?, None, entry, charge))
+                        Err(connecting) => connecting.await.map_err(drop)?,
+                    }
+                } else {
+                    connecting.await.map_err(drop)?
+                };
+                entry.handshake_complete();
+                Ok::<_, ()>((conn, None, entry, charge))
             }
         },
         move |listener, (conn, handshake, entry, charge): (Connection, _, Entry, _)| {
@@ -983,7 +1020,7 @@ pub fn adopt_connection(
         conn.close(VarInt::from_u32(0), b"");
         return Err(error);
     }
-    let Some(entry) = listener.adapter().enter(conn.remote_address(), None) else {
+    let Some(mut entry) = listener.adapter().enter(conn.remote_address(), None) else {
         conn.close(VarInt::from_u32(0), b"");
         return if listener.adapter().is_closed() {
             Err(io::ErrorKind::NotConnected.into())
@@ -991,6 +1028,7 @@ pub fn adopt_connection(
             Ok(None)
         };
     };
+    entry.handshake_complete();
     let Ok(charge) = listener.adapter().reserve_memory(window) else {
         entry.release();
         conn.close(VarInt::from_u32(0), b"");
@@ -1009,12 +1047,25 @@ pub fn adopt_connection(
 
 pub use parts::ConnectionService as ConnService;
 
+type Completion = tokio::sync::watch::Receiver<Option<std::time::Instant>>;
+type EarlyStream = (Completion, (quinn::SendStream, quinn::RecvStream));
+
+fn gated(io: PipeIo, mut completion: Completion) -> PipeIo {
+    io.with_handshake_gate(async move {
+        let time = completion
+            .wait_for(Option::is_some)
+            .await
+            .map_err(io::Error::other)?;
+        Ok(time.expect("completed handshake"))
+    })
+}
+
 /// Serves `conn` for `listener`. `owned` is whether zmux accepted or dialed
 /// the connection itself and so closes it once its last pipe is gone; a
 /// connection a host handed over stays the host's to close.
 fn start_service(
     conn: Connection,
-    handshake: Option<tokio::sync::watch::Receiver<bool>>,
+    early: Option<EarlyStream>,
     entry: Entry,
     listener: Listener,
     options: &Options,
@@ -1032,7 +1083,10 @@ fn start_service(
                 entry,
                 move |first| async move {
                     provenance?;
-                    let (send, recv) = conn.accept_bi().await.map_err(io::Error::other)?;
+                    let (handshake, (send, recv)) = match early {
+                        Some((completion, pair)) => (Some(completion), pair),
+                        None => (None, conn.accept_bi().await.map_err(io::Error::other)?),
+                    };
                     let stream_id = u64::from(recv.id());
                     let info = metadata.server_carrier_info_before(
                         &conn,
@@ -1048,7 +1102,7 @@ fn start_service(
                                 Some(charge),
                                 options.windows.lanes,
                                 0,
-                                handshake,
+                                handshake.map(|h| (h, options.plain_qmux_resumption)),
                                 None,
                             );
                             if !owned {
@@ -1075,9 +1129,44 @@ fn start_service(
 }
 
 #[cfg(test)]
+use zmux::{ClockDomain, MonotonicClock};
+
+#[cfg(test)]
+#[path = "../../../tests/common/clock.rs"]
+mod test_clock;
+
+#[cfg(test)]
 mod delivery_tests {
     use super::*;
     use std::time::Duration;
+
+    #[tokio::test]
+    async fn early_uni_record_waits_for_the_connection_handshake() {
+        let (clock, domain) = test_clock::ManualClock::domain(Duration::ZERO);
+        let mut timers = clock.registrations();
+        let mut config = zmux::Config::default();
+        config.clock_domain = domain.clone();
+        let limits = zmux::ListenerConfig::default();
+        let record = limits.limits.first_record_timeout;
+        let handshake = limits.handshake_timeout;
+        let listener = Listener::new(config, limits).unwrap();
+        let (send, recv) = tokio::sync::watch::channel(None);
+        let (_peer, lane) = tokio::io::duplex(64);
+        let io = gated(PipeIo::reader(lane), recv);
+        let mut setup = pin!(listener.handle_pipe(io, PipeHint::default()));
+        let mut cx = Context::from_waker(std::task::Waker::noop());
+        assert!(setup.as_mut().poll(&mut cx).is_pending());
+        assert_eq!(timers.try_recv().unwrap(), domain.now() + handshake);
+        clock.advance(record * 2);
+        assert!(setup.as_mut().poll(&mut cx).is_pending());
+        let completed = domain.now();
+        send.send_replace(Some(completed));
+        clock.advance(record / 2);
+        assert!(setup.as_mut().poll(&mut cx).is_pending());
+        assert_eq!(timers.try_recv().unwrap(), completed + record);
+        clock.advance(record / 2);
+        assert_eq!(setup.await, Err(zmux::HandleError::TimedOut));
+    }
 
     #[tokio::test]
     async fn stopping_before_the_first_stream_releases_the_entry() {
@@ -1177,9 +1266,12 @@ struct Inner {
     /// when taken, so that the queue holds no reference to this state).
     accepted: parts::AcceptQueue<(Send, Recv)>,
     _charge: Option<MemoryCharge>,
-    /// A server connection taken in 0-RTT: true once its handshake
+    /// A server connection taken in 0-RTT: timestamp once its handshake
     /// completed; pipes opened before carry replayable data.
-    handshake: Option<tokio::sync::watch::Receiver<bool>>,
+    handshake: Option<Completion>,
+    /// Its 0-RTT data is bound to a plain QMux resumption context
+    /// ([`Options::with_plain_qmux_resumption`]).
+    plain_qmux_early: bool,
     /// The connection's QUIC datagrams, the channels of its pipes.
     datagrams: Arc<ConnectionDatagrams>,
     close: parts::ConnectionClose,
@@ -1362,7 +1454,7 @@ impl Carrier {
         charge: Option<MemoryCharge>,
         lanes: u32,
         own_charge: u64,
-        handshake: Option<tokio::sync::watch::Receiver<bool>>,
+        handshake: Option<(Completion, bool)>,
         borrowed: Option<(tokio::sync::oneshot::Sender<()>, Arc<BorrowedReceiver>)>,
     ) -> Self {
         conn.set_max_concurrent_uni_streams(VarInt::from_u32(lanes));
@@ -1380,7 +1472,8 @@ impl Carrier {
             server_name: Handshake::of(conn).server_name,
             accepted,
             _charge: charge,
-            handshake,
+            plain_qmux_early: handshake.as_ref().is_some_and(|h| h.1),
+            handshake: handshake.map(|h| h.0),
             datagrams: ConnectionDatagrams::with_receiver(conn.clone(), receiver),
             close: parts::ConnectionClose::default(),
             _stop_borrowed_lanes: stop_borrowed_lanes,
@@ -1474,10 +1567,7 @@ impl Inner {
         let exporter = Arc::downgrade(self);
         // The handshake notification task can lag a stream accepted in 1-RTT.
         let early_stream = recv.get_ref().stream.is_0rtt();
-        let completed = self
-            .handshake
-            .clone()
-            .filter(|h| early_stream && !*h.borrow());
+        let completed = self.handshake.clone().filter(|_| early_stream);
         let io = with_packet_counters(parts::pipe(send, recv, self.clone()), self, |inner| {
             &inner.conn
         })
@@ -1499,18 +1589,24 @@ impl Inner {
             Some(a) => io.with_protocol(a.clone()),
             None => io,
         };
-        let io = match self
-            .handshake
-            .clone()
-            .filter(|h| early_stream && !*h.borrow())
-        {
+        let io = match completed.clone() {
+            Some(h) if h.borrow().is_some() => gated(io, h),
             // Opened in 0-RTT: replayable until the handshake completes.
-            Some(h) => io.with_early_data_in(move || {
-                let mut h = h.clone();
-                async move {
-                    let _ = h.wait_for(|done| *done).await;
+            Some(h) => {
+                let gate = h.clone();
+                let io = io.with_early_data_in(move || {
+                    let mut h = h.clone();
+                    async move {
+                        let _ = h.wait_for(Option::is_some).await;
+                    }
+                });
+                let io = gated(io, gate);
+                if self.plain_qmux_early {
+                    io.with_plain_qmux_early_context()
+                } else {
+                    io
                 }
-            }),
+            }
             None => io,
         };
         io.with_lane_opener(move || {
@@ -1522,7 +1618,7 @@ impl Inner {
         })
         .with_carrier_secure()
         .with_exporter(move |label, context, out| {
-            completed.as_ref().is_none_or(|h| *h.borrow())
+            completed.as_ref().is_none_or(|h| h.borrow().is_some())
                 && exporter.upgrade().is_some_and(|inner| {
                     inner
                         .conn
@@ -1672,6 +1768,15 @@ impl parts::StreamConn for QuinnStreams {
 impl parts::CarrierState<QuinnSend, QuinnRecv> for Inner {
     fn pipe(self: &Arc<Self>, send: Send, recv: Recv) -> PipeIo {
         Inner::pipe(self, send, recv)
+    }
+
+    fn lane_reader(&self, recv: Recv) -> PipeIo {
+        let early = recv.get_ref().stream.is_0rtt();
+        let io = PipeIo::reader(recv).with_carrier_transport(self.kind(), self.id());
+        match self.handshake.clone().filter(|_| early) {
+            Some(h) => gated(io, h),
+            None => io,
+        }
     }
 
     fn conn_id(&self) -> CarrierConnId {

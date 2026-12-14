@@ -25,7 +25,7 @@ use super::output::{BatchLog, LanePick, Records, SinglePick};
 use super::rtt::{MP_WRITE_CALL_MIN, MP_WRITE_CALL_SPAN, RTT_PROBE_GAP, WRITE_CALL_MAX};
 use super::sched::Picks;
 use super::stream::Offer;
-use super::streams::SendBuffer;
+
 use super::tier::Gate;
 #[allow(clippy::wildcard_imports)]
 use super::*;
@@ -88,11 +88,33 @@ impl SessionCore {
 
 // The forks between the two modes' handling of the same event.
 impl SessionCore {
-    /// A direction's sent bytes were dropped: those it retained no longer
-    /// count.
-    pub(super) fn release_retained(&mut self, n: u64) {
-        if let Some(mp) = self.mp.as_deref_mut() {
-            mp.release(n);
+    pub(super) fn preamble_change(&mut self, added: u64, removed: u64) {
+        if added == removed {
+            return;
+        }
+        let p = &mut self.streams.send_flow_mut().preamble_unsent;
+        *p = *p - removed + added;
+        if let Some(domain) = self.write_domain() {
+            domain.update(|g| g.preamble_unsent = g.preamble_unsent - removed + added);
+        }
+    }
+
+    /// One accounting transition per distinct range. Replicas and
+    /// reinjection never enter this path.
+    pub(super) fn flight_change(&mut self, before: (u64, u64), after: (u64, u64)) {
+        let Some(mp) = self.mp.as_deref_mut() else {
+            return;
+        };
+        mp.change_flight(before, after);
+        let f = &mut self.streams.send_flow_mut().flight;
+        f.0 = f.0 - before.0 + after.0;
+        f.1 = f.1 - before.1 + after.1;
+        if let Some(domain) = self.write_domain() {
+            domain.update(|g| {
+                g.flight_bytes = g.flight_bytes - before.0 + after.0;
+                g.retained = g.retained - before.1 + after.1;
+                g.preamble_in_flight = g.flight_bytes - g.retained;
+            });
         }
     }
 
@@ -242,9 +264,7 @@ impl SessionCore {
         {
             return r;
         }
-        self.srtt
-            .filter(|rtt| !rtt.is_zero())
-            .unwrap_or(Duration::from_millis(333))
+        self.srtt.unwrap_or(Duration::from_millis(333))
     }
 }
 
@@ -256,16 +276,15 @@ impl SessionCore {
     /// 25 %, never above the carrier's send buffer.
     pub fn notsent_lowat(&self, pipe: PipeId) -> u64 {
         const SINGLE: u64 = 128 * 1024;
-        const MULTI: u64 = 32 * 1024;
         if self.mp.is_some() {
             let Some(o) = self.out_ref(pipe.0) else {
-                return MULTI;
+                return sched::NOTSENT_LOWAT;
             };
             let Some(rtt) = o.min_rtt() else {
-                return MULTI;
+                return sched::NOTSENT_LOWAT;
             };
             let term = u64_sat(f64_of(o.est().rate) * rtt.as_secs_f64() / 8.0);
-            return MULTI.max(term);
+            return sched::NOTSENT_LOWAT.max(term);
         }
         let Some(rtt) = self.session_rtt_min() else {
             return SINGLE;
@@ -293,45 +312,25 @@ impl SessionCore {
 }
 
 impl SessionCore {
-    /// The RTT input of auto-tuning for a scope (`key` a stream, `None` the
-    /// session): on a single pipe the
-    /// carrier's minimum RTT, else the credit-loop minimum (300 s, `QX_PING`
-    /// samples included); in a multipath session the largest `pipe_min_rtt`
-    /// of the pipes the scope's data arrived on in the last 4 intervals.
-    /// Either is raised to the scope's recent blocked credit-loop round
-    /// trip: a minimum older than a path change (the path grew longer)
-    /// would otherwise hold the window below the path's BDP, and the
-    /// window-limited arrival rate would never raise it.
+    /// Only independent RTT samples can establish the base. A multipath
+    /// scope remembers the last four intervals of active inbound classes.
     pub(super) fn autotune_rtt(&self, key: Option<StreamKey>) -> Option<Duration> {
         if let Some(r) = self.config.hooks.rtt {
             return Some(r);
         }
-        let (seen, looped) = if let Some(k) = key {
-            self.streams
-                .recv(k)
-                .map_or((None, None), |r| (r.tuner.rtt_seen(), r.tuner.loop_rtt()))
-        } else {
-            let t = &self.streams.recv_flow().tuner;
-            (t.rtt_seen(), t.loop_rtt())
-        };
-        let base = if self.mp.is_some() {
-            seen
-        } else {
-            self.session_rtt_min()
-        };
-        base.max(looped)
-    }
-}
-
-impl SessionCore {
-    /// The session send buffer in force: `send_buffer`, grown to the
-    /// retransmit budget in a multipath session up to `send_buffer_max`.
-    pub(super) fn session_send_buffer(&self) -> u64 {
-        let b = self.config.send_buffer;
         if self.mp.is_none() {
-            return b;
+            self.carrier_rtt.or(self.independent_min.get())
+        } else if let Some(k) = key {
+            self.streams
+                .recv(k)?
+                .tuner
+                .current_class(self.inbound_generation())
+        } else {
+            self.streams
+                .recv_flow()
+                .tuner
+                .current_class(self.inbound_generation())
         }
-        b.max(self.retransmit_budget())
     }
 }
 
@@ -511,12 +510,18 @@ impl SessionCore {
             })
         }) || self.shape_instance(id).is_some()
             || self.out_ref(id).is_some_and(|out| self.paced(out) || out.est().rate_lo.is_some());
+        let domain = self.mp.as_ref().and_then(|_| self.write_domain()).cloned();
         let Some(o) = self.atts.get_mut(id).and_then(Attachment::out_mut) else {
             return;
         };
         let base = o.sent();
         if let Some(mp) = self.mp.as_deref_mut() {
             let (m, repair) = mp.batch_and_repairs();
+            if total != 0
+                && let Some(ledger) = domain.as_ref()
+            {
+                o.fund_batches(ledger, !m.txactivity.is_empty());
+            }
             m.new_data = false;
             m.txlog_new = false;
             let ends = out.records();
@@ -529,12 +534,15 @@ impl SessionCore {
                     if off == 0 && len > 0 && send.mp().logged_to == 0 {
                         repair.note_opening(key);
                     }
-                    send.mp_mut().carry(stream::Carry {
-                        off,
-                        end: off + len,
-                        pipe: id,
-                        pos: base + end,
-                    });
+                    send.mp_mut().carry(
+                        stream::Carry {
+                            off,
+                            end: off + len,
+                            pipe: id,
+                            pos: base + end,
+                        },
+                        domain.as_ref(),
+                    );
                 }
             }
             for idx in m.txactivity.drain(..) {
@@ -614,7 +622,7 @@ impl SessionCore {
                 w.out.track_handoff(handoff, splice_handoff::Medium::Record);
             }
             self.dispatch_datagram_replica(route, i);
-            self.emit_datagram_record(w, last, prefix, &data, false);
+            self.emit_datagram_record(w, last, prefix, data, false);
         } else {
             let packet = self.dgram().send.get(i).expect("selected flow head");
             let prefix = self
@@ -636,7 +644,7 @@ impl SessionCore {
             }
             self.datagram_dispatched(route, &packet);
             Self::spend_data_room(&mut self.pace_left, w, len);
-            self.emit_datagram_record(w, last, prefix, &packet.data, true);
+            self.emit_datagram_record(w, last, prefix, packet.data, true);
             self.datagram_sent(flow, len);
             if !self.dgram().send.is_empty() && self.features.carrier_datagrams {
                 self.channel_kick();
@@ -666,7 +674,7 @@ impl SessionCore {
         w: &mut Records<'_>,
         last: bool,
         prefix: DatagramPrefix,
-        data: &[u8],
+        data: Chunk,
         original: bool,
     ) {
         let mut header = [0u8; 9 + 24];
@@ -689,7 +697,13 @@ impl SessionCore {
             self.shape_tail(w, n + data.len());
         }
         w.out.push_bytes(&header[..n]);
-        w.payload(data);
+        // Keep the write reservation with the payload through carrier
+        // handoff. Small bodies coalesce with the header as for STREAM.
+        if data.len() >= transmit::COPY_THRESHOLD {
+            w.out.push_shared(data);
+        } else {
+            w.payload(&data);
+        }
         w.activity = true;
         w.traffic = true;
         w.elicit();
@@ -802,7 +816,7 @@ impl SessionCore {
             // Carrier early data may still be rejected and sent again.
             return;
         }
-        self.streams.settle_local_recv(key);
+        self.settle_local_recv(key);
         let Some(s) = self.streams.get(key) else {
             return;
         };
@@ -822,13 +836,13 @@ impl SessionCore {
         }
         // A handle that outlives the stream keeps its final statistics and
         // settings.
-        if let Some(slot) = s.final_snapshot.clone()
-            && Arc::strong_count(&slot) > 1
+        if let Some(slot) = s.final_snapshot.as_ref().and_then(std::sync::Weak::upgrade)
             && let Some(stats) = self.stream_stats(key)
             && let Some(settings) = self.stream_settings(key)
         {
-            let _ = slot.set(StreamFinal { stats, settings });
+            let _ = slot.last.set(Box::new(StreamFinal { stats, settings }));
         }
+        self.clear_stream_datagrams(key);
         let Some(mut s) = self.streams.remove(key) else {
             return;
         };
@@ -857,22 +871,19 @@ impl SessionCore {
             self.credit_received(0, 0, owed);
         }
         if let Some(send) = &s.send {
-            self.release_retained(send.unacked());
+            self.preamble_change(0, send.preamble_left as u64);
+            self.flight_change(send.flight(), (0, 0));
         }
-        if let Some(d) = &s.datagrams
-            && d.bytes > 0
-        {
-            self.dgram_mut().stream_bytes -= d.bytes;
-        }
-        let local_receive = s.local && s.recv.is_some();
+        let local = s.local.then_some(s.dir);
         let peer_direction = (!s.local).then(|| di(s.dir));
         self.streams.recycle(s);
-        if local_receive {
-            self.release_local_receive();
+        if let Some(dir) = local {
+            self.release_local_slot(dir);
         }
         if let Some(d) = peer_direction {
             self.stream_count_credit(d);
         }
+        self.settle_receive();
         if self.streams.memory_pressure() {
             self.reclaim_receive_space(false);
         }
@@ -886,7 +897,6 @@ impl SessionCore {
         let cover = self.injection_counts();
         let (record_splits, record_split_rejected_overhead_limit) = self.record_split_counts(None);
         let mut s = SessionStats {
-            grants: self.shape_grant_stats(None),
             record_splits,
             record_split_rejected_overhead_limit,
             injection_accepted_requests: cover.accepted,
@@ -895,7 +905,7 @@ impl SessionCore {
             injection_rejected_disabled: cover.disabled,
             injection_rejected_rate_limit: cover.rate_limit,
             injection_rejected_clipped_room: cover.clipped_room,
-            injection_rejected_insufficient_cover_credit: cover.insufficient_cover_credit,
+            injection_rejected_insufficient_credit: cover.insufficient_credit,
             injection_rejected_overhead_limit: cover.overhead_limit,
             bytes_sent: self.stats.bytes_sent,
             bytes_received: self.stats.bytes_received,
@@ -910,6 +920,8 @@ impl SessionCore {
             datagrams_sent: self.dgram().counters.sent,
             datagrams_received: self.dgram().counters.received,
             datagrams_dropped_recv: self.dgram().counters.dropped_recv,
+            packet_resource_refusals: self.dgram().counters.resource_refusals,
+            datagrams_dropped_resource: self.dgram().counters.dropped_resource,
             datagrams_dropped_limit: self.dgram().counters.dropped_limit,
             datagrams_sent_channel: self.dgram().counters.sent_channel,
             datagrams_received_channel: self.dgram().counters.received_channel,
@@ -971,7 +983,7 @@ impl SessionCore {
             s.mean_deviation = r.rttvar;
         }
         if let Some(mp) = self.mp.as_deref() {
-            s.retained = mp.retained();
+            s.retained = mp.retained() - mp.preamble_in_flight;
             s.pipes_active = self
                 .atts
                 .outs()
@@ -993,6 +1005,7 @@ impl SessionCore {
                 s.suspended_time += self.now.saturating_duration_since(t);
             }
         }
+        s.memory = self.memory_stats(&s);
         s
     }
 
@@ -1014,19 +1027,149 @@ impl SessionCore {
         self.streams.recv_flow().buffered
             + self.streams.send_flow().buffered
             + kept
-            + (self.dgram().recv_bytes + self.dgram().stream_bytes + self.dgram().held_bytes) as u64
+            + self.dgram().index.total as u64
+            + self.dgram().held_send_bytes() as u64
+    }
+
+    #[cfg(all(feature = "test-hooks", feature = "tokio", not(loom)))]
+    pub(crate) fn idle_layout(&self) -> [usize; 18] {
+        let mut bytes = [0; 18];
+        bytes[0] = size_of::<Self>();
+        if let Some(mp) = &self.mp {
+            bytes[1] = mp.heap_bytes();
+            bytes[2] = mp.control_bytes();
+            for member in self.atts.iter().filter_map(Attachment::member) {
+                bytes[3] += 1;
+                bytes[4] += size_of_val(member);
+            }
+        }
+        bytes[5] = self.atts.heap_bytes();
+        for (index, att) in (&self.atts).into_iter().take(2).enumerate() {
+            let pos = 6 + 6 * index;
+            bytes[pos] = size_of_val(att);
+            bytes[pos + 1] = att.heap_bytes();
+            if let Some(out) = att.out() {
+                bytes[pos + 2..pos + 6].copy_from_slice(&out.idle_evidence_bytes());
+            }
+        }
+        bytes
+    }
+
+    #[cfg(feature = "test-hooks")]
+    #[doc(hidden)]
+    pub fn storage_breakdown(&self) -> [(&'static str, usize); 22] {
+        let mut history = [0; 5];
+        for o in self.atts.outs() {
+            for (sum, n) in history.iter_mut().zip(o.history_bytes()) {
+                *sum += n;
+            }
+        }
+        let [logs, delivery, activity, rates, probes] = history;
+        let streams = self.streams.heap_bytes();
+        let recv = self.received_data_memory();
+        let attachments = self.atts.heap_bytes();
+        let path = self.mp.as_deref().map_or(0, mpath::Mp::heap_bytes);
+        let (acks, batch, schedule) = self.mp.as_deref().map_or((0, 0, 0), |m| {
+            (
+                m.acks().heap_bytes(),
+                m.batch().heap_bytes(),
+                m.ledger().borrow().amounts_heap_bytes(),
+            )
+        });
+        let ledger = self.write_domain().map_or(0, |d| d.state_heap_bytes());
+        let events = self.events.capacity() * size_of::<CoreEvent>();
+        let (payload, segments, carries) = self.streams.send_storage();
+        let idle = self.idle_send_storage();
+        let mut ranges = 0;
+        let mut marks = 0;
+        let mut pending = 0;
+        for k in self.streams.keys() {
+            if let Some(s) = self.streams.send(k) {
+                ranges += s.mp().range_bytes();
+                if let Some(a) = &s.waits.age {
+                    marks += a.marks.capacity() * size_of::<(u64, Instant)>();
+                }
+            }
+            if let Some(r) = self.streams.recv(k) {
+                pending += r.tuner.pending_bytes();
+            }
+        }
+        let tuner = self.streams.recv_flow().tuner.pending_bytes();
+        [
+            (
+                "streams",
+                streams - payload - segments - carries - idle - tuner - ranges - marks,
+            ),
+            ("receive", recv - pending),
+            ("log", logs),
+            ("delivery", delivery),
+            ("activity", activity),
+            ("rates", rates),
+            ("probes", probes),
+            ("attachment", attachments - history.iter().sum::<usize>()),
+            ("path", path - acks - batch - schedule),
+            ("ack_scratch", acks),
+            ("batch", batch),
+            ("schedule", schedule),
+            ("ledger", ledger),
+            ("events", events),
+            (
+                "other",
+                self.memory_usage() - streams - recv - attachments - path - ledger - events,
+            ),
+            ("payload", payload),
+            ("segments", segments),
+            ("carry", carries),
+            ("idle", idle),
+            ("ranges", ranges),
+            ("marks", marks),
+            ("pending", pending + tuner),
+        ]
+    }
+
+    /// Independent decomposition for the two-pipe benchmark, with no
+    /// lanes, external loans, datagrams, or active transport adapter.
+    #[cfg(feature = "test-hooks")]
+    #[doc(hidden)]
+    pub fn storage_plan(&self) -> [(&'static str, u64); 4] {
+        let uses = self.write_domain().unwrap().session_cut().4;
+        let n = self.atts.len();
+        [
+            (
+                "control",
+                memory::CONTROL + (n.saturating_sub(1) * Attachment::CONTROL) as u64
+                    - (n * OutPipe::LOG_BASE) as u64,
+            ),
+            ("fulfilled", uses.fulfilled),
+            ("write_metadata", uses.metadata),
+            ("workspace", uses.workspace),
+        ]
+    }
+
+    /// Idle send roots included in this core's memory estimate. The receive
+    /// pool shared across cores is outside that estimate.
+    #[cfg(feature = "test-hooks")]
+    #[doc(hidden)]
+    pub fn idle_send_storage(&self) -> usize {
+        self.write_domain()
+            .map_or(0, |d| crate::util::usize_sat(d.session_cut().4.idle))
     }
 
     /// Heap and inline bytes the core holds, for memory accounting.
     pub fn memory_usage(&self) -> usize {
         // The configuration counts in equal parts for the sessions that
         // share it.
-        let config =
-            (size_of::<Config>() + 2 * size_of::<usize>()) / Arc::strong_count(&self.config);
+        let crypto = &self.config.session_crypto;
+        let config = (size_of::<Config>()
+            + 2 * size_of::<usize>()
+            + (crypto.suites.capacity() + crypto.groups.capacity()) * size_of::<u64>())
+            / Arc::strong_count(&self.config);
         let mut n =
             size_of::<Self>() + config + self.streams.heap_bytes() + self.received_data_memory();
         n += self.window_increase.as_deref().map_or(0, size_of_val);
-        n += self.recv_refs.heap_bytes() + self.loop_min.heap_bytes();
+        n += self.recv_refs.heap_bytes()
+            + self.loop_min.heap_bytes()
+            + self.independent_min.heap_bytes();
         n += self
             .write_domain()
             .map_or(0, |ledger| ledger.state_heap_bytes());
@@ -1036,6 +1179,12 @@ impl SessionCore {
             .as_ref()
             .map_or(0, |timers| size_of_val(&**timers) + timers.heap_bytes());
         n += self.events.capacity() * size_of::<CoreEvent>();
+        n += size_of_val(self.meter.as_ref()) + 2 * size_of::<usize>();
+        n += self
+            .shape_budget
+            .as_ref()
+            .map_or(0, |budget| budget.heap_bytes(shaping::Budget::heap_bytes));
+        n += self.accounts().heap_bytes();
         // Attachments (with their pipe halves) live inline in `atts`.
         n += self.atts.heap_bytes();
         n += self.mp.as_deref().map_or(0, mpath::Mp::heap_bytes);
@@ -1126,20 +1275,10 @@ impl SessionCore {
 }
 
 impl SessionCore {
-    /// The send buffer the fair share divides, with the retained bytes of
-    /// a multipath session.
-    pub(super) fn send_buffer(&self) -> SendBuffer {
-        SendBuffer {
-            total: self.session_send_buffer(),
-            hard: self.send_buffer_limit(),
-            retained: self.mp.as_deref().map(mpath::Mp::retained),
-        }
-    }
-
     /// Updates whether a direction counts in the fair share; one that
     /// left it leaves a larger share for the others.
     pub(super) fn sync_holder(&mut self, key: StreamKey) {
-        if self.streams.sync_holder(key, self.mp.is_some()) {
+        if self.streams.sync_holder(key) {
             self.wake_send_waiters();
         }
     }
@@ -1160,7 +1299,7 @@ impl SessionCore {
             return;
         };
         // The session buffer stays as it is while writers are woken.
-        let buffer = self.send_buffer();
+        let buffer = self.config.send_buffer;
         if self.mp.is_some() && few_stale {
             self.wake_some(buffer);
         } else {
@@ -1176,7 +1315,8 @@ impl SessionCore {
     /// session.
     pub(super) fn autotune_data(&mut self, key: StreamKey, off: u64, now: Instant) {
         let pipe_rtt = if self.mp.is_some() {
-            self.pipe_min_rtt(self.rx)
+            self.streams.activate_class(key, self.inbound_generation());
+            self.class_rtt(self.rx)
         } else {
             None
         };

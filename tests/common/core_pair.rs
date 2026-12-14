@@ -47,11 +47,15 @@ impl CorePair {
 
     /// The pair with pipe 0 attached, before anything moved.
     pub fn attached(a: Config, b: Config) -> Self {
+        Self::framed(a, b, Framing::ByteStream)
+    }
+
+    pub fn framed(a: Config, b: Config, framing: Framing) -> Self {
         let now = Instant::now();
         let mut a = SessionCore::new(a, Role::Client, None, now).unwrap();
         let mut b = SessionCore::new(b, Role::Server, None, now).unwrap();
-        a.attach_pipe(P0, Framing::ByteStream, now);
-        b.attach_pipe(P0, Framing::ByteStream, now);
+        a.attach_pipe(P0, framing, now);
+        b.attach_pipe(P0, framing, now);
         a.set_pipe_low_water(P0, true);
         b.set_pipe_low_water(P0, true);
         Self {
@@ -95,8 +99,22 @@ impl CorePair {
             from.transmit_progress(P0.into(), &mut self.out, len, true, self.now);
             from.pipe_written(P0, len, self.now);
             inspect(&self.wire);
-            let used = to.receive_in_place(P0, &self.wire, self.now);
-            assert_eq!(used, self.wire.len(), "a batch is whole records");
+            if self.out.message_lens().is_empty() {
+                let used = to.receive_in_place(P0, &self.wire, self.now);
+                assert_eq!(used, self.wire.len(), "a batch is whole records");
+            } else {
+                let mut rest = self.wire.as_slice();
+                for &n in self.out.message_lens() {
+                    let (body, tail) = rest.split_at(n);
+                    to.receive_message(
+                        P0,
+                        zmux::proto::ReceivedRecord::copy_from_slice(body),
+                        self.now,
+                    );
+                    rest = tail;
+                }
+                assert_eq!(rest, &[] as &[u8]);
+            }
             moved += self.wire.len();
             if result == Transmit::Shutdown {
                 from.write_shutdown_complete(P0, self.now);

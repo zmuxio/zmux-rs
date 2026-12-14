@@ -138,6 +138,18 @@ impl Sealer {
 pub struct Opener(Direction);
 
 impl Opener {
+    // The AES schedule is boxed. ChaCha keeps its state inline.
+    pub(crate) const KEY_WORK: usize = size_of::<aes_gcm::Aes256Gcm>();
+
+    #[cfg(all(feature = "tokio", not(loom)))]
+    pub(crate) fn key_bytes(&self) -> usize {
+        if matches!(self.0.keyed, Some(Keyed::Aes(_))) {
+            Self::KEY_WORK
+        } else {
+            0
+        }
+    }
+
     /// A direction at n = 0.
     pub fn new(cipher: &'static Cipher, key: impl Into<Secret>) -> Opener {
         Opener(Direction::new(cipher, key.into(), 0))

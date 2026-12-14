@@ -318,7 +318,8 @@ impl SessionCore {
     pub fn member_for_pipe(&self, pipe: super::PipeId) -> Option<MemberId> {
         let attachment = self.att(pipe.0).filter(|a| !a.unattached())?;
         Some(
-            self.member_binding(pipe)
+            attachment
+                .member()
                 .map_or_else(|| MemberId(attachment.seq() + 1), |binding| binding.id),
         )
     }
@@ -332,7 +333,7 @@ impl SessionCore {
         let mut members = BTreeMap::new();
         for attachment in self.atts.iter().filter(|a| !a.unattached()) {
             let pipe = super::PipeId(attachment.id());
-            let binding = self.member_binding(pipe);
+            let binding = attachment.member();
             let directions =
                 Directions::from_halves(attachment.out().is_some(), attachment.inp().is_some());
             let id = binding.map_or_else(|| MemberId(attachment.seq() + 1), |b| b.id);

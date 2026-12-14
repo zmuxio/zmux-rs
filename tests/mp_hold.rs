@@ -122,7 +122,6 @@ fn net(edit: impl Fn(&mut Config)) -> Net {
         n.step(usize::MAX);
     }
     assert!(n.ends[A].is_multipath() && n.ends[B].is_multipath());
-    assert!(n.ends[A].hold_negotiated() && n.ends[B].hold_negotiated());
     n
 }
 
@@ -312,11 +311,13 @@ fn ordinary_join_observation_follows_its_original_writer() {
         .unwrap();
     core.transmit_progress(pipe.into(), &mut out, 2, false, n.now);
     assert_eq!(core.shaping_meters().wire_out, before + 2);
-    // Replacing the instance retires its outstanding observation.
+    // Replacing the policy keeps the attachment's `wire_out`: the rest of the batch the
+    // carrier proves afterwards counts as well.
     core.set_shaper(None).unwrap();
+    assert_eq!(core.shaping_meters().wire_out, before + 2);
     core.transmit_progress(pipe.into(), &mut out, bytes, true, n.now);
     core.pipe_written(pipe, bytes, n.now);
-    assert_eq!(core.shaping_meters().wire_out, 0);
+    assert_eq!(core.shaping_meters().wire_out, before + bytes);
 }
 
 #[test]
@@ -412,7 +413,7 @@ fn frames_in_flight_when_the_hold_takes_effect_are_processed_and_counted() {
 }
 
 #[test]
-fn hold_needs_multipath_and_both_ends() {
+fn hold_needs_multipath() {
     // Without pipe authentication the session is not multipath.
     let mut c = Config::default();
     c.pipe_auth = PipeAuth::default();
@@ -420,7 +421,7 @@ fn hold_needs_multipath_and_both_ends() {
     for _ in 0..8 {
         n.step(usize::MAX);
     }
-    assert!(!n.ends[A].hold_negotiated());
+    assert!(!n.ends[A].is_multipath());
     assert!(matches!(
         n.ends[A].set_pipe_hold(PipeId::new(0), true),
         Err(PipeError::NotNegotiated)

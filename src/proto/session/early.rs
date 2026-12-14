@@ -29,6 +29,9 @@ pub(super) struct EarlyState {
     carrier: CarrierEarly,
     /// Inbound data is carrier early data: peer streams are replayable.
     carrier_in: bool,
+    /// The carrier bound its accepted early data to a plain QMux
+    /// resumption context ([`SessionCore::set_carrier_early_context`]).
+    carrier_in_plain: bool,
     /// How often the bootstrap pipe started again after a rejection.
     starts: u32,
     /// Own bytes confirmed while the outgoing carrier verdict is pending.
@@ -187,7 +190,7 @@ impl SessionCore {
         }
         self.tick(now);
         self.early_state().carrier = CarrierEarly::Off;
-        self.shape_ledger.early_verdict(accepted);
+        self.accounts_mut().early_verdict(accepted);
         let own = std::mem::take(&mut self.early_state().shaping_own);
         if accepted {
             self.confirm_provisional_own(self.bootstrap_start(), own);
@@ -239,6 +242,7 @@ impl SessionCore {
             };
             rewound += send.offset.saturating_sub(send.base);
             send.buf.rewind();
+            let preamble = send.offset.min(send.base);
             send.offset = 0;
             send.preamble_left = send.preamble.as_ref().map_or(0, Bytes::len);
             // An identifier was given by a frame the peer never saw: the
@@ -259,6 +263,8 @@ impl SessionCore {
             } else if send.state != SendState::Ready {
                 send.state = SendState::Send;
             }
+            self.preamble_change(preamble, 0);
+            self.sync_holder(k);
             if self.peer_tp.is_some() {
                 // The peer's limits are known already.
                 self.after_establish(k);
@@ -269,9 +275,8 @@ impl SessionCore {
                 self.streams.queue_ctrl(k);
             }
         }
+        self.streams.sync_unsent(rewound, 0);
         let flow = self.streams.send_flow_mut();
-        // The application bytes are unsent again.
-        flow.buffered += rewound;
         flow.used = 0;
         flow.blocked_reported = None;
         match &self.peer_tp {
@@ -304,7 +309,8 @@ impl SessionCore {
             let early = self.early_state();
             early.shaping_own = early.shaping_own.saturating_add(own);
         } else {
-            self.shaping_earn(own);
+            // Early data is the bootstrap pipe's.
+            self.shaping_earn(0, own);
         }
     }
 
@@ -338,9 +344,41 @@ impl SessionCore {
         self.streams.get(key).is_some_and(|s| s.replayable)
     }
 
+    /// Server side, with [`SessionCore::set_carrier_early_data`]: the
+    /// carrier's evidence that it accepted the early data and bound it to a
+    /// plain QMux resumption context (`true`), or not (`false`, the
+    /// default: an unknown context). Without it, carrier early data carries
+    /// no application frame (SPEC.md Section 6.1).
+    pub fn set_carrier_early_context(&mut self, plain_qmux: bool) {
+        if plain_qmux || self.early.is_some() {
+            self.early_state().carrier_in_plain = plain_qmux;
+        }
+    }
+
     /// Inbound data is carrier early data now.
     pub(super) fn carrier_early_in(&self) -> bool {
         self.early.as_deref().is_some_and(|e| e.carrier_in)
+    }
+
+    /// Whether `frame`, read now, is refused as carrier early data: other
+    /// than the parameters, padding, `QX_PING` and `CONNECTION_CLOSE`, only
+    /// STREAM from a plain QMux peer, in early data bound to a plain QMux
+    /// resumption context (SPEC.md Section 6.1). A misplaced `PIPE_QUALITY`
+    /// is discarded unread.
+    pub(super) fn refused_early(&self, frame: &crate::proto::frame::Frame<'_>) -> bool {
+        use crate::proto::frame::Frame;
+        let Some(e) = self.early.as_deref().filter(|e| e.carrier_in) else {
+            return false;
+        };
+        match frame {
+            Frame::TransportParameters(_)
+            | Frame::Padding(_)
+            | Frame::QxPing(_)
+            | Frame::ConnectionClose(_)
+            | Frame::PipeQuality(_) => false,
+            Frame::Stream(_) => !(e.carrier_in_plain && self.is_plain_qmux_peer()),
+            _ => true,
+        }
     }
 
     /// The early state, allocated on first use.

@@ -9,6 +9,8 @@
 
 mod common;
 
+#[path = "common/budgets.rs"]
+mod budgets;
 #[path = "common/core_pair.rs"]
 mod core_pair;
 
@@ -20,6 +22,7 @@ use tokio::io::AsyncWriteExt as _;
 use common::{duplex, multi_thread, watchdog};
 use zmux::adapter::{FirstBytes, classify_first_bytes};
 use zmux::proto::record::Framing;
+use zmux::shaping::{AccountKind, Balance};
 use zmux::{
     Admission, AdmissionVerdict, CarrierCache, CarrierKind, Config, ExportError, Listener,
     ListenerConfig, Liveness, PipeAuth, PipeError, PipeIo, ReplayFilter, ReplayVerdict, Session,
@@ -278,11 +281,15 @@ fn liveness_and_limits_change_while_the_session_runs() {
         assert_ne!(Liveness::default().keep_alive_period, None);
 
         let mut limits = client.shaping_limits();
-        limits.wire = Some(zmux::shaping::Account::new((1 << 53) + 1, 0, 0, 0));
-        assert!(client.set_shaping_limits(limits).is_err());
-        limits.wire = Some(zmux::shaping::Account::new(500, 500, 0, 0));
+        let mut over = limits.clone();
+        budgets::local_cover(&mut over, Balance::new((1 << 53) + 1, 0));
+        assert!(client.set_shaping_limits(over).is_err());
+        budgets::local_cover(&mut limits, Balance::new(500, 500));
         client.set_shaping_limits(limits).unwrap();
-        assert_eq!(client.shaping_limits().wire.unwrap().initial, 500);
+        assert_eq!(
+            client.shaping_limits().accounts[0].kind,
+            AccountKind::Balance(Balance::new(500, 500))
+        );
 
         assert!(server.raise_incoming_streams((1 << 60) + 1, 0).is_err());
         assert!(matches!(

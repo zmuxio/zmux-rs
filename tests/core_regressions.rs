@@ -144,7 +144,7 @@ fn small_send_records_still_carry_stream_data() {
 }
 
 #[test]
-fn memory_pressure_rejects_before_offering() {
+fn reserved_stream_is_offered_under_pressure_without_preamble() {
     let now = Instant::now();
     let tp = {
         let s = SessionCore::new(Config::default(), Role::Client, None, now).unwrap();
@@ -154,19 +154,16 @@ fn memory_pressure_rejects_before_offering() {
     };
     let mut a_cfg = Config::default();
     a_cfg.test_hooks().transport_parameters = Some(tp);
-    let mut p = Pair::new(a_cfg, Config::default());
+    let budget = zmux::MemoryBudget::default();
+    let mut cfg = Config::default();
+    cfg.memory_budget = Some(budget.clone());
+    let mut p = Pair::new(a_cfg, cfg);
     assert!(!p.b.features().preamble);
-    p.b.set_memory_pressure(true);
+    budget.set_limit(Some(budget.used())).unwrap();
     let k = p.a.open(Dir::Bidi).unwrap();
     p.a.write(k, b"request").unwrap();
-    // One flight A -> B; B's application accepts before the peer answers
-    // the rejection.
     p.send(true);
-    let offered = p.b.accept(Dir::Bidi).unwrap();
-    assert_eq!(
-        offered, None,
-        "a stream rejected under memory pressure was offered"
-    );
+    assert!(p.b.accept(Dir::Bidi).unwrap().is_some());
 }
 
 #[test]
@@ -265,8 +262,8 @@ fn no_stream_opens_after_a_goaway() {
 }
 
 /// Unread stream datagrams stay within each stream's own byte bound
-/// (`datagram_stream_bytes`, 512 KiB by default); the session's receive bytes
-/// bound the session queue only.
+/// (`datagram_stream_bytes`, 512 KiB by default); all streams also share the session
+/// receive budget.
 #[test]
 fn stream_datagrams_stay_within_their_stream_bound() {
     let mut cfg = Config::default();
@@ -299,12 +296,12 @@ fn stream_datagrams_stay_within_their_stream_bound() {
         while let Ok(Some((_, d))) = p.b.recv_stream_datagram(s, p.now) {
             held += d.len();
         }
-        // 32 of 16000 bytes fit 512 KiB, the 33rd does not.
-        assert_eq!(held, 32 * 16_000, "one stream's unread datagrams");
+        // 65 packets fit globally. The longest queue gives up its
+        // oldest first, with the arrival's queue losing a tie.
+        assert!([16 * 16_000, 17 * 16_000].contains(&held));
         total += held;
     }
-    // Together above the session's 1 MiB, which does not bound them.
-    assert!(total > 1 << 20);
+    assert_eq!(total, 65 * 16_000);
 }
 
 fn shutdown_with_unwritten_close(linger: Duration) -> Pair {
@@ -422,7 +419,7 @@ fn pinned_openings_go_out_in_identifier_order() {
         initial_max_stream_data_bidi_remote: Some(65536),
         initial_max_stream_data_bidi_local: Some(65536),
         initial_max_stream_data_uni: Some(65536),
-        zmux_datagram_family: true,
+        zmux_family: true,
         zmux_preamble: Some(4096),
         reset_stream_at: true,
         zmux_pipe_ack: true,
@@ -835,7 +832,7 @@ fn paced_pipe_of_a_receiving_endpoint_is_not_held_by_its_acknowledgements() {
         // the test.
         let w = 16 << 30;
         // Disable admission accounting for the deliberately oversized windows.
-        c.memory_budget = None;
+        c.memory_budget = Some(zmux::MemoryBudget::new(None));
         c.initial_stream_receive_window = w;
         c.max_stream_receive_window = Cap::Fixed(w);
         c.initial_connection_receive_window = w;

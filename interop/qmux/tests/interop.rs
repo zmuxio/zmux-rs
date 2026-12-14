@@ -1,5 +1,5 @@
 //! Interoperability with an independent QMux implementation: the `qmux`
-//! crate 0.7 (draft-ietf-quic-qmux-02), as a plain QMux peer (the
+//! crate 0.8 (draft-ietf-quic-qmux-02), as a plain QMux peer (the
 //! QMux compatibility profile).
 //!
 //! A crate of its own, outside the zmux workspace, so that its
@@ -35,13 +35,15 @@ use std::sync::{Arc, Mutex};
 use std::task::{Context, Poll};
 use std::time::Duration;
 
-use bytes::Bytes;
+use bytes::{Bytes, BytesMut};
+use moq_net::transport::Error as _;
+use moq_net::transport::{
+    Metrics as _,
+    poll::{RecvStream as _, SendOptions, SendStream as _, Session as _},
+};
 use qmux::transport::Stream as QmuxTransport;
 use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
 use tokio::net::{TcpListener, TcpStream};
-use web_transport_trait::{
-    Error as _, RecvStream as QRecv, SendStream as QSend, Session as QSession, Stats as _,
-};
 use zmux::proto::frame::Frame;
 use zmux::proto::params::RawParameters;
 use zmux::proto::{Event, Gates, RecordReader, TransportParameters};
@@ -182,22 +184,24 @@ fn qmux_config() -> qmux::Config {
     let mut c = qmux::Config::new(qmux::Version::QMux02);
     // The crate's RTT probe at a short cadence (QX_PING requests towards
     // zmux throughout the run).
-    c.rtt_interval = Duration::from_millis(20);
+    c.rtt_interval = Some(Duration::from_millis(20));
     c
 }
 
 async fn qmux_establish<T>(io: T, zmux_client: bool) -> qmux::Session
 where
-    T: AsyncRead + AsyncWrite + Send + 'static,
+    T: AsyncRead + AsyncWrite + Unpin + Send + 'static,
 {
     let c = qmux_config();
-    let t = QmuxTransport::new(io, c.version, c.max_record_size);
+    let t = QmuxTransport::new(io);
     let s = if zmux_client {
         qmux::Session::accept(t, c).await
     } else {
         qmux::Session::connect(t, c).await
     };
-    s.expect("qmux establishment")
+    let (session, driver) = s.expect("qmux establishment");
+    tokio::spawn(driver);
+    session
 }
 
 async fn zmux_establish(io: PipeIo, zmux_client: bool) -> zmux::Session {
@@ -318,6 +322,14 @@ async fn zmux_read_at_least(recv: &mut zmux::RecvStream, n: usize) -> usize {
     got
 }
 
+async fn read_all(recv: &mut qmux::RecvStream) -> Result<Bytes, qmux::Error> {
+    let mut data = BytesMut::new();
+    while let Some(chunk) = recv.read_chunk(64 * 1024).await? {
+        data.extend_from_slice(&chunk);
+    }
+    Ok(data.freeze())
+}
+
 /// Reads a qmux stream until at least `n` bytes arrived.
 async fn qmux_read_at_least(recv: &mut qmux::RecvStream, n: usize) -> usize {
     let mut got = 0;
@@ -371,8 +383,8 @@ async fn zmux_drives(z: &zmux::Session, q: &qmux::Session) {
     };
     let qmux_side = async {
         let mut recv = q.accept_uni().await.unwrap();
-        let got = recv.read_all().await.unwrap();
-        let mut send = q.open_uni().await.unwrap();
+        let got = read_all(&mut recv).await.unwrap();
+        let mut send = q.open_uni(SendOptions::default()).await.unwrap();
         send.write_chunk(got).await.unwrap();
         send.finish().unwrap();
         send.closed().await.unwrap();
@@ -416,7 +428,7 @@ async fn zmux_drives(z: &zmux::Session, q: &qmux::Session) {
     };
     let qmux_side = async {
         let (mut send, mut recv) = q.accept_bi().await.unwrap();
-        assert_eq!(&recv.read_all().await.unwrap()[..], b"x");
+        assert_eq!(&read_all(&mut recv).await.unwrap()[..], b"x");
         let chunk = Bytes::from(vec![7u8; 1024]);
         let err = loop {
             if let Err(e) = send.write_chunk(chunk.clone()).await {
@@ -433,12 +445,12 @@ async fn qmux_drives(z: &zmux::Session, q: &qmux::Session) {
     // 5. Bidirectional stream: 4 MiB echoed by zmux.
     let data = pattern(BULK, 5);
     let qmux_side = async {
-        let (mut send, mut recv) = q.open_bi().await.unwrap();
+        let (mut send, mut recv) = q.open_bi(SendOptions::default()).await.unwrap();
         let writer = async {
             send.write_chunk(data.clone()).await.unwrap();
             send.finish().unwrap();
         };
-        let ((), back) = tokio::join!(writer, recv.read_all());
+        let ((), back) = tokio::join!(writer, read_all(&mut recv));
         assert_eq!(back.unwrap(), data, "bidirectional echo differs");
     };
     let zmux_side = async {
@@ -453,11 +465,11 @@ async fn qmux_drives(z: &zmux::Session, q: &qmux::Session) {
     // 6. Unidirectional stream, answered on a unidirectional stream.
     let data = pattern(UNI_BULK, 6);
     let qmux_side = async {
-        let mut send = q.open_uni().await.unwrap();
+        let mut send = q.open_uni(SendOptions::default()).await.unwrap();
         send.write_chunk(data.clone()).await.unwrap();
         send.finish().unwrap();
         let mut back = q.accept_uni().await.unwrap();
-        assert_eq!(back.read_all().await.unwrap(), data);
+        assert_eq!(read_all(&mut back).await.unwrap(), data);
     };
     let zmux_side = async {
         let mut recv = z.accept_uni().await.unwrap();
@@ -471,11 +483,11 @@ async fn qmux_drives(z: &zmux::Session, q: &qmux::Session) {
     // 7. RESET_STREAM from the peer.
     let (seen_tx, seen_rx) = tokio::sync::oneshot::channel();
     let qmux_side = async {
-        let (mut send, mut recv) = q.open_bi().await.unwrap();
+        let (mut send, mut recv) = q.open_bi(SendOptions::default()).await.unwrap();
         send.write_chunk(pattern(100_000, 7)).await.unwrap();
         seen_rx.await.unwrap();
         send.reset(RESET_BY_QMUX);
-        assert!(recv.read_all().await.unwrap().is_empty());
+        assert!(read_all(&mut recv).await.unwrap().is_empty());
     };
     let zmux_side = async {
         let (mut send, mut recv) = z.accept_bi().await.unwrap();
@@ -498,8 +510,8 @@ async fn qmux_drives(z: &zmux::Session, q: &qmux::Session) {
 
     // 8. STOP_SENDING from the peer while zmux writes.
     let qmux_side = async {
-        let (mut send, mut recv) = q.open_bi().await.unwrap();
-        send.write_all(b"x").await.unwrap();
+        let (mut send, mut recv) = q.open_bi(SendOptions::default()).await.unwrap();
+        send.write_chunk(Bytes::from_static(b"x")).await.unwrap();
         send.finish().unwrap();
         qmux_read_at_least(&mut recv, 64 * 1024).await;
         recv.stop(STOP_BY_QMUX);
@@ -529,7 +541,7 @@ async fn pings_and_datagrams(z: &zmux::Session, q: &qmux::Session) {
     assert!(rtt < Duration::from_secs(5));
     // The peer's RTT probe (every 20 ms), answered by zmux.
     let mut waited = Duration::ZERO;
-    while q.stats().rtt().is_none() {
+    while q.metrics().rtt().is_none() {
         assert!(waited < Duration::from_secs(5), "zmux answered no QX_PING");
         tokio::time::sleep(Duration::from_millis(10)).await;
         waited += Duration::from_millis(10);
@@ -540,7 +552,7 @@ async fn pings_and_datagrams(z: &zmux::Session, q: &qmux::Session) {
     z.send_datagram(d.clone()).unwrap();
     assert_eq!(q.recv_datagram().await.unwrap(), d);
     let d = pattern(q.max_datagram_size().min(1200), 12);
-    q.send_datagram(d.clone()).unwrap();
+    q.send_datagram(d.clone(), SendOptions::default()).unwrap();
     assert_eq!(z.read_datagram().await.unwrap(), d);
 }
 

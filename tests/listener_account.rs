@@ -62,18 +62,22 @@ async fn backlog_refusal_returns_before_close_flush() {
 async fn a_full_budget_refuses_sessions_until_carrier_memory_returns() {
     let mut limits = ListenerConfig::default();
     let budget = 16 * 1024 * 1024;
-    limits.limits.memory_budget = Some(budget);
+    limits.memory_budget = Some(zmux::MemoryBudget::new(Some(budget)));
     let (changes, mut pressure) = tokio::sync::mpsc::unbounded_channel();
-    limits.on_memory_pressure = Some(zmux::OnMemoryPressure::new(move |event| {
-        let _ = changes.send(event);
-    }));
+    limits
+        .memory_budget
+        .as_ref()
+        .unwrap()
+        .on_pressure(Some(std::sync::Arc::new(move |event| {
+            let _ = changes.send(event);
+        })));
     let listener = Listener::new(Config::default(), limits).unwrap();
     let held = listener.adapter().reserve_memory(budget).unwrap();
     let entered = watchdog(30, "pressure started", pressure.recv())
         .await
         .unwrap();
-    assert!(entered.active);
-    assert_eq!((entered.used, entered.budget), (budget, budget));
+    assert!(entered.pressure);
+    assert_eq!((entered.used, entered.limit), (budget, Some(budget)));
     let (io, _, handled) = dial(&listener);
     let dialer = tokio::spawn(Session::connect(io, Config::default()));
     assert_eq!(
@@ -93,7 +97,7 @@ async fn a_full_budget_refuses_sessions_until_carrier_memory_returns() {
     let left = watchdog(30, "pressure ended", pressure.recv())
         .await
         .unwrap();
-    assert!(!left.active);
+    assert!(!left.pressure);
     let (io, _, handled) = dial(&listener);
     let _client = watchdog(
         30,
@@ -165,11 +169,15 @@ async fn the_oldest_suspended_session_beyond_the_limit_is_closed() {
 async fn a_join_under_pressure_goes_to_the_reject_policy() {
     let mut limits = ListenerConfig::default();
     let budget = 16 * 1024 * 1024;
-    limits.limits.memory_budget = Some(budget);
+    limits.memory_budget = Some(zmux::MemoryBudget::new(Some(budget)));
     let (reported, mut pressure) = tokio::sync::mpsc::unbounded_channel();
-    limits.on_memory_pressure = Some(zmux::OnMemoryPressure::new(move |event| {
-        let _ = reported.send(event.active);
-    }));
+    limits
+        .memory_budget
+        .as_ref()
+        .unwrap()
+        .on_pressure(Some(std::sync::Arc::new(move |event| {
+            let _ = reported.send(event.pressure);
+        })));
     let (rejected, mut reasons) = tokio::sync::mpsc::unbounded_channel();
     limits.on_reject = Some(zmux::OnReject::new(move |i| {
         let _ = rejected.send(i.reason);
@@ -210,7 +218,7 @@ async fn a_join_under_pressure_goes_to_the_reject_policy() {
         watchdog(30, "join handled", handled).await.unwrap(),
         Err(HandleError::Rejected)
     );
-    assert_eq!(reasons.try_recv(), Ok("memory_pressure"));
+    assert_eq!(reasons.try_recv(), Ok("memory_budget"));
 }
 
 /// The first-record timeout has one exported default, 2 s, which a listener
@@ -224,24 +232,22 @@ fn the_first_record_timeout_has_one_exported_default() {
     );
 }
 
-#[tokio::test]
+#[tokio::test(start_paused = true)]
 async fn a_new_limit_must_cover_live_reservations() {
     let mut config = ListenerConfig::default();
-    config.limits.memory_budget = None;
+    config.memory_budget = Some(zmux::MemoryBudget::new(None));
+    let budget = config.memory_budget.clone().unwrap();
+    let sibling = Listener::new(Config::default(), config.clone()).unwrap();
     let listener = Listener::new(Config::default(), config).unwrap();
-    let initial = listener.limits();
     let adapter = listener.adapter();
     let mut grant = adapter.reserve_memory(512).unwrap();
-    let mut smaller = initial;
-    smaller.memory_budget = Some(511);
-    smaller.max_suspended /= 2;
-    assert!(listener.set_limits(smaller).is_err());
-    assert_eq!(listener.limits(), initial);
+    assert!(budget.set_limit(Some(511)).is_err());
+    assert_eq!(budget.limit(), None);
     grant.resize(511).unwrap();
-    listener.set_limits(smaller).unwrap();
-    assert_eq!(listener.limits(), smaller);
+    budget.set_limit(Some(511)).unwrap();
+    assert_eq!(budget.limit(), Some(511));
     assert!(grant.resize(512).is_err());
-    assert!(adapter.reserve_memory(1).is_err());
+    assert!(sibling.adapter().reserve_memory(1).is_err());
     drop(grant);
     assert!(adapter.reserve_memory(511).is_ok());
 }
@@ -262,4 +268,50 @@ async fn closing_an_offered_bootstrap_keeps_the_session_count() {
         (closed.sessions, closed.rejected, closed.refused),
         (1, offered.rejected, offered.refused)
     );
+}
+
+/// Carrier grants from either listener, dialled cores and their writers
+/// draw from exactly the same 24 MiB, including at the last byte.
+#[tokio::test(start_paused = true)]
+async fn embedded_shared_budget_exhausts_and_wakes_both_diallers() {
+    use zmux::proto::frame::Dir;
+    use zmux::proto::session::{CoreEvent, Role, SessionCore};
+    const LIMIT: u64 = 24 << 20;
+    let budget = zmux::MemoryBudget::new(Some(LIMIT));
+    let mut options = ListenerConfig::default();
+    options.memory_budget = Some(budget.clone());
+    let mut cfg = Config::default();
+    cfg.memory_budget = Some(budget.clone());
+    cfg.initial_connection_receive_window = 256 << 10;
+    cfg.max_incoming_streams = 8;
+    cfg.max_incoming_uni_streams = zmux::UniCredit::Limit(0);
+    let one = Listener::new(cfg.clone(), options.clone()).unwrap();
+    let two = Listener::new(cfg.clone(), options).unwrap();
+    let now = tokio::time::Instant::now().into_std();
+    let mut clients = [0, 1].map(|_| {
+        let mut core = SessionCore::new(cfg.clone(), Role::Client, None, now).unwrap();
+        let key = core.open(Dir::Bidi).unwrap();
+        (core, key)
+    });
+    let available = LIMIT - budget.used();
+    let first = one.adapter().reserve_memory(available - 1).unwrap();
+    let last = two.adapter().reserve_memory(1).unwrap();
+    assert_eq!(budget.used(), LIMIT);
+    assert!(one.adapter().reserve_memory(1).is_err());
+    assert!(budget.pressure());
+    for (core, key) in &mut clients {
+        assert_eq!(core.poll_write_room(*key), Ok(0));
+        assert_eq!(core.write(*key, b"z"), Ok(0));
+    }
+    drop((first, last));
+    assert!(!budget.pressure());
+    for (core, key) in &mut clients {
+        assert!(
+            std::iter::from_fn(|| core.poll_event())
+                .any(|e| matches!(e,CoreEvent::StreamWritable(k) if k==*key))
+        );
+        assert_eq!(core.write(*key, b"z"), Ok(1));
+    }
+    drop(clients);
+    assert_eq!(budget.used(), 0);
 }

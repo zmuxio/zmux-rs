@@ -1,6 +1,6 @@
 [package]
 name = "zmux-seal"
-version = "1.4.4"
+version = "1.4.5"
 edition = "2024"
 rust-version = "1.95"
 license = "Apache-2.0"
@@ -10,19 +10,19 @@ keywords = ["zmux", "noise"]
 categories = ["cryptography", "network-programming"]
 
 [dependencies]
-tokio = { version = "1.54.1", features = ["rt", "time"] }
-zmux = { version = "1.4.4", path = "..", features = ["seal-chacha"] }
-zmux-seal-proto = { version = "1.4.4", path = "../seal-proto" }
+tokio = { version = "1.54.2", features = ["rt", "time"] }
+zmux = { version = "1.4.5", path = "..", features = ["seal-chacha"] }
+zmux-seal-proto = { version = "1.4.5", path = "../seal-proto" }
 
 [features]
 # Establish and its transform for the std driver: `zmux_seal::blocking`.
 blocking = ["zmux/blocking"]
 
 [dev-dependencies]
-serde_json = "1.0.154"
+serde_json = "1.0.157"
 zmux = { path = "..", features = ["test-hooks"] }
 x25519-dalek = { version = "3", features = ["static_secrets"] }
-tokio = { version = "1.54.1", features = ["full", "test-util"] }
+tokio = { version = "1.54.2", features = ["full", "test-util"] }
 zmux-seal = { path = ".", features = ["blocking"] }
 
 [lints]

@@ -25,7 +25,7 @@ use super::sync::{park, thread_waker};
 use super::tcp::{Probe, TcpSocket};
 use super::unsent::{Unsent, UnsentQuery};
 use super::wait::WaitList;
-use super::{Event, IDLE_READ, IDLE_RELEASE, MAX_SLICES};
+use super::{Event, MAX_SLICES};
 use crate::ClockDomain;
 use crate::error::{ConnectError, ReadExactError, ReadToEndError};
 use crate::proto::VarInt;
@@ -120,6 +120,18 @@ impl Pipe {
 
 impl SendStream {
     handle::sendstream_api!(Blocking, PipeIo);
+    /// Waits for physical funding within the write timeout.
+    pub fn send_datagram(
+        &self,
+        context: u64,
+        data: Bytes,
+    ) -> Result<(), WaitError<crate::PacketError>> {
+        call_timeout(self.timeout, async {
+            self.reserve_datagram_op(context, data.len())
+                .await?
+                .commit_bytes(data)
+        })
+    }
 }
 
 impl RecvStream {
@@ -507,10 +519,11 @@ impl PipeIo {
         if !prefix.is_empty()
             && let Some(r) = self.reader.take()
         {
-            self.reader = Some(Reader::Io(Box::new(Read::chain(
-                io::Cursor::new(prefix),
-                r,
-            ))));
+            self.reader = Some(if self.framing == Framing::Records {
+                Reader::Prefix(Some(prefix), Box::new(r))
+            } else {
+                Reader::Io(Box::new(Read::chain(io::Cursor::new(prefix), r)))
+            });
         }
         self
     }
@@ -867,12 +880,29 @@ impl PipeIo {
         p
     }
 
-    /// Message framing: every read returns one whole message and every
-    /// write call carries one.
-    #[must_use]
-    pub fn records(mut self) -> Self {
-        self.framing = Framing::Records;
-        self
+    /// A message carrier. The reader reports the next length before the
+    /// driver rents a payload buffer. Each write still carries one message.
+    pub fn records<R: RecordRead + 'static, W: Write + Send + 'static>(
+        reader: R,
+        writer: W,
+    ) -> Self {
+        let mut pipe = Self::record_writer(writer);
+        pipe.reader = Some(Reader::Messages(Box::new(reader)));
+        pipe
+    }
+
+    /// The inbound half of a message carrier.
+    pub fn record_reader<R: RecordRead + 'static>(reader: R) -> Self {
+        let mut pipe = Self::records(reader, io::sink());
+        pipe.writer = None;
+        pipe
+    }
+
+    /// The outbound half of a message carrier.
+    pub fn record_writer<W: Write + Send + 'static>(writer: W) -> Self {
+        let mut pipe = Self::writer(writer);
+        pipe.framing = Framing::Records;
+        pipe
     }
 
     /// Ends the carrier's halves from another thread, like
@@ -1137,6 +1167,7 @@ impl std::fmt::Debug for PipeIo {
 pub enum Blocking {}
 
 /// The std driver's part of the session state.
+#[derive(Default)]
 pub struct Io {
     /// Carrier halves the core asked to close: pipe, half, abort.
     closing: Vec<(u64, PipeHalf, bool)>,
@@ -1967,8 +1998,8 @@ fn join_thread(shared: &Arc<Shared<Blocking>>, id: PipeId, mut pipe: PipeIo, clo
     let Some((inbound, outbound)) = dial.limits(pipe.max_record, pipe.write_overhead) else {
         return done(shared);
     };
-    let rest = io::Cursor::new(input);
-    pipe.reader = Some(Reader::Io(Box::new(Read::chain(rest, r))));
+    pipe.reader = Some(r);
+    pipe = pipe.with_prefix(input);
     pipe.writer = Some(w);
     if let Some((sealer, opener)) = records {
         pipe = pipe.seal_records(sealer, opener);
@@ -2177,8 +2208,22 @@ impl Drop for Watchdog {
     }
 }
 
+/// Blocking input of a message carrier. The length is carrier metadata
+/// and is never added to a zmux record. After announcing it, implement
+/// [`Read`] for the payload only, without crossing a message boundary.
+pub trait RecordRead: Read + Send {
+    /// Wait for the next message. Use the supplied scratch for the carrier
+    /// header, or query the transport directly. None means orderly EOF.
+    ///
+    /// # Errors
+    /// Return the carrier error if the length cannot be obtained.
+    fn next_len(&mut self, header: &mut [u8; 16]) -> io::Result<Option<usize>>;
+}
+
 enum Reader {
     Io(Box<dyn Read + Send>),
+    Messages(Box<dyn RecordRead>),
+    Prefix(Option<Vec<u8>>, Box<Reader>),
     Sealed(Box<SealedRead>),
 }
 
@@ -2187,6 +2232,24 @@ impl Read for Reader {
         match self {
             Self::Io(reader) => reader.read(out),
             Self::Sealed(reader) => reader.read(out),
+            Self::Prefix(prefix, lower) => {
+                let Some(data) = prefix.take() else {
+                    return lower.read(out);
+                };
+                let dst = out
+                    .get_mut(..data.len())
+                    .ok_or(io::ErrorKind::InvalidData)?;
+                dst.copy_from_slice(&data);
+                Ok(data.len())
+            }
+            Self::Messages(reader) => {
+                let Some(len) = reader.next_len(&mut [0; 16])? else {
+                    return Ok(0);
+                };
+                let dst = out.get_mut(..len).ok_or(io::ErrorKind::InvalidData)?;
+                reader.read_exact(dst)?;
+                Ok(len)
+            }
         }
     }
 }
@@ -2255,6 +2318,15 @@ impl SealedRead {
             match self.records.read().map_err(super::sealed_failure)? {
                 R::End => return Ok(None),
                 R::Record(record) => return Ok(Some(record)),
+                R::More if self.records.message_input() => {
+                    if let Some(record) = read_message(&mut self.lower)? {
+                        self.records
+                            .supply_message(record)
+                            .map_err(super::sealed_failure)?;
+                    } else {
+                        self.records.eof();
+                    }
+                }
                 R::More => match self.lower.read(self.records.space()) {
                     Ok(0) => self.records.eof(),
                     Ok(n) => self.records.filled(n).map_err(super::sealed_failure)?,
@@ -2651,17 +2723,96 @@ pub(super) fn wait_for<T>(
 }
 
 fn read_message(reader: &mut Reader) -> io::Result<Option<crate::proto::ReceivedRecord>> {
-    if let Reader::Sealed(reader) = reader {
-        return reader.read_record();
+    use crate::proto::receive::ReceiveBuffer;
+    match reader {
+        Reader::Sealed(reader) => reader.read_record(),
+        Reader::Prefix(prefix, lower) => match prefix.take() {
+            Some(bytes) => Ok(Some(crate::proto::ReceivedRecord::from_vec(bytes))),
+            None => read_message(lower),
+        },
+        Reader::Messages(source) => {
+            let Some(len) = source.next_len(&mut [0; 16])? else {
+                return Ok(None);
+            };
+            if len > super::MESSAGE_READ {
+                return Err(io::ErrorKind::InvalidData.into());
+            }
+            let mut buffer = ReceiveBuffer::take(len);
+            source.read_exact(buffer.space())?;
+            Ok(Some(buffer.publish(0..len)))
+        }
+        Reader::Io(_) => Err(io::ErrorKind::InvalidInput.into()),
     }
-    let mut buffer = crate::proto::receive::ReceiveBuffer::take(super::MESSAGE_READ);
-    let n = match reader.read(&mut buffer.space()[..super::MESSAGE_READ]) {
-        Ok(0) => return Ok(None),
-        Ok(n) => n,
-        Err(e) if super::is_empty_message(&e) => 0,
-        Err(e) => return Err(e),
-    };
-    Ok(Some(buffer.publish(0..n)))
+}
+
+/// The inline header can contain several small records. The core consumes
+/// their complete prefix before we decide whether a larger class is needed.
+#[derive(Default)]
+struct BlockingInput {
+    head: [u8; 16],
+    filled: usize,
+    body: Option<crate::proto::receive::ReceiveBuffer>,
+}
+
+impl BlockingInput {
+    fn space(&mut self) -> &mut [u8] {
+        match &mut self.body {
+            None => &mut self.head,
+            Some(body) => body.space(),
+        }
+    }
+
+    fn read(&mut self, reader: &mut Reader) -> io::Result<usize> {
+        let start = self.filled;
+        let out = &mut self.space()[start..];
+        if out.is_empty() {
+            return Err(io::ErrorKind::InvalidData.into());
+        }
+        reader.read(out)
+    }
+
+    fn apply(
+        &mut self,
+        n: usize,
+        owner: Option<&Arc<crate::proto::memory::Ledger>>,
+        apply: impl FnOnce(&[u8]) -> usize,
+    ) {
+        let total = self.filled + n;
+        let used = apply(&self.space()[..total]);
+        self.filled = total - used;
+        if self.filled > 0 {
+            self.space().copy_within(used..total, 0);
+        }
+        if self.body.is_some() {
+            if self.filled == 0 {
+                self.release(owner);
+            }
+            return;
+        }
+        if let Some((len, width)) = crate::proto::varint::decode(&self.head[..self.filled])
+            && let Ok(len) = u16::try_from(len)
+            && let required = usize::from(len) + width
+            && required > self.head.len()
+        {
+            let mut body = crate::proto::receive::ReceiveBuffer::take(required);
+            if let Some(owner) = owner {
+                body.attribute(owner);
+                owner.usage(|u| u.workspace += body.capacity() as u64);
+            }
+            body.space()[..self.filled].copy_from_slice(&self.head[..self.filled]);
+            self.body = Some(body);
+        }
+    }
+
+    fn release(&mut self, owner: Option<&Arc<crate::proto::memory::Ledger>>) {
+        if let Some(body) = self.body.take() {
+            let size = body.capacity();
+            drop(body);
+            if let Some(owner) = owner {
+                owner.usage(|u| u.workspace -= size as u64);
+            }
+        }
+    }
 }
 
 fn reader_thread(
@@ -2675,21 +2826,17 @@ fn reader_thread(
     let gate = GateGuard::register(shared);
     let clock = shared.lock().core.config().clock_domain.clone();
     let clock_now = || clock.now_with(Instant::now);
-    let mut buf: Option<bytes::BytesMut> = None;
-    let mut small = [0u8; IDLE_READ];
-    let mut filled = 0;
+    let owner = shared.lock().core.write_domain().cloned();
+    let mut input = BlockingInput::default();
     loop {
-        let started = clock_now();
         let (result, record) = if framing == Framing::Records {
             match read_message(&mut reader) {
                 Ok(Some(record)) => (Ok(record.as_ref().len()), Some(record)),
                 Ok(None) => (Ok(0), None),
                 Err(e) => (Err(e), None),
             }
-        } else if let Some(b) = &mut buf {
-            (reader.read(&mut b[filled..]), None)
         } else {
-            (reader.read(&mut small), None)
+            (input.read(&mut reader), None)
         };
         // Ahead of the timer from here (`InputGate`).
         gate.arrived.store(true, Ordering::Release);
@@ -2726,22 +2873,9 @@ fn reader_thread(
                 true
             }
             (None, Ok(n)) => {
-                if let Some(b) = &mut buf {
-                    filled += n;
-                    let used = st.core.receive_in_place(id, &b[..filled], now);
-                    if used > 0 {
-                        b.copy_within(used..filled, 0);
-                        filled -= used;
-                    }
-                } else {
-                    let used = st.core.receive_in_place(id, &small[..n], now);
-                    if used < n || n == small.len() {
-                        let mut b = super::read_pool::take_initialized();
-                        filled = n - used;
-                        b[..filled].copy_from_slice(&small[used..n]);
-                        buf = Some(b);
-                    }
-                }
+                input.apply(n, owner.as_ref(), |bytes| {
+                    st.core.receive_in_place(id, bytes, now)
+                });
                 st.core.state() == CoreState::Closed
             }
             (None, Err(e)) if e.kind() == io::ErrorKind::Interrupted => false,
@@ -2757,20 +2891,8 @@ fn reader_thread(
             break;
         }
         drop(shared.police_datagrams(st));
-        // A byte stream that waited this long for bytes that completed its
-        // records is idle: its buffer goes until the next record starts.
-        if framing == Framing::ByteStream
-            && filled == 0
-            && now.saturating_duration_since(started) >= IDLE_RELEASE
-            && let Some(b) = buf.take()
-        {
-            super::read_pool::give(b, super::READ_BUFFER);
-        }
     }
-    // The pipe's buffer serves the next reads of any pipe.
-    if let Some(b) = buf {
-        super::read_pool::give(b, super::READ_BUFFER);
-    }
+    input.release(owner.as_ref());
 }
 
 /// Writes the batch in calls of at most `limit(left)` bytes, `left` being
@@ -2956,20 +3078,21 @@ fn timer_task(shared: Arc<Shared<Blocking>>) -> impl FnMut(&Waker) -> Next + Sen
     let mut injected = None;
     let mut held = false;
     move |me| {
-        let deadline = match draining {
-            Some(d) => d,
-            None => match fire_timers(&shared, me, &mut injected, &mut held) {
-                Some(next) => return next,
-                None => *draining.insert(Instant::now() + engine::FINAL_WRITE),
-            },
-        };
+        if draining.is_none()
+            && let Some(next) = fire_timers(&shared, me, &mut injected, &mut held)
+        {
+            return next;
+        }
+        // A blocked carrier must be released even when the protocol clock stops.
+        let now = Instant::now();
+        let deadline = *draining.get_or_insert(now + engine::FINAL_WRITE);
         let mut st = shared.lock();
-        if st.io.writers_alive == 0 || Instant::now() >= deadline {
+        if st.io.writers_alive == 0 || now >= deadline {
             st.io.timer = None;
             st.shut_down_all();
             return Next::Done;
         }
-        st.io.timer = Some((me.clone(), Some(deadline)));
+        st.io.timer = Some((me.clone(), None));
         Next::At(deadline)
     }
 }
@@ -3006,6 +3129,7 @@ fn fire_timers(
         let mut closing = super::account::Evictions::new();
         {
             let s = &mut *st;
+            shared.report_suspension(&mut s.core);
             if let Some(link) = s.io.account.as_mut() {
                 link.report(&mut s.core, shared, &mut closing);
             }
@@ -3050,24 +3174,37 @@ fn fire_timers(
             *injected = None;
             return Some(Next::Idle);
         };
-        if injected
-            .as_ref()
-            .is_none_or(|(previous, _)| *previous != at)
-        {
-            *injected = clock.wait_until(at).map(|wait| (at, wait));
+        if let Some(next) = arm_timer(&clock, at, me, injected) {
+            return Some(next);
         }
-        let Some((_, wait)) = injected else {
-            return Some(Next::At(at));
-        };
-        if wait
-            .as_mut()
-            .poll(&mut Context::from_waker(me))
-            .is_pending()
-        {
-            return Some(Next::Idle);
-        }
-        *injected = None;
     }
+}
+
+/// A ready injected wait requests another pass with a fresh clock reading.
+fn arm_timer(
+    clock: &ClockDomain,
+    at: Instant,
+    me: &Waker,
+    injected: &mut Option<(Instant, crate::proto::session::ClockWait)>,
+) -> Option<Next> {
+    if injected
+        .as_ref()
+        .is_none_or(|(previous, _)| *previous != at)
+    {
+        *injected = clock.wait_until(at).map(|wait| (at, wait));
+    }
+    let Some((_, wait)) = injected else {
+        return Some(Next::At(at));
+    };
+    if wait
+        .as_mut()
+        .poll(&mut Context::from_waker(me))
+        .is_pending()
+    {
+        return Some(Next::Idle);
+    }
+    *injected = None;
+    None
 }
 
 // ---- the application's calls ------------------------------------------------------------
@@ -3224,17 +3361,7 @@ impl Session {
         };
         pipe.register_carrier_stats();
         let carrier = Blocking::carrier_info(pipe);
-        let io = Io {
-            closing: Vec::new(),
-            wake_writers: false,
-            closers: Vec::new(),
-            writers: WaitList::default(),
-            writers_alive: 0,
-            timer: None,
-            inputs: Vec::new(),
-            input_holds: 0,
-            account: None,
-        };
+        let io = Io::default();
         let state = State::with_core(core, transport, carrier, io)?;
         let shared = Arc::new(Shared::new(state, ()));
         let pipe = pending.take().expect("admitted bootstrap carrier");
@@ -3413,29 +3540,19 @@ impl Session {
 
     /// Adds a carrier to the session and returns its attachment once the peer confirms it.
     /// The attachment can be used to wait for its first protocol RTT.
-    #[allow(
-        clippy::needless_pass_by_value,
-        reason = "matches the asynchronous binding"
-    )]
-    pub fn add_pipe(&self, pipe: PipeIo, opts: PipeOptions) -> Result<Pipe, WaitError<PipeError>> {
-        if on_driver_thread() {
-            return Err(WaitError::OnDriverThread);
-        }
-        let deadline = self.join_deadline();
-        if let Some(exporter) = pipe.exporter_ref().filter(|e| !e.is_resolved()) {
-            let _ = run(
-                super::setup::while_open(
-                    handle::session_ended_wait(self.shared()),
-                    exporter.resolve(),
-                ),
-                deadline.map(crate::proto::session::JoinDeadline::at),
-            );
-        }
-        let pipe = self.start_join_inner(pipe, &opts, deadline, None)?;
-        let guard = handle::AbortUnlessAdded(Some(&pipe));
-        run(pipe.attached_op(), None).ok_or(WaitError::TimedOut)??;
-        guard.added();
-        Ok(pipe)
+    ///
+    /// # Errors
+    ///
+    /// Admission, start and commit preserve the capacity transaction error.
+    /// [`crate::ChangeError::Attempt`] reports the terminal Join reason and
+    /// any underlying pipe error.
+    /// Waiting on a driver thread returns [`WaitError::OnDriverThread`].
+    pub fn add_pipe(
+        &self,
+        pipe: PipeIo,
+        opts: PipeOptions,
+    ) -> Result<Pipe, WaitError<crate::ChangeError>> {
+        call(self.add_prepared(pipe, opts))
     }
 
     /// [`replace_pipes_timeout`](blocking::Session#method.replace_pipes_timeout)
@@ -3713,6 +3830,17 @@ impl SendStream {
         self.timeout = timeout;
     }
 
+    /// Accepts a funded prefix and waits only for temporary shortage.
+    pub fn write_prefix(&self, data: &[u8]) -> Result<usize, WaitError<StreamError>> {
+        call_timeout(self.timeout, self.write_op(data))
+    }
+    /// Accepts a funded prefix and waits only for temporary shortage.
+    pub fn write_vectored_prefix(
+        &self,
+        data: &[IoSlice<'_>],
+    ) -> Result<usize, WaitError<StreamError>> {
+        call_timeout(self.timeout, self.vectored_prefix_op(data))
+    }
     /// Writes some of `buf`, waiting for room.
     pub fn write(&mut self, buf: &[u8]) -> Result<usize, WaitError<StreamError>> {
         call_timeout(self.timeout, self.write_op(buf))
@@ -3891,6 +4019,134 @@ impl std::fmt::Debug for Deferred {
 #[cfg(test)]
 mod tests {
     use super::PipeIo;
+
+    #[test]
+    fn z19_blocking_headers_hold_no_pool_buffer() {
+        use super::{BlockingInput, Reader, RecordRead, read_message};
+        use crate::proto::receive::RECORD_BALANCE;
+        use std::io::{self, Read};
+        use std::sync::mpsc::sync_channel;
+
+        struct Carrier {
+            wait: std::sync::mpsc::SyncSender<isize>,
+            resume: std::sync::mpsc::Receiver<()>,
+            left: usize,
+        }
+        impl Carrier {
+            fn header(&mut self, head: &mut [u8]) {
+                assert_eq!(head.len(), 16);
+                self.wait.send(RECORD_BALANCE.get()).unwrap();
+                self.resume.recv().unwrap();
+                self.left = 1024;
+            }
+        }
+        impl RecordRead for Carrier {
+            fn next_len(&mut self, head: &mut [u8; 16]) -> io::Result<Option<usize>> {
+                self.header(head);
+                Ok(Some(self.left))
+            }
+        }
+        impl Read for Carrier {
+            fn read(&mut self, dst: &mut [u8]) -> io::Result<usize> {
+                if self.left == 0 {
+                    self.header(dst);
+                    dst[..2].copy_from_slice(&[0x44, 0]);
+                    return Ok(2);
+                }
+                assert_eq!(RECORD_BALANCE.get(), 1);
+                let count = self.left.min(511).min(dst.len());
+                dst[..count].fill(7);
+                self.left -= count;
+                Ok(count)
+            }
+        }
+        for messages in [false, true] {
+            let (wait, arrived) = sync_channel(0);
+            let (signal, resume) = sync_channel(0);
+            let task = std::thread::spawn(move || {
+                let source = Carrier {
+                    wait,
+                    resume,
+                    left: 0,
+                };
+                let mut reader = if messages {
+                    Reader::Messages(Box::new(source))
+                } else {
+                    Reader::Io(Box::new(source))
+                };
+                let mut input = BlockingInput::default();
+                for _ in 0..2 {
+                    if messages {
+                        let msg = read_message(&mut reader).unwrap().unwrap();
+                        assert_eq!(msg.as_ref(), &[7; 1024]);
+                    } else {
+                        loop {
+                            let n = input.read(&mut reader).unwrap();
+                            input.apply(n, None, |b| {
+                                if b.len() < 1026 {
+                                    return 0;
+                                }
+                                assert_eq!(&b[2..], &[7; 1024]);
+                                b.len()
+                            });
+                            if input.filled == 0 {
+                                break;
+                            }
+                        }
+                    }
+                    assert_eq!(RECORD_BALANCE.get(), 0);
+                }
+            });
+            for _ in 0..2 {
+                assert_eq!(arrived.recv().unwrap(), 0);
+                signal.send(()).unwrap();
+            }
+            task.join().unwrap();
+        }
+    }
+
+    #[test]
+    fn final_write_wait_uses_host_time() {
+        use super::{Blocking, Driver, Io, Next, Role, Shared, State, engine, timer_task};
+        use std::sync::Arc;
+        use std::task::Waker;
+        use std::time::{Duration, Instant};
+        let (clock, domain) = crate::test_clock::ManualClock::domain(Duration::from_hours(1));
+        let mut timers = clock.registrations();
+        let config = crate::Config {
+            clock_domain: domain.clone(),
+            ..crate::Config::default()
+        };
+        let mut pipe = PipeIo::from_halves(std::io::empty(), std::io::sink());
+        let core = super::super::present::bootstrap_core::<Blocking>(
+            &pipe.bootstrap_pipe(),
+            Arc::new(config),
+            (Role::Client, Some(Role::Client)),
+            None,
+            None,
+        )
+        .unwrap();
+        let io = Io {
+            writers_alive: 1,
+            ..Io::default()
+        };
+        let mut state = State::with_core(
+            core,
+            Some(Role::Client),
+            Blocking::carrier_info(&mut pipe),
+            io,
+        )
+        .unwrap();
+        state.core.abandon(domain.now());
+        let mut task = timer_task(Arc::new(Shared::new(state, ())));
+        let start = Instant::now();
+        let Next::At(deadline) = task(Waker::noop()) else {
+            panic!("expected a host timer");
+        };
+        assert!(deadline >= start + engine::FINAL_WRITE);
+        assert!(deadline <= Instant::now() + engine::FINAL_WRITE);
+        assert!(timers.try_recv().is_err());
+    }
 
     #[test]
     fn setup_and_driver_share_one_full_shutdown() {

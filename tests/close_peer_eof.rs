@@ -70,6 +70,7 @@ fn config() -> Config {
 /// One complete carrier record per channel message. Closing the sender
 /// delivers EOF after every record already handed off.
 struct Reader {
+    pending: Option<Vec<u8>>,
     wire: mpsc::UnboundedReceiver<Vec<u8>>,
     ended: Option<oneshot::Sender<ReadEnd>>,
     read_end: ReadEnd,
@@ -116,9 +117,17 @@ impl AsyncRead for Reader {
     }
 }
 
+impl zmux::blocking::RecordRead for Reader {
+    fn next_len(&mut self, _: &mut [u8; 16]) -> io::Result<Option<usize>> {
+        self.pending = self.wire.blocking_recv();
+        self.read_end.eof = self.pending.is_none();
+        Ok(self.pending.as_ref().map(Vec::len))
+    }
+}
+
 impl Read for Reader {
     fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
-        let record = self.wire.blocking_recv();
+        let record = self.pending.take();
         Ok(self.copy_record(record, buf))
     }
 }
@@ -235,6 +244,7 @@ impl Scenario {
             },
             (
                 Reader {
+                    pending: None,
                     wire: client_records,
                     ended: Some(reader_ended),
                     read_end: ReadEnd::default(),
@@ -251,6 +261,7 @@ impl Scenario {
             ),
             (
                 Reader {
+                    pending: None,
                     wire: server_records,
                     ended: None,
                     read_end: ReadEnd::default(),
@@ -335,24 +346,19 @@ async fn blocking_peer_close_and_carrier_end_do_not_abort_the_local_close() {
         let (done, closed) = oneshot::channel();
         let (peer_done, peer_closed) = oneshot::channel();
         let peer = std::thread::spawn(move || {
-            let server = Session::accept(
-                PipeIo::from_halves(server_read, server_write).records(),
-                peer_config,
-            )
-            .expect("the peer established its session");
+            let server = Session::accept(PipeIo::records(server_read, server_write), peer_config)
+                .expect("the peer established its session");
             peer_ready.send(()).unwrap();
             should_close.blocking_recv().unwrap();
             server.close_with_error(PEER_CLOSE.0, PEER_CLOSE.1);
             let _ = peer_done.send(());
         });
         let local = std::thread::spawn(move || {
-            let pipe = PipeIo::from_halves(client_read, client_write)
-                .records()
-                .with_closer(move |how| {
-                    if how == Shutdown::Write {
-                        shutdown.store(true, Relaxed);
-                    }
-                });
+            let pipe = PipeIo::records(client_read, client_write).with_closer(move |how| {
+                if how == Shutdown::Write {
+                    shutdown.store(true, Relaxed);
+                }
+            });
             let client = Session::connect(pipe, client_config)
                 .expect("the local endpoint established its session");
             // Receiving the peer's parameters can establish the client before its

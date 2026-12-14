@@ -10,7 +10,7 @@ use bytes::Bytes;
 use zmux::Limiter;
 use zmux::proto::VarInt;
 use zmux::proto::frame::Dir;
-use zmux::proto::session::{Config, CoreEvent, Preamble, SessionCore, State, StreamError};
+use zmux::proto::session::{Config, CoreEvent, Preamble, SessionCore, State};
 
 #[path = "common/core_pair.rs"]
 mod core_pair;
@@ -18,53 +18,25 @@ mod core_pair;
 use core_pair::{CorePair as Pair, P0};
 
 #[test]
-fn memory_pressure_rejects_new_streams_and_keeps_credit_flowing() {
+fn memory_pressure_honours_reserved_streams() {
     let mut cfg = Config::default();
     cfg.max_incoming_streams = 4;
+    let budget = zmux::MemoryBudget::new(Some(24 << 20));
+    cfg.memory_budget = Some(budget.clone());
     let mut p = Pair::with_events(Config::default(), cfg);
-    p.b.set_memory_pressure(true);
-    let mut keys = Vec::new();
+    budget.set_limit(Some(budget.used())).unwrap();
     for _ in 0..4 {
         let k = p.a.open(Dir::Bidi).unwrap();
         p.a.write(k, b"request").unwrap();
-        keys.push(k);
     }
     p.pump();
-    // Nothing was offered, every stream was rejected and retryable.
-    assert_eq!(p.b.accept(Dir::Bidi).unwrap(), None);
-    for &k in &keys {
-        assert_eq!(p.a.write(k, b"more"), Err(StreamError::Rejected));
-        let mut buf = [0u8; 16];
-        assert_eq!(p.a.read(k, &mut buf), Err(StreamError::Rejected));
-        p.a.release(k);
-    }
-    p.pump();
-    // The rejected streams returned their credit: four more can open.
-    // Released before their first frame, they consume no identifier and
-    // give their credit back at once.
+    assert!(p.b.memory_pressure());
     for _ in 0..4 {
-        let k = p.a.open(Dir::Bidi).expect("credit returned");
-        p.a.release(k);
+        assert!(p.b.accept(Dir::Bidi).unwrap().is_some());
     }
-    p.b.set_memory_pressure(false);
-    let mut tries = 0;
-    let k = loop {
-        match p.a.open(Dir::Bidi) {
-            Ok(k) => break k,
-            Err(e) => {
-                tries += 1;
-                assert!(tries < 10, "{e:?}");
-                p.pump();
-            }
-        }
-    };
-    p.a.write(k, b"after").unwrap();
-    p.pump();
-    let s =
-        p.b.accept(Dir::Bidi)
-            .unwrap()
-            .expect("offered without pressure");
-    assert_eq!(p.b.peek_stream_id(s), Some(16));
+    budget.set_limit(None).unwrap();
+    p.b.handle_timeout(p.now);
+    assert!(!p.b.memory_pressure());
 }
 
 #[test]
@@ -221,6 +193,8 @@ fn datagrams_waiting_for_the_limiter_stay_within_the_session_bytes() {
     a_cfg.enable_datagrams = true;
     let mut b_cfg = Config::default();
     b_cfg.enable_datagrams = true;
+    // The item cap now includes the limiter stage. Isolate byte eviction.
+    b_cfg.datagram_receive_queue = 1200;
     b_cfg.datagram_limiter.receive = Some(Arc::new(Budget(AtomicU64::new(u64::MAX))));
     let mut p = Pair::with_events(a_cfg, b_cfg);
     let send = |p: &mut Pair, n: usize| {
@@ -238,27 +212,28 @@ fn datagrams_waiting_for_the_limiter_stay_within_the_session_bytes() {
     let mut staged = Vec::new();
     p.b.take_received_datagrams(&mut staged);
     assert_eq!(staged.len(), 600);
-    // 600 KB more: only what fits beside the staged ones is kept.
+    // 600 KB more evict the oldest tickets, even during limiter work.
     send(&mut p, 12);
     assert!(p.b.held_bytes() <= LIMIT);
     assert!(p.b.held_bytes() > LIMIT - 2000);
     for d in &mut staged {
         d.set_granted(Some(d.payload_len() as u64));
     }
-    let _ = p.b.admit_datagrams(&mut staged);
+    assert_eq!(p.b.admit_datagrams(&mut staged), 152_000);
     let mut rest = Vec::new();
     p.b.take_received_datagrams(&mut rest);
     for d in &mut rest {
         d.set_granted(Some(d.payload_len() as u64));
     }
-    let _ = p.b.admit_datagrams(&mut rest);
+    assert_eq!(p.b.admit_datagrams(&mut rest), 0);
     assert!(p.b.held_bytes() <= LIMIT);
     let mut n = 0;
     while p.b.recv_datagram(p.now).unwrap().is_some() {
         n += 1;
     }
-    // The session queue keeps its newest 128.
-    assert_eq!(n, 128);
+    // An eviction while the limiter held a ticket cannot be undone.
+    assert_eq!(n, 1048);
+    assert_eq!(p.b.stats().datagrams_dropped_recv, 1200 - 1048);
     assert_eq!(p.b.held_bytes(), 0);
 }
 
@@ -566,6 +541,37 @@ fn a_ping_whose_response_is_late_asks_again() {
     );
 }
 
+#[test]
+fn a_multipath_ack_can_measure_zero_rtt() {
+    use zmux::proto::session::{PipeAuth, RttSource};
+
+    let mut cfg = Config::default();
+    cfg.pipe_auth = PipeAuth::psk([0; 32]).with_end_to_end();
+    cfg.session_policy = zmux::SessionPolicy::with_steady_attachments(2);
+    let p = Pair::new(cfg.clone(), cfg);
+    assert!(p.a.is_multipath());
+    let info = p.a.pipe_info(P0).unwrap();
+    assert_eq!(info.rtt_source, Some(RttSource::Ack));
+    assert_eq!(info.latest_rtt, Some(Duration::ZERO));
+    assert_eq!(info.smoothed_rtt, Some(Duration::ZERO));
+    assert_eq!(info.min_rtt, Some(Duration::ZERO));
+}
+
+/// A carrier minimum RTT of zero is a sample, like a protocol sample of
+/// zero; only `None` means the carrier reports none.
+#[test]
+fn a_carrier_minimum_rtt_of_zero_is_a_sample() {
+    let mut p = Pair::new(Config::default(), Config::default());
+    assert!(!p.a.is_multipath());
+    p.a.set_carrier_rtt(Some(Duration::ZERO));
+    assert_eq!(p.a.pipe_info(P0).unwrap().min_rtt, Some(Duration::ZERO));
+    p.a.set_carrier_rtt(Some(Duration::from_millis(7)));
+    assert_eq!(
+        p.a.pipe_info(P0).unwrap().min_rtt,
+        Some(Duration::from_millis(7))
+    );
+}
+
 /// Datagram statistics: a single-pipe
 /// session reports pipe 0 like any pipe; its RTT comes from `QX_PING` with a
 /// plain QMux peer, which gives no acknowledgements and so no rates or
@@ -609,6 +615,9 @@ fn single_pipe_sessions_report_pipe_zero() {
         Some(RttSource::Ping),
         "the first record's QX_PING"
     );
+    assert_eq!(i.smoothed_rtt, Some(Duration::ZERO));
+    assert_eq!(i.latest_rtt, Some(Duration::ZERO));
+    assert_eq!(i.min_rtt, Some(Duration::ZERO));
     assert_eq!(
         (i.delivery_rate, i.bytes_acked, i.bytes_in_flight),
         (None, None, None)
@@ -661,7 +670,7 @@ fn no_timeout_and_off_settings() {
     let mut cfg = Config::default();
     cfg.max_idle_timeout = None;
     cfg.liveness.keep_alive_period = None;
-    cfg.memory_budget = None;
+    cfg.memory_budget = Some(zmux::MemoryBudget::new(None));
     let mut p = Pair::with_events(cfg.clone(), cfg);
     p.pump();
     p.now += far;

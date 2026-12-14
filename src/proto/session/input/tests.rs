@@ -15,6 +15,12 @@ use crate::proto::record::Framing;
 /// The frame type handed to the handlers (only error details use it).
 const TY: u64 = 0x08;
 
+fn exhaust_budget(core: &mut SessionCore) {
+    let domain = core.write_domain().unwrap();
+    assert!(domain.set_limit(Some(domain.snapshot().used)));
+    core.tick(core.now);
+}
+
 fn config() -> Config {
     Config {
         session_policy: crate::SessionPolicy::with_steady_attachments(4),
@@ -119,6 +125,73 @@ fn key(s: &SessionCore, id: u64) -> StreamKey {
     s.streams.key_of(id).expect("stream known")
 }
 
+/// A BLOCKED received after a credit update cannot qualify the old
+/// limit for a sample, or count as a block at the next limit.
+#[test]
+fn credit_loop_uses_only_matching_blocks_known_at_send_time() {
+    for (early, stale) in [(true, false), (false, false), (true, true)] {
+        let (mut sender, mut recv, now) = pair();
+        let send = sender.open(Dir::Uni).unwrap();
+        sender.write(send, b"x").unwrap();
+        pump(&mut sender, &mut recv, now);
+        let key = key(&recv, UNI);
+        let stream = recv.streams.recv(key).unwrap().limit;
+        let session = recv.streams.recv_flow().limit_sent;
+        let blocked = |core: &mut SessionCore| {
+            let gap = u64::from(stale);
+            core.on_stream_data_blocked(UNI, stream - gap, TY).unwrap();
+            core.streams.data_blocked_received(session - gap);
+        };
+        if early {
+            blocked(&mut recv);
+        }
+        recv.streams.recv_mut(key).unwrap().limit = stream + 1;
+        recv.streams.autotune_sent_stream(key, stream, now);
+        recv.streams.max_data_written(session + 1, now);
+        if !early {
+            blocked(&mut recv);
+        }
+        let delay = Duration::from_millis(5);
+        let used = recv.streams.recv_flow().used;
+        recv.streams.count_received(session + 1 - used);
+        let samples = recv
+            .streams
+            .autotune_data(key, stream + 1, now + delay, (None, None), None);
+        assert_eq!(samples, [(early && !stale).then_some(delay); 2]);
+    }
+}
+
+#[test]
+fn gap_fill_contributes_pipe_rtt_without_advancing_the_rate_interval() {
+    let (_, mut recv, now) = pair();
+    let ms = Duration::from_millis;
+    // Model the RTT observed on each arrival using the test pipe.
+    recv.set_pipe_carrier_rtt(PipeId(0), Some(ms(10)));
+    recv.on_stream(stream(100, &[1; 100]), TY, now, None)
+        .unwrap();
+    let key = key(&recv, UNI);
+    let check = |core: &SessionCore, rtt| {
+        let stream = &core.streams.recv(key).unwrap().tuner;
+        let session = &core.streams.recv_flow().tuner;
+        for t in [stream, session] {
+            assert_eq!(t.rtt_seen(), Some(rtt));
+            assert_eq!(t.rate(), None);
+            assert_eq!(t.loop_rtt(), None);
+        }
+    };
+    check(&recv, ms(10));
+    // The slower arrival is below the high-water mark. Enough time has
+    // passed for an erroneous rate update to produce a zero sample.
+    recv.set_pipe_carrier_rtt(PipeId(0), Some(ms(60)));
+    recv.on_stream(stream(50, &[2; 50]), TY, now + ms(55), None)
+        .unwrap();
+    check(&recv, ms(60));
+    recv.set_pipe_carrier_rtt(PipeId(0), Some(ms(100)));
+    recv.on_stream(stream(50, &[2; 50]), TY, now + ms(120), None)
+        .unwrap();
+    check(&recv, ms(60));
+}
+
 #[test]
 fn owned_message_keeps_the_carrier_allocation_until_the_last_view() {
     let (_, mut recv, now) = pair_framed(Framing::Records);
@@ -213,14 +286,14 @@ fn a_shared_receive_root_is_charged_once_and_released_when_sparse() {
     assert_eq!(recv.receive_root_capacity(), capacity);
 
     // At its budget the receive memory gives up a sparse root.
-    recv.set_memory_pressure(true);
+    exhaust_budget(&mut recv);
     let mut sink = [0; LEN];
     assert_eq!(
         recv.read(key(&recv, UNI), &mut sink).unwrap().unwrap().0,
         LEN
     );
-    // The rest is copied into a pooled block of its size class.
-    assert_eq!(recv.receive_root_capacity(), LEN.next_power_of_two());
+    // Compaction gives the remaining view an exact-sized root.
+    assert_eq!(recv.receive_root_capacity(), LEN);
     assert_eq!(
         recv.read(key(&recv, next), &mut sink).unwrap().unwrap().0,
         LEN
@@ -358,7 +431,10 @@ fn drained_receive_buffers_release_their_capacity() {
 fn local_receiving_parts_leave_the_cap_when_terminal() {
     let (mut a, mut b, now) = pair();
     let s = a.open(Dir::Bidi).unwrap();
-    assert_eq!(a.streams.local_recv_open(), 1);
+    assert_eq!(
+        a.streams.local_recv_window(),
+        a.streams.recv(s).unwrap().window
+    );
     a.write(s, b"request").unwrap();
     pump(&mut a, &mut b, now);
     let r = b.accept(Dir::Bidi).unwrap().expect("stream");
@@ -373,7 +449,7 @@ fn local_receiving_parts_leave_the_cap_when_terminal() {
     }
     // The sending part is still open: the stream is not discarded.
     assert!(a.streams.get(s).is_some());
-    assert_eq!(a.streams.local_recv_open(), 0);
+    assert_eq!(a.streams.local_recv_window(), 0);
 }
 
 /// Received data references the read buffers it arrived in within the
@@ -430,7 +506,7 @@ fn retired_read_buffers_stay_within_twice_the_referenced_bytes() {
         deliver(&mut a, &mut b, &[1; 5000]);
         if round == 0 {
             // The stream exists; the receive memory is at its budget from now.
-            b.set_memory_pressure(true);
+            exhaust_budget(&mut b);
         }
         let (retired, referenced) = b.recv_bound();
         assert!(
@@ -553,6 +629,28 @@ fn fin_only_frames_go_without_session_credit() {
     assert_eq!(r.final_size, Some(r.received), "s1's FIN arrived");
 }
 
+#[test]
+fn pressure_at_input_entry_preserves_the_current_root_until_idle() {
+    let (mut sender, mut receiver, now) = pair();
+    let stream = sender.open(Dir::Uni).unwrap();
+    sender.write(stream, b"abc").unwrap();
+    let mut batch = TransmitBuf::default();
+    sender.poll_transmit(PipeId(0), now, &mut batch);
+    let mut wire = Vec::new();
+    batch.copy_to_vec(&mut wire);
+    let ledger = receiver.write_domain().unwrap().clone();
+    assert!(ledger.set_limit(Some(ledger.snapshot().used)));
+    let root = Backing::new(wire.capacity());
+    receiver.receive_buffer(PipeId(0), &Bytes::from(wire), root, now);
+    assert_eq!(receiver.recv_bound(), (0, 3));
+    let key = key(&receiver, UNI);
+    receiver.read(key, &mut [0; 3]).unwrap();
+    assert!(ledger.set_limit(None));
+    receiver.tick(now);
+    receiver.release_idle();
+    assert_eq!(receiver.recv_refs.current.capacity(), 0);
+}
+
 /// Without memory pressure, and below the receive window, sparse retired
 /// read buffers stay as they arrived: nothing is copied out of them.
 #[test]
@@ -585,7 +683,7 @@ fn sparse_retired_buffers_are_not_compacted_without_pressure() {
         retired > 2 * referenced,
         "{retired} bytes of retired buffers for {referenced} referenced stay put"
     );
-    b.set_memory_pressure(true);
+    exhaust_budget(&mut b);
     let k = key(&b, UNI);
     let mut sink = [0u8; 1];
     b.read(k, &mut sink).unwrap();
@@ -639,7 +737,7 @@ fn consumption_rechecks_the_read_buffer_bound() {
         }
         a.receive(PipeId(0), &back, now);
         if next == 0 {
-            b.set_memory_pressure(true);
+            exhaust_budget(&mut b);
         }
     }
     // The first stream is read to its end; nothing more arrives.
@@ -653,26 +751,167 @@ fn consumption_rechecks_the_read_buffer_bound() {
     );
 }
 
-/// A granted datagram the session queue refuses (the session's datagram
-/// bytes are held by datagrams waiting for their streams) is dropped,
-/// counted, and its grant handed back for a refund.
 #[test]
-fn a_granted_datagram_the_queue_refuses_is_refunded() {
+fn memory_pressure_ranking_counts_distinct_send_roots() {
+    let (mut core, _, _) = pair();
+    let key = core.open(Dir::Bidi).unwrap();
+    let before = core.memory_usage();
+    let data = crate::Chunk::from(vec![0; 1 << 20]);
+    assert_eq!(core.write_chunk(key, data.slice(..1)), Ok(1));
+    let held = core.memory_usage();
+    assert!(held >= before + (1 << 20));
+    assert_eq!(core.write_chunk(key, data.slice(1..2)), Ok(1));
+    assert!(core.memory_usage() < held + (1 << 20));
+}
+
+#[test]
+fn memory_loan_handoff_reuses_the_source_grant_until_last_view() {
+    let (mut a, mut b, now) = pair();
+    let key = a.open(Dir::Bidi).unwrap();
+    a.write(key, &[1; 4096]).unwrap();
+    pump(&mut a, &mut b, now);
+    let peer = b.accept(Dir::Bidi).unwrap().unwrap();
+    let (mut loan, _) = b.read_chunk(peer, 4096).unwrap().unwrap();
+    let domain = b.write_domain().unwrap().clone();
+    let used = domain.snapshot().used;
+    assert!(loan.reserve(&domain, None));
+    assert_eq!(domain.snapshot().used, used);
+    drop(b);
+    assert_eq!(
+        domain.snapshot().used,
+        crate::proto::receive::MAX_CLASS as u64
+    );
+    drop(loan);
+    assert_eq!(domain.snapshot().used, 0);
+}
+
+#[test]
+fn memory_demand_counts_only_bytes_of_a_blocked_writer() {
+    let (mut core, _, _) = pair();
+    let key = core.open(Dir::Bidi).unwrap();
+    core.set_send_buffer(key, 16384).unwrap();
+    let bytes = vec![0; 32768];
+    assert_eq!(core.write(key, &bytes), Ok(16384));
+    let demand = |core: &SessionCore| {
+        let s = core.streams.send(key).unwrap();
+        s.demand() - s.preamble_left as u64
+    };
+    assert_eq!(demand(&core), 16384);
+    assert_eq!(core.write(key, &bytes[16384..]), Ok(0));
+    assert_eq!(demand(&core), 32768);
+    core.set_send_buffer(key, 32768).unwrap();
+    assert_eq!(core.write(key, &bytes[16384..]), Ok(16384));
+    assert_eq!(demand(&core), 32768);
+}
+
+#[cfg(all(feature = "tokio", not(loom)))]
+#[test]
+fn memory_capsules_share_the_session_packet_count() {
+    let mut cfg = config();
+    cfg.enable_datagrams = true;
+    cfg.datagram_send_queue = 2;
+    cfg.datagram_send_bytes = std::num::NonZeroUsize::new(256).unwrap();
+    let mut core = SessionCore::new(cfg, Role::Client, None, Instant::now()).unwrap();
+    let key = core.open(Dir::Bidi).unwrap();
+    let data = Bytes::from_static(&[1; 128]);
+    let enqueue =
+        |core: &mut SessionCore, blocking| core.queue_capsule(key, 0, &data, None, blocking, 128);
+    enqueue(&mut core, true).unwrap();
+    enqueue(&mut core, false).unwrap();
+    assert!(!core.make_packet_room(None, 129, false));
+    assert_eq!(
+        core.dgram().held_send_bytes(),
+        256,
+        "refusal must not evict"
+    );
+    assert_eq!(core.dgram().stats.capsules_dropped_send.queue_overflow, 0);
+    enqueue(&mut core, true).unwrap();
+    assert_eq!(core.dgram().held_send_bytes(), 256);
+    assert_eq!(core.dgram().held_send_items(), 2);
+    enqueue(&mut core, false).unwrap();
+    assert_eq!(core.dgram().held_send_bytes(), 384);
+    assert!(!core.make_packet_room(None, 1, false));
+    enqueue(&mut core, false).unwrap();
+    assert_eq!(core.dgram().held_send_bytes(), 384);
+    assert_eq!(core.dgram().stats.capsules_dropped_send.queue_overflow, 2);
+    core.reset(key, crate::proto::VarInt::from_u32(0)).unwrap();
+    assert_eq!(core.dgram().held_send_items(), 0);
+}
+
+#[test]
+fn a_grant_evicted_during_limiter_work_is_refunded() {
     let now = Instant::now();
-    let mut c = SessionCore::new(config(), Role::Server, None, now).unwrap();
-    let cap = c.config.datagram_receive_bytes;
-    // The bytes of datagrams held for streams not opened yet.
-    c.dgram_mut().recv_bytes = cap;
-    c.dgram_mut().held_bytes += 10;
-    let mut staged = vec![super::super::ReceivedDatagram {
-        sequence: None,
-        stream: None,
-        data: crate::Chunk::from_static(&[1; 10]),
-        granted: Some(10),
-    }];
-    assert_eq!(c.admit_datagrams(&mut staged), 10, "the grant is refunded");
-    assert_eq!(c.stats().datagrams_dropped_recv, 1);
-    assert_eq!(c.recv_datagram(c.now).unwrap(), None);
+    let mut cfg = config();
+    cfg.datagram_receive_bytes = 10;
+    let mut c = SessionCore::new(cfg, Role::Server, None, now).unwrap();
+    let d = c.dgram_mut();
+    let order = d.index.push(super::Queue::Session, 10);
+    d.unoffered.insert(order);
+    d.held.insert(
+        order,
+        super::super::HeldDatagram {
+            at: now,
+            sequence: None,
+            stream: None,
+            data: crate::Chunk::from_static(&[1; 10]),
+        },
+    );
+    let mut staged = Vec::new();
+    c.take_received_datagrams(&mut staged);
+    staged[0].set_granted(Some(10));
+    assert!(c.datagram_arrived(None, None, crate::Chunk::from_static(&[2; 5])));
+    assert_eq!(c.admit_datagrams(&mut staged), 10);
+    assert_eq!(c.datagram_stats().receive_drops.queue_overflow, 1);
+    assert_eq!(c.recv_datagram(now).unwrap().unwrap(), &[2; 5][..]);
+    assert_eq!(c.dgram().index.total, 0);
+}
+
+#[test]
+fn receive_total_bounds_all_unread_streams() {
+    let mut cfg = config();
+    cfg.enable_datagrams = true;
+    let mut c = SessionCore::new(cfg, Role::Server, None, Instant::now()).unwrap();
+    let mut keys = Vec::new();
+    for _ in 0..120 {
+        let key = c
+            .streams
+            .insert(super::stream::Stream::new(Dir::Bidi, true));
+        keys.push(key);
+        for context in 0..32 {
+            c.queue_stream_datagram(key, context, crate::Chunk::from(vec![0; 16384]), None);
+            assert!(c.dgram().index.total <= 1 << 20);
+        }
+    }
+    assert_eq!(c.dgram().index.total, 1 << 20);
+    assert_eq!(
+        c.datagram_stats().receive_drops.queue_overflow,
+        120 * 32 - 64
+    );
+    assert!(!c.datagram_arrived(None, None, crate::Chunk::from(vec![0; (1 << 20) + 1])));
+    assert_eq!(c.dgram().index.total, 1 << 20);
+    for key in keys {
+        c.clear_stream_datagrams(key);
+    }
+    assert_eq!(c.dgram().index.total, 0);
+}
+
+#[test]
+fn receive_total_breaks_ties_by_arrival_then_oldest_head() {
+    let mut cfg = config();
+    cfg.datagram_receive_bytes = 10;
+    let mut c = SessionCore::new(cfg, Role::Server, None, Instant::now()).unwrap();
+    let key = c
+        .streams
+        .insert(super::stream::Stream::new(Dir::Bidi, true));
+    assert!(c.queue_stream_datagram(key, 0, crate::Chunk::from(vec![0; 3]), None));
+    assert!(c.queue_stream_datagram(key, 1, crate::Chunk::from(vec![1; 2]), None));
+    assert!(c.datagram_arrived(None, None, crate::Chunk::from(vec![2; 5])));
+    assert!(c.hold_datagram(4, 0, None, crate::Chunk::from(vec![3; 1])));
+    assert_eq!(c.dgram().index.total, 8);
+    assert!(c.queue_stream_datagram(key, 2, crate::Chunk::from(vec![4; 3]), None));
+    assert_eq!(c.dgram().index.total, 9);
+    assert_eq!(c.recv_stream_datagram(key, c.now).unwrap().unwrap().0, 2);
+    assert_eq!(c.datagram_stats().receive_drops.queue_overflow, 2);
 }
 
 #[test]
@@ -695,7 +934,7 @@ fn pipe_snapshot_keeps_epoch_and_distinguishes_missing_lane_positions() {
     let inbound_lane = (1 << 40) + 7;
     a.inp_mut(0)
         .unwrap()
-        .add_lane(inbound_lane, Framing::ByteStream, 65535, now)
+        .add_lane(inbound_lane, Framing::ByteStream, 65535, now, None)
         .unwrap();
     let snapshot = a.pipe_info(PipeId(0)).unwrap();
     let sent = &snapshot.lanes[1];
@@ -855,7 +1094,7 @@ fn a_shared_listener_advertises_more_streams_before_the_peer_blocks() {
     use crate::proto::memory::Ledger;
 
     let now = Instant::now();
-    let ledger = Ledger::new(Some(crate::DEFAULT_MEMORY_BUDGET), None);
+    let ledger = Ledger::new(Some(crate::DEFAULT_MEMORY_BUDGET));
     let config = Config::default();
     let mut sender = SessionCore::new(config.clone(), Role::Client, None, now).unwrap();
     let mut receiver =
@@ -965,7 +1204,7 @@ fn fragmented_receive_heap_stays_within_promised_positions() {
                     let queue = recv.streams.recv(key).map_or(0, RecvPart::memory);
                     let heap_bytes = recv.receive.heap_bytes() + queue;
                     prop_assert!(
-                        heap_bytes as u64 <= limit * ReceiveStore::POSITION_COST,
+                        heap_bytes as u64 <= ReceiveStore::cost(limit),
                         "receive heap {heap_bytes} bytes exceeds the {limit}-position promise"
                     );
                     Ok(())
@@ -1065,4 +1304,263 @@ fn refused_splice_read_preserves_reliable_offset_and_credit() {
     assert!(chunk.copied);
     assert_eq!(&*chunk.data, b"unread");
     assert_eq!(receiver.stream_stats(key).unwrap().bytes_read, 6);
+}
+
+#[test]
+fn z19_refill_prediction_requires_two_replenished_handoffs() {
+    let start = Instant::now();
+    let mut r = super::stream::Refill::new(start, 0);
+    r.handoff(500_000);
+    r.accept(500_000);
+    r.limited(start + Duration::from_millis(4), 0.008);
+    assert_eq!(r.prediction, 0);
+    r.handoff(1_000_000);
+    r.accept(500_000);
+    r.limited(start + Duration::from_millis(8), 0.008);
+    assert_eq!(r.prediction, 1_000_000);
+    r.limited(start + Duration::from_millis(8), 0.0);
+    assert_eq!(r.prediction, 0);
+}
+
+#[test]
+fn z19_zero_room_one_byte_per_advertised_stream() {
+    let mut cfg = config();
+    cfg.max_incoming_uni_streams = Config::default().max_incoming_uni_streams;
+    let (_, mut recv, now) = pair_with_config(cfg, Framing::ByteStream, Instant::now());
+    let bids = recv.streams.remote_dir(0).limit_sent;
+    let unis = recv.streams.remote_dir(1).limit_sent;
+    assert_eq!((bids, unis), (128, 16));
+    exhaust_budget(&mut recv);
+    let ledger = recv.write_domain().unwrap().clone();
+    let before = ledger.snapshot().used;
+    let mut payload = preamble();
+    payload.push(42);
+    let ids = (0..bids)
+        .map(|i| make_id(i, Dir::Bidi, true))
+        .chain((0..unis).map(|i| make_id(i, Dir::Uni, true)));
+    for id in ids.clone() {
+        let mut frame = stream(0, &payload);
+        frame.stream_id = id;
+        recv.on_stream(frame, TY, now, None).unwrap();
+    }
+    assert_eq!(recv.stats().recv_buffered, bids + unis);
+    let roots = recv.receive_root_capacity();
+    assert!(roots <= crate::proto::receive::MIN_CLASS);
+    for id in ids {
+        let k = key(&recv, id);
+        let mut byte = [0];
+        assert_eq!(recv.read(k, &mut byte).unwrap().unwrap().0, 1);
+        assert_eq!(byte, [42]);
+    }
+    assert_eq!(ledger.snapshot().used, before);
+    eprintln!("zero-room one-byte streams={bids}+{unis} roots={roots} commitment={before}");
+}
+
+#[test]
+fn z19_zero_room_alternating_full_credit() {
+    let mut cfg = config();
+    cfg.max_incoming_uni_streams = Config::default().max_incoming_uni_streams;
+    let span = cfg.initial_stream_receive_window;
+    let (_, mut recv, now) = pair_with_config(cfg, Framing::ByteStream, Instant::now());
+    let limit = recv.streams.recv_flow().limit_sent;
+    assert_eq!((limit, span), (1 << 20, 1 << 18));
+    exhaust_budget(&mut recv);
+    let ledger = recv.write_domain().unwrap().clone();
+    let before = ledger.snapshot().used;
+    let header = preamble();
+    let start = header.len() as u64;
+    let streams = limit / span;
+    let deliver = |recv: &mut SessionCore, i, offset, data: &[u8]| {
+        let mut frame = stream(offset, data);
+        frame.stream_id = make_id(i, Dir::Bidi, true);
+        recv.on_stream(frame, TY, now, None).unwrap();
+    };
+    for i in 0..streams {
+        deliver(&mut recv, i, 0, &header);
+        for j in (start + 1..span).step_by(2) {
+            deliver(&mut recv, i, j, b"x");
+        }
+    }
+    let heap = |recv: &SessionCore| {
+        let parts = (0..streams)
+            .map(|i| {
+                recv.streams
+                    .recv(key(recv, make_id(i, Dir::Bidi, true)))
+                    .unwrap()
+                    .memory()
+            })
+            .sum::<usize>();
+        parts + recv.receive.heap_bytes() + recv.receive_root_capacity()
+    };
+    let sparse = heap(&recv);
+    let n = usize::try_from(span - start).unwrap();
+    let mut bytes = vec![b'y'; n];
+    for i in 0..streams {
+        deliver(&mut recv, i, start, &bytes);
+    }
+    let filled = heap(&recv);
+    let reserve = super::super::recv_store::ReceiveStore::cost(limit);
+    assert!(sparse.max(filled) as u64 <= reserve);
+    assert_eq!(recv.stats().recv_buffered, streams * n as u64);
+    for i in 0..streams {
+        let k = key(&recv, make_id(i, Dir::Bidi, true));
+        assert_eq!(recv.read(k, &mut bytes).unwrap().unwrap().0, n);
+        for (j, b) in bytes.iter().enumerate() {
+            assert_eq!(*b, if j % 2 == 0 { b'y' } else { b'x' });
+        }
+    }
+    assert_eq!(ledger.snapshot().used, before);
+    eprintln!(
+        "zero-room alternating full_credit={limit} streams={streams} sparse={sparse} filled={filled} commitment={before}"
+    );
+}
+
+#[test]
+fn z19_projection_preserves_one_root_across_sessions() {
+    let budget = crate::MemoryBudget::new(Some(24 << 20));
+    let mut cfg = config();
+    cfg.memory_budget = Some(budget.clone());
+    let (mut a, mut b, _) = pair_with_config(cfg, Framing::ByteStream, Instant::now());
+    let root = crate::Chunk::from(vec![0; 65536]);
+    let x = a.open(Dir::Bidi).unwrap();
+    let y = b.open(Dir::Bidi).unwrap();
+    let before = budget.used();
+    assert_eq!(a.write_chunk(x, root.slice(..3)), Ok(3));
+    let once = budget.used();
+    assert!(once - before >= 65536);
+    assert_eq!(b.write_chunk(y, root.slice(..3)), Ok(3));
+    let cut = budget.snapshot();
+    assert!(cut.committed - once < 65536);
+    assert_eq!(cut.send_buffered, 6);
+    assert_eq!(
+        cut.committed,
+        a.stats().memory.committed + b.stats().memory.committed
+    );
+    assert_eq!(
+        cut.committed,
+        cut.live_unique_backing
+            + cut.unfulfilled_credit_reserve
+            + cut.metadata_reserve
+            + cut.unspent_progress_workspace
+    );
+}
+
+#[test]
+fn z19_receive_longest_queue_and_empty_packet_funding() {
+    let mut cfg = config();
+    cfg.enable_datagrams = true;
+    cfg.datagram_receive_bytes = 10;
+    let mut c = SessionCore::new(cfg, Role::Server, None, Instant::now()).unwrap();
+    let a = c
+        .streams
+        .insert(super::stream::Stream::new(Dir::Bidi, true));
+    let b = c
+        .streams
+        .insert(super::stream::Stream::new(Dir::Bidi, true));
+    for (key, context, n) in [(a, 1, 4), (b, 2, 6), (a, 3, 4)] {
+        assert!(c.queue_stream_datagram(key, context, crate::Chunk::from(vec![0; n]), None));
+    }
+    assert_eq!(c.dgram().index.total, 10);
+    assert_eq!(c.recv_stream_datagram(a, c.now).unwrap().unwrap().0, 3);
+    assert_eq!(c.recv_stream_datagram(b, c.now).unwrap().unwrap().0, 2);
+    let ledger = c.write_domain().unwrap().clone();
+    let before = ledger.snapshot().used;
+    assert!(c.queue_stream_datagram(a, 4, crate::Chunk::new(), None));
+    assert!(ledger.snapshot().used >= before + SessionCore::RECV_METADATA as u64);
+    assert_eq!(c.dgram().index.entries, 1);
+    let budget = crate::MemoryBudget(ledger.clone());
+    let capacity = c.stats().memory.receive_descriptor_capacity;
+    assert!(capacity > 0);
+    assert_eq!(budget.snapshot().receive_descriptor_capacity, capacity);
+    budget.set_limit(Some(budget.used())).unwrap();
+    let losses = c.stats().datagrams_dropped_recv;
+    assert!(!c.queue_stream_datagram(b, 5, crate::Chunk::new(), None));
+    assert_eq!(c.stats().datagrams_dropped_resource, 1);
+    assert_eq!(c.stats().datagrams_dropped_recv, losses + 1);
+    assert_eq!(c.dgram().index.entries, 1);
+    c.clear_stream_datagrams(a);
+    assert_eq!(ledger.snapshot().used, before);
+    drop(c);
+    assert_eq!(budget.snapshot().receive_descriptor_capacity, 0);
+}
+
+#[test]
+fn z19_materialized_credit_follows_roots_pages_and_loans() {
+    let budget = crate::MemoryBudget::new(Some(24 << 20));
+    let mut cfg = config();
+    cfg.memory_budget = Some(budget.clone());
+    let (sender, mut recv, now) = pair_with_config(cfg, Framing::ByteStream, Instant::now());
+    drop(sender);
+    let header = preamble();
+    recv.on_stream(stream(0, &header), TY, now, None).unwrap();
+    let start = header.len() as u64;
+    let k = key(&recv, UNI);
+    exhaust_budget(&mut recv);
+    let initial = recv.stats().memory;
+    let check = |recv: &SessionCore, materialized: u64| {
+        let m = recv.stats().memory;
+        let b = budget.snapshot();
+        assert_eq!(b.generation, m.generation);
+        assert_eq!(b.committed, initial.committed);
+        assert_eq!(m.committed, b.committed);
+        let parts = [
+            m.live_unique_backing,
+            m.unfulfilled_credit_reserve,
+            m.metadata_reserve,
+            m.unspent_progress_workspace,
+        ];
+        assert_eq!(
+            parts,
+            [
+                b.live_unique_backing,
+                b.unfulfilled_credit_reserve,
+                b.metadata_reserve,
+                b.unspent_progress_workspace
+            ]
+        );
+        assert_eq!(parts.iter().sum::<u64>(), m.committed);
+        assert_eq!(
+            initial.unfulfilled_credit_reserve - m.unfulfilled_credit_reserve,
+            materialized
+        );
+        assert_eq!(
+            m.live_unique_backing - initial.live_unique_backing,
+            materialized + m.workspace_in_use - initial.workspace_in_use
+        );
+    };
+    check(&recv, 0);
+    for i in [3, 1, 1] {
+        recv.on_stream(stream(start + i, b"X"), TY, now, None)
+            .unwrap();
+        check(&recv, 256);
+    }
+    for i in (5..128).step_by(2) {
+        recv.on_stream(stream(start + i, b"X"), TY, now, None)
+            .unwrap();
+    }
+    let pages = recv.streams.recv(k).unwrap().buf.page_bytes() as u64;
+    assert!(pages > 64);
+    assert_eq!(recv.receive_root_capacity(), 0);
+    check(&recv, pages);
+    recv.on_stream(stream(start, &[b'-'; 128]), TY, now, None)
+        .unwrap();
+    let held = recv.receive_root_capacity() as u64;
+    check(&recv, held);
+    let (loan, _) = recv.read_chunk(k, 1).unwrap().unwrap();
+    assert_eq!(loan.as_ref(), b"-");
+    let root = loan.backing_capacity() as u64;
+    assert_eq!(recv.stats().memory.loaned, root);
+    check(&recv, held - root);
+    drop(loan);
+    check(&recv, recv.receive_root_capacity() as u64);
+    let mut tail = [0; 127];
+    assert_eq!(recv.read(k, &mut tail).unwrap().unwrap().0, 127);
+    assert_eq!(tail[0], b'X');
+    check(&recv, 0);
+    eprintln!(
+        "Z19 credit={} shared=256 sparse={pages} filled={held} loan={root} drained=0 committed={}",
+        initial.unfulfilled_credit_reserve, initial.committed
+    );
+    drop(recv);
+    assert_eq!(budget.snapshot().unfulfilled_credit_reserve, 0);
 }

@@ -348,10 +348,15 @@ impl Ledger {
         self.lock().receive.charge(lane, bytes, 1, 0);
     }
 
-    pub(crate) fn sealed_receive_complete(&self, bytes: u64, authentication_failed: bool) {
+    pub(crate) fn sealed_receive_complete(
+        &self,
+        bytes: u64,
+        pending: u64,
+        authentication_failed: bool,
+    ) {
         let mut counters = self.lock();
         let receive = &mut counters.receive;
-        receive.charge(0, bytes, 1, 0);
+        receive.charge(0, bytes, 1, pending);
         if authentication_failed && let Some(lane) = receive.lanes.get_mut(&0) {
             lane.authentication_failed = lane.authentication_failed.saturating_add(1);
         }

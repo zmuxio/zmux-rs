@@ -474,6 +474,11 @@ async fn an_oversized_request_head_is_refused_before_it_is_buffered() {
     h3.stop().await;
 }
 
+use zmux::{ClockDomain, MonotonicClock};
+
+#[path = "../../../tests/common/clock.rs"]
+mod test_clock;
+
 /// A request whose head does not arrive within the listener's handshake
 /// timeout is dropped, and a connection without a resolved request is
 /// closed by then.
@@ -481,16 +486,27 @@ async fn an_oversized_request_head_is_refused_before_it_is_buffered() {
 async fn a_request_head_and_the_first_request_are_bounded_in_time() {
     let mut lc = ListenerConfig::default();
     lc.handshake_timeout = Duration::from_millis(300);
-    let h3 = H3::with_listener(Config::default(), lc, &Options::default());
-    let conn = h3
-        .client
-        .connect(h3.addr, "127.0.0.1")
-        .unwrap()
-        .await
-        .unwrap();
+    let (clock, domain) = test_clock::ManualClock::domain(Duration::ZERO);
+    let mut timers = clock.registrations();
+    let mut config = Config::default();
+    config.clock_domain = domain.clone();
+    let wait = lc.handshake_timeout;
+    let options = adopted_options(Options::default());
+    let (server, client, addr) = endpoints(&options);
+    let listener = Listener::new(config, lc).unwrap();
+    let (conn, peer) = tokio::join!(
+        async { client.connect(addr, "127.0.0.1").unwrap().await.unwrap() },
+        async { server.accept().await.unwrap().await.unwrap() },
+    );
+    let serving =
+        tokio::spawn(async move { zmux_h3::serve_connection(&listener, peer, &options).await });
+    assert_eq!(timers.recv().await.unwrap(), domain.now() + wait);
+    clock.advance(wait / 2);
     let (mut send, _recv) = conn.open_bi().await.unwrap();
     // The start of a HEADERS frame, never completed.
     send.write_all(&[0x01, 0x10]).await.unwrap();
+    assert_eq!(timers.recv().await.unwrap(), domain.now() + wait);
+    clock.advance(wait / 2);
     let closed = tokio::time::timeout(Duration::from_secs(5), conn.closed())
         .await
         .expect("closed in time");
@@ -498,7 +514,7 @@ async fn a_request_head_and_the_first_request_are_bounded_in_time() {
         matches!(closed, quinn::ConnectionError::ApplicationClosed(ref c) if c.error_code == 0x0100u32.into()),
         "{closed:?}"
     );
-    h3.stop().await;
+    let _ = serving.await.unwrap();
 }
 
 /// A request forwarded from TLS early data is answered 425 and counted as
@@ -1036,23 +1052,31 @@ async fn a_flow_controlled_response_head_ends_with_setup() {
             tokio::time::timeout(Duration::from_secs(8), async {
                 let opts = Options::default()
                     .with_windows(zmux_h3::LaneWindows::new().with_stream_window(1));
+                let (clock, domain) = test_clock::ManualClock::domain(Duration::ZERO);
+                let mut session = Config::default();
+                session.clock_domain = domain;
+                let handshake = Duration::from_secs(3);
+                let peek = Duration::from_secs(2);
                 let mut config = ListenerConfig::default();
-                config.handshake_timeout = Duration::from_secs(3);
+                config.handshake_timeout = handshake;
                 config.limits.max_pending = Some(1);
-                config.admission = Some(Admission::new(0, move |_, _| {
-                    if takeover {
-                        AdmissionVerdict::takeover()
-                    } else {
-                        AdmissionVerdict::accept(0)
-                    }
-                }));
+                config.admission = Some(
+                    Admission::new(0, move |_, _| {
+                        if takeover {
+                            AdmissionVerdict::takeover()
+                        } else {
+                            AdmissionVerdict::accept(0)
+                        }
+                    })
+                    .with_peek_timeout(peek),
+                );
                 let handed = Arc::new(std::sync::atomic::AtomicBool::new(false));
                 let observed = handed.clone();
                 config.fallback = Some(zmux::Fallback::new(move |_| {
                     observed.store(true, std::sync::atomic::Ordering::Release);
                     std::future::ready(())
                 }));
-                let h3 = H3::with_listener(Config::default(), config, &opts);
+                let h3 = H3::with_listener(session, config, &opts);
                 let conn = h3
                     .client
                     .connect(h3.addr, &h3.addr.ip().to_string())
@@ -1084,9 +1108,8 @@ async fn a_flow_controlled_response_head_ends_with_setup() {
                 if stop {
                     h3.listener.close();
                 } else {
-                    tokio::time::pause();
-                    tokio::time::advance(Duration::from_secs(3)).await;
-                    tokio::time::resume();
+                    // Takeover stays in admission until its response head is written.
+                    clock.advance(if takeover { peek } else { handshake });
                 }
                 // The dropped request reader sends STOP without reading more
                 // response bytes or closing the shared QUIC connection.

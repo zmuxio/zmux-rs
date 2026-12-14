@@ -8,13 +8,13 @@ use std::pin::Pin;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::task::{Context, Poll};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use bytes::Bytes;
 use http::{HeaderValue, Request, Response, StatusCode};
 use hyper::body::Incoming;
 use hyper::service::service_fn;
-use hyper_util::rt::{TokioExecutor, TokioIo, TokioTimer};
+use hyper_util::rt::{TokioExecutor, TokioIo};
 use tokio::io::{AsyncRead, AsyncWrite};
 use tokio::net::{TcpListener, TcpStream};
 use zmux::adapter::Admit;
@@ -729,6 +729,8 @@ pub async fn serve_connection_with<IO, H, HF>(
     HF: Future<Output = Result<Response<PipeBody>, Unhandled<Incoming>>> + Send + 'static,
 {
     let limit = listener.adapter().handshake_timeout();
+    let clock = listener.adapter().clock_domain();
+    let setup_end = clock.now().checked_add(limit);
     let fallback = options.fallback.clone();
     let route = Arc::new(route);
     // The connection's identity for the requests of HTTP/2.
@@ -740,7 +742,7 @@ pub async fn serve_connection_with<IO, H, HF>(
     };
     let transport = transport.map(Arc::new);
     let used = Arc::new(AtomicBool::new(false));
-    let activity = Arc::new(Activity::new());
+    let activity = Arc::new(Activity::new(clock.clone()));
     let (seen, l, act) = (used.clone(), listener.clone(), activity.clone());
     let inbox = Arc::new(HeadInbox::default());
     let heads = inbox.clone();
@@ -823,11 +825,8 @@ pub async fn serve_connection_with<IO, H, HF>(
     let mut builder = hyper_util::server::conn::auto::Builder::new(TokioExecutor::new());
     builder
         .http1()
-        .timer(TokioTimer::new())
-        .header_read_timeout(
-            zmux::adapter::handshake_deadline(tokio::time::Instant::now().into_std(), limit)
-                .map(|_| limit),
-        );
+        .timer(HeaderTimer(clock.clone()))
+        .header_read_timeout(setup_end.map(|_| limit));
     builder.http2().enable_connect_protocol();
     let flush = Arc::new(AtomicBool::new(false));
     let io = FlushIo {
@@ -844,31 +843,27 @@ pub async fn serve_connection_with<IO, H, HF>(
     // own deadlines (an exchange request's hold may outlast the setup limit
     // on a connection of its own, so no fixed cap applies); other requests
     // (a fallback 404 whose body the peer does not take) never do.
-    let deadline = || {
-        zmux::adapter::handshake_deadline(tokio::time::Instant::now().into_std(), limit)
-            .map(tokio::time::Instant::from_std)
-    };
-    let setup_end = deadline();
     loop {
         // Before its first request is served, both ends are looked at:
         // the setup's, and the idle timeout's once it served one.
         let idle_end = options
             .idle_timeout
-            .map_or_else(far_future, |idle| activity.idle_end(idle));
+            .and_then(|idle| activity.idle_end(idle));
         // A routed request in progress is bounded by its own deadlines (an
         // exchange's hold among them), not by the setup's: past the setup
         // end the connection is looked at again once the request ended.
         let busy = activity.routed.load(Ordering::Acquire) > 0;
         let wake = if used.load(Ordering::Relaxed) {
-            Some(idle_end)
+            idle_end
         } else if busy {
             setup_end
-                .zip(deadline())
+                .zip(clock.now().checked_add(limit))
                 .map(|(setup, routed)| setup.max(routed))
-        } else if idle_end > tokio::time::Instant::now() {
-            Some(setup_end.map_or(idle_end, |end| end.min(idle_end)))
         } else {
             setup_end
+                .into_iter()
+                .chain(idle_end.filter(|at| *at > clock.now()))
+                .min()
         };
         tokio::select! {
             _ = std::future::poll_fn(|cx| {
@@ -888,20 +883,21 @@ pub async fn serve_connection_with<IO, H, HF>(
                 }
                 result
             }) => break,
-            () = zmux::adapter::wait_deadline(wake) => {}
+            () = clock.sleep_until(wake) => {}
         }
-        let now = tokio::time::Instant::now();
+        let now = clock.now();
         let close = if used.load(Ordering::Relaxed) {
             options
                 .idle_timeout
-                .is_some_and(|idle| activity.idle_end(idle) <= now)
+                .and_then(|idle| activity.idle_end(idle))
+                .is_some_and(|at| at <= now)
         } else {
             setup_end.is_some_and(|end| now >= end) && activity.routed.load(Ordering::Acquire) == 0
         };
         if close {
             served.as_mut().graceful_shutdown();
             let _ =
-                zmux::adapter::while_open(zmux::adapter::wait_deadline(deadline()), served).await;
+                zmux::adapter::while_open(clock.sleep_until(now.checked_add(limit)), served).await;
             break;
         }
     }
@@ -959,14 +955,53 @@ pub async fn route_request(
 /// The identity of a served connection.
 struct ConnTag;
 
-/// A time beyond every timer of a connection.
-fn far_future() -> tokio::time::Instant {
-    tokio::time::Instant::now() + Duration::from_hours(8760)
+/// Hyper computes and resets header deadlines using this same time base.
+#[derive(Clone)]
+struct HeaderTimer(zmux::ClockDomain);
+
+struct HeaderWait(std::sync::Mutex<Pin<Box<dyn Future<Output = ()> + Send>>>);
+
+impl Future for HeaderWait {
+    type Output = ();
+
+    fn poll(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<()> {
+        self.0
+            .get_mut()
+            .expect("exclusive timer poll")
+            .as_mut()
+            .poll(cx)
+    }
+}
+
+impl hyper::rt::Sleep for HeaderWait {}
+
+impl hyper::rt::Timer for HeaderTimer {
+    fn sleep(&self, duration: Duration) -> Pin<Box<dyn hyper::rt::Sleep>> {
+        self.wait(self.now().checked_add(duration))
+    }
+
+    fn sleep_until(&self, deadline: Instant) -> Pin<Box<dyn hyper::rt::Sleep>> {
+        self.wait(Some(deadline))
+    }
+
+    fn now(&self) -> Instant {
+        self.0.now()
+    }
+}
+
+impl HeaderTimer {
+    fn wait(&self, deadline: Option<Instant>) -> Pin<Box<dyn hyper::rt::Sleep>> {
+        let clock = self.0.clone();
+        Box::pin(HeaderWait(std::sync::Mutex::new(Box::pin(async move {
+            clock.sleep_until(deadline).await;
+        }))))
+    }
 }
 
 /// The requests of a connection in progress, and when the last ended.
 struct Activity {
-    start: tokio::time::Instant,
+    clock: zmux::ClockDomain,
+    start: Instant,
     active: AtomicUsize,
     /// The requests in progress routed to zmux (see `Active::route`).
     routed: AtomicUsize,
@@ -979,9 +1014,10 @@ struct Activity {
 }
 
 impl Activity {
-    fn new() -> Self {
+    fn new(clock: zmux::ClockDomain) -> Self {
         Self {
-            start: tokio::time::Instant::now(),
+            start: clock.now(),
+            clock,
             active: AtomicUsize::new(0),
             routed: AtomicUsize::new(0),
             tunnel: AtomicBool::new(false),
@@ -990,7 +1026,13 @@ impl Activity {
     }
 
     fn ended(&self) {
-        let ms = u64::try_from(self.start.elapsed().as_millis()).unwrap_or(u64::MAX);
+        let ms = u64::try_from(
+            self.clock
+                .now()
+                .saturating_duration_since(self.start)
+                .as_millis(),
+        )
+        .unwrap_or(u64::MAX);
         self.last.fetch_max(ms, Ordering::Relaxed);
         self.active.fetch_sub(1, Ordering::AcqRel);
     }
@@ -998,16 +1040,16 @@ impl Activity {
     /// When the connection is idle for `idle`: `idle` after the last
     /// request ended, or `idle` from now while one is in progress, to look
     /// again then.
-    fn idle_end(&self, idle: Duration) -> tokio::time::Instant {
+    fn idle_end(&self, idle: Duration) -> Option<Instant> {
         if self.tunnel.load(Ordering::Relaxed) {
-            return far_future();
+            return None;
         }
         let since = if self.active.load(Ordering::Acquire) > 0 {
-            tokio::time::Instant::now()
+            self.clock.now()
         } else {
             self.start + Duration::from_millis(self.last.load(Ordering::Relaxed))
         };
-        since.checked_add(idle).unwrap_or_else(far_future)
+        since.checked_add(idle)
     }
 }
 
@@ -1188,4 +1230,34 @@ impl http_body::Body for Tracked {
     fn size_hint(&self) -> http_body::SizeHint {
         self.body.size_hint()
     }
+}
+
+#[cfg(test)]
+#[tokio::test]
+async fn http_headers_and_setup_share_the_listener_clock() {
+    use hyper::rt::Timer;
+    let (clock, domain) = crate::test_clock::ManualClock::domain(Duration::ZERO);
+    let mut timers = clock.registrations();
+    let mut config = zmux::Config::default();
+    config.clock_domain = domain.clone();
+    let listener = Listener::new(config, zmux::ListenerConfig::default()).unwrap();
+    let limit = listener.adapter().handshake_timeout();
+    let timer = HeaderTimer(domain.clone());
+    let mut header = timer.sleep(limit);
+    let mut cx = Context::from_waker(std::task::Waker::noop());
+    assert!(header.as_mut().poll(&mut cx).is_pending());
+    assert_eq!(timers.try_recv().unwrap(), domain.now() + limit);
+    let (_peer, io) = tokio::io::duplex(256);
+    let options = Options::default();
+    let mut served = std::pin::pin!(serve_connection(&listener, io, None, &options));
+    assert!(served.as_mut().poll(&mut cx).is_pending());
+    assert_eq!(timers.try_recv().unwrap(), domain.now() + limit);
+    clock.advance(limit);
+    assert!(header.as_mut().poll(&mut cx).is_ready());
+    if served.as_mut().poll(&mut cx).is_pending() {
+        assert_eq!(timers.try_recv().unwrap(), domain.now() + limit);
+        clock.advance(limit);
+        assert!(served.as_mut().poll(&mut cx).is_ready());
+    }
+    assert_eq!(listener.stats().setup_failures, 1);
 }

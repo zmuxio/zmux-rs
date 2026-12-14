@@ -188,7 +188,6 @@ async fn run(sc: &Scenario) {
     if let Some((stream, session)) = sc.caps {
         config.max_stream_receive_window = zmux::Cap::Fixed(stream);
         config.max_connection_receive_window = zmux::Cap::Fixed(session);
-        config.send_buffer_max = zmux::Cap::Fixed(session);
     }
     let server = tokio::spawn(Session::accept(ps, config.clone()));
     let client = Session::connect(pc, config).await.unwrap();

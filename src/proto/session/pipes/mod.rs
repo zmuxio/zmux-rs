@@ -9,6 +9,8 @@
 //! settings) with the state they belong to.
 
 mod att;
+mod fifo;
+pub(crate) use fifo::page_pressure;
 mod inp;
 mod lanes;
 mod out;
@@ -333,7 +335,9 @@ impl Attachments {
     }
 
     pub(crate) fn remove(&mut self, i: usize) -> Attachment {
-        self.list.remove(i)
+        let removed = self.list.remove(i);
+        self.list.shrink_to_fit();
+        removed
     }
 
     /// Drops the unattached IDs of the peer that fell below the replay

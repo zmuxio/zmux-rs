@@ -15,13 +15,17 @@ use std::time::Duration;
 use zmux::proto::frame::Dir;
 use zmux::proto::session::{Config, Preamble};
 use zmux::shaping::{
-    Account, Caps, Effects, Event, EventKind, Factory, Gate, Injection, InjectionAmount, Limits,
-    Placement, RecordPlan, RecordView, RuntimeReason, Shaper, varint_len,
+    AccountKind, Balance, Budget, Caps, Effects, Event, EventKind, Factory, Gate, Injection,
+    InjectionAmount, Limits, Placement, RecordPlan, RecordView, RuntimeReason, Shaper, Window,
+    varint_len,
 };
 
+#[path = "common/budgets.rs"]
+mod budgets;
 #[path = "common/core_pair.rs"]
 mod core_pair;
 
+use budgets::{COVER, consumed, reading};
 use core_pair::{CorePair as Pair, P0};
 
 type PlanFn = Box<dyn Fn(&RecordView, &mut RecordPlan) + Send>;
@@ -157,20 +161,61 @@ fn request_cover(e: &Event, effects: &mut Effects, len: usize, repeat: bool) {
 
 fn fund_cover(p: &mut Pair) {
     let mut limits = p.a.shaping_limits();
-    limits.wire = Some(Account::new(1_000_000_000, 1_000_000_000, 0, 0));
+    budgets::local_cover(&mut limits, Balance::new(1_000_000_000, 1_000_000_000));
     p.a.set_shaping_limits(limits).unwrap();
 }
 
-fn install(p: &mut Pair, factory: Option<Arc<dyn Factory>>) {
-    use zmux::shaping::{Budget, ProfileLimits};
-    let local = p.a.shaping_limits();
-    let profile = local.profile.or_else(|| {
+/// Sets the local window `local-window` and the delay bound, which [`install`] gives the
+/// budget as well.
+fn limit_window(limits: &mut Limits, seconds: u32, ppm: u32, floor: u64, delay: Duration) {
+    budgets::local_window(limits, seconds, ppm, floor);
+    limits.max_added_delay = Some(delay);
+}
+
+/// A budget with the local limits' window and cover balance, so that they bound as much
+/// as the local ones: with a cover balance and no window, the window is 10 s, 50000 ppm,
+/// 30000 B; with neither, the built-in budget.
+fn mirrored_budget(local: &Limits) -> Budget {
+    let kind = |name: &str| {
         local
-            .wire
-            .map(|_| ProfileLimits::new(10, 50_000, 30_000, Duration::from_micros(2000)))
-    });
-    p.a.set_shaper_budgeted(factory, Budget::new(local.wire, profile, false))
-        .unwrap();
+            .accounts
+            .iter()
+            .find(|a| &*a.name == name)
+            .map(|a| a.kind)
+    };
+    let cover = match kind("local-cover") {
+        Some(AccountKind::Balance(b)) => Some(b),
+        _ => None,
+    };
+    let window = match kind("local-window") {
+        Some(AccountKind::Window(w)) => Some(w),
+        _ => None,
+    };
+    if cover.is_none() && window.is_none() {
+        return Budget::lightweight();
+    }
+    let w = window.unwrap_or(Window::new(10, 50_000, 30_000));
+    let window = (
+        w.window_seconds,
+        w.extra_bytes_ppm,
+        w.floor_bytes,
+        local.max_added_delay.unwrap_or(Duration::from_micros(2000)),
+    );
+    match cover {
+        Some(cover) => budgets::window_with_cover(window, cover),
+        None => budgets::window(window.0, window.1, window.2, window.3),
+    }
+}
+
+fn install(p: &mut Pair, factory: Option<Arc<dyn Factory>>) {
+    let budget = mirrored_budget(&p.a.shaping_limits());
+    p.a.set_shaper_budgeted(factory, budget).unwrap();
+}
+
+/// What cover drew from its balance: proved, or in flight.
+fn cover_drawn(stats: &zmux::shaping::Stats) -> u64 {
+    let cover = reading(stats, "cover");
+    cover.consumed_bytes + cover.reserved_bytes
 }
 
 /// Repeated injections every millisecond for one second of session time.
@@ -234,13 +279,19 @@ fn injection_bounds() {
     let mut cfg = Config::default();
     let mut limits = Limits::default();
     // The account covers five records of 21 bytes on the wire.
-    limits.wire = Some(Account::new(5 * wire(20) as u64, 5 * wire(20) as u64, 0, 0));
+    let funds = 5 * wire(20) as u64;
+    budgets::local_cover(&mut limits, Balance::new(funds, funds));
     cfg.shaping_limits = Some(Box::new(limits));
     let mut p = Pair::new(cfg, Config::default());
     let (pad, st) = inject_for_a_second(&mut p);
     assert_eq!((pad, st.injection_accepted_requests), (5, 5));
-    assert_eq!(st.wire_spent, 5 * wire(20) as u64);
-    assert_eq!(p.a.shaping_meters().wire_left, 0);
+    assert_eq!(consumed(&st, "cover"), funds, "{st:?}");
+    assert_eq!(reading(&st, "cover").left, Some(0), "{st:?}");
+    assert_eq!(
+        st.local_account("local-cover").map(|a| a.consumed_bytes),
+        Some(funds),
+        "{st:?}"
+    );
     assert!(st.injection_rejected_requests > 0);
 }
 
@@ -530,7 +581,7 @@ fn a_delayed_first_record_keeps_the_parameters_first() {
 fn an_account_refuses_injections_and_never_padding() {
     let mut cfg = Config::default();
     let mut limits = Limits::default();
-    limits.wire = Some(Account::new(1, 1, 0, 0));
+    budgets::local_cover(&mut limits, Balance::new(1, 1));
     cfg.shaping_limits = Some(Box::new(limits));
     let mut p = Pair::new(cfg, Config::default());
     let dropped = Arc::new(Mutex::new(0));
@@ -571,11 +622,12 @@ fn an_account_refuses_injections_and_never_padding() {
         "{st:?}"
     );
     assert_eq!(*dropped.lock().unwrap(), 1);
-    assert_eq!(st.wire_spent, 0);
-    assert!(st.ledger.measured_bytes > 0, "{st:?}");
+    assert_eq!(cover_drawn(&st), 0, "{st:?}");
+    assert!(consumed(&st, "ongoing") > 0, "{st:?}");
     let m = p.a.shaping_meters();
-    assert_eq!(m.wire_left, 1);
-    assert!(m.earned_bytes > 0 && m.wire_spent == st.wire_spent, "{m:?}");
+    let cover = m.account(COVER);
+    assert_eq!(cover.left, 1, "{m:?}");
+    assert!(m.earned_bytes > 0 && cover.consumed == 0, "{m:?}");
 }
 
 /// `earned_bytes` leaves padding and injections out and grows with the data alone.
@@ -585,22 +637,20 @@ fn padding_earns_nothing() {
         let mut p = Pair::new(Config::default(), Config::default());
         install(&mut p, Some(plan_factory(move |x| x.pad_to = pad)));
         transfer(&mut p, 20_000, &mut Vec::new());
-        (p.a.shaping_meters(), p.a.shaping_stats().ledger)
+        (p.a.shaping_meters(), p.a.shaping_stats())
     };
     let ((plain, base), (padded, shaped)) = (run(0), run(4000));
-    assert_eq!((padded.wire_spent, plain.wire_spent), (0, 0));
-    assert!(shaped.measured_bytes > 0 && base.measured_bytes == 0);
+    assert_eq!((cover_drawn(&shaped), cover_drawn(&base)), (0, 0));
+    assert!(consumed(&shaped, "ongoing") > 0 && consumed(&base, "ongoing") == 0);
     assert!(padded.earned_bytes.abs_diff(plain.earned_bytes) * 10 < plain.earned_bytes);
 }
 
 /// A profile budget with an explicit zero ceiling never funds cover.
 #[test]
 fn a_budget_of_zeros_allows_no_injection() {
-    use zmux::shaping::{Budget, ShapingBudget};
+    use zmux::shaping::ShapingBudget;
     let mut cfg = Config::default();
-    cfg.shaping_budget = Some(ShapingBudget::new(|| {
-        Budget::new(Some(Account::default()), None, false)
-    }));
+    cfg.shaping_budget = Some(ShapingBudget::new(|| budgets::with_cover(0, 0, 0, 0)));
     cfg.shaper = Some(event_factory(|e, r| request_cover(e, r, 20, false)));
     let mut p = Pair::new(cfg, Config::default());
     for _ in 0..50 {
@@ -619,16 +669,18 @@ fn a_budget_of_zeros_allows_no_injection() {
 /// A new shaper without a budget leaves the account unset; the spending stays.
 #[test]
 fn a_shaper_without_a_budget_unsets_the_account() {
-    use zmux::shaping::Budget;
     let mut p = Pair::new(Config::default(), Config::default());
     p.a.set_shaper_budgeted(
         Some(event_factory(|_, _| {})),
-        Budget::new(Some(Account::new(7, 7, 0, 0)), None, false),
+        budgets::with_cover(7, 7, 0, 0),
     )
     .unwrap();
-    assert_eq!(p.a.shaping_meters().wire_left, 7);
+    assert_eq!(p.a.shaping_meters().account(COVER).left, 7);
     install(&mut p, None);
-    assert_eq!(p.a.shaping_meters().wire_left, 0);
+    assert_eq!(p.a.shaping_meters().account(COVER).left, 0);
+    // The account is frozen, with its balance.
+    let cover = reading(&p.a.shaping_stats(), "cover");
+    assert_eq!((cover.balance, cover.left), (Some(7), Some(0)), "{cover:?}");
 }
 
 #[test]
@@ -638,8 +690,8 @@ fn shaping_limits_are_validated() {
     for (initial, ok) in [(0, true), (1 << 53, true), ((1 << 53) + 1, false)] {
         let mut cfg = Config::default();
         let mut limits = Limits::default();
-        limits.wire = Some(Account::new(initial, initial, 0, 0));
-        cfg.shaping_limits = Some(Box::new(limits));
+        budgets::local_cover(&mut limits, Balance::new(initial, initial));
+        cfg.shaping_limits = Some(Box::new(limits.clone()));
         assert_eq!(limits.validate().is_ok(), ok, "{initial}");
         let r = SessionCore::new(cfg, Role::Client, None, now);
         assert_eq!(r.is_ok(), ok, "{initial}");
@@ -751,7 +803,9 @@ fn merged_cover_charges_the_size_growth_and_confirms_only_the_accepted_prefix() 
     let stats = p.a.shaping_stats();
     assert_eq!(stats.injection_accepted_bytes, 10);
     assert_eq!(stats.injection_sent_bytes, 0);
-    assert_eq!(stats.wire_spent, 11);
+    // The cover and the Size field's growth are reserved until the carrier proves them.
+    assert_eq!(reading(&stats, "cover").reserved_bytes, 11, "{stats:?}");
+    assert_eq!(consumed(&stats, "cover"), 0, "{stats:?}");
     assert_eq!(p.a.shaping_meters().earned_bytes, earned_before);
 
     install(&mut p, None);
@@ -761,7 +815,20 @@ fn merged_cover_charges_the_size_growth_and_confirms_only_the_accepted_prefix() 
     let stats = p.a.shaping_stats();
     assert_eq!(stats.injection_accepted_bytes, 10);
     assert_eq!(stats.injection_sent_bytes, 4);
-    assert_eq!(stats.wire_spent, 11);
+    // The proved prefix is spent: the Size field's growth and four bytes of the cover. The
+    // shaper went with its budget, so the account is frozen and the unproved rest is void
+    // instead of returning.
+    let cover = reading(&stats, "cover");
+    assert_eq!(
+        (cover.consumed_bytes, cover.reserved_bytes, cover.void_bytes),
+        (5, 0, 6),
+        "{cover:?}"
+    );
+    assert_eq!(
+        (cover.balance, cover.left),
+        (Some(1_000_000_000 - 11), Some(0)),
+        "{cover:?}"
+    );
     assert_eq!(p.a.shaping_meters().earned_bytes, earned_before);
 
     let results: Vec<_> = std::iter::from_fn(|| p.a.poll_event())
@@ -786,14 +853,13 @@ fn merged_cover_charges_the_size_growth_and_confirms_only_the_accepted_prefix() 
 #[test]
 fn hard_limits_preserve_baseline_layout_and_bound_record_delay() {
     use zmux::proto::session::Transmit;
-    use zmux::shaping::ProfileLimits;
 
     let run = |shaped: bool| {
         let mut p = deterministic_pair();
         let delay = Duration::from_micros(20);
         if shaped {
             let mut limits = p.a.shaping_limits();
-            limits.profile = Some(ProfileLimits::new(10, 0, 0, delay));
+            limit_window(&mut limits, 10, 0, 0, delay);
             p.a.set_shaping_limits(limits).unwrap();
             install(
                 &mut p,
@@ -814,7 +880,7 @@ fn hard_limits_preserve_baseline_layout_and_bound_record_delay() {
             p.a.handle_timeout(p.now);
         }
         assert_eq!(p.a.poll_transmit(P0, p.now, &mut p.out), Transmit::Data);
-        assert_eq!(p.a.shaping_stats().wire_spent, 0);
+        assert_eq!(cover_drawn(&p.a.shaping_stats()), 0);
         assert_eq!(
             p.a.shaping_stats().max_added_delay,
             if shaped { delay } else { Duration::ZERO }
@@ -867,7 +933,6 @@ fn outbound_control_is_opt_in_and_observed_once() {
 #[test]
 fn a_cover_reserved_before_a_lengthless_datagram_reduces_later_padding_room() {
     use bytes::Bytes;
-    use zmux::shaping::ProfileLimits;
 
     let mut config = Config::default();
     config.enable_datagrams = true;
@@ -881,8 +946,8 @@ fn a_cover_reserved_before_a_lengthless_datagram_reduces_later_padding_room() {
     let mut p = Pair::new(config, peer);
 
     let mut limits = p.a.shaping_limits();
-    limits.wire = Some(Account::new(100, 100, 0, 0));
-    limits.profile = Some(ProfileLimits::new(10, 0, 10, Duration::ZERO));
+    budgets::local_cover(&mut limits, Balance::new(100, 100));
+    limit_window(&mut limits, 10, 0, 10, Duration::ZERO);
     p.a.set_shaping_limits(limits).unwrap();
     install(
         &mut p,
@@ -912,21 +977,20 @@ fn a_cover_reserved_before_a_lengthless_datagram_reduces_later_padding_room() {
     let stats = p.a.shaping_stats();
     assert_eq!(stats.injection_accepted_bytes, 2);
     assert_eq!(stats.injection_sent_bytes, 2);
-    assert_eq!(stats.wire_spent, 3);
-    assert_eq!(stats.ledger.measured_bytes, 10);
+    assert_eq!(consumed(&stats, "cover"), 3, "{stats:?}");
+    assert_eq!(consumed(&stats, "ongoing"), 10, "{stats:?}");
     assert_eq!(p.b.recv_datagram(p.now).unwrap(), Some(payload));
 }
 
 #[test]
 fn unknown_terminal_cover_progress_expires_in_its_dispatch_window() {
-    use zmux::shaping::{Budget, CostPrecision, ProfileLimits};
+    use zmux::shaping::CostPrecision;
     let mut p = deterministic_pair();
-    let profile = ProfileLimits::new(3, 0, 8, Duration::ZERO);
     p.a.set_shaper_budgeted(
         Some(event_factory(|event, effects| {
             request_cover(event, effects, 7, false);
         })),
-        Budget::new(Some(Account::new(16, 16, 0, 0)), Some(profile), false),
+        budgets::window_with_cover((3, 0, 8, Duration::ZERO), Balance::new(16, 16)),
     )
     .unwrap();
     let at = p.now + Duration::from_millis(1);
@@ -937,36 +1001,51 @@ fn unknown_terminal_cover_progress_expires_in_its_dispatch_window() {
     p.a.transmit_progress(P0.into(), &mut p.out, 4, false, at);
     p.a.transmit_progress_unknown(P0.into(), &mut p.out, 4, at);
     let stats = p.a.shaping_stats();
-    let window = stats.ledger.policy.unwrap();
-    assert_eq!(stats.ledger.precision, CostPrecision::Unavailable);
-    assert_eq!((window.consumed_bytes, window.reserved_bytes), (4, 4));
+    let window = reading(&stats, "ongoing");
+    assert_eq!(stats.precision, CostPrecision::Unavailable);
+    // The unresolved bytes stay in the window, apart from the proved ones.
     assert_eq!(
         (
-            stats.injection_accepted_bytes,
-            stats.injection_sent_bytes,
-            stats.wire_spent
+            window.window_bytes,
+            window.consumed_bytes,
+            window.reserved_bytes,
+            window.unresolved_bytes
         ),
-        (7, 3, 8)
+        (Some(8), 4, 0, 4),
+        "{window:?}"
+    );
+    let cover = reading(&stats, "cover");
+    assert_eq!(
+        (
+            cover.consumed_bytes,
+            cover.reserved_bytes,
+            cover.unresolved_bytes
+        ),
+        (4, 0, 4),
+        "{cover:?}"
+    );
+    assert_eq!(
+        (stats.injection_accepted_bytes, stats.injection_sent_bytes),
+        (7, 3)
     );
     p.a.handle_timeout(p.now + Duration::from_secs(4));
     let stats = p.a.shaping_stats();
-    let window = stats.ledger.policy.unwrap();
-    assert_eq!(stats.ledger.precision, CostPrecision::Exact);
+    let window = reading(&stats, "ongoing");
+    assert_eq!(stats.precision, CostPrecision::Exact);
     assert_eq!(
         (
-            window.consumed_bytes,
+            window.window_bytes,
             window.reserved_bytes,
-            stats.ledger.measured_bytes
+            window.consumed_bytes
         ),
-        (0, 0, 4)
+        (Some(0), 0, 4),
+        "{window:?}"
     );
 }
 
 #[test]
 fn timer_cover_reuses_the_idle_floor_only_after_its_window_scrolls() {
-    use zmux::shaping::{Budget, ProfileLimits};
     let mut pair = deterministic_pair();
-    let profile = ProfileLimits::new(3, 0, 8, Duration::ZERO);
     let factory = event_factory(|event, effects| match (event.kind, event.now) {
         (EventKind::Start, _) => effects.wake = Some(Some(event.now + 1_000_000)),
         (EventKind::Timer, now) => {
@@ -987,7 +1066,10 @@ fn timer_cover_reuses_the_idle_floor_only_after_its_window_scrolls() {
     pair.a
         .set_shaper_budgeted(
             Some(factory),
-            Budget::new(Some(Account::new(16, 0, 0, 8)), Some(profile), false),
+            budgets::window_with_cover(
+                (3, 0, 8, Duration::ZERO),
+                Balance::new(16, 0).with_per_sec(8),
+            ),
         )
         .unwrap();
     let start = pair.now;
@@ -997,10 +1079,10 @@ fn timer_cover_reuses_the_idle_floor_only_after_its_window_scrolls() {
         pair.a.handle_timeout(pair.now);
         pair.send(true);
         let stats = pair.a.shaping_stats();
-        assert_eq!(stats.ledger.policy.unwrap().consumed_bytes, measured);
+        assert_eq!(reading(&stats, "ongoing").window_bytes, Some(measured));
         assert_eq!(stats.injection_sent_bytes, sent);
-        assert_eq!(stats.ledger.measured_bytes, lifetime);
-        assert_eq!(stats.wire_spent, lifetime);
+        assert_eq!(consumed(&stats, "ongoing"), lifetime);
+        assert_eq!(consumed(&stats, "cover"), lifetime);
     }
 }
 
@@ -1032,11 +1114,10 @@ fn g4_unwritable_carrier_does_not_spend_the_gate_delay() {
 fn g4_a_pure_pipe_ack_proves_baseline_without_earning_cover() {
     use zmux::proto::frame::{Frame, Gates};
     use zmux::proto::record::{Event as RecordEvent, RecordReader};
-    use zmux::shaping::{Budget, ProfileLimits};
 
     let mut p = deterministic_pair();
     let mut limits = p.b.shaping_limits();
-    limits.wire = Some(Account::new(100, 0, 1_000_000, 0));
+    budgets::local_cover(&mut limits, Balance::new(100, 0).with_per_mb(1_000_000));
     p.b.set_shaping_limits(limits).unwrap();
     let outbound = Arc::new(Mutex::new(Vec::new()));
     let events = outbound.clone();
@@ -1052,13 +1133,10 @@ fn g4_a_pure_pipe_ack_proves_baseline_without_earning_cover() {
             }),
         }) as Box<dyn Shaper>)
     });
-    p.b.set_shaper_budgeted(
-        Some(factory),
-        Budget::new(limits.wire, Some(ProfileLimits::LIGHTWEIGHT), false),
-    )
-    .unwrap();
+    p.b.set_shaper_budgeted(Some(factory), budgets::with_cover(100, 0, 1_000_000, 0))
+        .unwrap();
     let before = p.b.shaping_meters();
-    let baseline = p.b.shaping_stats().ledger.baseline_bytes;
+    let baseline = p.b.shaping_stats().baseline_bytes;
     let stream = p.a.open(Dir::Bidi).unwrap();
     p.a.write(stream, &[7; 4096]).unwrap();
     assert!(p.send(true) > 0);
@@ -1080,8 +1158,8 @@ fn g4_a_pure_pipe_ack_proves_baseline_without_earning_cover() {
     assert!(acks > 0);
     let after = p.b.shaping_meters();
     assert_eq!(after.earned_bytes, before.earned_bytes);
-    assert_eq!(after.wire_left, before.wire_left);
-    assert!(p.b.shaping_stats().ledger.baseline_bytes > baseline);
+    assert_eq!(after.account(COVER).left, before.account(COVER).left);
+    assert!(p.b.shaping_stats().baseline_bytes > baseline);
     assert!(outbound.lock().unwrap().is_empty());
 }
 
@@ -1130,7 +1208,7 @@ fn stream_open_injects_without_a_timer() {
         (
             st.injection_accepted_requests,
             st.injection_accepted_bytes,
-            st.wire_spent
+            cover_drawn(&st)
         ),
         (1, 10, 11),
         "{st:?}"
@@ -1138,7 +1216,7 @@ fn stream_open_injects_without_a_timer() {
 
     let mut p = deterministic_pair();
     let mut limits = p.a.shaping_limits();
-    limits.wire = Some(Account::new(1, 1, 0, 0));
+    budgets::local_cover(&mut limits, Balance::new(1, 1));
     p.a.set_shaping_limits(limits).unwrap();
     install(&mut p, Some(stream_open_cover(10)));
     let stream = p.a.open(Dir::Bidi).unwrap();
@@ -1150,12 +1228,12 @@ fn stream_open_injects_without_a_timer() {
         (
             st.injection_accepted_requests,
             st.injection_rejected_requests,
-            st.wire_spent
+            cover_drawn(&st)
         ),
         (0, 1, 0),
         "{st:?}"
     );
-    assert_eq!(p.a.shaping_meters().wire_left, 1);
+    assert_eq!(p.a.shaping_meters().account(COVER).left, 1);
 }
 
 /// A `StreamOpen` request the first frame's record cannot take (here the
@@ -1164,15 +1242,14 @@ fn stream_open_injects_without_a_timer() {
 #[test]
 fn stream_open_cover_that_does_not_fit_is_rejected() {
     use zmux::proto::session::Transmit;
-    use zmux::shaping::ProfileLimits;
 
     let mut p = deterministic_pair();
     let mut limits = p.a.shaping_limits();
-    limits.wire = Some(Account::new(1_000_000, 1_000_000, 0, 0));
-    limits.profile = Some(ProfileLimits::new(10, 1, 1, Duration::from_micros(2000)));
+    budgets::local_cover(&mut limits, Balance::new(1_000_000, 1_000_000));
+    limit_window(&mut limits, 10, 1, 1, Duration::from_micros(2000));
     p.a.set_shaping_limits(limits).unwrap();
     install(&mut p, Some(stream_open_cover(10)));
-    let left = p.a.shaping_meters().wire_left;
+    let left = p.a.shaping_meters().account(COVER).left;
     let stream = p.a.open(Dir::Bidi).unwrap();
     assert_eq!(p.a.write(stream, &[7; 57]).unwrap(), 57);
     let at = p.now;
@@ -1194,13 +1271,13 @@ fn stream_open_cover_that_does_not_fit_is_rejected() {
         (
             st.injection_accepted_requests,
             st.injection_rejected_requests,
-            st.wire_spent
+            cover_drawn(&st)
         ),
         (0, 1, 0),
         "{st:?}"
     );
     assert_eq!(st.injection_rejected_overhead_limit, 1, "{st:?}");
-    assert_eq!(p.a.shaping_meters().wire_left, left);
+    assert_eq!(p.a.shaping_meters().account(COVER).left, left);
 }
 
 /// Delivers B's queued frames to A, then sends what A has at the same
@@ -1262,7 +1339,7 @@ fn stream_open_of_a_peer_uni_stream_creates_no_intent() {
     let mut p = deterministic_pair();
     fund_cover(&mut p);
     install(&mut p, Some(stream_open_cover(10)));
-    let left = p.a.shaping_meters().wire_left;
+    let left = p.a.shaping_meters().account(COVER).left;
     let b = p.b.open(Dir::Uni).unwrap();
     assert_eq!(p.b.write(b, b"hi").unwrap(), 2);
     let recs = exchange(&mut p);
@@ -1273,12 +1350,12 @@ fn stream_open_of_a_peer_uni_stream_creates_no_intent() {
         (
             st.injection_accepted_requests,
             st.injection_rejected_requests,
-            st.wire_spent
+            cover_drawn(&st)
         ),
         (0, 0, 0),
         "{st:?}"
     );
-    assert_eq!(p.a.shaping_meters().wire_left, left);
+    assert_eq!(p.a.shaping_meters().account(COVER).left, left);
 }
 
 #[test]
@@ -1311,7 +1388,7 @@ fn stream_open_cover_rejects_peer_bidi_closed_before_write() {
         (
             st.injection_rejected_requests,
             st.injection_accepted_requests,
-            st.wire_spent
+            cover_drawn(&st)
         ),
         (1, 0, 0)
     );
@@ -1348,7 +1425,7 @@ fn stream_open_cover_replacement_rejects_first() {
         (
             st.injection_rejected_requests,
             st.injection_accepted_requests,
-            st.wire_spent
+            cover_drawn(&st)
         ),
         (1, 0, 0)
     );
@@ -1423,7 +1500,7 @@ fn stream_open_cover_rejects_reset_before_reliable_prefix_is_sent() {
             (
                 st.injection_rejected_requests,
                 st.injection_accepted_requests,
-                st.wire_spent
+                cover_drawn(&st)
             ),
             (1, 0, 0)
         );
@@ -1544,7 +1621,7 @@ fn a_waiting_target_uses_only_proved_output_and_feedback_waits_for_next_turn() {
     p.a.handle_timeout(p.now);
     assert_eq!(p.a.shaping_stats().injection_target_met_requests, 1);
     assert_eq!(p.a.shaping_stats().injection_rejected_requests, 0);
-    assert_eq!(p.a.shaping_stats().wire_spent, 0);
+    assert_eq!(cover_drawn(&p.a.shaping_stats()), 0);
     assert!(feedback.lock().unwrap().is_empty());
     assert_eq!(p.a.poll_transmit(P0, p.now, &mut p.out), Transmit::Data);
     assert_eq!(feedback.lock().unwrap().len(), 1);
@@ -1665,12 +1742,11 @@ fn control_progress_counts_wire_out_independently_of_subscription() {
 #[test]
 fn a_laid_out_cover_reservation_survives_baseline_expiry() {
     use zmux::proto::session::Transmit;
-    use zmux::shaping::ProfileLimits;
 
     let mut p = deterministic_pair();
     fund_cover(&mut p);
     let mut limits = p.a.shaping_limits();
-    limits.profile = Some(ProfileLimits::new(10, 50_000, 0, Duration::from_micros(50)));
+    limit_window(&mut limits, 10, 50_000, 0, Duration::from_micros(50));
     p.a.set_shaping_limits(limits).unwrap();
     p.now += Duration::from_secs(11);
     p.a.handle_timeout(p.now);
@@ -1693,7 +1769,7 @@ fn a_laid_out_cover_reservation_survives_baseline_expiry() {
             }
         })),
     );
-    let window = |pair: &Pair| pair.a.shaping_stats().ledger.policy.unwrap();
+    let window = |pair: &Pair| reading(&pair.a.shaping_stats(), "ongoing");
     assert_eq!(window(&p).reserved_bytes, 0);
     assert_eq!(p.a.poll_transmit(P0, p.now, &mut p.out), Transmit::Data);
     let wire_len = p.out.stream_len();
@@ -1702,27 +1778,28 @@ fn a_laid_out_cover_reservation_survives_baseline_expiry() {
 
     p.now += Duration::from_micros(2);
     p.a.handle_timeout(p.now);
-    assert_eq!(window(&p).baseline_bytes, 0);
+    assert_eq!(window(&p).baseline_bytes, Some(0));
     assert_eq!(window(&p).reserved_bytes, 5);
     p.a.transmit_progress(P0.into(), &mut p.out, wire_len, true, p.now);
     assert_eq!(window(&p).reserved_bytes, 0);
-    assert_eq!(window(&p).consumed_bytes, 5);
+    assert_eq!(window(&p).window_bytes, Some(5));
 
     p.now += Duration::from_secs(10);
     p.a.handle_timeout(p.now);
-    assert_eq!(window(&p).consumed_bytes, 0);
-    assert_eq!(p.a.shaping_stats().ledger.measured_bytes, 5);
+    assert_eq!(window(&p).window_bytes, Some(0));
+    assert_eq!(window(&p).consumed_bytes, 5);
 }
 
 #[test]
 fn ordinary_record_group_is_reserved_before_any_optional_boundary() {
     use zmux::proto::session::Transmit;
-    use zmux::shaping::ProfileLimits;
+    use zmux::shaping::{AccountId, Transfer};
 
     struct Cuts {
         second_unlimited: bool,
         flush: bool,
         grant_at: Option<u64>,
+        burst: AccountId,
         published: Arc<Mutex<Vec<usize>>>,
     }
 
@@ -1745,7 +1822,12 @@ fn ordinary_record_group_is_reserved_before_any_optional_boundary() {
                 )));
             }
             if self.grant_at == Some(view.seq) {
-                p.effects.grants.push(4);
+                // Released for the window's length, as a grant was.
+                p.effects.transfers.push(Transfer::Release {
+                    account: self.burst,
+                    len: 4,
+                    for_us: 10_000_000,
+                });
             }
             p
         }
@@ -1773,15 +1855,13 @@ fn ordinary_record_group_is_reserved_before_any_optional_boundary() {
             streams.push(k);
         }
         p.pump();
-        let mut limits = p.a.shaping_limits();
-        limits.profile = Some(ProfileLimits::new(10, 0, floor, Duration::ZERO));
-        p.a.set_shaping_limits(limits).unwrap();
         p.a.set_pipe_write_overhead(P0, overhead);
         let published = Arc::new(Mutex::new(Vec::new()));
         let log = published.clone();
-        let mut budget =
-            zmux::shaping::Budget::new(Some(Account::new(10, 10, 0, 0)), limits.profile, false);
-        budget.grant = Some(Account::new(4, 4, 0, 0));
+        let (budget, burst) = budgets::with_burst(
+            budgets::window_with_cover((10, 0, floor, Duration::ZERO), Balance::new(10, 10)),
+            Balance::new(4, 4),
+        );
         p.a.set_shaper_budgeted(
             Some(Arc::new(move |_: &zmux::shaping::ShapedPipe| {
                 Some(Box::new(Cuts {
@@ -1789,6 +1869,7 @@ fn ordinary_record_group_is_reserved_before_any_optional_boundary() {
                     flush,
                     published: log.clone(),
                     grant_at,
+                    burst,
                 }) as Box<dyn Shaper>)
             })),
             budget,
@@ -1819,18 +1900,19 @@ fn ordinary_record_group_is_reserved_before_any_optional_boundary() {
         );
         assert_eq!(stats.injection_accepted_requests, 0);
         let grant_used = if grant_at == Some(0) { cost } else { 0 };
-        assert_eq!(
-            stats.ledger.policy.unwrap().reserved_bytes,
-            cost - grant_used
-        );
+        assert_eq!(reading(&stats, "ongoing").reserved_bytes, cost - grant_used);
+        assert_eq!(reading(&stats, "burst").reserved_bytes, grant_used);
         let end = p.out.stream_len();
         p.a.transmit_progress(P0.into(), &mut p.out, end, true, p.now);
         let settled = p.a.shaping_stats();
-        assert_eq!(settled.ledger.measured_bytes, cost);
-        assert_eq!(settled.grants.granted_used_bytes, grant_used);
+        // What the burst paid stays out of the window.
+        assert_eq!(consumed(&settled, "ongoing"), cost - grant_used);
+        let burst = reading(&settled, "burst");
+        assert_eq!(burst.consumed_bytes, grant_used, "{burst:?}");
         assert_eq!(
-            settled.grants.granted_bytes,
-            if grant_at.is_some() && cost > 0 { 4 } else { 0 }
+            burst.released_bytes,
+            if grant_at.is_some() && cost > 0 { 4 } else { 0 },
+            "{burst:?}"
         );
     }
 }
@@ -1838,7 +1920,6 @@ fn ordinary_record_group_is_reserved_before_any_optional_boundary() {
 #[test]
 fn flush_between_protocol_records_needs_a_continuation_in_the_same_write() {
     use zmux::proto::session::Transmit;
-    use zmux::shaping::ProfileLimits;
 
     struct EndFirst(bool);
     impl Shaper for EndFirst {
@@ -1865,7 +1946,7 @@ fn flush_between_protocol_records_needs_a_continuation_in_the_same_write() {
         let mut pair = Pair::new(cfg.clone(), cfg);
         pair.a.set_pipe_write_overhead(P0, 7);
         let mut limits = pair.a.shaping_limits();
-        limits.profile = Some(ProfileLimits::new(10, 0, floor, Duration::from_millis(2)));
+        limit_window(&mut limits, 10, 0, floor, Duration::from_millis(2));
         pair.a.set_shaping_limits(limits).unwrap();
         install(
             &mut pair,
@@ -1903,14 +1984,13 @@ fn flush_between_protocol_records_needs_a_continuation_in_the_same_write() {
             ),
             (split as u64, refused)
         );
-        assert_eq!(stats.ledger.measured_bytes, split as u64 * 7);
+        assert_eq!(consumed(&stats, "ongoing"), split as u64 * 7);
     }
 }
 
 #[test]
 fn selected_stream_suffix_waits_with_its_original_plan_and_header_receipt() {
     use zmux::proto::session::Transmit;
-    use zmux::shaping::ProfileLimits;
     struct Cut(Arc<Mutex<Vec<(u64, bool)>>>);
     impl Shaper for Cut {
         fn capabilities(&self) -> Caps {
@@ -1935,7 +2015,7 @@ fn selected_stream_suffix_waits_with_its_original_plan_and_header_receipt() {
         p.pump();
         p.a.set_pipe_write_overhead(P0, 7);
         let mut limits = p.a.shaping_limits();
-        limits.profile = Some(ProfileLimits::new(10, 0, 100, Duration::from_millis(2)));
+        limit_window(&mut limits, 10, 0, 100, Duration::from_millis(2));
         p.a.set_shaping_limits(limits).unwrap();
         let views = Arc::new(Mutex::new(Vec::new()));
         let log = views.clone();
@@ -1958,9 +2038,9 @@ fn selected_stream_suffix_waits_with_its_original_plan_and_header_receipt() {
         assert!(!p.a.wants_write(P0));
         assert_eq!(p.a.poll_transmit(P0, p.now, &mut p.out), Transmit::Idle);
         if abort {
-            assert!(p.a.shaping_stats().ledger.policy.unwrap().reserved_bytes > 0);
+            assert!(reading(&p.a.shaping_stats(), "ongoing").reserved_bytes > 0);
             p.a.abort(zmux::VarInt::ZERO, b"close", p.now);
-            assert_eq!(p.a.shaping_stats().ledger.policy.unwrap().reserved_bytes, 0);
+            assert_eq!(reading(&p.a.shaping_stats(), "ongoing").reserved_bytes, 0);
             assert_eq!(p.a.poll_transmit(P0, p.now, &mut p.out), Transmit::Shutdown);
             assert_eq!(*views.lock().unwrap(), [(0, true), (1, false)]);
             continue;
@@ -1973,10 +2053,10 @@ fn selected_stream_suffix_waits_with_its_original_plan_and_header_receipt() {
         let end = p.out.stream_len();
         // The continuation Size and STREAM header are both absent from the baseline.
         p.a.transmit_progress(P0.into(), &mut p.out, 5, false, p.now);
-        assert_eq!(p.a.shaping_stats().ledger.measured_bytes, 5);
+        assert_eq!(consumed(&p.a.shaping_stats(), "ongoing"), 5);
         p.a.transmit_progress(P0.into(), &mut p.out, end, true, p.now);
         assert_eq!(
-            p.a.shaping_stats().ledger.measured_bytes,
+            consumed(&p.a.shaping_stats(), "ongoing"),
             wire.len() as u64 - (6000 + 5 + 2) + 7
         );
         assert_eq!(*views.lock().unwrap(), [(0, true), (1, false)]);
@@ -1994,9 +2074,8 @@ fn selected_stream_suffix_waits_with_its_original_plan_and_header_receipt() {
 #[test]
 fn frozen_cover_commits_at_delivery() {
     use zmux::proto::session::Transmit;
-    use zmux::shaping::ProfileLimits;
 
-    #[derive(Clone, Copy, PartialEq, Eq)]
+    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
     enum Finish {
         Deliver,
         Replace,
@@ -2026,12 +2105,13 @@ fn frozen_cover_commits_at_delivery() {
             p.pump();
             let expiry = matches!(finish, ExpiredLen | ExpiredTarget);
             let mut limits = p.a.shaping_limits();
-            limits.wire = Some(Account::new(11, 11, 0, 0));
-            limits.profile = Some(ProfileLimits::new(10, 0, 100, Duration::from_millis(2)));
+            budgets::local_cover(&mut limits, Balance::new(11, 11));
             if expiry {
-                limits.profile = Some(ProfileLimits::new(1, 1_000_000, 0, Duration::from_secs(2)));
+                limit_window(&mut limits, 1, 1_000_000, 0, Duration::from_secs(2));
+            } else {
+                limit_window(&mut limits, 10, 0, 100, Duration::from_millis(2));
             }
-            p.a.set_shaping_limits(limits).unwrap();
+            p.a.set_shaping_limits(limits.clone()).unwrap();
             install(
                 &mut p,
                 Some(Arc::new(move |_: &zmux::shaping::ShapedPipe| {
@@ -2086,15 +2166,16 @@ fn frozen_cover_commits_at_delivery() {
             p.a.pipe_written(P0, end, p.now);
             let stats = p.a.shaping_stats();
             assert_eq!(
-                (stats.injection_accepted_bytes, stats.wire_spent),
+                (stats.injection_accepted_bytes, consumed(&stats, "cover")),
                 (0, 0),
                 "{place:?}"
             );
-            assert!(stats.ledger.policy.unwrap().reserved_bytes >= 10);
+            assert!(reading(&stats, "ongoing").reserved_bytes >= 10);
             if finish == Close {
                 p.a.abort(zmux::VarInt::ZERO, b"close", p.now);
-                assert_eq!(p.a.shaping_stats().ledger.policy.unwrap().reserved_bytes, 0);
-                assert_eq!(p.a.shaping_stats().wire_spent, 0);
+                let closed = p.a.shaping_stats();
+                assert_eq!(reading(&closed, "ongoing").reserved_bytes, 0);
+                assert_eq!(cover_drawn(&closed), 0, "{closed:?}");
                 assert_eq!(p.a.poll_transmit(P0, p.now, &mut p.out), Transmit::Shutdown);
                 continue;
             }
@@ -2111,8 +2192,8 @@ fn frozen_cover_commits_at_delivery() {
                     let after = p.a.shaping_stats();
                     assert_eq!(after.injection_rejected_clipped_room, 1);
                     assert_eq!(
-                        stats.ledger.policy.unwrap().reserved_bytes
-                            - after.ledger.policy.unwrap().reserved_bytes,
+                        reading(&stats, "ongoing").reserved_bytes
+                            - reading(&after, "ongoing").reserved_bytes,
                         11
                     );
                     assert_eq!(p.a.poll_transmit(P0, p.now, &mut p.out), Transmit::Idle);
@@ -2128,12 +2209,18 @@ fn frozen_cover_commits_at_delivery() {
             p.out.copy_to_vec(&mut wire);
             let mut recs = Vec::new();
             records(&wire, &mut recs);
-            let pad = if matches!(finish, Deliver | ExpiredTarget) {
+            // An unknown carrier result does not stop the direction from admitting: the
+            // target pays from its reservation.
+            let pad = if matches!(finish, Deliver | ExpiredTarget | Unknown) {
                 10
             } else {
                 0
             };
-            assert_eq!(recs.iter().map(|r| r.1).sum::<usize>(), pad);
+            assert_eq!(
+                recs.iter().map(|r| r.1).sum::<usize>(),
+                pad,
+                "{finish:?} {place:?}"
+            );
             assert_eq!(
                 recs.len(),
                 2 + usize::from(pad > 0 && place == Placement::Standalone)
@@ -2141,17 +2228,21 @@ fn frozen_cover_commits_at_delivery() {
             let stats = p.a.shaping_stats();
             assert_eq!(stats.injection_accepted_bytes, pad as u64);
             assert_eq!(stats.injection_sent_bytes, 0);
-            assert_eq!(stats.wire_spent, if pad > 0 { 11 } else { 0 });
+            assert_eq!(
+                cover_drawn(&stats),
+                if pad > 0 { 11 } else { 0 },
+                "{stats:?}"
+            );
             assert_eq!(
                 stats.injection_rejected_disabled,
                 u64::from(finish == Disable)
             );
             if expiry {
-                assert_eq!(stats.ledger.policy.unwrap().allowance_bytes, 0);
+                assert_eq!(reading(&stats, "ongoing").balance, Some(0));
             }
             assert_eq!(
                 stats.injection_rejected_overhead_limit,
-                u64::from(matches!(finish, ExpiredLen | Unknown))
+                u64::from(finish == ExpiredLen)
             );
             let end = p.out.stream_len();
             if pad > 0 {
@@ -2171,4 +2262,172 @@ fn frozen_cover_commits_at_delivery() {
             assert_eq!(&got[1..], &[7; 148]);
         }
     }
+}
+
+/// A budget whose window admits nothing, with a pipe balance `head` that the charge `head`
+/// pays from first.
+fn head_budget(balance: Balance) -> Budget {
+    budgets::with_head(budgets::window(10, 0, 0, Duration::ZERO), balance)
+}
+
+/// Every record asks 300 bytes of padding, charged to `head` when `head`.
+fn head_pads(head: bool) -> Arc<dyn Factory> {
+    let charge = head_budget(Balance::new(0, 0)).charge("head");
+    plan_factory(move |plan| {
+        plan.pad = 300;
+        if head {
+            plan.charge = charge;
+        }
+    })
+}
+
+/// The readings of the pipe's `head` and the pipe's clipped bytes.
+fn head_of(p: &Pair) -> (zmux::shaping::AccountStats, u64) {
+    let pipe = p.a.pipe_info(P0).unwrap();
+    (
+        budgets::reading_of(&pipe.accounts, "head"),
+        pipe.clipped_bytes,
+    )
+}
+
+/// On the real record layout the pipe's balance `head` pays the padding and the
+/// growth of the Size field together, clipped to its balance, and nothing
+/// of it reaches the window.
+#[test]
+fn a_pipe_balance_pays_clipped_padding_and_size_growth() {
+    let write = |p: &mut Pair| {
+        let k = p.a.open(Dir::Bidi).unwrap();
+        p.a.write(k, &[7; 10]).unwrap();
+        let mut lengths = Vec::new();
+        p.send_with(true, |batch| records(batch, &mut lengths));
+        lengths
+    };
+    // A plan under the default charge leaves the account alone. The pairs are deterministic:
+    // a GREASE parameter of random length would vary the ordinary record.
+    let mut plain = deterministic_pair();
+    let balance = Balance::new(140, 140);
+    plain
+        .a
+        .set_shaper_budgeted(Some(head_pads(false)), head_budget(balance))
+        .unwrap();
+    let (natural, plain_pad) = write(&mut plain)[0];
+    assert_eq!(plain_pad, 0);
+    let (head, _) = head_of(&plain);
+    assert_eq!(
+        (head.left, head.consumed_bytes, head.short_bytes),
+        (Some(140), 0, 0),
+        "{head:?}"
+    );
+
+    let mut p = deterministic_pair();
+    p.a.set_shaper_budgeted(Some(head_pads(true)), head_budget(balance))
+        .unwrap();
+    let before = p.a.shaping_stats().baseline_bytes;
+    let (frames, pad) = write(&mut p)[0];
+    assert_eq!(frames - pad, natural, "the same ordinary record");
+    // The Size field grows by a byte, which the balance pays with the
+    // padding.
+    assert!(frames - pad < 64 && frames >= 64, "{frames} {pad}");
+    assert_eq!(pad, 139);
+    let (head, clipped) = head_of(&p);
+    assert_eq!(head.left, Some(0), "{head:?}");
+    assert_eq!(head.credited_bytes, 140);
+    assert_eq!(head.consumed_bytes, 140);
+    assert_eq!(head.reserved_bytes, 0);
+    assert!(clipped > 0, "{head:?}");
+    let st = p.a.shaping_stats();
+    let session = reading(&st, "head");
+    assert_eq!(
+        (
+            session.credited_bytes,
+            session.consumed_bytes,
+            session.reserved_bytes
+        ),
+        (140, 140, 0),
+        "{st:?}"
+    );
+    assert_eq!(st.clipped_bytes, clipped, "{st:?}");
+    assert_eq!(reading(&st, "ongoing").window_bytes, Some(0), "{st:?}");
+    // The bytes `head` paid are outside the baseline as well.
+    assert_eq!(st.baseline_bytes - before, wire(frames - pad) as u64);
+}
+
+/// A policy first enabled on a live attachment initializes its balance;
+/// later configurations clamp it and never grant `initial` again.
+#[test]
+fn a_pipe_balance_initializes_a_live_attachment_once() {
+    let mut p = Pair::new(Config::default(), Config::default());
+    p.pump();
+    assert_eq!(head_of(&p).0, zmux::shaping::AccountStats::default());
+    let set = |p: &mut Pair, balance| {
+        p.a.set_shaper_budgeted(Some(head_pads(false)), head_budget(balance))
+            .unwrap();
+        let (head, _) = head_of(p);
+        (head.left, head.credited_bytes, head.void_bytes)
+    };
+    assert_eq!(set(&mut p, Balance::new(100, 60)), (Some(60), 60, 0));
+    assert_eq!(set(&mut p, Balance::new(40, 40)), (Some(40), 60, 20));
+    assert_eq!(set(&mut p, Balance::new(100, 100)), (Some(40), 60, 20));
+    // A budget without the account freezes it.
+    p.a.set_shaper_budgeted(Some(head_pads(false)), Budget::lightweight())
+        .unwrap();
+    let (frozen, _) = head_of(&p);
+    assert_eq!(
+        (frozen.left, frozen.balance),
+        (Some(0), Some(40)),
+        "{frozen:?}"
+    );
+    assert_eq!(set(&mut p, Balance::new(100, 100)), (Some(40), 60, 20));
+}
+
+/// What the opening account paid on carrier early data stays spent when
+/// the carrier rejects that data: the bytes sent again draw on what is
+/// left, without a second `initial`.
+#[test]
+fn rejected_early_data_does_not_restore_a_pipe_balance() {
+    let mut a_cfg = Config::default();
+    a_cfg.early_data = zmux::EarlyData::default().with_carrier_early_data(true);
+    let remembered = zmux::proto::params::TransportParameters {
+        initial_max_data: Some(1 << 20),
+        initial_max_streams_bidi: Some(8),
+        initial_max_stream_data_bidi_remote: Some(1 << 16),
+        ..Default::default()
+    };
+    let mut b_cfg = Config::default();
+    b_cfg.test_hooks().transport_parameters = Some(remembered.clone());
+    let mut p = Pair::attached(a_cfg, b_cfg);
+    assert!(p.a.assume_remembered(&remembered));
+    let budget = head_budget(Balance::new(100, 100));
+    let head = budget.charge("head");
+    p.a.set_shaper_budgeted(
+        Some(plan_factory(move |plan| {
+            plan.pad = 20;
+            plan.charge = head;
+        })),
+        budget,
+    )
+    .unwrap();
+    let k = p.a.open(Dir::Bidi).unwrap();
+    p.a.write(k, b"early").unwrap();
+    // The carrier takes the early records and then drops them.
+    while p.a.wants_write(P0) {
+        p.a.poll_transmit(P0, p.now, &mut p.out);
+        if p.out.is_empty() {
+            break;
+        }
+        let len = p.out.stream_len();
+        p.a.transmit_progress(P0.into(), &mut p.out, len, true, p.now);
+        p.a.pipe_written(P0, len, p.now);
+    }
+    let (early, _) = head_of(&p);
+    assert!(early.consumed_bytes > 0, "{early:?}");
+    assert_eq!(early.left, Some(100 - early.consumed_bytes));
+
+    p.a.carrier_early_data_settled(false, p.now);
+    assert_eq!(head_of(&p).0, early);
+    p.pump();
+    let (sent, _) = head_of(&p);
+    assert_eq!(sent.credited_bytes, 100);
+    assert!(sent.consumed_bytes > early.consumed_bytes, "{sent:?}");
+    assert_eq!(sent.left, Some(100 - sent.consumed_bytes));
 }

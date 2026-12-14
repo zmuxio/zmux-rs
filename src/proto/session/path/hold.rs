@@ -81,13 +81,6 @@ impl HoldSource {
 }
 
 impl SessionCore {
-    /// Whether holding attachments is negotiated (`zmux_pipe_hold` from both
-    /// ends, with multipath).
-    #[must_use]
-    pub fn hold_negotiated(&self) -> bool {
-        self.features.pipe_hold
-    }
-
     /// Who holds attachment `pipe`; `None` for an unknown pipe.
     #[must_use]
     pub fn pipe_hold(&self, pipe: PipeId) -> Option<HoldSource> {
@@ -107,10 +100,10 @@ impl SessionCore {
     ///
     /// # Errors
     ///
-    /// [`PipeError::NotNegotiated`] when hold is not negotiated (nothing
+    /// [`PipeError::NotNegotiated`] when multipath is not in use (nothing
     /// changes), [`PipeError::UnknownPipe`] for an unknown pipe.
     pub fn set_pipe_hold(&mut self, pipe: PipeId, hold: bool) -> Result<(), PipeError> {
-        if !self.features.pipe_hold {
+        if !self.features.multipath {
             return Err(PipeError::NotNegotiated);
         }
         let i = self

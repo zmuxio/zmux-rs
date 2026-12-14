@@ -32,11 +32,12 @@ use super::unsent::{Unsent, UnsentQuery};
 use super::{Event, IDLE_READ, IDLE_RELEASE, MAX_SLICES, READ_BUFFER};
 use crate::error::{ConnectError, ReadExactError, ReadToEndError};
 use crate::proto::VarInt;
+use crate::proto::memory::Reservation;
+use crate::proto::receive::MAX_CLASS;
 use crate::proto::record::Framing;
 use crate::proto::session::{
-    Backing, Config, DatagramError, LaneAccept, LaneId, OpenError, PickRequest, PieceCursor,
-    PipeEnd, PipeError, PipeHalf, PipeId, Preamble, Role, Segment, SessionError,
-    State as CoreState, StreamError,
+    Backing, Config, DatagramError, LaneAccept, LaneId, OpenError, PickRequest, PipeEnd, PipeError,
+    PipeHalf, PipeId, Preamble, Role, Segment, SessionError, State as CoreState, StreamError,
 };
 
 type BoxRead = Pin<Box<dyn AsyncRead + Send>>;
@@ -46,13 +47,14 @@ type BoxWrite = Pin<Box<dyn AsyncWrite + Send>>;
 /// stream of another session, read in chunks.
 pub(crate) enum Reader {
     Io(BoxRead),
+    Tcp(tokio::net::tcp::OwnedReadHalf),
     Stream(StreamReader),
     /// Sealed records over another reader, whose buffer an idle pipe frees.
     Sealed(Pin<Box<super::sealed::SealedRead>>),
 }
 
 impl Reader {
-    /// Whether the reader holds a buffer with nothing in it.
+    /// Whether the sealed reader can release its resources.
     fn idle_buffer(&self) -> bool {
         matches!(self, Self::Sealed(r) if r.idle_buffer())
     }
@@ -74,6 +76,7 @@ impl AsyncRead for Reader {
     ) -> Poll<io::Result<()>> {
         match self.get_mut() {
             Self::Io(r) => r.as_mut().poll_read(cx, buf),
+            Self::Tcp(r) => Pin::new(r).poll_read(cx, buf),
             Self::Stream(r) => Pin::new(r).poll_read(cx, buf),
             Self::Sealed(r) => r.as_mut().poll_read(cx, buf),
         }
@@ -265,6 +268,7 @@ type BoxChunkWrite = Pin<Box<dyn ChunkWrite>>;
 /// chunks.
 pub(crate) enum Writer {
     Io(BoxWrite),
+    Tcp(tokio::net::tcp::OwnedWriteHalf),
     Chunks(BoxChunkWrite),
     Stream(StreamWriter),
     /// Sealed records over another writer, whose buffer and key an idle
@@ -288,6 +292,7 @@ impl Writer {
     fn io(&mut self) -> Option<Pin<&mut (dyn AsyncWrite + Send)>> {
         match self {
             Self::Io(w) => Some(w.as_mut()),
+            Self::Tcp(w) => Some(Pin::<&mut tokio::net::tcp::OwnedWriteHalf>::new(w)),
             Self::Sealed(w) => Some(w.as_mut()),
             Self::Chunks(_) | Self::Stream(_) => None,
         }
@@ -308,6 +313,7 @@ impl Writer {
     pub(crate) fn poll_flush(&mut self, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
         match self {
             Self::Io(w) => w.as_mut().poll_flush(cx),
+            Self::Tcp(w) => Pin::new(w).poll_flush(cx),
             Self::Sealed(w) => w.as_mut().poll_flush(cx),
             Self::Chunks(w) => w.as_mut().poll_flush(cx),
             Self::Stream(w) => Pin::new(w).poll_flush(cx),
@@ -317,6 +323,7 @@ impl Writer {
     pub(crate) fn poll_shutdown(&mut self, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
         match self {
             Self::Io(w) => w.as_mut().poll_shutdown(cx),
+            Self::Tcp(w) => Pin::new(w).poll_shutdown(cx),
             Self::Sealed(w) => w.as_mut().poll_shutdown(cx),
             Self::Chunks(w) => w.as_mut().poll_shutdown(cx),
             Self::Stream(w) => Pin::new(w).poll_shutdown(cx),
@@ -354,6 +361,22 @@ pub use handle::TryRead;
 
 impl Session {
     handle::session_api!(Tokio, PipeIo);
+
+    /// Test barrier for measuring a quiet session. The driver acknowledges
+    /// only after draining its output and returning the idle workspaces.
+    #[cfg(feature = "test-hooks")]
+    pub async fn wait_quiescent(&self) {
+        self.command(|st| {
+            st.core.quiescing(Some(true));
+            st.wake_task();
+        });
+        loop {
+            tokio::task::yield_now().await;
+            if self.command(|st| !st.core.quiescing(None) || st.io.released) {
+                return;
+            }
+        }
+    }
 }
 
 handle::session_adapter!(Tokio);
@@ -440,11 +463,33 @@ pub fn stale_session_wake(session: &Session) {
     session.shared().lock().wake_task();
 }
 
-/// Reads the work counters at a session cut.
+/// Session and attachment layout counters for the two-pipe allocator gate.
+/// All samples are taken with the session locked and do not allocate.
+#[cfg(feature = "test-hooks")]
+#[must_use]
+pub fn idle_layout(session: &Session) -> [usize; 26] {
+    let st = session.shared().lock();
+    let mut sizes = [0; 26];
+    sizes[..18].copy_from_slice(&st.core.idle_layout());
+    let arc = 2 * size_of::<usize>();
+    sizes[18..].copy_from_slice(&[
+        size_of::<Shared<Tokio>>() + arc,
+        size_of::<Task>(),
+        size_of::<Sleep>(),
+        size_of::<PipeTask>(),
+        size_of::<ReadPath<ReadSide>>() + arc,
+        size_of::<WritePath<WriteSide>>() + arc,
+        st.control.as_deref().map_or(0, size_of_val),
+        st.control.as_ref().map_or(0, |c| c.changes.active_slots()),
+    ]);
+    sizes
+}
+
+/// Starts counting at the first call and returns the counters at this session cut.
 #[cfg(feature = "test-hooks")]
 #[must_use]
 pub fn driver_work(session: &Session) -> crate::proto::session::DriverWork {
-    session.shared().lock().core.driver_work.get()
+    session.shared().lock().core.work()
 }
 
 /// Delivers an RTT probe and wakes the driver to check earlier deadlines.
@@ -640,6 +685,20 @@ impl Pipe {
 
 impl SendStream {
     handle::sendstream_api!(Tokio, PipeIo);
+    /// Waits for physical funding, cancelling the wait when dropped.
+    pub async fn send_datagram(&self, context: u64, data: Bytes) -> Result<(), crate::PacketError> {
+        self.reserve_datagram(context, data.len())
+            .await?
+            .commit_bytes(data)
+    }
+    /// Waits for funding without retaining any input bytes.
+    pub async fn reserve_datagram(
+        &self,
+        context: u64,
+        len: usize,
+    ) -> Result<crate::DatagramReservation, crate::PacketError> {
+        self.reserve_datagram_op(context, len).await
+    }
 }
 
 impl RecvStream {
@@ -745,6 +804,7 @@ const TASK_ROUNDS: u32 = 64;
 /// at once outside a runtime. What [`PipeIo::with_drain`] does with its
 /// future. A lane uses its own registered drain.
 pub fn spawn_drain(drain: impl Future<Output = ()> + Send + 'static, limit: Duration) {
+    // Carrier cleanup must finish even when the protocol clock stops.
     if let Ok(rt) = tokio::runtime::Handle::try_current() {
         rt.spawn(async move {
             let _ =
@@ -764,6 +824,7 @@ pub async fn within<T>(
     limit: Duration,
     dial: impl Future<Output = io::Result<T>>,
 ) -> io::Result<T> {
+    // Host dial I/O precedes listener or session ownership.
     tokio::time::timeout(limit, dial).await.unwrap_or_else(|_| {
         Err(io::Error::new(
             io::ErrorKind::TimedOut,
@@ -807,36 +868,19 @@ impl Drain {
     }
 
     /// `a` and `b` together, each within its own limit.
-    fn join(a: Drain, b: Drain) -> Drain {
-        let limit = a.limit.max(b.limit);
-        let armed = a.armed || b.armed;
-        let mut a = a.take();
-        let mut b = b.take();
+    fn join(mut a: Drain, mut b: Drain) -> Drain {
+        let first = a.future.take().expect("unstarted drain");
+        let second = b.future.take().expect("unstarted drain");
         Drain {
-            future: Some(Box::pin(std::future::poll_fn(move |cx| {
-                for f in [&mut a, &mut b] {
-                    if f.as_mut().is_some_and(|f| f.as_mut().poll(cx).is_ready()) {
-                        *f = None;
-                    }
-                }
-                if a.is_none() && b.is_none() {
-                    Poll::Ready(())
-                } else {
-                    Poll::Pending
-                }
-            }))),
-            limit,
-            armed,
+            future: Some(Box::pin(async move {
+                let _ = tokio::join!(
+                    tokio::time::timeout(a.limit, first),
+                    tokio::time::timeout(b.limit, second),
+                );
+            })),
+            limit: a.limit.max(b.limit),
+            armed: a.armed || b.armed,
         }
-    }
-
-    /// The future bounded by its own limit.
-    fn take(mut self) -> Option<DrainFuture> {
-        let f = self.future.take()?;
-        let limit = self.limit;
-        Some(Box::pin(async move {
-            let _ = tokio::time::timeout(limit, f).await;
-        }))
     }
 }
 
@@ -891,7 +935,23 @@ pub(crate) struct EarlyIo {
     pub(crate) restart: Option<EarlyRestart>,
     /// The carrier's handshake completion ([`PipeIo::with_early_data_in`]),
     /// for the listener's gate.
-    pub(crate) complete: Option<Pin<Box<dyn Future<Output = ()> + Send>>>,
+    pub(crate) complete: Option<HandshakeGate>,
+}
+
+type HandshakeGate = Pin<Box<dyn Future<Output = io::Result<Option<Instant>>> + Send>>;
+
+impl PipeIo {
+    /// Shares a connection's handshake result and completion instant with the listener.
+    #[doc(hidden)]
+    #[must_use]
+    pub fn with_handshake_gate(
+        mut self,
+        done: impl Future<Output = io::Result<Instant>> + Send + 'static,
+    ) -> Self {
+        self.early.get_or_insert_default().complete =
+            Some(Box::pin(async move { done.await.map(Some) }));
+        self
+    }
 }
 
 pub(crate) type EarlyRestart =
@@ -904,6 +964,9 @@ pub(crate) enum CarrierEarlyIo {
     },
     In {
         done: Pin<Box<dyn Future<Output = ()> + Send>>,
+        /// The carrier bound the early data to a plain QMux resumption
+        /// context ([`PipeIo::with_plain_qmux_early_context`]).
+        plain_qmux: bool,
     },
 }
 
@@ -953,7 +1016,7 @@ impl PipeIo {
         #[cfg(any(unix, windows))]
         let socket = TcpSocket::new(&stream);
         let (r, w) = stream.into_split();
-        let mut io = Self::from_halves(r, w);
+        let mut io = Self::from_parts(Reader::Tcp(r), Writer::Tcp(w));
         #[cfg(any(unix, windows))]
         {
             io.unsent = socket.as_ref().and_then(TcpSocket::unsent_query);
@@ -1108,9 +1171,13 @@ impl PipeIo {
         R: AsyncRead + Send + 'static,
         W: AsyncWrite + Send + 'static,
     {
+        Self::from_parts(Reader::Io(Box::pin(reader)), Writer::Io(Box::pin(writer)))
+    }
+
+    fn from_parts(reader: Reader, writer: Writer) -> Self {
         Self {
-            reader: Some(Reader::Io(Box::pin(reader))),
-            writer: Some(Writer::Io(Box::pin(writer))),
+            reader: Some(reader),
+            writer: Some(writer),
             framing: Framing::ByteStream,
             abort: None,
             exporter: None,
@@ -1295,8 +1362,8 @@ impl PipeIo {
     /// datagrams of the stream's connection. A session with datagrams
     /// enabled announces the channel, and when the peer does too, sends each
     /// datagram that fits it there rather than in a record
-    /// ([`DatagramChannel`]). The QUIC, HTTP/3 and WebTransport adapters
-    /// give their carriers one.
+    /// ([`DatagramChannel`]). The QUIC and WebTransport adapters attach
+    /// channels. Ordinary HTTP/3 requests carry datagrams in records.
     #[must_use]
     pub fn with_datagram_channel(mut self, channel: Arc<dyn DatagramChannel>) -> Self {
         self.lanes.get_or_insert_default().channel = Some(channel);
@@ -1804,9 +1871,28 @@ impl PipeIo {
         let early = self.early.get_or_insert_default();
         early.io = Some(CarrierEarlyIo::In {
             done: Box::pin(handshake_done()),
+            plain_qmux: false,
         });
         self.exporter_ready = Some(Box::pin(handshake_done()));
-        early.complete = Some(Box::pin(handshake_done()));
+        let done = handshake_done();
+        early.complete = Some(Box::pin(async move {
+            done.await;
+            Ok(None)
+        }));
+        self
+    }
+
+    /// With [`Self::with_early_data_in`]: the carrier accepted the early data
+    /// bound to a plain QMux resumption context, its evidence that a plain
+    /// QMux peer may open streams in it (SPEC.md Section 6.1). Without it the
+    /// context is unknown and early data carries no application frame.
+    #[must_use]
+    pub fn with_plain_qmux_early_context(mut self) -> Self {
+        if let Some(CarrierEarlyIo::In { plain_qmux, .. }) =
+            self.early.as_deref_mut().and_then(|e| e.io.as_mut())
+        {
+            *plain_qmux = true;
+        }
         self
     }
 
@@ -1814,7 +1900,7 @@ impl PipeIo {
     /// bytes before it (SPEC.md Section 6.1, carrier handshake completion):
     /// taken out. After it resolves, a carrier with an exporter whose
     /// handshake failed gives no value.
-    pub(crate) fn carrier_complete(&mut self) -> Option<Pin<Box<dyn Future<Output = ()> + Send>>> {
+    pub(crate) fn carrier_complete(&mut self) -> Option<HandshakeGate> {
         self.early.as_deref_mut()?.complete.take()
     }
 
@@ -1903,7 +1989,7 @@ impl PipeIo {
     pub(crate) fn take_early_in(&mut self) -> Option<Pin<Box<dyn Future<Output = ()> + Send>>> {
         let early = self.early.as_deref_mut()?;
         match early.io.take() {
-            Some(CarrierEarlyIo::In { done }) => Some(done),
+            Some(CarrierEarlyIo::In { done, .. }) => Some(done),
             other => {
                 early.io = other;
                 None
@@ -2117,6 +2203,27 @@ impl std::fmt::Debug for PipeIo {
     }
 }
 
+// Evaluate the same layout gate in production and test-hooks builds.
+// A test-only field in a session or driver would bias the allocator gate.
+#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+const _: () = if option_env!("ZMUX_CHECK_LAYOUT").is_some() || cfg!(test) {
+    type Inner = handle::State<Tokio>;
+    // Tokio's rt-multi-thread feature adds a discriminant to Handle.
+    let runtime = size_of::<tokio::runtime::Handle>();
+    assert!(size_of::<crate::proto::session::SessionCore>() == 2856);
+    assert!(size_of::<Io>() == 136 + runtime);
+    assert!(size_of::<handle::State<Tokio>>() == 3928 + runtime);
+    // Shuttle replaces the mutex around State. Compare the rest of
+    // Shared against the same production layout in every build.
+    let production = size_of::<std::sync::Mutex<Inner>>();
+    let actual = size_of::<super::sync::Mutex<Inner>>();
+    assert!(size_of::<handle::Shared<Tokio>>() - actual == 4008 + runtime - production);
+    assert!(size_of::<Session>() == 8);
+    assert!(size_of::<StreamHandle>() == 24);
+    assert!(size_of::<SendStream>() == 40);
+    assert!(size_of::<RecvStream>() == 40);
+};
+
 /// The tokio driver: one task per session runs the pipes' I/O and the
 /// core's timers (feature `tokio`).
 #[derive(Debug, Clone)]
@@ -2179,7 +2286,7 @@ pub(crate) struct IoLanes {
     conns: Vec<(u64, ConnClaim)>,
     /// The weak index deduplicates grants. Carrier attachments own them
     /// through teardown, including workers that outlive a protocol pipe.
-    memory: Vec<(CarrierConnId, Weak<crate::proto::memory::Reservation>)>,
+    memory: Vec<(CarrierConnId, Weak<Reservation>)>,
 }
 
 impl PipeIo {
@@ -2243,7 +2350,7 @@ pub(crate) struct NewLane {
     read: Option<(Reader, Vec<u8>)>,
     write: Option<LaneWriter>,
     attachment: Option<Arc<Attachment>>,
-    reader_memory: Option<crate::proto::memory::Reservation>,
+    reader_memory: Option<Reservation>,
     writer_memory: Option<Arc<crate::proto::memory::WriteWorkspace>>,
 }
 
@@ -2502,7 +2609,17 @@ impl Driver for Tokio {
             let mut locked = write.write_through(
                 &shared.inner,
                 locked,
-                |ws, st| take_batch(ws, id, st, st.now()),
+                |ws, st| {
+                    let small = ws.out.is_small();
+                    let took = take_batch(ws, id, st, st.now());
+                    // Write-through can finish without a task poll. Arm
+                    // the idle timer when reusable storage first appears.
+                    // A transient grant can come and go on every write.
+                    if small && !ws.out.is_small() {
+                        st.wake_task();
+                    }
+                    took
+                },
                 State::repoll_task,
             );
             // What the carrier took goes into Q_p now, unless the session
@@ -2643,6 +2760,11 @@ impl Driver for Tokio {
 }
 
 impl State<Tokio> {
+    fn release_idle(&mut self) {
+        self.waiters.release_idle();
+        self.core.release_idle();
+    }
+
     /// Wakes the session task (after the lock).
     pub(crate) fn wake_task(&mut self) {
         if let Some(w) = self.io.task.take() {
@@ -2894,7 +3016,9 @@ impl PipeIo {
     pub async fn shutdown_write(&mut self) -> io::Result<()> {
         if let Some(mut w) = self.writer.take() {
             std::future::poll_fn(|cx| w.poll_shutdown(cx)).await?;
-            Self::arm_drain(&mut self.drain);
+            if let Some(drain) = &mut self.drain {
+                drain.armed = true;
+            }
         }
         Ok(())
     }
@@ -3046,9 +3170,10 @@ impl Shared<Tokio> {
                 let applied = sent.then(|| first.hold_reads_for_verdict());
                 (sent.then_some(settled), None, applied)
             }
-            CarrierEarlyIo::In { done } => {
+            CarrierEarlyIo::In { done, plain_qmux } => {
                 if state.core.carrier_early_data_allowed() {
                     state.core.set_carrier_early_data(true);
+                    state.core.set_carrier_early_context(plain_qmux);
                     (None, Some(done), None)
                 } else {
                     (None, None, None)
@@ -3234,6 +3359,8 @@ const BURST_READS: u8 = 3;
 /// an application command may write its own output through while the pipe
 /// is idle (W1 to W3 in `super::through`).
 pub(crate) struct WriteSide {
+    /// Last batch or write, including an application's write-through.
+    active: Instant,
     writer: Option<Writer>,
     /// The bootstrap pipe after its carrier rejected early data: called
     /// before the first batch of the session's new start
@@ -3241,8 +3368,6 @@ pub(crate) struct WriteSide {
     /// for.
     restart: Option<(EarlyRestart, u32)>,
     out: Outbound,
-    /// Where the last write of a stream carrier ended in the batch.
-    cursor: PieceCursor,
     needs_flush: bool,
     /// The last write found the carrier full (reported to the core).
     blocked: bool,
@@ -3268,13 +3393,10 @@ impl WriteSide {
         let poll = match (self.out.framing(), writer) {
             // A stream carrier takes the referenced payloads as shared
             // chunks.
-            (Framing::ByteStream, Writer::Stream(w)) => w.poll_write_batch(
-                cx,
-                self.out.batch(),
-                &mut self.cursor,
-                self.out.pos(),
-                limit,
-            ),
+            (Framing::ByteStream, Writer::Stream(w)) => {
+                let (batch, cursor, pos) = self.out.stream_batch();
+                w.poll_write_batch(cx, batch, cursor, pos, limit)
+            }
             (Framing::Records, Writer::Chunks(w))
                 if w.takes_message_batches() && !self.out.batch().has_committed_cover() =>
             {
@@ -3308,13 +3430,18 @@ impl WriteSide {
                 }
                 poll
             }
-            (Framing::ByteStream, w @ (Writer::Io(_) | Writer::Sealed(_))) => {
+            (Framing::ByteStream, w @ (Writer::Io(_) | Writer::Tcp(_) | Writer::Sealed(_))) => {
                 let mut w = w.io().expect("a writer of slices");
                 let mut slices = [IoSlice::new(&[]); MAX_SLICES];
                 let n = self.out.slices(limit, &mut slices);
                 w.as_mut().poll_write_vectored(cx, &slices[..n])
             }
-            (Framing::Records, w @ (Writer::Io(_) | Writer::Sealed(_))) => {
+            (Framing::Records, Writer::Sealed(w))
+                if w.tcp_stream() && !self.out.batch().has_committed_cover() =>
+            {
+                w.poll_tcp(cx, &mut self.out, limit)
+            }
+            (Framing::Records, w @ (Writer::Io(_) | Writer::Tcp(_) | Writer::Sealed(_))) => {
                 let mut w = w.io().expect("a writer of slices");
                 // One write call per message.
                 let msg = self.out.message();
@@ -3404,48 +3531,66 @@ impl WriteSide {
     }
 }
 
+// AsyncRead may return Pending without consuming a message. In that
+// case the target is scratch and must not outlive this poll.
+fn poll_message(
+    reader: &mut Reader,
+    cx: &mut Context<'_>,
+    owner: Option<&Reservation>,
+) -> Poll<ReadOutcome> {
+    let mut buffer = crate::proto::receive::ReceiveBuffer::take(super::MESSAGE_READ);
+    if let Some(owner) = owner {
+        buffer.attribute(owner.domain());
+    }
+    let mut out = ReadBuf::new(buffer.space());
+    let result = std::task::ready!(Pin::new(reader).poll_read(cx, &mut out));
+    let n = out.filled().len();
+    Poll::Ready(match result {
+        Ok(()) if n == 0 => ReadOutcome::Eof,
+        Ok(()) => ReadOutcome::Message(buffer.publish(0..n)),
+        Err(e) if super::is_empty_message(&e) => ReadOutcome::Message(buffer.publish(0..0)),
+        Err(e) => ReadOutcome::Error(e.kind()),
+    })
+}
+
+struct RetiredRead {
+    backing: Backing,
+    buffer: BytesMut,
+    grant: Option<Reservation>,
+}
+
+impl RetiredRead {
+    fn release_identity(&mut self) {
+        if let Some(grant) = &self.grant {
+            grant.domain().receive_roots(
+                std::mem::take(&mut self.backing),
+                Backing::default(),
+                true,
+                |_| {},
+            );
+        }
+    }
+
+    fn give(mut self) -> Option<Reservation> {
+        let capacity = self.backing.size;
+        self.release_identity();
+        crate::proto::receive::return_streaming(
+            self.buffer,
+            capacity,
+            self.grant.as_ref().map(|g| g.domain().as_ref()),
+        );
+        self.grant
+    }
+}
+
+// Setup input is consumed before the first optional read grant.
+// Reuse the prefix slot so an idle reader needs no additional storage.
 #[derive(Default)]
 enum ReadStaging {
     #[default]
     Empty,
     Prefix(Vec<u8>),
-    Message(crate::proto::receive::ReceiveBuffer),
-}
-
-impl ReadStaging {
-    fn poll_message(&mut self, reader: &mut Reader, cx: &mut Context<'_>) -> Poll<ReadOutcome> {
-        if !matches!(self, Self::Message(_)) {
-            *self = Self::Message(crate::proto::receive::ReceiveBuffer::take(
-                super::MESSAGE_READ,
-            ));
-        }
-        let Self::Message(buffer) = self else {
-            unreachable!("message target installed");
-        };
-        let mut out = ReadBuf::new(buffer.space());
-        let result = std::task::ready!(Pin::new(reader).poll_read(cx, &mut out));
-        let n = out.filled().len();
-        let Self::Message(buffer) = std::mem::take(self) else {
-            unreachable!("message target installed");
-        };
-        Poll::Ready(match result {
-            Ok(()) if n == 0 => ReadOutcome::Eof,
-            Ok(()) => ReadOutcome::Message(buffer.publish(0..n)),
-            Err(e) if super::is_empty_message(&e) => ReadOutcome::Message(buffer.publish(0..0)),
-            Err(e) => ReadOutcome::Error(e.kind()),
-        })
-    }
-}
-
-struct RetiredRead {
-    buffer: BytesMut,
-    grant: Option<crate::proto::memory::Reservation>,
-}
-
-impl RetiredRead {
-    fn give(self) {
-        super::read_pool::give(self.buffer, READ_BUFFER);
-    }
+    Growth(Reservation),
 }
 
 /// The read side of a pipe. The session task reads the carrier, and an
@@ -3469,20 +3614,15 @@ pub(crate) struct ReadSide {
     verdict: Option<Box<VerdictHold>>,
     reader: Option<Reader>,
     /// A reader that ended, dropped once the core lock is released.
-    ended: Option<Reader>,
+    ended: bool,
     framing: Framing,
     /// The bytes read and not yet taken by the core (an incomplete record),
     /// in a buffer of the pool while the pipe is active; none while idle.
     buf: BytesMut,
     backing: Backing,
-    /// The buffer is a pool buffer an idle pipe took for a burst or a
-    /// partial record: it goes back to the pool as soon as it holds
-    /// nothing, so idle pipes keep none and the pool's buffers circulate.
-    lent: bool,
     /// Recently retired buffers eligible for local reuse. Older roots
     /// survive only when a published range still references them.
     retired: VecDeque<RetiredRead>,
-    /// Setup bytes or the target of a pending message read.
     staging: ReadStaging,
     /// The last read; whether it brought [`IDLE_READ`] bytes or more; and
     /// the reads in a row each within [`BURST`] of the last.
@@ -3501,7 +3641,7 @@ pub(crate) struct ReadSide {
     /// that returned data, only another read tells whether more is held.
     partial: bool,
     lease: Option<Arc<Attachment>>,
-    lane_reader_memory: Option<crate::proto::memory::Reservation>,
+    lane_reader_memory: Option<Reservation>,
 }
 
 /// Reads a round of a carrier whose reads may return less than it holds
@@ -3516,7 +3656,7 @@ impl ReadOutcome {
     fn len(&self) -> usize {
         match self {
             Self::Data(n) | Self::Idle(n) => *n,
-            Self::Chunk(c) => c.bytes.len(),
+            Self::Chunk(c) | Self::Sealed(c) => c.bytes.len(),
             Self::Message(record) => record.as_ref().len(),
             Self::Eof | Self::Error(_) => 0,
         }
@@ -3532,6 +3672,8 @@ pub(crate) enum ReadOutcome {
     Idle(usize),
     /// A chunk of a stream carrier, read without copying.
     Chunk(Segment),
+    /// An authenticated message in a shared byte-stream buffer.
+    Sealed(Segment),
     Message(crate::proto::ReceivedRecord),
     Eof,
     Error(io::ErrorKind),
@@ -3589,11 +3731,10 @@ impl ReadSide {
             late: None,
             verdict: None,
             reader,
-            ended: None,
+            ended: false,
             framing,
             buf: BytesMut::new(),
             backing: Backing { id: 0, size: 0 },
-            lent: false,
             retired: VecDeque::new(),
             staging: if prefix.is_empty() {
                 ReadStaging::Empty
@@ -3611,15 +3752,156 @@ impl ReadSide {
         }
     }
 
+    fn memory(&self) -> Option<&Reservation> {
+        self.lane_reader_memory
+            .as_ref()
+            .or_else(|| self.lease.as_deref().and_then(Attachment::reader_memory))
+    }
+
+    fn sealed_workspace(&self) -> usize {
+        match &self.reader {
+            Some(Reader::Sealed(r)) => r.workspace(),
+            _ => 0,
+        }
+    }
+
+    fn update_sealed(&self, before: usize) {
+        let after = self.sealed_workspace();
+        if before != after
+            && let Some(owner) = self.memory()
+        {
+            owner
+                .domain()
+                .usage(|u| u.workspace = u.workspace - before as u64 + after as u64);
+        }
+    }
+
+    fn close_reader(&mut self) {
+        let before = self.sealed_workspace();
+        self.reader = None;
+        self.update_sealed(before);
+        // A failed or closed inbound half has no use for a partial
+        // record, even when its write half keeps the pipe alive.
+        self.buf.clear();
+        self.return_empty();
+    }
+
+    fn release_idle(&mut self, now: Instant) -> Option<Instant> {
+        if self.retired.capacity() == 0
+            && (self.backing.size == 0 || !self.buf.is_empty() && self.backing.size <= READ_BUFFER)
+            && !self.reader.as_ref().is_some_and(Reader::idle_buffer)
+        {
+            return None;
+        }
+        let due = self.active + IDLE_RELEASE;
+        if now < due && (self.backing.size == 0 || !self.pressured()) {
+            return Some(due);
+        }
+        self.return_empty();
+        self.retired = VecDeque::new();
+        // A peer can pause in the middle of a record. Keep its bytes
+        // in the guaranteed class and return the optional grant.
+        if self.backing.size > READ_BUFFER && self.buf.len() < READ_BUFFER {
+            let (mut small, backing) = super::read_pool::take(READ_BUFFER);
+            small.extend_from_slice(&self.buf);
+            self.return_buffer();
+            self.buf = small;
+            self.replace_backing(backing);
+        }
+        let before = self.sealed_workspace();
+        if let Some(reader) = &mut self.reader {
+            reader.release_idle();
+        }
+        self.update_sealed(before);
+        // The core's idle pass may have run before the last reader
+        // relinquished its workspace and paid root identities.
+        if let Some(owner) = self.memory() {
+            owner.domain().release_idle_index();
+        }
+        None
+    }
+
+    fn pressured(&self) -> bool {
+        self.memory().is_some_and(|owner| owner.domain().pressure())
+    }
+
+    fn replace_backing(&mut self, next: Backing) -> usize {
+        let old = std::mem::replace(&mut self.backing, next);
+        if old != next
+            && let Some(owner) = self.memory()
+        {
+            owner.domain().receive_roots(old, next, true, |u| {
+                u.workspace = u.workspace - old.size as u64 + next.size as u64;
+            });
+        }
+        old.size
+    }
+
+    fn return_buffer(&mut self) {
+        crate::proto::receive::return_streaming(
+            std::mem::take(&mut self.buf),
+            self.backing.size,
+            self.memory().map(|r| r.domain().as_ref()),
+        );
+        self.replace_backing(Backing::default());
+        if matches!(self.staging, ReadStaging::Growth(_)) {
+            self.staging = ReadStaging::Empty;
+        }
+    }
+
+    #[cfg(feature = "test-hooks")]
+    fn quiescent(&self) -> bool {
+        (!self.buf.is_empty() || self.buf.capacity() == 0)
+            && self.retired.is_empty()
+            && !self.reader.as_ref().is_some_and(Reader::idle_buffer)
+    }
+
+    fn return_empty(&mut self) {
+        if self.buf.is_empty() && self.backing.size > 0 {
+            self.return_buffer();
+        }
+        for retired in self.retired.drain(..) {
+            retired.give();
+        }
+    }
+
+    /// The admission grant covers one framed record. Only grow on
+    /// demand, and keep that difference paid across root rotations.
+    fn read_capacity(&mut self) -> usize {
+        if matches!(self.staging, ReadStaging::Empty)
+            && let Some(owner) = self.memory()
+            && let Some(grant) = owner
+                .domain()
+                .reserve_growth((MAX_CLASS - READ_BUFFER) as u64)
+        {
+            // A tight budget may have allowed only the single-record
+            // class on the previous turn. Its spare roots are too small.
+            for retired in self.retired.drain(..) {
+                retired.give();
+            }
+            self.staging = ReadStaging::Growth(grant);
+        }
+        match &self.staging {
+            ReadStaging::Growth(grant) => {
+                debug_assert_eq!(grant.bytes(), (MAX_CLASS - READ_BUFFER) as u64);
+                MAX_CLASS
+            }
+            _ => READ_BUFFER,
+        }
+    }
+
     /// Makes room for `room` more bytes after what the buffer holds: in
     /// place when nothing else references the buffer, else in a buffer of
     /// the pool that the bytes held move to.
     fn make_room(&mut self, room: usize) {
+        let room = room.min(self.backing.size.max(READ_BUFFER) - self.buf.len());
         if self.buf.capacity() - self.buf.len() >= room {
             return;
         }
-        if self.buf.capacity() > 0 && self.buf.try_reclaim(READ_BUFFER - self.buf.len()) {
-            self.backing = super::read_pool::renew(&self.buf);
+        let capacity = self.read_capacity();
+        if self.backing.size == capacity && self.buf.try_reclaim(capacity - self.buf.len()) {
+            // Reclaim restores the same allocation under the same grant.
+            // No views remain and the root never left this reader.
             return;
         }
         // Mostly the oldest is free first; one data never read keeps its
@@ -3627,15 +3909,31 @@ impl ReadSide {
         let free = self
             .retired
             .iter_mut()
-            .position(|b| b.buffer.try_reclaim(READ_BUFFER));
-        let (mut fresh, backing, grant) = if let Some(b) = free.and_then(|i| self.retired.remove(i))
+            .position(|b| b.buffer.try_reclaim(capacity));
+        // Both roots stay paid when a retired buffer becomes current.
+        // Rotate their roles without dropping and re-buying either grant.
+        if self.backing.size == capacity
+            && let Some(mut ready) = free.and_then(|i| self.retired.remove(i))
         {
-            let backing = super::read_pool::renew(&b.buffer);
-            (b.buffer, backing, b.grant)
+            ready.buffer.extend_from_slice(&self.buf);
+            std::mem::swap(&mut self.buf, &mut ready.buffer);
+            ready.buffer.clear();
+            std::mem::swap(&mut self.backing, &mut ready.backing);
+            self.retired.push_back(ready);
+            return;
+        }
+
+        // Reuse the oldest grant before renting another buffer, even
+        // when a published view still pins its original root.
+        let grant = if self.retired.len() == RETIRED_HANDLES {
+            self.retired.pop_front().and_then(RetiredRead::give)
+        } else if self.backing.size == capacity {
+            self.memory()
+                .and_then(|r| r.domain().reserve_growth(capacity as u64))
         } else {
-            let (buf, backing) = super::read_pool::take();
-            (buf, backing, None)
+            None
         };
+        let (mut fresh, backing) = super::read_pool::take(capacity);
         fresh.extend_from_slice(&self.buf);
         let mut old = std::mem::replace(&mut self.buf, fresh);
         // Its bytes moved to the new buffer: the handle keeps nothing, so
@@ -3643,41 +3941,42 @@ impl ReadSide {
         old.clear();
         // A handle of a whole buffer (however little of it is left to
         // it), to reclaim it by.
-        if std::mem::replace(&mut self.backing, backing).size >= READ_BUFFER {
-            self.recycle_later(old, grant);
+        let previous = self.backing;
+        if let Some(grant) = grant {
+            // Same size, two paid roots. The old one stays registered
+            // throughout the handoff, even if a span still refers to it.
+            debug_assert_eq!(previous.size, capacity);
+            self.backing = backing;
+            grant
+                .domain()
+                .receive_roots(Backing::default(), backing, true, |_| {});
+            self.recycle_later(previous, old, Some(grant));
+        } else if self.replace_backing(backing) == capacity {
+            self.recycle_later(previous, old, None);
+        } else if previous.size == READ_BUFFER {
+            crate::proto::receive::return_streaming(
+                old,
+                previous.size,
+                self.memory().map(|g| g.domain().as_ref()),
+            );
         }
-        self.lent = false;
     }
 
-    fn recycle_later(
-        &mut self,
-        buffer: BytesMut,
-        grant: Option<crate::proto::memory::Reservation>,
-    ) {
-        let evicted = if self.retired.len() == RETIRED_HANDLES {
-            let mut old = self.retired.pop_front().expect("full retire cache");
-            let grant = old.grant.take();
-            old.give();
-            grant
-        } else {
-            None
-        };
-        let grant = if let Some(grant) = grant.or(evicted) {
-            Some(grant)
-        } else if let Some(owner) = self
-            .lane_reader_memory
-            .as_ref()
-            .or_else(|| self.lease.as_deref().and_then(Attachment::reader_memory))
+    fn recycle_later(&mut self, backing: Backing, buffer: BytesMut, grant: Option<Reservation>) {
+        if self.retired.len() == RETIRED_HANDLES {
+            self.retired.pop_front().and_then(RetiredRead::give);
+        }
+        if grant.is_none()
+            && let Some(owner) = self.memory()
         {
-            let Some(grant) = owner.domain().reserve_growth(READ_BUFFER as u64) else {
-                super::read_pool::give(buffer, READ_BUFFER);
-                return;
-            };
-            Some(grant)
-        } else {
-            None
-        };
-        self.retired.push_back(RetiredRead { buffer, grant });
+            crate::proto::receive::return_streaming(buffer, backing.size, Some(owner.domain()));
+            return;
+        }
+        self.retired.push_back(RetiredRead {
+            backing,
+            buffer,
+            grant,
+        });
     }
 
     /// Reads once (the prefix first). Without a read buffer (an idle pipe)
@@ -3688,7 +3987,7 @@ impl ReadSide {
         };
         if matches!(self.staging, ReadStaging::Prefix(_)) {
             let ReadStaging::Prefix(prefix) = std::mem::take(&mut self.staging) else {
-                unreachable!("setup prefix present");
+                unreachable!("setup prefix present")
             };
             return Poll::Ready(if self.framing == Framing::Records {
                 ReadOutcome::Message(crate::proto::ReceivedRecord::from_vec(prefix))
@@ -3703,22 +4002,43 @@ impl ReadSide {
                 ReadOutcome::Data(prefix.len())
             });
         }
+        let burst = (self.large || self.streak.saturating_add(1) >= BURST_READS)
+            && now().saturating_duration_since(self.active) < BURST;
+        if self.framing == Framing::Records
+            && let Reader::Sealed(sealed) = reader
+            && sealed.can_read_ahead()
+            && (burst || self.backing.size != 0)
+        {
+            if self.backing.size == 0
+                && let Reader::Tcp(tcp) = sealed.lower()
+                && let Err(error) = std::task::ready!(tcp.as_ref().poll_read_ready(cx))
+            {
+                return Poll::Ready(ReadOutcome::Error(error.kind()));
+            }
+            return self.poll_sealed_batch(cx);
+        }
         if self.framing == Framing::Records {
+            let owner = self
+                .lane_reader_memory
+                .as_ref()
+                .or_else(|| self.lease.as_deref().and_then(Attachment::reader_memory));
             if let Reader::Sealed(reader) = reader {
-                return reader
+                let before = reader.workspace();
+                let poll = reader
                     .as_mut()
                     .get_mut()
-                    .poll_record(cx)
-                    .map(|result| match result {
-                        Ok(Some(record)) => ReadOutcome::Message(record),
-                        Ok(None) => ReadOutcome::Eof,
-                        Err(e) => ReadOutcome::Error(e.kind()),
-                    });
+                    .poll_record(cx, owner.map(Reservation::domain));
+                self.update_sealed(before);
+                return poll.map(|result| match result {
+                    Ok(Some(record)) => ReadOutcome::Message(record),
+                    Ok(None) => ReadOutcome::Eof,
+                    Err(e) => ReadOutcome::Error(e.kind()),
+                });
             }
             if matches!(reader, Reader::Stream(_)) {
                 return Poll::Ready(ReadOutcome::Error(io::ErrorKind::InvalidData));
             }
-            return self.staging.poll_message(reader, cx);
+            return poll_message(reader, cx, owner);
         }
         if let Reader::Stream(stream) = reader {
             return stream
@@ -3731,9 +4051,7 @@ impl ReadSide {
         }
         // An idle pipe reads into a small stack buffer first; reads in a
         // burst ([`BURST`]) go to a full buffer.
-        let burst = (self.large || self.streak.saturating_add(1) >= BURST_READS)
-            && now().saturating_duration_since(self.active) < BURST;
-        if self.buf.capacity() == 0 && !burst {
+        if self.backing.size == 0 && !burst {
             let read = IDLE_SCRATCH.with_borrow_mut(|stack| {
                 let mut rb = ReadBuf::new(&mut stack[..]);
                 match Pin::new(&mut *reader).poll_read(cx, &mut rb) {
@@ -3750,7 +4068,7 @@ impl ReadSide {
                 // applied from the scratch buffer as they are.
                 Ok(n) if n < IDLE_READ => {
                     // No buffer of the pipe's holds these bytes.
-                    self.backing = Backing { id: 0, size: 0 };
+                    self.replace_backing(Backing::default());
                     ReadOutcome::Idle(n)
                 }
                 // A full scratch buffer is the start of more, which goes to
@@ -3758,33 +4076,26 @@ impl ReadSide {
                 Ok(n) => {
                     self.make_room(READ_BUFFER);
                     IDLE_SCRATCH.with_borrow(|stack| self.buf.extend_from_slice(&stack[..n]));
-                    self.lent = true;
                     self.filled = true;
                     ReadOutcome::Data(n)
                 }
                 Err(e) => ReadOutcome::Error(e.kind()),
             });
         }
-        let limit = max.max(1);
+        // A speculative poll after draining TCP often has no input.
+        // Register interest before borrowing and charging another root.
+        if self.backing.size == 0
+            && let Reader::Tcp(tcp) = reader
+            && let Err(error) = std::task::ready!(tcp.as_ref().poll_read_ready(cx))
+        {
+            return Poll::Ready(ReadOutcome::Error(error.kind()));
+        }
         self.make_room(READ_ROOM);
-        let space = (self.buf.capacity() - self.buf.len()).min(limit);
         let Some(reader) = self.reader.as_mut() else {
             return Poll::Pending;
         };
-        let before = self.buf.len();
-        let result = {
-            let mut limited = (&mut self.buf).limit(limit);
-            let read = tokio::io::AsyncReadExt::read_buf(reader, &mut limited);
-            match std::pin::pin!(read).poll(cx) {
-                Poll::Pending => return Poll::Pending,
-                Poll::Ready(r) => r,
-            }
-        };
-        debug_assert!(
-            result
-                .as_ref()
-                .map_or(true, |&n| self.buf.len() == before + n)
-        );
+        let space = (self.buf.capacity() - self.buf.len()).min(max.max(1));
+        let result = std::task::ready!(Self::poll_into(reader, &mut self.buf, cx, space));
         Poll::Ready(match result {
             Ok(0) => ReadOutcome::Eof,
             Ok(n) => {
@@ -3793,6 +4104,57 @@ impl ReadSide {
             }
             Err(e) => ReadOutcome::Error(e.kind()),
         })
+    }
+
+    fn poll_into(
+        reader: &mut Reader,
+        buf: &mut BytesMut,
+        cx: &mut Context<'_>,
+        limit: usize,
+    ) -> Poll<io::Result<usize>> {
+        let before = buf.len();
+        let result = {
+            let mut limited = (&mut *buf).limit(limit);
+            let read = tokio::io::AsyncReadExt::read_buf(reader, &mut limited);
+            match std::pin::pin!(read).poll(cx) {
+                Poll::Pending => return Poll::Pending,
+                Poll::Ready(r) => r,
+            }
+        };
+        debug_assert!(result.as_ref().map_or(true, |&n| buf.len() == before + n));
+        Poll::Ready(result)
+    }
+
+    fn poll_sealed_batch(&mut self, cx: &mut Context<'_>) -> Poll<ReadOutcome> {
+        loop {
+            let Some(Reader::Sealed(reader)) = &mut self.reader else {
+                unreachable!()
+            };
+            let before = reader.workspace();
+            let opened = reader.open_buffered(&mut self.buf);
+            self.update_sealed(before);
+            match opened {
+                Ok(Some(bytes)) => {
+                    return Poll::Ready(ReadOutcome::Sealed(Segment {
+                        bytes,
+                        backing: self.backing,
+                    }));
+                }
+                Err(error) => return Poll::Ready(ReadOutcome::Error(error.kind())),
+                Ok(None) => {}
+            }
+            self.make_room(READ_ROOM);
+            let Some(Reader::Sealed(reader)) = &mut self.reader else {
+                unreachable!()
+            };
+            let room = self.buf.capacity() - self.buf.len();
+            match std::task::ready!(Self::poll_into(reader.lower(), &mut self.buf, cx, room)) {
+                Ok(0) if self.buf.is_empty() => return Poll::Ready(ReadOutcome::Eof),
+                Ok(0) => return Poll::Ready(ReadOutcome::Error(io::ErrorKind::UnexpectedEof)),
+                Ok(_) => {}
+                Err(e) => return Poll::Ready(ReadOutcome::Error(e.kind())),
+            }
+        }
     }
 
     /// One read that goes on waiting, past other tasks' reads: the bytes in
@@ -3820,6 +4182,7 @@ impl ReadSide {
                     Poll::Ready(
                         ReadOutcome::Data(_)
                             | ReadOutcome::Idle(_)
+                            | ReadOutcome::Sealed(_)
                             | ReadOutcome::Chunk(_)
                             | ReadOutcome::Message(_)
                     )
@@ -3887,18 +4250,24 @@ impl ReadSide {
         self.active = now;
         self.large = match &outcome {
             ReadOutcome::Data(n) => *n >= IDLE_READ,
-            ReadOutcome::Chunk(c) => c.bytes.len() >= IDLE_READ,
+            ReadOutcome::Chunk(c) | ReadOutcome::Sealed(c) => c.bytes.len() >= IDLE_READ,
             ReadOutcome::Message(record) => record.as_ref().len() >= IDLE_READ,
             ReadOutcome::Idle(_) | ReadOutcome::Eof | ReadOutcome::Error(_) => false,
         };
         self.left_more = match &outcome {
-            ReadOutcome::Data(_) | ReadOutcome::Chunk(_) | ReadOutcome::Message(_) => {
-                self.filled || self.partial
-            }
+            ReadOutcome::Data(_)
+            | ReadOutcome::Chunk(_)
+            | ReadOutcome::Sealed(_)
+            | ReadOutcome::Message(_) => self.filled || self.partial,
             ReadOutcome::Idle(_) | ReadOutcome::Eof | ReadOutcome::Error(_) => false,
         };
         match outcome {
-            ReadOutcome::Chunk(chunk) => st.core.receive_segment(id, &chunk, now),
+            ReadOutcome::Sealed(segment) => st.core.receive_sealed_segment(id, &segment, now),
+            ReadOutcome::Chunk(chunk) => {
+                st.core.receive_segment(id, &chunk, now);
+                // A partial nested record can leave no ranges in the core.
+                chunk.recycle_record(st.core.write_domain().map(AsRef::as_ref));
+            }
             ReadOutcome::Message(record) => {
                 if matches!(self.reader, Some(Reader::Sealed(_))) {
                     st.core.receive_sealed_message(id, record, now);
@@ -3913,7 +4282,7 @@ impl ReadSide {
                     // An incomplete record waits in a buffer of its size
                     // for the rest.
                     self.buf = BytesMut::from(&data[used..]);
-                    self.backing = super::read_pool::renew(&self.buf);
+                    self.replace_backing(super::read_pool::renew(&self.buf));
                 }
             }),
             ReadOutcome::Data(_) => {
@@ -3926,30 +4295,17 @@ impl ReadSide {
                         // buffer.
                         st.core
                             .pipe_ended(id, PipeEnd::Error(io::ErrorKind::InvalidData), now);
-                        self.ended = self.reader.take();
+                        self.ended = true;
                         return;
                     }
                     // An incomplete record continues at the buffer's start.
                     self.make_room(left.len().max(READ_ROOM));
                     self.buf.extend_from_slice(left);
                 }
-                drop(data);
-                if self.backing.size < READ_BUFFER && self.buf.is_empty() && !self.lent {
-                    // The small buffer of an idle pipe's read: gone once
-                    // its records are taken.
-                    self.buf = BytesMut::new();
-                    self.backing = Backing { id: 0, size: 0 };
-                } else if self.lent && self.buf.is_empty() {
-                    // Back to the pool once the core lets go of it.
-                    self.lent = false;
-                    let old = std::mem::take(&mut self.buf);
-                    self.backing = Backing { id: 0, size: 0 };
-                    self.recycle_later(old, None);
-                }
             }
             ReadOutcome::Eof => {
                 st.core.pipe_ended(id, PipeEnd::Eof, now);
-                self.ended = self.reader.take();
+                self.ended = true;
             }
             ReadOutcome::Error(kind) => {
                 if matches!(self.late.as_deref(), Some(LateExporter::Failed)) {
@@ -3959,7 +4315,7 @@ impl ReadSide {
                     st.core.carrier_handshake_failed(now);
                 }
                 st.core.pipe_ended(id, PipeEnd::Error(kind), now);
-                self.ended = self.reader.take();
+                self.ended = true;
             }
         }
     }
@@ -3968,10 +4324,7 @@ impl ReadSide {
 impl Drop for ReadSide {
     /// A closed pipe's buffers go back to the pool.
     fn drop(&mut self) {
-        super::read_pool::give(std::mem::take(&mut self.buf), self.backing.size);
-        for b in self.retired.drain(..) {
-            b.give();
-        }
+        self.close_reader();
     }
 }
 
@@ -3980,7 +4333,14 @@ impl Carrier for ReadSide {
 
     fn poll_read(&mut self, cx: &mut Context<'_>, max: usize) -> Poll<ReadOutcome> {
         if self.verdict.is_none() {
-            return self.poll_exporter(cx, max);
+            let poll = self.poll_exporter(cx, max);
+            // A drained socket is routine in a burst. Keep the funded
+            // working set until the read deadline, unless the budget is tight.
+            // Return a fallback buffer so the next burst can retry growth.
+            if poll.is_pending() && (self.backing.size <= READ_BUFFER || self.pressured()) {
+                self.return_empty();
+            }
+            return poll;
         }
         if self.verdict.as_ref().is_some_and(|h| h.outcome.is_none()) {
             let read = std::task::ready!(self.poll_exporter(cx, max));
@@ -4011,11 +4371,13 @@ impl Carrier for ReadSide {
     }
 
     fn is_open(&self) -> bool {
-        self.reader.is_some()
+        !self.ended && self.reader.is_some()
     }
 
     fn release(&mut self) {
-        self.ended = None;
+        if self.ended {
+            self.close_reader();
+        }
     }
 }
 
@@ -4033,8 +4395,6 @@ pub(crate) struct PipeTask {
     /// the session task closes).
     write_closed: bool,
     abort: Option<Box<dyn FnOnce() + Send>>,
-    /// The last write.
-    active: Instant,
     /// The read side was busy this round (H1 in `super::through`).
     read_skipped: bool,
     /// The write side was busy this round.
@@ -4058,7 +4418,7 @@ pub(crate) struct PipeTask {
     /// end of the sending half; dropped after the halves too.
     drain: Option<Box<Drain>>,
     attachment: Arc<Attachment>,
-    _live: Live,
+    _live: Live<{ Kind::Pipe as usize }>,
 }
 
 /// The queries of a carrier that answers them (a TCP socket, a layer that
@@ -4111,6 +4471,7 @@ impl LaneTask {
         let read = lane.read.map(|(reader, prefix)| {
             let mut side = ReadSide::new(Some(reader), lane.framing, prefix, lane.partial);
             side.lane_reader_memory = lane.reader_memory;
+            side.update_sealed(0);
             side
         });
         let (write, keep, outer, unsent, drain) = match lane.write {
@@ -4118,12 +4479,12 @@ impl LaneTask {
                 w.writer.set_workspace(lane.writer_memory.clone());
                 (
                     Some(WriteSide {
+                        active: now(),
                         writer: Some(w.writer),
                         _lease: None,
                         restart: None,
                         out: Outbound::new(lane.framing, Calls::NonBlocking)
                             .with_workspace(lane.writer_memory),
-                        cursor: PieceCursor::default(),
                         needs_flush: false,
                         blocked: false,
                     }),
@@ -4167,7 +4528,7 @@ impl LaneTask {
         };
         let (mut read, mut left, mut bytes) = (false, false, 0);
         for _ in 0..PARTIAL_READS {
-            let Poll::Ready(outcome) = rs.poll_once(cx, READ_BUFFER) else {
+            let Poll::Ready(outcome) = rs.poll_read(cx, MAX_CLASS) else {
                 // Found empty: nothing is left in the carrier.
                 left = false;
                 break;
@@ -4179,7 +4540,7 @@ impl LaneTask {
             st.dispatch();
             drop(st);
             // A reader that ended goes after the lock.
-            rs.ended = None;
+            rs.release();
             read = true;
             left = rs.left_more;
             if !(left && rs.partial) || bytes >= READ_BUFFER {
@@ -4243,6 +4604,7 @@ impl LaneTask {
         });
         match ws.write_some(cx, limit) {
             Poll::Ready(Ok(w)) if w > 0 => {
+                ws.active = now;
                 ws.blocked = false;
                 self.progress.returned(now, now, w, false);
                 true
@@ -4278,7 +4640,7 @@ impl LaneTask {
         match half {
             PipeHalf::Inbound => {
                 if let Some(rs) = self.read.as_mut() {
-                    rs.reader = None;
+                    rs.close_reader();
                 }
             }
             PipeHalf::Outbound => {
@@ -4364,6 +4726,7 @@ impl PipeTask {
             read: Arc::new(ReadPath::new({
                 let mut side = ReadSide::new(io.reader, io.framing, io.prefix, io.partial_reads);
                 side.lease.clone_from(&io.attachment);
+                side.update_sealed(0);
                 let ready = io.exporter_ready.take();
                 side.late = late_exporter
                     .map(|exporter| Box::new(LateExporter::Unread { exporter, ready }));
@@ -4371,11 +4734,11 @@ impl PipeTask {
             })),
             write_closed: io.writer.is_none(),
             write: Arc::new(WritePath::new(WriteSide {
+                active: now(),
                 writer: io.writer,
                 _lease: io.attachment.clone(),
                 restart: None,
                 out: Outbound::new(io.framing, Calls::NonBlocking).with_workspace(workspace),
-                cursor: PieceCursor::default(),
                 needs_flush: false,
                 blocked: false,
             })),
@@ -4383,7 +4746,6 @@ impl PipeTask {
             close_code: io.close_code,
             drain: io.drain,
             attachment: io.attachment.unwrap_or_default(),
-            active: now(),
             read_skipped: false,
             write_skipped: false,
             close_deferred: [false; 2],
@@ -4397,7 +4759,7 @@ impl PipeTask {
                     next: 0,
                 })
             }),
-            _live: Live::new(Kind::Pipe),
+            _live: Live::new(),
         }
     }
 
@@ -4600,64 +4962,50 @@ impl PipeTask {
         (read, left)
     }
 
-    /// Frees the buffers of an idle pipe: its read buffers once reads
-    /// stopped for a burst's gap (an idle pipe reads into a small buffer
-    /// first), its write buffers after [`IDLE_RELEASE`] (a small batch's
-    /// at once); returns when to
-    /// check again while they are held. A side in use is not idle.
+    /// Readers and writers expire reusable state relative to their own last activity.
     fn release_idle(&mut self, now: Instant) -> Option<Instant> {
-        let mut next: Option<Instant> = None;
-        let mut at = |t: Instant| next = Some(next.map_or(t, |n| n.min(t)));
-        if let Some(mut rs) = self.read.try_side()
-            && rs.buf.is_empty()
-            && (rs.buf.capacity() > 0
-                || !rs.retired.is_empty()
-                || rs.reader.as_ref().is_some_and(Reader::idle_buffer))
-        {
-            let due = rs.active + BURST;
-            if now < due {
-                at(due);
-            } else {
-                let capacity = rs.backing.size;
-                super::read_pool::give(std::mem::take(&mut rs.buf), capacity);
-                // The list's own storage goes too.
-                for b in std::mem::take(&mut rs.retired) {
-                    b.give();
-                }
-                rs.backing = Backing { id: 0, size: 0 };
-                rs.lent = false;
-                if let Some(r) = rs.reader.as_mut() {
-                    r.release_idle();
-                }
+        // A write-through or read-through may own a side when its
+        // deadline fires. Revisit it even if the carrier stays quiet.
+        let mut next = self
+            .read
+            .try_side()
+            .map_or_else(|| Some(now + IDLE_RELEASE), |mut rs| rs.release_idle(now));
+        for lane in self.lanes_mut() {
+            if let Some(r) = &mut lane.read
+                && let Some(at) = r.release_idle(now)
+            {
+                next = Some(next.map_or(at, |n| n.min(at)));
             }
         }
-        if let Some(mut ws) = self.write.try_side()
-            && ws.out.is_empty()
-            && ws.out.capacity() > 0
-        {
-            let due = self.active + IDLE_RELEASE;
-            if ws.out.is_small() {
-                // A small batch's storage goes to the thread's spares at
-                // once: a quiet pipe holds none, and arms no timer for it.
-                ws.out.release();
-            } else if now < due {
-                at(due);
-            } else {
-                ws.out.release();
+        let mut release = |ws: &mut WriteSide| {
+            if !ws.out.is_empty() {
+                return;
+            }
+            let due = ws.active + IDLE_RELEASE;
+            if ws.out.capacity() > 0 {
+                if ws.out.is_small() || now >= due {
+                    ws.out.release();
+                } else {
+                    next = Some(next.map_or(due, |n| n.min(due)));
+                }
+            }
+            if let Some(w) = ws.writer.as_mut().filter(|w| w.idle_held()) {
+                if now >= due {
+                    w.release_idle();
+                } else {
+                    next = Some(next.map_or(due, |n| n.min(due)));
+                }
+            }
+        };
+        for lane in self.lanes_mut() {
+            if let Some(w) = &mut lane.write {
+                release(w);
             }
         }
-        // A Sealed writer's unit and expanded key go after the same idle
-        // time: a pipe of small batches keeps them while it writes.
-        if let Some(mut ws) = self.write.try_side()
-            && ws.out.is_empty()
-            && ws.writer.as_ref().is_some_and(Writer::idle_held)
-        {
-            let due = self.active + IDLE_RELEASE;
-            if now < due {
-                at(due);
-            } else if let Some(w) = ws.writer.as_mut() {
-                w.release_idle();
-            }
+        if let Some(mut ws) = self.write.try_side() {
+            release(&mut ws);
+        } else {
+            next = Some(next.map_or(now + IDLE_RELEASE, |n| n.min(now + IDLE_RELEASE)));
         }
         next
     }
@@ -4779,7 +5127,7 @@ impl PipeTask {
         });
         match ws.write_some(cx, limit) {
             Poll::Ready(Ok(w)) if w > 0 => {
-                self.active = now;
+                ws.active = now;
                 ws.blocked = false;
                 self.progress.returned(now, now, w, false);
                 true
@@ -4829,7 +5177,7 @@ impl PipeTask {
         }
         match half {
             PipeHalf::Inbound => {
-                let done = self.read.try_close(|rs| rs.reader = None);
+                let done = self.read.try_close(ReadSide::close_reader);
                 self.close_deferred[0] |= !done;
                 done
             }
@@ -4890,6 +5238,9 @@ fn take_batch(
     let input = st.io.input_pending;
     let id: LaneId = id.into();
     let took = ws.out.take_batch(&mut st.core, id, now, input);
+    if took {
+        ws.active = now;
+    }
     if took && let Some((restart, start)) = ws.restart.as_mut() {
         // The previous batch is written: a new start's first batch goes to
         // the carrier's new stream.
@@ -4933,7 +5284,7 @@ struct Task {
     precise: Option<super::precise::Sleep>,
     deadline: Option<Instant>,
     /// Set when the session closed with a batch still being written.
-    final_deadline: Option<Instant>,
+    final_deadline: Option<tokio::time::Instant>,
     /// Custom scheduling decisions, made outside the lock (reused), and
     /// whether one waits to be applied in the next critical section.
     pick: PickRequest,
@@ -4948,7 +5299,7 @@ struct Task {
     /// freed [`IDLE_RELEASE`] after it (then `None`).
     active: Option<Instant>,
     memory_wait: Option<Arc<crate::proto::memory::BudgetWait>>,
-    _live: Live,
+    _live: Live<{ Kind::Task as usize }>,
 }
 
 /// The session task's lane work between critical sections.
@@ -4973,6 +5324,29 @@ impl Task {
         (tcp || unsent != 0, unsent)
     }
 
+    fn unsent_deadline(&self, mut deadline: Option<Instant>) -> Option<Instant> {
+        for p in &self.pipes {
+            if let Some(at) = p
+                .queries
+                .as_deref()
+                .and_then(|q| q.unsent.as_ref())
+                .map(UnsentQuery::next_query)
+                && p.write.try_side().is_some_and(|ws| ws.blocked)
+            {
+                deadline = Some(deadline.map_or(at, |d| d.min(at)));
+            }
+            let lanes = p.lanes.as_deref().map_or(&[][..], |l| &l.list);
+            for l in lanes {
+                if let Some(at) = l.unsent.as_ref().map(UnsentQuery::next_query)
+                    && l.write.as_ref().is_some_and(|ws| ws.blocked)
+                {
+                    deadline = Some(deadline.map_or(at, |d| d.min(at)));
+                }
+            }
+        }
+        deadline
+    }
+
     fn new(shared: Arc<Shared<Tokio>>, first: PipeTask) -> Self {
         let clock = shared.lock().core.config().clock_domain.clone();
         let active = Some(clock.now_with(now));
@@ -4992,7 +5366,7 @@ impl Task {
             lane_work: None,
             active,
             memory_wait: None,
-            _live: Live::new(Kind::Task),
+            _live: Live::new(),
         }
     }
 }
@@ -5147,6 +5521,28 @@ fn apply_closes(pipes: &mut [PipeTask], closes: &mut Vec<(u64, PipeHalf, bool)>)
             .find(|p| p.id.0 == id)
             .is_some_and(|p| !p.close(half, abort))
     });
+}
+
+/// Once the last writes finish or time out, return the aborts to run outside the lock.
+fn final_writes(
+    pipes: &mut [PipeTask],
+    deadline: &mut Option<tokio::time::Instant>,
+) -> Option<Vec<Box<dyn FnOnce() + Send>>> {
+    // A side an application holds is being written through.
+    let writing = pipes.iter().any(|p| {
+        p.write.try_side().is_none_or(|ws| {
+            ws.writer.is_some() && (!ws.out.is_empty() || ws.out.shutdown_pending())
+        })
+    });
+    if !writing {
+        return Some(Vec::new());
+    }
+    // Once closed, only host I/O remains and the protocol clock may stop.
+    let now = tokio::time::Instant::now();
+    if now < *deadline.get_or_insert(now + engine::FINAL_WRITE) {
+        return None;
+    }
+    Some(pipes.iter_mut().filter_map(PipeTask::stuck_abort).collect())
 }
 
 /// The session ended: pipes attached since are done too, and every pipe's
@@ -5327,7 +5723,7 @@ impl Future for Task {
             let mut closing = Evictions::new();
             let mut st = shared.lock();
             #[cfg(feature = "test-hooks")]
-            st.core.driver_work.update(|mut work| {
+            st.core.count_work(|mut work| {
                 work.polls += u64::from(rounds == 0);
                 work.unsent_queries += unsent_queries;
                 work
@@ -5368,6 +5764,7 @@ impl Future for Task {
                 // The listener's account: the charge, allowance, pressure
                 // and suspended limit (`super::account`).
                 let s = &mut *st;
+                this.shared.report_suspension(&mut s.core);
                 if let Some(link) = s.io.account.as_mut() {
                     link.report(&mut s.core, &this.shared, &mut closing);
                 }
@@ -5406,26 +5803,7 @@ impl Future for Task {
             }
             if st.core.state() == CoreState::Closed {
                 st.dispatch();
-                // A side an application holds is being written through.
-                let writing = this.pipes.iter().any(|p| {
-                    p.write.try_side().is_none_or(|ws| {
-                        ws.writer.is_some() && (!ws.out.is_empty() || ws.out.shutdown_pending())
-                    })
-                });
-                let deadline = *this.final_deadline.get_or_insert(now + engine::FINAL_WRITE);
-                if !writing || now >= deadline {
-                    // The graceful end of a carrier did not complete in
-                    // time (its last batch or its shutdown, which a peer
-                    // that went away never lets finish): the carrier is
-                    // aborted, not just dropped.
-                    let stuck: Vec<_> = if writing {
-                        this.pipes
-                            .iter_mut()
-                            .filter_map(PipeTask::stuck_abort)
-                            .collect()
-                    } else {
-                        Vec::new()
-                    };
+                if let Some(stuck) = final_writes(&mut this.pipes, &mut this.final_deadline) {
                     end(&mut this.pipes, &mut st, shared);
                     drop(st);
                     // Aborts run without the lock; the carriers go with
@@ -5454,13 +5832,15 @@ impl Future for Task {
                 || st
                     .core
                     .watch_receive_budget(&mut this.memory_wait, cx.waker()));
+            #[cfg(feature = "test-hooks")]
+            let quiesce = waiting && st.core.quiescing(None);
             let mut deadline = None;
             if waiting {
                 match &mut st.io.task {
                     Some(w) => w.clone_from(cx.waker()),
                     none => *none = Some(cx.waker().clone()),
                 }
-                deadline = this.final_deadline.or(st.core.poll_timeout());
+                deadline = st.core.poll_timeout();
                 // The core's empty queues go once the session has been idle
                 // as long as a pipe's buffers: one timer per active period.
                 if let Some(active) = this.active {
@@ -5468,32 +5848,14 @@ impl Future for Task {
                     if now < due {
                         deadline = Some(deadline.map_or(due, |d| d.min(due)));
                     } else {
-                        st.core.release_idle();
+                        st.release_idle();
                         this.active = None;
                     }
                 }
                 // A multipath pipe that is not writable has its unsent
                 // bytes watched: its next query is due.
                 if st.core.is_multipath() {
-                    for p in &this.pipes {
-                        if let Some(at) = p
-                            .queries
-                            .as_deref()
-                            .and_then(|q| q.unsent.as_ref())
-                            .map(UnsentQuery::next_query)
-                            && p.write.try_side().is_some_and(|ws| ws.blocked)
-                        {
-                            deadline = Some(deadline.map_or(at, |d| d.min(at)));
-                        }
-                        let lanes = p.lanes.as_deref().map_or(&[][..], |l| &l.list);
-                        for l in lanes {
-                            if let Some(at) = l.unsent.as_ref().map(UnsentQuery::next_query)
-                                && l.write.as_ref().is_some_and(|ws| ws.blocked)
-                            {
-                                deadline = Some(deadline.map_or(at, |d| d.min(at)));
-                            }
-                        }
-                    }
+                    deadline = this.unsent_deadline(deadline);
                 }
             } else {
                 this.active = Some(now);
@@ -5532,6 +5894,38 @@ impl Future for Task {
                     return Poll::Pending;
                 }
                 continue;
+            }
+            if let Some(at) = this.final_deadline {
+                this.timer.as_mut().reset(at);
+                if this.timer.as_mut().poll(cx).is_ready() {
+                    continue;
+                }
+                return Poll::Pending;
+            }
+            #[cfg(feature = "test-hooks")]
+            if quiesce {
+                let mut done = true;
+                for p in &mut this.pipes {
+                    p.release_idle(now + IDLE_RELEASE);
+                    let quiet_write = |w: &WriteSide| {
+                        w.out.is_empty()
+                            && w.out.capacity() == 0
+                            && !w.writer.as_ref().is_some_and(Writer::idle_held)
+                    };
+                    done &= p.read.try_side().is_some_and(|r| r.quiescent());
+                    done &= p.write.try_side().is_some_and(|w| quiet_write(&w));
+                    done &= p.lanes_mut().iter().all(|lane| {
+                        lane.read.as_ref().is_none_or(ReadSide::quiescent)
+                            && lane.write.as_ref().is_none_or(quiet_write)
+                    });
+                }
+                if done {
+                    let mut st = this.shared.lock();
+                    st.release_idle();
+                    st.core.quiescing(Some(false));
+                } else {
+                    cx.waker().wake_by_ref();
+                }
             }
             for p in &mut this.pipes {
                 if let Some(release) = p.release_idle(now) {
@@ -5823,29 +6217,19 @@ impl Session {
 
     /// Adds a carrier to the session and returns its attachment once the peer confirms it.
     /// The attachment can be used to wait for its first protocol RTT.
+    ///
+    /// # Errors
+    ///
+    /// Admission, start and commit preserve the capacity transaction error.
+    /// [`crate::ChangeError::Attempt`] reports the terminal Join reason and
+    /// any underlying pipe error.
     pub fn add_pipe(
         &self,
         pipe: PipeIo,
         opts: crate::PipeOptions,
-    ) -> impl Future<Output = Result<Pipe, PipeError>> + Send + 'static {
+    ) -> impl Future<Output = Result<Pipe, crate::ChangeError>> + Send + 'static {
         let session = self.clone();
-        let deadline = session.join_deadline();
-        async move {
-            super::setup::while_open(
-                handle::session_ended_wait(session.shared()),
-                super::deadline::timeout(
-                    &session.clock_domain(),
-                    deadline.map(crate::proto::session::JoinDeadline::at),
-                    pipe.resolve_exporter(),
-                ),
-            )
-            .await;
-            let pipe = session.start_join_inner(pipe, &opts, deadline, None)?;
-            let guard = handle::AbortUnlessAdded(Some(&pipe));
-            pipe.attached_op().await?;
-            guard.added();
-            Ok(pipe)
-        }
+        async move { session.add_prepared(pipe, opts).await }
     }
 
     /// Closes gracefully: GOAWAY, then `CONNECTION_CLOSE` once no stream
@@ -6038,6 +6422,14 @@ impl Pipe {
 }
 
 impl SendStream {
+    /// Accepts a funded prefix and waits only for temporary shortage.
+    pub async fn write_prefix(&self, data: &[u8]) -> Result<usize, StreamError> {
+        self.write_op(data).await
+    }
+    /// Accepts a funded prefix and waits only for temporary shortage.
+    pub async fn write_vectored_prefix(&self, data: &[IoSlice<'_>]) -> Result<usize, StreamError> {
+        self.vectored_prefix_op(data).await
+    }
     /// Writes some of `buf`, waiting for room. Cancel-safe.
     pub async fn write(&mut self, buf: &[u8]) -> Result<usize, StreamError> {
         self.write_op(buf).await
@@ -6256,8 +6648,8 @@ mod tests {
     /// A pairing keeps what describes the half that writes, and the uplink's variant,
     /// whichever half is the local uplink.
     #[test]
-    fn a_pending_message_read_keeps_its_target_until_delivery() {
-        use super::{ReadOutcome, ReadStaging, Reader};
+    fn z19_pending_message_read_needs_no_retained_target() {
+        use super::{ReadOutcome, Reader, poll_message};
         use std::pin::Pin;
         use std::task::{Context, Poll, Waker};
         use tokio::io::{AsyncRead, ReadBuf};
@@ -6271,7 +6663,6 @@ mod tests {
                 out: &mut ReadBuf<'_>,
             ) -> Poll<std::io::Result<()>> {
                 if self.0 {
-                    assert_eq!(out.initialize_unfilled()[0], 42);
                     out.put_slice(b"message");
                     Poll::Ready(Ok(()))
                 } else {
@@ -6283,29 +6674,341 @@ mod tests {
         }
 
         let mut reader = Reader::Io(Box::pin(MessageReader(false)));
-        let mut staging = ReadStaging::default();
         let mut cx = Context::from_waker(Waker::noop());
-        assert!(staging.poll_message(&mut reader, &mut cx).is_pending());
-        let Poll::Ready(ReadOutcome::Message(record)) = staging.poll_message(&mut reader, &mut cx)
+        assert!(poll_message(&mut reader, &mut cx, None).is_pending());
+        let Poll::Ready(ReadOutcome::Message(record)) = poll_message(&mut reader, &mut cx, None)
         else {
             panic!("expected a message");
         };
         assert_eq!(record.as_ref(), b"message");
-        assert!(matches!(staging, ReadStaging::Empty));
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn sealed_pending_keeps_the_paid_key_until_read_idle() {
+        use super::{Carrier, IDLE_RELEASE, READ_BUFFER, ReadOutcome, ReadSide};
+        use crate::proto::seal::{Opener, Sealer, aes_256_gcm};
+        use std::task::{Context, Poll, Waker};
+        use tokio::io::AsyncWriteExt;
+
+        let (input, mut peer) = tokio::io::duplex(256);
+        let key = vec![7; 32];
+        let mut sender = Sealer::new(aes_256_gcm(), key.clone());
+        let pipe = PipeIo::new(input).seal_records(
+            Sealer::new(aes_256_gcm(), key.clone()),
+            Opener::new(aes_256_gcm(), key),
+        );
+        let mut read = ReadSide::new(pipe.reader, pipe.framing, vec![], true);
+        let cost = (READ_BUFFER + Opener::KEY_WORK) as u64;
+        let budget = crate::MemoryBudget::new(Some(cost));
+        read.lane_reader_memory = budget.0.session().reserve(cost);
+        let mut cx = Context::from_waker(Waker::noop());
+        for byte in 0..3 {
+            let ciphertext = sender.seal(&[byte]).unwrap();
+            peer.write_u16(u16::try_from(ciphertext.len()).unwrap())
+                .await
+                .unwrap();
+            peer.write_all(&ciphertext).await.unwrap();
+            let Poll::Ready(ReadOutcome::Message(record)) = read.poll_read(&mut cx, READ_BUFFER)
+            else {
+                panic!("expected authenticated record");
+            };
+            assert_eq!(record.as_ref(), &[byte]);
+            assert!(read.poll_read(&mut cx, READ_BUFFER).is_pending());
+            let due = read.active + IDLE_RELEASE;
+            assert_eq!(read.release_idle(read.active), Some(due));
+            assert_eq!(budget.snapshot().workspace_in_use, Opener::KEY_WORK as u64);
+            assert_eq!(budget.used(), cost);
+            if byte == 1 {
+                assert_eq!(read.release_idle(due), None);
+                assert_eq!(budget.snapshot().workspace_in_use, 0);
+            }
+        }
+        drop(read);
+        assert_eq!(budget.snapshot().workspace_in_use, 0);
+        assert_eq!(budget.used(), 0);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn paid_read_roots_survive_pending_until_read_idle() {
+        use super::{Carrier, Framing, IDLE_RELEASE, MAX_CLASS, READ_BUFFER, ReadSide, Reader};
+        use std::task::{Context, Waker};
+
+        let (input, _peer) = tokio::io::duplex(256);
+        let mut read = ReadSide::new(
+            Some(Reader::Io(Box::pin(input))),
+            Framing::ByteStream,
+            Vec::new(),
+            false,
+        );
+        let budget = crate::MemoryBudget::new(Some(3 * MAX_CLASS as u64));
+        read.lane_reader_memory = budget.0.session().reserve(READ_BUFFER as u64);
+        read.make_room(READ_BUFFER);
+        let first = read.backing;
+        read.buf.resize(MAX_CLASS, 1);
+        let view = read.buf.split().freeze();
+        read.make_room(READ_BUFFER);
+        let second = read.backing;
+        assert_ne!(first, second);
+        let due = read.active + IDLE_RELEASE;
+        let mut cx = Context::from_waker(Waker::noop());
+        for _ in 0..3 {
+            assert!(read.poll_read(&mut cx, MAX_CLASS).is_pending());
+            assert_eq!(read.release_idle(read.active), Some(due));
+            assert_eq!(read.backing, second);
+            assert_eq!(read.retired[0].backing, first);
+            assert_eq!(budget.used(), 2 * MAX_CLASS as u64);
+            assert_eq!(budget.snapshot().workspace_in_use, MAX_CLASS as u64);
+        }
+        drop(view);
+        read.buf.resize(MAX_CLASS, 2);
+        let view = read.buf.split().freeze();
+        read.make_room(READ_BUFFER);
+        assert_eq!(read.backing, first);
+        assert_eq!(view[0], 2);
+        drop(view);
+        assert_eq!(read.release_idle(due), None);
+        assert_eq!(read.buf.capacity(), 0);
+        assert_eq!(read.retired.capacity(), 0);
+        assert_eq!(budget.snapshot().workspace_in_use, 0);
+        assert_eq!(budget.used(), READ_BUFFER as u64);
+        drop(read);
+        assert_eq!(budget.used(), 0);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn z19_pending_lane_releases_workspace() {
+        use super::{Carrier, Framing, LaneTask, NewLane, PipeId, READ_BUFFER, Reader};
+        let budget = crate::MemoryBudget::new(Some(READ_BUFFER as u64));
+        let (input, _open) = tokio::io::duplex(256);
+        let mut lane = LaneTask::new(NewLane {
+            at: PipeId(0).lane(1),
+            framing: Framing::ByteStream,
+            partial: true,
+            read: Some((Reader::Io(Box::pin(input)), vec![])),
+            write: None,
+            attachment: None,
+            reader_memory: budget.0.session().reserve(READ_BUFFER as u64),
+            writer_memory: None,
+        });
+        let read = lane.read.as_mut().unwrap();
+        read.make_room(READ_BUFFER);
+        let mut cx = std::task::Context::from_waker(std::task::Waker::noop());
+        assert!(read.poll_read(&mut cx, READ_BUFFER).is_pending());
+        assert_eq!(budget.snapshot().workspace_in_use, 0);
+        assert_eq!(read.buf.capacity(), 0);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn pressured_burst_returns_every_empty_read_without_a_timer() {
+        use super::{Carrier, Framing, READ_BUFFER, ReadSide, Reader};
+        use std::task::{Context, Waker};
+        let (input, _open) = tokio::io::duplex(256);
+        let mut read = ReadSide::new(
+            Some(Reader::Io(Box::pin(input))),
+            Framing::ByteStream,
+            vec![],
+            false,
+        );
+        let mut cx = Context::from_waker(Waker::noop());
+        let budget = crate::MemoryBudget::new(Some(READ_BUFFER as u64));
+        read.lane_reader_memory = budget.0.session().reserve(READ_BUFFER as u64);
+        read.large = true;
+        let start = tokio::time::Instant::now();
+        for _ in 0..400 {
+            read.make_room(READ_BUFFER);
+            assert_eq!(budget.snapshot().workspace_in_use, READ_BUFFER as u64);
+            assert!(read.poll_read(&mut cx, READ_BUFFER).is_pending());
+            assert_eq!(budget.snapshot().workspace_in_use, 0);
+            #[cfg(feature = "test-hooks")]
+            assert!(read.quiescent());
+            assert_eq!(
+                usize::from(read.buf.capacity() != 0) + read.retired.len(),
+                0
+            );
+        }
+        read.make_room(READ_BUFFER);
+        read.buf.extend_from_slice(b"partial");
+        assert!(read.poll_read(&mut cx, READ_BUFFER).is_pending());
+        assert_eq!(&read.buf[..], b"partial");
+        #[cfg(feature = "test-hooks")]
+        assert!(read.quiescent());
+        assert_eq!(budget.snapshot().workspace_in_use, READ_BUFFER as u64);
+        drop(read);
+        assert_eq!(budget.snapshot().workspace_in_use, 0);
+        assert_eq!(budget.used(), 0);
+        assert_eq!(tokio::time::Instant::now(), start);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn pressured_burst_returns_growth_on_pending() {
+        use super::{Carrier, Framing, MAX_CLASS, READ_BUFFER, ReadOutcome, ReadSide, Reader};
+        use std::task::{Context, Poll, Waker};
+        use tokio::io::AsyncWriteExt;
+
+        let (input, mut peer) = tokio::io::duplex(MAX_CLASS);
+        let mut read = ReadSide::new(
+            Some(Reader::Io(Box::pin(input))),
+            Framing::ByteStream,
+            vec![],
+            false,
+        );
+        let budget = crate::MemoryBudget::new(Some(MAX_CLASS as u64));
+        let ledger = budget.0.session();
+        read.lane_reader_memory = ledger.reserve(READ_BUFFER as u64);
+        let mut other = Some(ledger.reserve(1).unwrap());
+        let mut cx = Context::from_waker(Waker::noop());
+        read.large = true;
+        for size in [READ_BUFFER, MAX_CLASS] {
+            peer.write_all(&vec![1; size]).await.unwrap();
+            assert!(
+                matches!(read.poll_read(&mut cx, usize::MAX), Poll::Ready(ReadOutcome::Data(n)) if n == size)
+            );
+            assert_eq!(read.backing.size, size);
+            assert_eq!(budget.snapshot().workspace_in_use, size as u64);
+            assert_eq!(budget.used(), size as u64 + u64::from(other.is_some()));
+            read.buf.clear();
+            assert!(read.poll_read(&mut cx, usize::MAX).is_pending());
+            assert_eq!(budget.snapshot().workspace_in_use, 0);
+            drop(other.take());
+            assert_eq!(budget.used(), READ_BUFFER as u64);
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn sealed_burst_shares_one_root_and_preserves_a_partial_record_over_idle() {
+        use super::{Carrier, IDLE_RELEASE, MAX_CLASS, READ_BUFFER, ReadOutcome, ReadSide};
+        use crate::proto::seal::{Opener, Sealer, aes_256_gcm};
+        use std::task::{Context, Poll, Waker};
+        use tokio::io::AsyncWriteExt;
+
+        let (input, mut peer) = tokio::io::duplex(MAX_CLASS);
+        let key = vec![7; 32];
+        let mut sender = Sealer::new(aes_256_gcm(), key.clone());
+        let pipe = PipeIo::new(input).seal_records(
+            Sealer::new(aes_256_gcm(), key.clone()),
+            Opener::new(aes_256_gcm(), key),
+        );
+        let mut read = ReadSide::new(pipe.reader, pipe.framing, vec![], true);
+        let base = (READ_BUFFER + Opener::KEY_WORK) as u64;
+        let full = (MAX_CLASS + Opener::KEY_WORK) as u64;
+        let budget = crate::MemoryBudget::new(Some(full));
+        read.lane_reader_memory = budget.0.session().reserve(base);
+        let mut cx = Context::from_waker(Waker::noop());
+        let payload = vec![5; READ_BUFFER / 2];
+        for _ in 0..2 {
+            let record = sender.seal(&payload).unwrap();
+            peer.write_u16(u16::try_from(record.len()).unwrap())
+                .await
+                .unwrap();
+            peer.write_all(&record).await.unwrap();
+        }
+        let tail = sender.seal(b"end").unwrap();
+        let header = u16::try_from(tail.len()).unwrap().to_be_bytes();
+        peer.write_all(&header[..1]).await.unwrap();
+        read.large = true;
+        let mut root = None;
+        for _ in 0..2 {
+            let Poll::Ready(ReadOutcome::Sealed(record)) = read.poll_read(&mut cx, usize::MAX)
+            else {
+                panic!("expected buffered message");
+            };
+            assert_eq!(record.bytes.as_ref(), payload);
+            assert_eq!(*root.get_or_insert(record.backing), record.backing);
+            assert_eq!(budget.snapshot().workspace_in_use, full);
+            assert_eq!(budget.used(), full);
+        }
+        assert!(read.poll_read(&mut cx, usize::MAX).is_pending());
+        assert_eq!(read.buf.as_ref(), &header[..1]);
+        assert_eq!(read.release_idle(read.active + IDLE_RELEASE), None);
+        assert_eq!(budget.used(), base);
+        assert_eq!(budget.snapshot().workspace_in_use, READ_BUFFER as u64);
+        peer.write_all(&header[1..]).await.unwrap();
+        peer.write_all(&tail).await.unwrap();
+        let Poll::Ready(ReadOutcome::Sealed(record)) = read.poll_read(&mut cx, usize::MAX) else {
+            panic!("lost partial record");
+        };
+        assert_eq!(record.bytes.as_ref(), b"end");
+        drop(record);
+        drop(read);
+        assert_eq!(budget.used(), 0);
+        assert_eq!(budget.snapshot().workspace_in_use, 0);
+    }
+
+    #[test]
+    fn a_busy_reader_can_grow_after_a_tight_turn_without_parking() {
+        use super::{Framing, MAX_CLASS, READ_BUFFER, READ_ROOM, ReadSide};
+        let budget = crate::MemoryBudget::new(Some(MAX_CLASS as u64));
+        let ledger = budget.0.session();
+        let mut read = ReadSide::new(None, Framing::ByteStream, vec![], false);
+        read.lane_reader_memory = ledger.reserve(READ_BUFFER as u64);
+        let competing = ledger.reserve(1).unwrap();
+        read.make_room(READ_ROOM);
+        assert_eq!(read.backing.size, READ_BUFFER);
+        read.buf.resize(READ_BUFFER, 9);
+        drop(read.buf.split_to(READ_BUFFER - 1));
+        drop(competing);
+        read.make_room(READ_ROOM);
+        assert_eq!(read.buf.as_ref(), &[9]);
+        assert_eq!(read.backing.size, MAX_CLASS);
+        assert_eq!(budget.snapshot().workspace_in_use, MAX_CLASS as u64);
+        assert_eq!(budget.used(), MAX_CLASS as u64);
+        read.close_reader();
+        assert_eq!(budget.used(), READ_BUFFER as u64);
+        assert_eq!(budget.snapshot().workspace_in_use, 0);
+        drop(read);
+        assert_eq!(budget.used(), 0);
+    }
+
+    #[test]
+    fn exhausted_read_tail_reuses_the_root_once_views_return() {
+        use super::{Framing, READ_BUFFER, ReadSide};
+
+        let bytes = READ_BUFFER as u64;
+        let large = super::MAX_CLASS as u64;
+        let budget = crate::MemoryBudget::new(Some(2 * large));
+        let mut read = ReadSide::new(None, Framing::ByteStream, vec![], false);
+        read.lane_reader_memory = budget.0.session().reserve(bytes);
+        read.make_room(READ_BUFFER);
+        let first = read.buf.as_ptr();
+        read.buf.resize(super::MAX_CLASS, 1);
+        drop(read.buf.split());
+        read.make_room(READ_BUFFER);
+        assert_eq!(read.buf.as_ptr(), first);
+        assert_eq!(budget.used(), large);
+
+        read.buf.resize(super::MAX_CLASS, 2);
+        let view = read.buf.split().freeze();
+        read.make_room(READ_BUFFER);
+        assert_ne!(read.buf.as_ptr(), first);
+        assert_eq!(budget.used(), 2 * large);
+        drop(view);
+
+        read.buf.resize(super::MAX_CLASS, 3);
+        let second = read.buf.split().freeze();
+        read.make_room(READ_BUFFER);
+        assert_eq!(read.buf.as_ptr(), first);
+        assert_eq!(budget.used(), 2 * large);
+        assert_eq!(budget.snapshot().workspace_in_use, large);
+        drop(second);
+        read.return_empty();
+        assert_eq!(budget.used(), bytes);
+        assert_eq!(budget.snapshot().workspace_in_use, 0);
+        drop(read);
+        assert_eq!(budget.used(), 0);
     }
 
     #[test]
     fn retiring_a_full_read_cache_keeps_the_incoming_grant() {
-        use super::{BytesMut, Framing, RETIRED_HANDLES, ReadSide};
+        use super::{Backing, BytesMut, Framing, RETIRED_HANDLES, ReadSide};
         use crate::proto::memory::Ledger;
 
-        let old = Ledger::new(None, None);
-        let incoming = Ledger::new(None, None);
+        let old = Ledger::new(None);
+        let incoming = Ledger::new(None);
         let mut read = ReadSide::new(None, Framing::ByteStream, Vec::new(), false);
         for _ in 0..RETIRED_HANDLES {
-            read.recycle_later(BytesMut::new(), old.reserve(1));
+            read.recycle_later(Backing::default(), BytesMut::new(), old.reserve(1));
         }
-        read.recycle_later(BytesMut::new(), incoming.reserve(1));
+        read.recycle_later(Backing::default(), BytesMut::new(), incoming.reserve(1));
         assert_eq!(read.retired.len(), RETIRED_HANDLES);
         assert_eq!(old.snapshot().used, RETIRED_HANDLES as u64 - 1);
         assert_eq!(incoming.snapshot().used, 1);

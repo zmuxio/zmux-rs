@@ -102,7 +102,7 @@ async fn adopting_requires_the_hosts_actual_window() {
     let mut limits = ListenerConfig::default();
     let options = Options::default();
     let window = options.windows.receive_window();
-    limits.limits.memory_budget = Some(window);
+    limits.memory_budget = Some(zmux::MemoryBudget::new(Some(window)));
     let rig = Rig::with_listener(limits);
     let (_client, host) = tokio::time::timeout(LIMIT, rig.connect()).await.unwrap();
     for options in [

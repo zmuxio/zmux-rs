@@ -6,8 +6,6 @@ use super::wire::{put_varint, read_shortest};
 const CREDENTIALS: u64 = 1;
 const APP_DATA: u64 = 2;
 const FIRST_BYTES: u64 = 3;
-/// Message 1 capability to receive carrier first bytes in message 2.
-pub const ACCEPT_FIRST_BYTES: u64 = 4;
 const JOIN_PIPE: u64 = 5;
 const FRAMES: u64 = 6;
 const JOIN_DECISION: u64 = 7;
@@ -109,8 +107,7 @@ impl JoinPipe {
     }
 
     /// Encodes the item with Status 2: the joiner holds the attachment from
-    /// its first byte (MULTIPATH Section 9.1; valid only when
-    /// `zmux_pipe_hold` is negotiated, with no first batch).
+    /// its first byte (MULTIPATH Section 9.1; valid with no first batch).
     #[must_use]
     pub fn encode_held(&self) -> Vec<u8> {
         let mut out = self.encode();
@@ -239,12 +236,6 @@ impl Payload {
         self.value(FIRST_BYTES)
     }
 
-    /// Whether message 1 offers to receive carrier first bytes in message 2.
-    #[must_use]
-    pub fn accepts_first_bytes(&self) -> bool {
-        self.has(ACCEPT_FIRST_BYTES)
-    }
-
     /// The join pipe, if present and known in this message.
     #[must_use]
     pub fn join_pipe(&self) -> Option<JoinPipe> {
@@ -369,11 +360,11 @@ mod tests {
         assert_eq!(JoinPipe::decode(&pipe(3)), Err(Error::BadField));
     }
 
-    /// Type 4 is unknown in Join Reply: a receiver skips it and a sender
+    /// An unknown even type in Join Reply: a receiver skips it and a sender
     /// cannot send it there.
     #[test]
-    fn type_4_is_unknown_in_join_reply() {
-        let raw = encode_payload(&[(4, &[1, 2][..]), (FRAMES, &[][..])]);
+    fn unknown_even_type_is_skipped_in_join_reply() {
+        let raw = encode_payload(&[(FRAMES, &[][..]), (10, &[1, 2][..])]);
         let p = Payload::validate(raw.clone(), JOIN_REPLY_KNOWN).unwrap();
         assert_eq!(p.frames(), Some(&[][..]));
         assert_eq!(

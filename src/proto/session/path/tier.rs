@@ -18,7 +18,6 @@ use crate::proto::session::hold;
 use crate::proto::session::output::Records;
 use crate::proto::session::pipes::RequestStatus;
 use crate::proto::session::pipes::{Attachment, History, OutPipe, OutState, SentFrame, TierState};
-use crate::proto::session::sched::NOTSENT_LOWAT;
 use crate::proto::session::{
     Cap, Change, CoreEvent, Inherit, PipeError, PipeId, PipeLiveness, Scheduler, SessionCore,
 };
@@ -243,6 +242,7 @@ pub(in crate::proto::session) struct Backlog {
 pub(crate) struct Tiers {
     /// The pipe views and the generation they stand for.
     view_generation: u64,
+    pub(in crate::proto::session) inbound_generation: u64,
     views: std::cell::RefCell<Views>,
     /// Since when data waits for each tier (by priority), and the tiers
     /// with their last evaluation.
@@ -378,7 +378,7 @@ impl SessionCore {
         if tiers.views.borrow().generation != Some(generation) {
             let mut v = tiers.views.borrow_mut();
             #[cfg(all(feature = "test-hooks", feature = "tokio", not(loom)))]
-            self.driver_work.update(|mut work| {
+            self.count_work(|mut work| {
                 work.empty_path_scans += 1;
                 work
             });
@@ -486,17 +486,6 @@ impl SessionCore {
     /// The usable class now; `None` when no pipe is usable.
     pub(in crate::proto::session) fn class(&self) -> Option<Class> {
         self.views().class
-    }
-
-    /// Bytes committed to a pipe and not yet transmitted (`Q_p`,
-    /// [`OutPipe::queued`]), and at least its low-water mark while it
-    /// refuses bytes.
-    pub(in crate::proto::session) fn queued(o: &OutPipe) -> u64 {
-        if o.open() {
-            o.queued()
-        } else {
-            o.queued().max(NOTSENT_LOWAT)
-        }
     }
 
     /// Stream data ready to send and not committed to a pipe, within the
@@ -661,7 +650,7 @@ impl SessionCore {
 
     #[cfg(all(feature = "test-hooks", feature = "tokio", not(loom)))]
     fn count_gate_build(&self) {
-        self.driver_work.update(|mut work| {
+        self.count_work(|mut work| {
             work.gate_builds += 1;
             work
         });
@@ -1187,7 +1176,18 @@ impl SessionCore {
     fn change_tier(&mut self, i: usize, f: impl FnOnce(&mut TierState)) {
         let before = effective(self.atts.at(i));
         let hold = self.atts.at(i).tier().hold_sources();
+        let class = |t: &TierState| {
+            (
+                t.receive_priority(),
+                t.receive_standby(),
+                t.requested_status(),
+            )
+        };
+        let previous = class(self.atts.at(i).tier());
         f(self.atts.at_mut(i).tier_mut());
+        if previous != class(self.atts.at(i).tier()) {
+            self.mp_mut().tiers_mut().inbound_generation += 1;
+        }
         if self.atts.at(i).tier().hold_sources() != hold {
             self.views_changed();
         }
@@ -1328,6 +1328,7 @@ impl SessionCore {
                 && class.is_some_and(|c| c.standby() && c.usable(a));
             if want != a.tier().takeover() {
                 self.atts.at_mut(i).tier_mut().set_takeover(want);
+                self.mp_mut().tiers_mut().inbound_generation += 1;
                 self.request_status(i);
             }
         }

@@ -1,9 +1,11 @@
 //! Application commands: opening and accepting streams, reading and
 //! writing, termination, priorities, datagrams and pings.
+use crate::util::Reclaim;
 
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
+use super::Queue;
 use bytes::Bytes;
 
 use super::datagram::{DatagramDrop, ResolvedDatagramOptions};
@@ -38,9 +40,44 @@ const PREAMBLE_MARGIN: usize = 32;
 
 /// Smallest per-stream window or send buffer.
 const MIN_STREAM_WINDOW: u64 = 16 * 1024;
-/// The floor of `initial_stream_receive_window`, and of what
-/// `set_receive_window` takes as its initial window.
-const MIN_INITIAL_STREAM_WINDOW: u64 = 4 * 1024;
+
+/// Storage available to a write. A binding can contribute an existing
+/// grant for the directory, root slots and a writable tail. Compact
+/// commit buffers have byte granularity.
+#[cfg(all(any(feature = "tokio", feature = "blocking"), not(loom)))]
+pub(crate) struct WriteInput<'a> {
+    pub(crate) view: Option<&'a super::Chunk>,
+    pub(crate) block: u64,
+    pub(crate) prepaid: Option<&'a mut crate::proto::memory::Reservation>,
+}
+
+#[cfg(all(any(feature = "tokio", feature = "blocking"), not(loom)))]
+impl<'a> From<Option<&'a super::Chunk>> for WriteInput<'a> {
+    fn from(view: Option<&'a super::Chunk>) -> Self {
+        Self {
+            view,
+            block: 1,
+            prepaid: None,
+        }
+    }
+}
+
+/// Issued under the stream lock, transferred to the caller after unlocking.
+#[cfg(all(any(feature = "tokio", feature = "blocking"), not(loom)))]
+pub(crate) struct WriteLease {
+    pub(crate) grant: crate::proto::memory::Reservation,
+    pub(crate) bound: Option<super::Chunk>,
+    pub(crate) len: usize,
+}
+
+/// Cost of the smallest acceptable lease, before and after replacing
+/// the segment directory. A known backing is funded separately.
+#[cfg(all(any(feature = "tokio", feature = "blocking"), not(loom)))]
+pub(crate) struct LeaseCost {
+    pub(crate) peak: u64,
+    retained: u64,
+    pub(crate) need: u64,
+}
 
 /// What a read found.
 enum Readable {
@@ -112,13 +149,18 @@ impl SessionCore {
         if !self.streams.reserve_local(d, established) {
             return Err(OpenError::Blocked);
         }
-        if dir == Dir::Bidi && !self.reserve_local_receive() {
+        self.refresh_pressure();
+        let epoch = self.current_budget_epoch();
+        if !self.reserve_local_slot(dir) {
             self.streams.unreserve_local(d);
             // A waiting opener retries after the budget's next release.
+            // A failed request must not sleep on its own idle anchors.
+            // The epoch captured before admission covers these releases too.
+            self.streams.release_idle_write_roots();
             if self.memory_blocked_at.is_none() {
-                self.memory_blocked_at = self.current_budget_epoch();
+                self.memory_blocked_at = epoch;
             }
-            self.memory_opener = true;
+            self.memory_opener = !self.open_impossible(dir);
             return Err(OpenError::MemoryBudget);
         }
         let peer = self.send_tp();
@@ -139,7 +181,11 @@ impl SessionCore {
             }
         }
         self.stats.streams_opened_local += 1;
-        Ok(self.streams.insert(s))
+        let key = self.streams.insert(s);
+        if dir == Dir::Bidi {
+            self.settle_receive();
+        }
+        Ok(key)
     }
 
     /// The next peer stream of a type, in identifier order, or `None` when
@@ -269,11 +315,285 @@ impl SessionCore {
 
     // ---- writing -------------------------------------------------------------
 
+    #[cfg(all(any(feature = "tokio", feature = "blocking"), not(loom)))]
+    pub(crate) fn reserve_write(
+        &mut self,
+        key: StreamKey,
+        lengths: std::ops::RangeInclusive<usize>,
+        overhead: u64,
+        owner: crate::Attribution,
+        segments: usize,
+        storage: WriteInput<'_>,
+    ) -> Result<WriteLease, crate::ReserveError> {
+        use crate::ReserveError;
+        self.writable_part(key).map_err(|_| ReserveError::Closed)?;
+        let (min, max) = (*lengths.start() as u64, *lengths.end() as u64);
+        if min > max || (min == 0 && max != 0) || segments == 0 || segments as u64 > max.max(1) {
+            return Err(ReserveError::Impossible);
+        }
+        let input = storage.view;
+        let divisible = min < max;
+        let min = min.max((segments as u64).min(max));
+        let upper = max.min(self.send_room(key));
+        let domain = self.write_domain().ok_or(ReserveError::Closed)?.clone();
+        let funding = domain.write_funding();
+        let quote =
+            |view| self.lease_peak(key, min, overhead, owner, segments, funding.quote(view));
+        let mut root_short = false;
+        if let Some(view) = input {
+            // Every nonempty view pins the same backing. If that root
+            // cannot fit, a divisible write can still fund a compact copy.
+            match quote(input) {
+                Ok(plan) => {
+                    if upper < min {
+                        return Err(ReserveError::Exhausted);
+                    }
+                    if plan.need <= funding.room() {
+                        let (grant, bound) = funding
+                            .issue(plan.peak, input, owner, upper)
+                            .ok_or(ReserveError::Exhausted)?;
+                        let len = usize_sat(upper);
+                        let bound = bound.map(|paid| {
+                            if view.len() == len {
+                                paid
+                            } else {
+                                paid.slice(..len)
+                            }
+                        });
+                        return Ok(self.issue_lease(
+                            key,
+                            overhead,
+                            owner,
+                            segments,
+                            WriteLease { grant, bound, len },
+                        ));
+                    }
+                    if !divisible {
+                        return Err(ReserveError::Exhausted);
+                    }
+                    root_short = true;
+                }
+                Err(ReserveError::Impossible) if divisible => {}
+                Err(error) => return Err(error),
+            }
+        }
+        let plan = quote(None).map_err(|error| {
+            if root_short {
+                ReserveError::Exhausted
+            } else {
+                error
+            }
+        })?;
+        // Charge remaining descriptors first. Any excess prepayment
+        // funds an existing tail. The directory replacement peak may
+        // overlap the final payload, so it is a floor, not an addend.
+        let paid = storage.prepaid.as_ref().map_or(0, |r| r.bytes());
+        let fixed = plan.retained - min;
+        let blocks = crate::proto::memory::CopyBlocks {
+            tail: paid.saturating_sub(fixed),
+            block: storage.block,
+            price: storage.block,
+        };
+        let extra = fixed.saturating_sub(paid);
+        let room = funding
+            .room()
+            .checked_sub(extra)
+            .ok_or(ReserveError::Exhausted)?;
+        let len = blocks.room(room, upper);
+        if len < min {
+            return Err(ReserveError::Exhausted);
+        }
+        let bytes = plan.peak.saturating_sub(paid).max(extra + blocks.cost(len));
+        let (mut grant, _) = funding
+            .issue(bytes, None, owner, len)
+            .ok_or(ReserveError::Exhausted)?;
+        if let Some(prepaid) = storage.prepaid {
+            grant.absorb(prepaid.split_off(paid.min(fixed + len)));
+        }
+        Ok(self.issue_lease(
+            key,
+            overhead,
+            owner,
+            segments,
+            WriteLease {
+                grant,
+                bound: None,
+                len: usize_sat(len),
+            },
+        ))
+    }
+
+    /// Convert prepaid storage to one logical lease under the session lock.
+    #[cfg(all(any(feature = "tokio", feature = "blocking"), not(loom)))]
+    fn issue_lease(
+        &mut self,
+        key: StreamKey,
+        overhead: u64,
+        owner: crate::Attribution,
+        segments: usize,
+        mut lease: WriteLease,
+    ) -> WriteLease {
+        let len = lease.len as u64;
+        let payload = if lease.bound.is_some() { 0 } else { len };
+        let cost = Self::lease_cost(len, overhead, owner, segments, lease.bound.is_some())
+            .expect("funded lease");
+        self.send_part(key)
+            .buf
+            .lease_segments(segments, &mut lease.grant, lease.bound.is_some());
+        assert!(lease.grant.resize(cost));
+        self.send_part(key).cold_mut().reserved += len;
+        self.streams.send_flow_mut().reserved += len;
+        lease.grant.domain().usage(|w| {
+            let metadata = cost - overhead - payload;
+            w.metadata += metadata;
+            w.continuing += metadata;
+            match owner {
+                crate::Attribution::Core => w.continuing += payload,
+                crate::Attribution::Asyncio => w.committed += payload + overhead,
+            }
+        });
+        self.sync_holder(key);
+        lease
+    }
+
+    #[cfg(all(any(feature = "tokio", feature = "blocking"), not(loom)))]
+    pub(crate) fn lease_peak(
+        &self,
+        key: StreamKey,
+        len: u64,
+        overhead: u64,
+        owner: crate::Attribution,
+        segments: usize,
+        quote: crate::proto::memory::WriteQuote,
+    ) -> Result<LeaseCost, crate::ReserveError> {
+        use crate::ReserveError;
+        let send = self.writable_part(key).map_err(|_| ReserveError::Closed)?;
+        let cost = Self::lease_cost(len, overhead, owner, segments, quote.root.is_some())?;
+        // An indivisible request cannot depend on its own future handoff.
+        let maximum = self
+            .config
+            .send_buffer
+            .max(super::streams::SHARE_FLOOR)
+            .min(send.cold().send_limit.unwrap_or(self.config.send_buffer));
+        if len > maximum {
+            return Err(ReserveError::Impossible);
+        }
+        let (peak, retained) = send.buf.lease_peak(cost, segments, quote.root.is_some());
+        let root = quote.root.unwrap_or(0);
+        let need = peak.checked_add(root).ok_or(ReserveError::Impossible)?;
+        if self.impossible_at_limit(cost.saturating_add(root), quote.limit)
+            || (send.buf.is_empty()
+                && send.buf.kept() == 0
+                && self.impossible_at_limit(need, quote.limit))
+        {
+            return Err(ReserveError::Impossible);
+        }
+        Ok(LeaseCost {
+            peak,
+            retained,
+            need,
+        })
+    }
+
+    #[cfg(all(any(feature = "tokio", feature = "blocking"), not(loom)))]
+    fn lease_cost(
+        len: u64,
+        overhead: u64,
+        owner: crate::Attribution,
+        segments: usize,
+        shared: bool,
+    ) -> Result<u64, crate::ReserveError> {
+        if segments == 0 || segments > usize::try_from(len.max(1)).unwrap_or(usize::MAX) {
+            return Err(crate::ReserveError::Impossible);
+        }
+        // Transfer the one payload grant to the retained or filled root.
+        // Only the caller's separate batch overhead needs additional room.
+        let external = match owner {
+            crate::Attribution::Asyncio => Some(overhead),
+            crate::Attribution::Core if overhead == 0 => Some(0),
+            crate::Attribution::Core => None,
+        };
+        if shared {
+            return external.ok_or(crate::ReserveError::Impossible);
+        }
+        external
+            .and_then(|n| n.checked_add(len))
+            .and_then(|n| {
+                n.checked_add(
+                    (segments as u64).checked_mul(crate::proto::memory::Ledger::ROOT_COST)?,
+                )
+            })
+            .ok_or(crate::ReserveError::Impossible)
+    }
+
+    #[cfg(all(any(feature = "tokio", feature = "blocking"), not(loom)))]
+    pub(crate) fn wait_lease(&mut self, key: StreamKey, len: u64) -> bool {
+        if len <= self.send_room(key) {
+            return false;
+        }
+        self.wait_writable(key);
+        true
+    }
+
+    #[cfg(all(any(feature = "tokio", feature = "blocking"), not(loom)))]
+    pub(crate) fn settle_write(
+        &mut self,
+        key: StreamKey,
+        len: u64,
+        segments: usize,
+        data: Option<super::Chunk>,
+        transfer: impl FnOnce(u64),
+    ) -> usize {
+        self.streams.send_flow_mut().reserved -= len;
+        if let Some(send) = self.streams.send_mut(key) {
+            send.cold_mut().reserved -= len;
+            send.buf.return_segments(segments, data.is_some());
+        }
+        let mut written = 0;
+        if let Some(mut chunk) = data
+            && self.writable_part(key).is_ok()
+        {
+            let n = chunk.len();
+            if self.streams.stage_bytes(key, &mut chunk) == Some(true) {
+                written = n;
+            }
+        }
+        // The session lock protects the local transition. The shared
+        // budget publishes both logical gauges in a single generation.
+        self.streams.send_flow_mut().buffered += written as u64;
+        transfer(written as u64);
+        if written != 0 {
+            self.wrote(key, written, false);
+        } else {
+            self.sync_holder(key);
+        }
+        if (written as u64) < len {
+            self.wake_send_waiters();
+        }
+        written
+    }
+
     /// Room for new data on the stream's sending part, or the outcome that
     /// ended it.
     pub fn write_room(&self, key: StreamKey) -> Result<u64, StreamError> {
-        self.writable_part(key)?;
-        Ok(self.send_room(key))
+        self.copy_room(key, u64::MAX)
+    }
+
+    fn copy_room(&self, key: StreamKey, wanted: u64) -> Result<u64, StreamError> {
+        let send = self.writable_part(key)?;
+        let logical = self.send_room(key).min(wanted);
+        let room = self
+            .write_domain()
+            .map_or(logical, |domain| send.buf.copy_room(logical, domain));
+        if room == 0
+            && logical != 0
+            && send.buf.is_empty()
+            && send.buf.kept() == 0
+            && self.impossible_grant(send.buf.minimum_copy_cost())
+        {
+            return Err(StreamError::MemoryBudget { permanent: true });
+        }
+        Ok(room)
     }
 
     /// Room for new data on the stream's sending part, as
@@ -281,9 +601,15 @@ impl SessionCore {
     /// no room, registers for [`CoreEvent::StreamWritable`] once
     /// there is some or the part ends, as a write that took nothing does.
     pub fn poll_write_room(&mut self, key: StreamKey) -> Result<u64, StreamError> {
+        self.refresh_pressure();
+        let epoch = self.current_budget_epoch();
         let room = self.write_room(key)?;
         if room == 0 {
-            self.wait_writable(key);
+            if self.send_room(key) > 0 {
+                self.wait_for_write_memory(key, epoch);
+            } else {
+                self.wait_writable(key);
+            }
         }
         Ok(room)
     }
@@ -378,38 +704,48 @@ impl SessionCore {
     /// Writes as much of `data` as the send buffers take and returns the
     /// count; 0 means wait for [`CoreEvent::StreamWritable`].
     pub fn write(&mut self, key: StreamKey, data: &[u8]) -> Result<usize, StreamError> {
-        self.writable_part(key)?;
-        let buffer = self.send_buffer();
-        let room = self.streams.send_room(key, buffer);
-        let n = usize_sat(room.min(data.len() as u64));
+        self.refresh_pressure();
+        let epoch = self.current_budget_epoch();
+        let n = usize_sat(self.copy_room(key, data.len() as u64)?);
         if n == 0 {
             if !data.is_empty() {
-                self.wait_writable(key);
+                if self.send_room(key) == 0 {
+                    self.blocked_write(key, data.len());
+                } else {
+                    self.wait_for_write_memory(key, epoch);
+                }
             }
             return Ok(0);
         }
-        let epoch = self.current_budget_epoch();
+        Ok(self.write_quoted(key, data, n, epoch))
+    }
+
+    fn write_quoted(&mut self, key: StreamKey, data: &[u8], n: usize, epoch: Option<u64>) -> usize {
         let written = self
             .streams
-            .write_slice(key, &data[..n], buffer.total)
+            .write_slice(key, &data[..n])
             .expect("checked by write_room");
         if written < n {
             self.wait_for_write_memory(key, epoch);
         }
-        self.wrote(key, written, written == n && n < data.len());
-        Ok(written)
+        self.wrote(
+            key,
+            written,
+            written == n && n < data.len() && self.send_room(key) == 0,
+        );
+        written
     }
 
-    /// Writes a chunk without copying it. Returns the bytes taken: all of
-    /// `data`, a prefix when the buffers are nearly full, or 0.
+    /// Shares an affordable root or copies a funded prefix. Returns the
+    /// count accepted or zero while waiting for room.
     pub fn write_chunk(
         &mut self,
         key: StreamKey,
-        data: super::Chunk,
+        mut data: super::Chunk,
     ) -> Result<usize, StreamError> {
         self.write_chunk_inner(
             key,
-            data,
+            &mut data,
             #[cfg(all(feature = "tokio", not(loom)))]
             None,
         )
@@ -419,34 +755,74 @@ impl SessionCore {
     pub(crate) fn write_splice_chunk(
         &mut self,
         key: StreamKey,
-        data: super::Chunk,
+        mut data: super::Chunk,
         payment: &mut super::splice_handoff::Prepayment<'_>,
     ) -> Result<usize, StreamError> {
-        self.write_chunk_inner(key, data, Some(payment))
+        self.write_chunk_inner(key, &mut data, Some(payment))
+    }
+
+    // Move the entire root on success. A short prefix keeps the suffix
+    // with its caller, so it cannot use exclusive cross-budget transfer.
+    #[cfg(all(any(feature = "tokio", feature = "blocking"), not(loom)))]
+    pub(crate) fn write_chunk_from(
+        &mut self,
+        key: StreamKey,
+        data: &mut super::Chunk,
+    ) -> Result<usize, StreamError> {
+        let n = self.write_chunk_inner(
+            key,
+            data,
+            #[cfg(all(feature = "tokio", not(loom)))]
+            None,
+        )?;
+        if !data.is_empty() && n > 0 {
+            bytes::Buf::advance(data, n);
+        }
+        Ok(n)
     }
 
     fn write_chunk_inner(
         &mut self,
         key: StreamKey,
-        mut data: super::Chunk,
+        input: &mut super::Chunk,
         #[cfg(all(feature = "tokio", not(loom)))] mut payment: Option<
             &mut super::splice_handoff::Prepayment<'_>,
         >,
     ) -> Result<usize, StreamError> {
-        let room = self.write_room(key)?;
-        let n = usize_sat(room.min(data.len() as u64));
+        self.writable_part(key)?;
+        self.refresh_pressure();
+        #[cfg(all(feature = "tokio", not(loom)))]
+        let epoch = self.current_budget_epoch();
+        let n = usize_sat(self.send_room(key).min(input.len() as u64));
         if n == 0 {
-            if !data.is_empty() {
-                self.wait_writable(key);
+            if !input.is_empty() {
+                self.blocked_write(key, input.len());
             }
             return Ok(0);
         }
-        let epoch = self.current_budget_epoch();
-        let backing = data.backing;
-        let data_len = data.len();
-        if n < data_len {
-            data.truncate(n);
+        // A shared foreign root requires a destination copy. Use the
+        // ordinary funded send blocks instead of allocating a new root
+        // for every piece of a nested carrier or a relay. Prepaid splice
+        // receipts and exclusive transfers still follow the owner path.
+        #[cfg(all(feature = "tokio", not(loom)))]
+        if payment.is_none()
+            && input.handoff.is_none()
+            && let Some(root) = &input.write
+            && self.write_domain().is_some_and(|d| !root.belongs_to(d))
+            && (!input.bytes.is_unique() || !root.transferable())
+            // A short exact copy can still fit when a whole block cannot.
+            && self.copy_room(key, n as u64).is_ok_and(|room| room >= n as u64)
+        {
+            return Ok(self.write_quoted(key, input, n, epoch));
         }
+        let data_len = input.len();
+        let mut prefix;
+        let data = if n < data_len {
+            prefix = input.slice(..n);
+            &mut prefix
+        } else {
+            input
+        };
         #[cfg(all(feature = "tokio", not(loom)))]
         let receipt = payment.as_ref().map(|payment| {
             let receipt = payment.prepare(n);
@@ -458,14 +834,33 @@ impl SessionCore {
             .write_bytes(key, data)
             .expect("checked by write_room")
         {
-            if self
-                .write_domain()
-                .is_some_and(|domain| !domain.write_root_fits(backing))
-            {
-                return Err(StreamError::MemoryBudget);
+            // A short view pins the entire allocation. Retry with ordinary
+            // send blocks, preserving splice delivery receipts when present.
+            #[cfg(all(feature = "tokio", not(loom)))]
+            if let Some(payment) = payment {
+                let count = usize_sat(self.copy_room(key, n as u64)?);
+                if count > 0 {
+                    let backing = super::Backing::new(count);
+                    if let Some(write) = self
+                        .write_domain()
+                        .and_then(|d| d.reserve_write_root(backing))
+                    {
+                        let mut copy =
+                            super::Chunk::backed(Bytes::copy_from_slice(&data[..count]), backing);
+                        copy.write = Some(write);
+                        let receipt = payment.prepare(count);
+                        copy.handoff = Some(receipt.clone());
+                        if self.streams.write_bytes(key, &mut copy) == Some(true) {
+                            payment.accept(&receipt);
+                            self.wrote(key, count, count < data_len);
+                            return Ok(count);
+                        }
+                    }
+                }
+                self.wait_for_write_memory(key, epoch);
+                return Ok(0);
             }
-            self.wait_for_write_memory(key, epoch);
-            return Ok(0);
+            return self.write(key, data);
         }
         #[cfg(all(feature = "tokio", not(loom)))]
         if let (Some(payment), Some(receipt)) = (payment.as_mut(), receipt) {
@@ -503,6 +898,13 @@ impl SessionCore {
         self.streams.send_mut(key).expect("checked by write_room")
     }
 
+    /// Destructive transitions also retire the stream's queue share and packets.
+    pub(super) fn drop_unsent(&mut self, key: StreamKey, n: u64) {
+        self.streams.sync_unsent(0, n);
+        self.streams.sync_holder(key);
+        self.close_capsules(key, &StreamError::ClosedLocally);
+    }
+
     /// Bookkeeping after `n` bytes were written: the application bytes,
     /// the write marks, the fair share and the scheduler.
     pub(super) fn wrote(&mut self, key: StreamKey, n: usize, waiting: bool) {
@@ -523,13 +925,77 @@ impl SessionCore {
 
     /// Registers a writer that waits for room; it is woken once
     /// [`SessionCore::send_room`] is positive again.
+    fn blocked_write(&mut self, key: StreamKey, bytes: usize) {
+        if self.mp.is_some() {
+            self.send_part(key).waits.age_mut().pending = bytes as u64;
+        }
+        self.wait_writable(key);
+    }
+
     pub(super) fn wait_writable(&mut self, key: StreamKey) {
         self.mark_write(key, 0, true);
+        if self.mp.is_some() && self.send_room(key) == 0 {
+            let horizon = self.refill_horizon();
+            let now = self.now;
+            let send = self.send_part(key);
+            let done = send.written - send.buf.len();
+            send.waits
+                .age_mut()
+                .refill
+                .get_or_insert_with(|| super::stream::Refill::new(now, done))
+                .limited(now, horizon);
+        }
         self.streams.add_send_waiter(key);
         self.sync_holder(key);
     }
 
+    // A driver ticket takes over the dependency from the sans-IO event list.
+    #[cfg(all(any(feature = "tokio", feature = "blocking"), not(loom)))]
+    pub(crate) fn take_write_dependency(&mut self, key: StreamKey) -> Option<(u64, u64)> {
+        let i = self.memory_writers.iter().position(|&k| k == key)?;
+        self.memory_writers.swap_remove(i);
+        let epoch = self.memory_blocked_at?;
+        if self.memory_writers.is_empty() && !self.memory_opener {
+            self.memory_blocked_at = None;
+        }
+        let cost = self
+            .streams
+            .send(key)?
+            .buf
+            .next_copy_cost(self.write_domain()?);
+        Some((epoch, cost))
+    }
+
+    #[cfg(all(any(feature = "tokio", feature = "blocking"), not(loom)))]
+    pub(crate) fn end_write_wait(&mut self, key: StreamKey, cancelled: bool) {
+        self.take_write_dependency(key);
+        let Some(send) = self.streams.send_mut(key) else {
+            return;
+        };
+        if let Some(a) = &mut send.waits.age {
+            a.pending = 0;
+            if cancelled {
+                a.refill = None;
+            }
+        }
+        if send.waits.waiting {
+            self.mark_write(key, 0, false);
+            self.sync_holder(key);
+        }
+    }
+
     pub(super) fn wait_for_write_memory(&mut self, key: StreamKey, epoch: Option<u64>) {
+        if let Some(a) = self
+            .streams
+            .send_mut(key)
+            .and_then(|s| s.waits.age.as_mut())
+        {
+            a.pending = 0;
+            a.refill = None;
+        }
+        // A failed request must not sleep on its own idle anchors.
+        // The epoch captured before admission covers these releases too.
+        self.streams.clear_free_chunks();
         if self.memory_blocked_at.is_none() {
             self.memory_blocked_at = epoch;
         }
@@ -537,6 +1003,7 @@ impl SessionCore {
             self.memory_writers.push(key);
         }
         self.mark_write(key, 0, true);
+        self.sync_holder(key);
     }
 
     /// Makes the stream's opening frame owed, with the data written so far
@@ -765,7 +1232,7 @@ impl SessionCore {
                 r.final_size = Some(r.read_offset);
                 r.state = RecvState::DataRead;
             }
-            self.streams.drop_unsent(unsent);
+            self.drop_unsent(key, unsent);
             let d = di(dir);
             if self.streams.unreserve_local(d) {
                 self.push_event(CoreEvent::StreamsAvailable(dir_of_index(d)));
@@ -795,7 +1262,7 @@ impl SessionCore {
             written: false,
         });
         send.state = SendState::ResetSent;
-        self.streams.drop_unsent(dropped);
+        self.drop_unsent(key, dropped);
         self.unschedule(key);
         self.schedule(key);
         self.streams.queue_ctrl(key);
@@ -817,7 +1284,7 @@ impl SessionCore {
             return;
         }
         let unsent = send.buf.len();
-        let before = send.unacked();
+        let before = send.flight();
         send.buf.clear();
         if let Some(m) = send.mp.as_deref_mut() {
             m.lost.clear();
@@ -831,10 +1298,10 @@ impl SessionCore {
             answer: true,
             written: false,
         });
-        let freed = before - send.unacked();
+        let after = send.flight();
         send.state = SendState::ResetSent;
-        self.streams.drop_unsent(unsent);
-        self.release_retained(freed);
+        self.drop_unsent(key, unsent);
+        self.flight_change(before, after);
         self.unschedule(key);
         self.streams.queue_ctrl(key);
         self.wake_send_waiters();
@@ -933,26 +1400,22 @@ impl SessionCore {
         key: StreamKey,
         max: usize,
     ) -> Result<Option<(super::Chunk, bool)>, StreamError> {
-        #[cfg(all(any(feature = "tokio", feature = "blocking"), not(loom)))]
         let loan = match self.readable(key) {
             Ok(Readable::Data(_)) if max != 0 => {
                 let recv = self.streams.recv(key).expect("checked by readable");
                 let (backing, _) = recv.buf.front(&self.receive).expect("readable range");
-                let loans = self.read_loans.get_or_init(Arc::default);
+                let loans = self.loans();
                 Some(loans.acquire(backing).ok_or(StreamError::BorrowLimit)?)
             }
             _ => None,
         };
         self.read_segment(key, max).map(|read| {
             read.map(|(segment, fin)| {
-                #[cfg(all(any(feature = "tokio", feature = "blocking"), not(loom)))]
-                let bytes = match loan {
-                    Some(loan) if !segment.bytes.is_empty() => loan.attach(segment.bytes),
-                    _ => segment.bytes,
+                let chunk = match loan {
+                    Some(loan) if !segment.bytes.is_empty() => loan.chunk(segment.bytes),
+                    _ => super::Chunk::backed(segment.bytes, segment.backing),
                 };
-                #[cfg(not(all(any(feature = "tokio", feature = "blocking"), not(loom))))]
-                let bytes = segment.bytes;
-                (super::Chunk::backed(bytes, segment.backing), fin)
+                (chunk, fin)
             })
         })
     }
@@ -990,14 +1453,15 @@ impl SessionCore {
         if count == 0 {
             return Ok(Some((0, false, super::SpliceChunk::default())));
         }
-        let loan = self.read_loans.get_or_init(Arc::default).acquire(backing);
+        let transferable = recv.buf.transferable_front(&self.receive, count);
+        let loan = self.loans().acquire(backing);
         if let Some(loan) = loan
             && fits_root(backing)
-            && recv.buf.transferable_front(&self.receive, count)
+            && transferable
         {
             return self.read_ready(key, count, ready, |queue, store, n| {
                 let segment = queue.take(store, n);
-                let chunk = super::Chunk::backed(loan.attach(segment.bytes), backing);
+                let chunk = loan.chunk(segment.bytes);
                 (
                     chunk.len(),
                     super::SpliceChunk {
@@ -1040,7 +1504,7 @@ impl SessionCore {
                 if !chunk {
                     return Ok(Some((n, None)));
                 }
-                let loans = self.read_loans.get_or_init(Arc::default);
+                let loans = self.loans().clone();
                 let recv = self.streams.recv(key).expect("checked by readable");
                 let (backing, _) = recv.buf.front(&self.receive).expect("readable range");
                 let bytes = loans
@@ -1090,10 +1554,8 @@ impl SessionCore {
     }
 
     #[cfg(all(feature = "test-hooks", feature = "tokio", not(loom)))]
-    pub(crate) fn test_read_loan_slots(&self, slots: usize) -> bool {
-        self.read_loans
-            .set(Arc::new(super::recv_buf::ReadLoans::with_slots(slots)))
-            .is_ok()
+    pub(crate) fn test_read_loan_slots(&mut self, slots: usize) -> bool {
+        self.init_loans(super::recv_buf::ReadLoans::with_slots(slots))
     }
 
     #[cfg(all(
@@ -1101,12 +1563,8 @@ impl SessionCore {
         any(feature = "tokio", feature = "blocking"),
         not(loom)
     ))]
-    pub(crate) fn test_read_loan_limits(&self, bytes: usize, slots: usize) -> bool {
-        self.read_loans
-            .set(Arc::new(super::recv_buf::ReadLoans::with_limits(
-                bytes, slots,
-            )))
-            .is_ok()
+    pub(crate) fn test_read_loan_limits(&mut self, bytes: usize, slots: usize) -> bool {
+        self.init_loans(super::recv_buf::ReadLoans::with_limits(bytes, slots))
     }
 
     /// The read leases' limits and what the live leases hold: root bytes
@@ -1117,7 +1575,13 @@ impl SessionCore {
         not(loom)
     ))]
     pub(crate) fn read_loan_state(&self) -> ((usize, usize), (usize, usize)) {
-        let loans = self.read_loans.get_or_init(Arc::default);
+        let default;
+        let loans = if let Some(loans) = self.read_loans.get() {
+            loans.as_ref()
+        } else {
+            default = super::recv_buf::ReadLoans::default();
+            &default
+        };
         (loans.limits(), loans.held())
     }
 
@@ -1251,7 +1715,7 @@ impl SessionCore {
         if stop_pending {
             self.streams.queue_ctrl(key);
         }
-        self.streams.settle_local_recv(key);
+        self.settle_local_recv(key);
         if !local {
             // A stream stopped before its preamble arrived is never offered.
             self.offer(key);
@@ -1586,8 +2050,7 @@ impl SessionCore {
     ///
     /// # Errors
     ///
-    /// [`StreamError::InvalidArgument`]: an `initial` below 4 KiB (the floor
-    /// of `initial_stream_receive_window`), an `initial` or `max` above the
+    /// [`StreamError::InvalidArgument`]: an `initial` of 0, an `initial` or `max` above the
     /// largest varint, or a nonzero `max` below `initial`; nothing changed. [`StreamError::ClosedLocally`]: the stream has no
     /// receiving part.
     pub fn set_receive_window(
@@ -1597,11 +2060,7 @@ impl SessionCore {
         max: u64,
     ) -> Result<(), StreamError> {
         let largest = varint::MAX;
-        if initial < MIN_INITIAL_STREAM_WINDOW
-            || initial > largest
-            || max > largest
-            || (max != 0 && max < initial)
-        {
+        if initial == 0 || initial > largest || max > largest || (max != 0 && max < initial) {
             return Err(StreamError::InvalidArgument);
         }
         let r = self
@@ -1611,11 +2070,12 @@ impl SessionCore {
         r.max_window = if max == 0 { largest } else { max };
         r.initial_window = initial;
         if initial > r.window {
-            r.window = initial;
-            if r.state == RecvState::Recv
+            let update = r.state == RecvState::Recv
                 && r.cold().stopped.is_none()
-                && r.read_offset + r.window > r.limit
-            {
+                && r.read_offset + initial > r.limit;
+            self.streams.grow_stream_window(key, initial);
+            self.settle_receive();
+            if update {
                 self.streams.mark_stream_update(key, true);
                 self.streams.queue_ctrl(key);
             }
@@ -1637,7 +2097,7 @@ impl SessionCore {
     /// its own ([`Self::set_send_buffer`]) or the session's.
     pub fn stream_send_buffer(&self, key: StreamKey) -> Option<u64> {
         let send = self.streams.send(key)?;
-        Some(send.cold().send_limit.unwrap_or(self.session_send_buffer()))
+        Some(send.cold().send_limit.unwrap_or(self.config.send_buffer))
     }
 
     /// The priority asked of the peer for the stream's sending part, the
@@ -1759,6 +2219,37 @@ impl SessionCore {
         allowed: bool,
         now: Instant,
     ) -> Result<(), DatagramError> {
+        self.send_session_packet(data, options, allowed, now, false)
+    }
+
+    pub(crate) fn send_session_packet(
+        &mut self,
+        data: Bytes,
+        options: DatagramSendOptions,
+        allowed: bool,
+        now: Instant,
+        waiting: bool,
+    ) -> Result<(), DatagramError> {
+        let options = self.prepare_session_packet(data.len(), options, allowed, now)?;
+        if waiting {
+            let d = self.dgram();
+            if !self.packet_fits(None, d.held_send_items(), d.held_send_bytes(), data.len()) {
+                self.dgram_mut().counters.byte_wait = true;
+                return Err(DatagramError::Blocked);
+            }
+            let data = self.back_datagram(data)?;
+            return self.enqueue_funded(None, data, options, false);
+        }
+        self.queue_datagram(None, data, options, false)
+    }
+
+    fn prepare_session_packet(
+        &mut self,
+        len: usize,
+        options: DatagramSendOptions,
+        allowed: bool,
+        now: Instant,
+    ) -> Result<ResolvedDatagramOptions, DatagramError> {
         self.tick(now);
         if let Some(e) = self.lost() {
             return Err(DatagramError::SessionLost(e));
@@ -1772,11 +2263,11 @@ impl SessionCore {
             .structural_datagram_frame_limit()
             .and_then(|frame| self.datagram_payload_limit(frame, None))
             .ok_or(DatagramError::NotNegotiated)?;
-        if data.len() > max {
+        if len > max {
             return Err(DatagramError::TooLarge { max });
         }
         self.check_datagram_admission(options, allowed)?;
-        self.queue_datagram(self.outgoing_datagram(None, data, options))
+        Ok(options)
     }
 
     /// The largest DATAGRAM frame the peer negotiated: its frame and record
@@ -1905,7 +2396,7 @@ impl SessionCore {
         let PacketRepresentation::Datagram { stream_id, context } = representation else {
             unreachable!("datagram-only policy selected a capsule")
         };
-        self.queue_stream_packet(key, (stream_id, context), data, options, allowed)
+        self.queue_stream_packet(key, (stream_id, context), data, options, allowed, false)
     }
 
     pub(crate) fn prepare_stream_packet(
@@ -1959,10 +2450,10 @@ impl SessionCore {
             return Ok(PacketRepresentation::Capsule);
         }
         let fallback = policy == SendPolicy::PreferDatagram && !options.require_native;
-        // Capsule fallback follows the structural limit only: the peer's
-        // negotiated DATAGRAM frame and record sizes. A carrier's record
-        // limit (TLS) is a property of the current paths, which Join,
-        // replacement and Resume change: above it the packet is too large.
+        // Capsule fallback follows the limit a DATAGRAM can actually be sent
+        // with (structural_datagram_frame_limit, as for send_datagram): the
+        // peer's frame size capped by the carriers' record limit (TLS), so
+        // a datagram the hop cannot carry becomes a capsule, not a drop.
         let frame = self
             .peer_datagram_frame_limit()
             .filter(|_| self.features.same_family);
@@ -1975,7 +2466,10 @@ impl SessionCore {
         };
         self.check_datagram_sequence()?;
         let candidate = self.stream_datagram_candidate(key, context)?;
-        let max = self.datagram_payload_limit(frame, Some(candidate));
+        let max = self
+            .structural_datagram_frame_limit()
+            .map_or(frame, |path| path.min(frame));
+        let max = self.datagram_payload_limit(max, Some(candidate));
         if max.is_none_or(|max| largest > max) {
             return if fallback {
                 Ok(PacketRepresentation::Capsule)
@@ -1984,14 +2478,6 @@ impl SessionCore {
                     max: max.unwrap_or(0),
                 })
             };
-        }
-        let path = self
-            .structural_datagram_frame_limit()
-            .and_then(|frame| self.datagram_payload_limit(frame, Some(candidate)));
-        if path.is_none_or(|max| largest > max) {
-            return Err(DatagramError::TooLarge {
-                max: path.unwrap_or(0),
-            });
         }
         if options.require_native && !self.features.carrier_datagrams {
             return Err(self.drop_datagram_admission(DatagramDrop::NoNativePath));
@@ -2019,7 +2505,7 @@ impl SessionCore {
         else {
             unreachable!("datagram-only policy selected a capsule")
         };
-        self.queue_stream_packet(key, (stream_id, context), data, options, allowed)
+        self.queue_stream_packet(key, (stream_id, context), data, options, allowed, true)
     }
 
     pub(super) fn queue_stream_packet(
@@ -2029,6 +2515,7 @@ impl SessionCore {
         data: Bytes,
         options: ResolvedDatagramOptions,
         allowed: bool,
+        packet_stream: bool,
     ) -> Result<(), DatagramError> {
         if !allowed {
             return Err(self.drop_datagram_admission(DatagramDrop::Limiter));
@@ -2038,7 +2525,7 @@ impl SessionCore {
             _ => DatagramError::ClosedStream,
         })?;
         debug_assert_eq!(candidate.0, id);
-        self.queue_datagram(self.outgoing_datagram(Some(candidate), data, options))
+        self.queue_datagram(Some(candidate), data, options, packet_stream)
     }
 
     /// Checks stream and Flow/Context admissibility without assigning a stream ID.
@@ -2081,26 +2568,195 @@ impl SessionCore {
         })
     }
 
-    fn queue_datagram(&mut self, packet: OutDatagram) -> Result<(), DatagramError> {
-        if let Some((id, _)) = packet.flow
-            && let Some(key) = self.streams.key_of(id)
-        {
-            self.make_stream_room(key, packet.data.len());
+    #[cfg(all(any(feature = "tokio", feature = "blocking"), not(loom)))]
+    pub(crate) fn packet_cost(len: usize) -> u64 {
+        (len as u64)
+            .saturating_add(super::PacketGrant::DESCRIPTOR)
+            .saturating_add(crate::proto::memory::Ledger::ROOT_COST)
+    }
+
+    fn packet_backing(
+        &self,
+        len: usize,
+    ) -> Result<(super::Backing, Option<crate::proto::memory::WriteRoot>), DatagramError> {
+        let backing = super::Backing::new(len);
+        let write = self
+            .write_domain()
+            .map(|domain| {
+                domain
+                    .fund_root(backing, size_of::<OutDatagram>())
+                    .ok_or(DatagramError::ResourceExhausted)
+            })
+            .transpose()?;
+        Ok((backing, write))
+    }
+
+    /// Reserve a private root and its queue descriptor before encoding.
+    pub(super) fn packet_storage(
+        &self,
+        header: &[u8],
+        data: &[u8],
+    ) -> Result<super::Chunk, DatagramError> {
+        let len = header.len() + data.len();
+        let (backing, write) = self.packet_backing(len)?;
+        let mut bytes = Vec::with_capacity(len);
+        bytes.extend_from_slice(header);
+        bytes.extend_from_slice(data);
+        let mut chunk = super::Chunk::backed(Bytes::from(bytes), backing);
+        chunk.write = write;
+        Ok(chunk)
+    }
+
+    pub(super) fn back_datagram(&self, data: Bytes) -> Result<super::Chunk, DatagramError> {
+        let packet = self.packet_storage(&[], &data);
+        // Release the caller's backing before enqueueing the funded copy.
+        drop(data);
+        packet
+    }
+
+    fn queue_datagram(
+        &mut self,
+        flow: Option<(u64, u64)>,
+        data: Bytes,
+        options: ResolvedDatagramOptions,
+        packet_stream: bool,
+    ) -> Result<(), DatagramError> {
+        let data = self
+            .back_datagram(data)
+            .inspect_err(|_| self.packet_refused())?;
+        self.enqueue_funded(flow, data, options, packet_stream)
+    }
+
+    pub(crate) fn packet_refused(&mut self) {
+        self.dgram_mut().counters.resource_refusals += 1;
+    }
+
+    #[cfg(all(any(feature = "tokio", feature = "blocking"), not(loom)))]
+    pub(crate) fn packet_need(&self, len: usize, input: Option<&super::Chunk>) -> u64 {
+        match (self.write_domain(), input) {
+            (Some(domain), Some(view)) => {
+                super::PacketGrant::DESCRIPTOR.saturating_add(domain.root_increment(view))
+            }
+            _ => Self::packet_cost(len),
         }
+    }
+
+    #[cfg(all(any(feature = "tokio", feature = "blocking"), not(loom)))]
+    pub(crate) fn reserve_packet_storage(
+        &mut self,
+        input: Option<&super::Chunk>,
+        target: Option<(StreamKey, u64)>,
+        len: usize,
+        settings: DatagramSendOptions,
+        allowed: bool,
+        now: Instant,
+    ) -> Result<super::PacketGrant, DatagramError> {
+        let key = target.map(|(key, _)| key);
+        let (options, flow) = if let Some(pair) = target {
+            let (options, repr) =
+                self.prepare_stream_packet(pair, len, settings, SendPolicy::DatagramOnly, now)?;
+            let PacketRepresentation::Datagram { stream_id, context } = repr else {
+                unreachable!("datagram-only policy")
+            };
+            self.check_datagram_admission(options, allowed)?;
+            (options, Some((stream_id, context)))
+        } else {
+            (
+                self.prepare_session_packet(len, settings, allowed, now)?,
+                None,
+            )
+        };
+        if !self.packet_admissible(key, len) {
+            return Err(DatagramError::Dropped(DatagramDrop::QueueOverflow));
+        }
+        let cost = if input.is_some() {
+            super::PacketGrant::DESCRIPTOR
+        } else {
+            Self::packet_cost(len)
+        };
+        let (payment, bound) = if let Some(domain) = self.write_domain() {
+            let (grant, view) = domain
+                .reserve_input(cost, input, crate::Attribution::Core)
+                .ok_or(DatagramError::ResourceExhausted)?;
+            (Some(grant), view)
+        } else {
+            (None, None)
+        };
+        if let Some(key) = key {
+            let id = self.stream_id(key).map_err(|e| match e {
+                StreamError::Blocked => DatagramError::Blocked,
+                _ => DatagramError::ClosedStream,
+            })?;
+            debug_assert_eq!(Some(id), flow.map(|p| p.0));
+        }
+        self.evict_for_packet(key, len);
+        self.dgram_mut().send.protect(flow.map(|p| p.0), len);
+        if let Some(paid) = &payment {
+            paid.domain().usage(|u| {
+                let payload = if bound.is_some() { 0 } else { len as u64 };
+                u.packet_roots += payload;
+                u.metadata += cost - payload;
+                u.continuing += cost;
+            });
+        }
+        Ok(super::PacketGrant {
+            bound,
+            flow,
+            len,
+            options,
+            payment,
+        })
+    }
+
+    #[cfg(all(any(feature = "tokio", feature = "blocking"), not(loom)))]
+    pub(crate) fn settle_packet(
+        &mut self,
+        grant: super::PacketGrant,
+        payload: Option<super::Chunk>,
+    ) {
+        let was_full = self.datagram_queue_full();
+        self.dgram_mut()
+            .send
+            .unprotect(grant.flow.map(|p| p.0), grant.len);
+        if let Some(data) = payload {
+            if self.lost().is_none() && self.datagram_flow_open(grant.flow) {
+                self.dispatch_funded(grant.flow, data, grant.options);
+                return;
+            }
+            self.count_datagram_drop(DatagramDrop::ClosedFlow, 1);
+        }
+        drop(grant);
+        self.datagram_room_returned(was_full);
+    }
+
+    fn enqueue_funded(
+        &mut self,
+        flow: Option<(u64, u64)>,
+        data: super::Chunk,
+        options: ResolvedDatagramOptions,
+        packet_stream: bool,
+    ) -> Result<(), DatagramError> {
+        let key = flow.and_then(|(id, _)| self.streams.key_of(id));
+        if !self.make_packet_room(key, data.len(), packet_stream) {
+            return Err(self.drop_datagram_admission(DatagramDrop::QueueOverflow));
+        }
+        self.dispatch_funded(flow, data, options);
+        Ok(())
+    }
+
+    fn dispatch_funded(
+        &mut self,
+        flow: Option<(u64, u64)>,
+        data: super::Chunk,
+        options: ResolvedDatagramOptions,
+    ) {
+        let packet = self.outgoing_datagram(flow, data, options);
         let turn = self.streams.next_send_turn();
-        let dgram = self.dgram.get_or_insert_with(Box::default);
-        let copies = dgram.copy_charge();
-        let (accepted, evicted) = dgram.send.queue(packet, &self.config, turn, copies);
-        let dropped = self.send_datagrams_evicted(evicted, accepted);
-        self.count_datagram_drop(DatagramDrop::QueueOverflow, dropped);
+        let dgram = self.dgram_mut();
+        dgram.send.queue(packet, turn);
         self.constrain_native_flows();
         self.prepare_datagram_dispatch();
         self.channel_kick();
-        if accepted {
-            Ok(())
-        } else {
-            Err(DatagramError::Dropped(DatagramDrop::QueueOverflow))
-        }
     }
 
     /// Serves the head of send Flow `i`: the Flow moves to the end of the
@@ -2154,17 +2810,6 @@ impl SessionCore {
         }
     }
 
-    /// Originals the session bound evicted for an admission: each leaves
-    /// through [`Self::send_datagram_left`]. The drops to count, the
-    /// refused newcomer included.
-    pub(super) fn send_datagrams_evicted(&mut self, evicted: Vec<u64>, accepted: bool) -> u64 {
-        let dropped = evicted.len() as u64 + u64::from(!accepted);
-        for tag in evicted {
-            self.send_datagram_left(tag, Some(crate::shaping::RuntimeReason::Cancelled));
-        }
-        dropped
-    }
-
     /// Decides on the queued datagram `i`, about to leave the send queue
     /// ([`super::Config::datagram_queue_delay`]): `true` drops it, removed
     /// and counted.
@@ -2189,7 +2834,11 @@ impl SessionCore {
     /// Signals [`CoreEvent::DatagramsUnblocked`] once the send queue,
     /// full before an original or a copy left (`was_full`), has room.
     pub(super) fn datagram_room_returned(&mut self, was_full: bool) {
-        if was_full && !self.datagram_queue_full() {
+        let byte_wait = self
+            .dgram
+            .as_deref_mut()
+            .is_some_and(|d| std::mem::take(&mut d.counters.byte_wait));
+        if byte_wait || (was_full && !self.datagram_queue_full()) {
             self.events.push_back(CoreEvent::DatagramsUnblocked);
         }
     }
@@ -2197,7 +2846,7 @@ impl SessionCore {
     /// Whether received datagrams are held for the receive limiter
     /// ([`super::ReceivedDatagram`]).
     pub fn has_received_datagrams(&self) -> bool {
-        !self.dgram().held.is_empty()
+        !self.dgram().unoffered.is_empty()
     }
 
     /// Moves the received datagrams held for the receive limiter to the
@@ -2205,7 +2854,14 @@ impl SessionCore {
     pub fn take_received_datagrams(&mut self, into: &mut Vec<super::ReceivedDatagram>) {
         // Their bytes stay counted until they are handed back.
         if let Some(d) = self.dgram.as_deref_mut() {
-            into.extend(d.held.drain(..));
+            while let Some(order) = d.unoffered.pop_first() {
+                let packet = &d.held[&order];
+                into.push(super::ReceivedDatagram {
+                    order,
+                    len: packet.data.len(),
+                    granted: None,
+                });
+            }
         }
     }
 
@@ -2218,9 +2874,19 @@ impl SessionCore {
     #[must_use = "the grants of refused datagrams are refunded"]
     pub fn admit_datagrams(&mut self, datagrams: &mut Vec<super::ReceivedDatagram>) -> u64 {
         let mut refused = 0;
-        for d in datagrams.drain(..) {
-            super::debit(&mut self.dgram_mut().held_bytes, d.data.len());
-            let Some(granted) = d.granted else {
+        for verdict in datagrams.drain(..) {
+            let Some(d) = self.dgram_mut().held.remove(&verdict.order) else {
+                refused += verdict.granted.unwrap_or(0);
+                continue;
+            };
+            let queue = d
+                .stream
+                .map_or(Queue::Session, |(key, _)| Queue::Stream(key));
+            let Some(granted) = verdict.granted else {
+                self.dgram_mut()
+                    .index
+                    .remove(queue, verdict.order, d.data.len());
+                self.dgram_mut().stats.receive_drops.limiter += 1;
                 self.dgram_mut().counters.dropped_limit += 1;
                 self.occupy_datagram(d.sequence, false);
                 continue;
@@ -2228,14 +2894,15 @@ impl SessionCore {
             let usable = d
                 .stream
                 .is_none_or(|(k, _)| self.streams.get(k).is_some_and(Stream::takes_datagrams));
-            if !usable {
+            if usable {
+                self.queue_received_datagram(d.stream, d.data, verdict.order, d.at);
+            } else {
+                self.dgram_mut()
+                    .index
+                    .remove(queue, verdict.order, d.data.len());
                 refused += granted;
                 self.drop_received_datagram(d.stream);
                 self.occupy_datagram(d.sequence, false);
-            } else if !self.queue_received_datagram(d.stream, d.data) {
-                self.occupy_datagram(d.sequence, false);
-                // The queue refused it: its grant goes back too.
-                refused += granted;
             }
         }
         refused
@@ -2250,15 +2917,17 @@ impl SessionCore {
         let mut dropped = 0;
         let mut next = None;
         if let Some(d) = self.dgram.as_deref_mut() {
-            while let Some((data, at)) = d.recv.pop_front() {
+            while let Some((data, at, order)) = d.recv.pop_front() {
+                d.index.remove(Queue::Session, order, data.len());
                 if d.recv_codel.drop(at, now, target, d.recv.is_empty()) {
-                    super::debit(&mut d.recv_bytes, data.len());
+                    d.stats.receive_drops.codel += 1;
                     dropped += 1;
                     continue;
                 }
                 next = Some(data);
                 break;
             }
+            d.recv.reclaim();
             if d.recv.is_empty() {
                 d.recv_codel.idle();
             }
@@ -2268,9 +2937,8 @@ impl SessionCore {
         }
         match next {
             Some(d) => {
-                super::debit(&mut self.dgram_mut().recv_bytes, d.len());
                 self.meter.add(Count::DatagramReceived, d.len() as u64);
-                Ok(Some(d))
+                Ok(Some(d.into_bytes()))
             }
             None => self.lost().map_or(Ok(None), Err),
         }
@@ -2310,7 +2978,11 @@ impl SessionCore {
                 .is_some_and(|head| q.codel.drop(head.at, now, target, q.queue.len() == 1))
             {
                 let head = q.queue.pop_front().expect("queued datagram");
-                super::debit(&mut q.bytes, head.data.len());
+                let d = self.dgram.as_mut().unwrap();
+                d.index
+                    .remove(Queue::Stream(key), head.order, head.data.len());
+                d.stats.receive_drops.codel += 1;
+
                 capacity += head.data.backing_capacity();
                 refresh_expiry |= head.expires.is_some();
                 dropped += 1;
@@ -2341,12 +3013,16 @@ impl SessionCore {
         let queue = stream.datagrams_mut();
         let packet = queue.queue.pop_front().expect("ready datagram");
         let len = packet.data.len();
+        queue.queue.reclaim();
         queue.counts.bytes_received += len as u64;
-        super::debit(&mut queue.bytes, len);
+
         if queue.queue.is_empty() {
             queue.codel.idle();
         }
         stream.count(Count::DatagramReceived, len as u64);
+        self.dgram_mut()
+            .index
+            .remove(Queue::Stream(key), packet.order, len);
         super::debit(
             &mut self.dgram_mut().stream_bytes,
             packet.data.backing_capacity(),
@@ -2370,6 +3046,7 @@ impl SessionCore {
         if !self.stream_datagram_head(key, now)? {
             return Ok(None);
         }
+        let loans = self.loans().clone();
         let queue = self
             .streams
             .get(key)
@@ -2385,16 +3062,16 @@ impl SessionCore {
         let (data, copied) = if len == 0 {
             (super::Chunk::new(), false)
         } else {
-            let loan = self.read_loans.get_or_init(Arc::default).acquire(backing);
+            let loan = loans.acquire_backed(backing, head.data.write.as_ref());
             if let Some(loan) = loan
                 && fits_root(backing)
             {
                 let packet = self.take_stream_datagram(key);
                 #[cfg(all(feature = "test-hooks", feature = "tokio", not(loom)))]
                 {
-                    self.splice_roots.0 += backing.size as u64;
+                    self.splice_probe(|c| c.0 += backing.size as u64);
                 }
-                let chunk = super::Chunk::backed(loan.attach(packet.data.bytes), backing);
+                let chunk = loan.chunk(packet.data.bytes);
                 return Ok(Some(super::SpliceDatagram::Data {
                     context: packet.context,
                     data: chunk,
@@ -2407,7 +3084,7 @@ impl SessionCore {
             if !fits_copy(len) {
                 #[cfg(all(feature = "test-hooks", feature = "tokio", not(loom)))]
                 {
-                    self.splice_roots.1 += 1;
+                    self.splice_probe(|c| c.1 += 1);
                 }
                 return Err(StreamError::BorrowLimit);
             }
@@ -2436,6 +3113,24 @@ impl SessionCore {
         let Some(key) = self.streams.key_of(stream) else {
             return false;
         };
+        // The fixture injects an owned receive root, not an opaque
+        // payload. Fund its declared capacity before queueing the view.
+        let mut data = data;
+        if data.write.is_none() {
+            if data.len() > self.config.datagram_receive_bytes
+                || self.dgram().index.entries
+                    >= Self::descriptor_capacity(&self.config) / Self::RECV_METADATA as u64
+            {
+                return false;
+            }
+            let Some(root) = self
+                .write_domain()
+                .and_then(|domain| domain.fund_root(data.backing, Self::RECV_METADATA))
+            else {
+                return false;
+            };
+            data.write = Some(root);
+        }
         self.queue_stream_datagram(key, context, data, expires)
     }
 
@@ -2451,14 +3146,15 @@ impl SessionCore {
             .get()
             .map(|loans| (loans.held().0, loans.peak()));
         let (borrowed_bytes, peak_borrowed_bytes) = loans.unwrap_or_default();
+        let (transferred_root_bytes, borrow_limit_failures) = self.splice_probe(|_| {});
         Some(SpliceReceiveState {
             queued_datagrams: queue.queue.len(),
             held_root_bytes: self.dgram().stream_bytes,
             receive_expired: queue.counts.expired_recv,
-            transferred_root_bytes: self.splice_roots.0,
+            transferred_root_bytes,
             borrowed_bytes,
             peak_borrowed_bytes,
-            borrow_limit_failures: self.splice_roots.1,
+            borrow_limit_failures,
         })
     }
 
@@ -2502,6 +3198,7 @@ impl SessionCore {
         }
         self.streams.raise_remote(bidi_dir, bidi);
         self.streams.raise_remote(uni_dir, uni);
+        self.settle_receive();
         Ok(())
     }
 

@@ -13,8 +13,8 @@ use std::time::Duration;
 
 use common::{connect, duplex};
 use zmux::{
-    Cap, Config, ConnectError, Listener, ListenerConfig, LogLevel, Logger, PipeAuth, PipeIo,
-    Session, SessionEvent,
+    Config, ConnectError, Listener, ListenerConfig, LogLevel, Logger, PipeAuth, PipeIo, Session,
+    SessionEvent,
 };
 
 const PSK: [u8; 32] = *b"a pre-shared key of 32 bytes....";
@@ -52,10 +52,7 @@ async fn no_secret_source_is_a_configuration_error() {
 #[tokio::test]
 async fn bounds_are_errors() {
     type Case = (&'static str, fn(&mut Config));
-    let cases: [Case; 5] = [
-        ("send_buffer_max", |c| {
-            c.send_buffer_max = Cap::Fixed(c.send_buffer - 1);
-        }),
+    let cases: [Case; 4] = [
         ("join_timeout", |c| c.join_timeout = Duration::ZERO),
         ("redial_backoff", |c| {
             c.redial_backoff.min = c.redial_backoff.max + Duration::from_secs(1);

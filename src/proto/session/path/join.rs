@@ -888,7 +888,7 @@ impl SessionCore {
         let room = (u16::MAX as usize)
             .saturating_sub(plain_len + suite.tag_len())
             .min(floor_room(w, usize::from(overhead)));
-        let padding = self.join_padding_item(plan, w, room);
+        let padding = self.join_padding_item(id, plan, w, room);
         let zeros = vec![0; padding.unwrap_or(0)];
         let mut items: Vec<(u64, &[u8])> = Vec::with_capacity(3);
         if padding.is_some() {
@@ -902,9 +902,13 @@ impl SessionCore {
         let extra = padding.map_or(0, item_size);
         let offset = w - usize::from(overhead) - plain_len - suite.tag_len();
         let (wire, sent) = self
-            .seal_shaped_join(id, usize::from(overhead), offset, extra, || {
-                joiner.write_hello(&payload)
-            })
+            .seal_shaped_join(
+                id,
+                usize::from(overhead),
+                (offset, extra),
+                plan.charge,
+                || joiner.write_hello(&payload),
+            )
             .map_err(|_| PipeError::InvalidArgument)?;
         #[cfg(all(feature = "tokio", not(loom)))]
         let wire = {
@@ -930,27 +934,44 @@ impl SessionCore {
         Ok(wire)
     }
 
-    pub(crate) fn join_shaping_limits(&self) -> crate::shaping::Limits {
-        if self.shape_budget.is_some() {
-            self.shaping_limits_in_force()
-        } else {
-            self.shaping_limits()
-        }
-    }
-
-    fn join_padding_item(&self, plan: &UnitPlan, baseline: usize, room: usize) -> Option<usize> {
-        if self.shaping_limits().no_padding {
+    /// The padding item of a Join message of `pipe`: its plan's request within `room` and
+    /// what the plan's charge admits.
+    fn join_padding_item(
+        &mut self,
+        pipe: u64,
+        plan: &UnitPlan,
+        baseline: usize,
+        room: usize,
+    ) -> Option<usize> {
+        if self.shaping_rules().no_padding {
             return None;
         }
-        let allowance = plan.handshake_room(baseline, room);
+        let admitted = self.shape_handshake_room(pipe, plan.charge);
+        let allowance = plan
+            .handshake_room(baseline, room)
+            .min(crate::util::usize_sat(admitted));
         fit_item(allowance)
+    }
+
+    /// The handshake shaper that plans the messages of a Join: the configured one, none while
+    /// shaping is disabled.
+    #[cfg(all(any(feature = "tokio", feature = "blocking"), not(loom)))]
+    pub(crate) fn join_shaper(&self) -> Option<crate::shaping::HandshakeShaper> {
+        self.config
+            .handshake_shaper
+            .as_ref()
+            .filter(|_| self.shaping_enabled())
+            .cloned()
     }
 
     /// Counts a handshake shaper's answer about a message of a Join.
     pub fn note_join_plan(&mut self, answer: PlanAnswer) -> UnitPlan {
+        if !self.shaping_enabled() {
+            return UnitPlan::default();
+        }
         match answer {
             PlanAnswer::Plan(mut plan) => {
-                plan.apply_limits(&self.join_shaping_limits());
+                plan.apply_rules(&self.shaping_rules());
                 self.note_join_delay(plan.delay);
                 return plan;
             }
@@ -1060,10 +1081,12 @@ impl SessionCore {
         };
         let w = message_len(framing == Framing::ByteStream, body, overhead);
         let room = room.min(floor_room(w, overhead));
-        let zeros = if self.shaping_limits().no_padding {
+        let zeros = if self.shaping_rules().no_padding {
             0
         } else {
+            let admitted = self.shape_handshake_room(id, plan.charge);
             plan.handshake_room(w, room)
+                .min(crate::util::usize_sat(admitted))
         };
         let head = usize::from(framing == Framing::ByteStream && body != 0) * 2;
         let offset = if mode == RecordMode::Trusted {
@@ -1072,7 +1095,9 @@ impl SessionCore {
             head
         };
         let Ok((confirm, finished)) =
-            self.seal_shaped_join(id, overhead, offset, zeros, || proven.write_confirm(zeros))
+            self.seal_shaped_join(id, overhead, (offset, zeros), plan.charge, || {
+                proven.write_confirm(zeros)
+            })
         else {
             self.join_failed(id, now);
             return Err(PipeError::Failed(PipeFailure::JoinFailed));
@@ -1214,14 +1239,13 @@ impl SessionCore {
         let Ok(work) = self.reserve_join_work() else {
             return OpenedHello::MemoryBudget;
         };
-        let opened = Acceptor::open_with_hold(
+        let opened = Acceptor::open(
             hello,
             AcceptorKeys {
                 psk,
                 binding,
                 groups: &groups,
             },
-            self.features.pipe_hold,
         );
         let epoch = epoch.unwrap_or(0);
         let (opened, payload) = match opened {
@@ -1341,7 +1365,7 @@ impl SessionCore {
         if join.mode != RecordMode::Trusted {
             room = room.min(reply_room(carrier.received, w, 0).1);
         }
-        let padding = self.join_padding_item(plan, w, room);
+        let padding = self.join_padding_item(id, plan, w, room);
         let zeros = vec![0; padding.unwrap_or(0)];
         let mut items: Vec<(u64, &[u8])> = Vec::with_capacity(2);
         if padding.is_some() {
@@ -1353,18 +1377,21 @@ impl SessionCore {
         // at most its AEAD. A refused share closes the carrier and leaves the bit set.
         let extra = padding.map_or(0, item_size);
         let offset = w - usize::from(carrier.overhead) - plain_len - join.suite.tag_len();
-        let (reply, wait) =
-            match self.seal_shaped_join(id, usize::from(carrier.overhead), offset, extra, || {
-                opened.write_reply(&payload)
-            }) {
-                Ok(v) => v,
-                Err(seal::Error::Kex) => {
-                    self.stats.join_auth_failures += 1;
-                    self.push_event(CoreEvent::JoinAuthFailed { reason: "kex" });
-                    return ClaimedHello::Close;
-                }
-                Err(_) => return ClaimedHello::Close,
-            };
+        let (reply, wait) = match self.seal_shaped_join(
+            id,
+            usize::from(carrier.overhead),
+            (offset, extra),
+            plan.charge,
+            || opened.write_reply(&payload),
+        ) {
+            Ok(v) => v,
+            Err(seal::Error::Kex) => {
+                self.stats.join_auth_failures += 1;
+                self.push_event(CoreEvent::JoinAuthFailed { reason: "kex" });
+                return ClaimedHello::Close;
+            }
+            Err(_) => return ClaimedHello::Close,
+        };
         self.epoch_peer_joined(join.epoch, now);
         if let Some(frames) = join.payload.frames() {
             self.apply_batch(frames, now);
@@ -1485,7 +1512,9 @@ impl SessionCore {
         };
         let j = join.pipe;
         let id = j.id;
-        if (want_in && carrier.inbound.is_none())
+        let funding = self.reserve_work(Attachment::CONTROL as u64);
+        if funding.is_err()
+            || (want_in && carrier.inbound.is_none())
             || (want_out && carrier.outbound.is_none())
             || carrier.looped
             || !self.room_for_join(false, want_in, want_out, now)
@@ -1496,6 +1525,7 @@ impl SessionCore {
         }
         let seq = self.next_att_seq();
         let mut att = Attachment::accepted(id, j.fate_group, seq);
+        att.fund(funding.unwrap());
         if carrier.sources.send.route.is_some() || carrier.sources.receive.route.is_some() {
             self.mp_mut()
                 .join_control
@@ -1691,7 +1721,8 @@ impl SessionCore {
                     .expect("sending part")
                     .batch_sent(new, chunks);
                 self.streams.sent(new, app);
-                self.mp_mut().retain(new);
+                self.preamble_change(0, new - app);
+                self.flight_change((0, 0), (new, app));
                 if first {
                     self.end_stream_cover(stream);
                 }

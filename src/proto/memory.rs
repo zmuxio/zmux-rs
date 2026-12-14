@@ -1,13 +1,183 @@
 //! A memory domain's reservation ledger. Carriers and sessions can share
 //! the ledger without taking each other's owner locks.
 
-use std::collections::{BTreeMap, HashMap};
+use std::collections::HashMap;
 use std::fmt;
 use std::hash::BuildHasherDefault;
 
+use crate::proto::session::Backing;
 use crate::util::{CapacityPool, IdHasher};
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
+
+/// Marginal price of a run with uniform allocation and descriptor cost.
+/// `tail` bytes already have storage. A compact owned buffer has unit
+/// granularity. Ordinary writes use the actual block and root prices.
+#[derive(Clone, Copy)]
+pub(crate) struct CopyBlocks {
+    pub(crate) tail: u64,
+    pub(crate) block: u64,
+    pub(crate) price: u64,
+}
+
+impl CopyBlocks {
+    pub(crate) fn room(self, available: u64, max: u64) -> u64 {
+        self.tail
+            .saturating_add((available / self.price).saturating_mul(self.block))
+            .min(max)
+    }
+
+    #[cfg(all(any(feature = "tokio", feature = "blocking"), not(loom)))]
+    pub(crate) fn cost(self, len: u64) -> u64 {
+        len.saturating_sub(self.tail).div_ceil(self.block) * self.price
+    }
+}
+
+/// Price the immutable and copy alternatives against one registry and
+/// one limit, holding the budget lock until the selected grant is paid.
+#[cfg(all(any(feature = "tokio", feature = "blocking"), not(loom)))]
+pub(crate) struct WriteFunding<'a> {
+    ledger: &'a Arc<Ledger>,
+    state: MutexGuard<'a, LedgerState>,
+}
+
+#[cfg(all(any(feature = "tokio", feature = "blocking"), not(loom)))]
+#[derive(Clone, Copy)]
+pub(crate) struct WriteQuote {
+    pub(crate) limit: Option<u64>,
+    pub(crate) root: Option<u64>,
+}
+
+#[cfg(all(any(feature = "tokio", feature = "blocking"), not(loom)))]
+impl WriteFunding<'_> {
+    pub(crate) fn quote(&self, view: Option<&crate::Chunk>) -> WriteQuote {
+        WriteQuote {
+            limit: self.state.snapshot.limit,
+            root: view.map(|v| self.ledger.root_price(&self.state, v)),
+        }
+    }
+
+    pub(crate) fn room(&self) -> u64 {
+        self.ledger.growth_room(&self.state)
+    }
+
+    /// Consume the decision. The physical increment and the new logical
+    /// reservation become visible in the same public budget snapshot.
+    pub(crate) fn issue(
+        self,
+        bytes: u64,
+        input: Option<&crate::Chunk>,
+        owner: Attribution,
+        len: u64,
+    ) -> Option<(Reservation, Option<crate::Chunk>)> {
+        let Self { ledger, mut state } = self;
+        let bound = if let Some(view) = input
+            && !view
+                .write
+                .as_ref()
+                .is_some_and(|root| root.belongs_to(ledger))
+        {
+            let root = ledger.fund_root_locked(
+                &mut state,
+                view.backing,
+                0,
+                bytes,
+                owner == Attribution::Asyncio,
+            )?;
+            let mut paid = view.clone();
+            paid.write = Some(root);
+            Some(paid)
+        } else {
+            if !ledger.growth_fits(&state, bytes) {
+                return None;
+            }
+            state.total += u128::from(bytes);
+            ledger.transfer(0, bytes);
+            input.cloned()
+        };
+        if len != 0 {
+            ledger.project(&mut state, |w| w.core += len);
+        }
+        ledger.publish(state);
+        Some((
+            Reservation {
+                ledger: ledger.clone(),
+                bytes,
+            },
+            bound,
+        ))
+    }
+}
+
+/// Which layer holds a write before it enters the send queue.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Attribution {
+    /// A native stream writer.
+    Core,
+    /// A convenience queue owned by an asyncio writer.
+    Asyncio,
+}
+
+/// Failure to reserve the requested minimum send capacity.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ReserveError {
+    /// Independent progress could make space.
+    Exhausted,
+    /// The minimum write cannot be funded.
+    Impossible,
+    /// This direction has ended.
+    Closed,
+}
+
+impl fmt::Display for ReserveError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(match self {
+            Self::Exhausted => "insufficient room for reservation",
+            Self::Impossible => "reservation exceeds the available budget",
+            Self::Closed => "stream closed",
+        })
+    }
+}
+impl std::error::Error for ReserveError {}
+
+macro_rules! memory_fields {
+    ($($field:ident),+ $(,)?) => {
+        /// Detached memory gauges for one session. Byte amounts are capacities
+        /// except for logical payload and credit counters.
+        #[derive(Debug,Clone,Copy,Default,PartialEq,Eq)]
+        pub struct SessionMemory {
+            /// At least one counter exceeded the public range.
+            pub overflow: bool,
+            $(#[doc=stringify!($field)] pub $field:u64,)+
+        }
+        /// One atomic observation of the shared budget.
+        #[derive(Debug,Clone,Copy,Default,PartialEq,Eq)]
+        pub struct MemorySnapshot {
+            /// The live hard limit, in bytes.
+            pub limit:Option<u64>,
+            /// Host pressure at this cut.
+            pub pressure:bool,
+            /// Last pressure transition.
+            pub sequence:u64,
+            /// Replaced pending notifications.
+            pub pressure_coalesced:u64,
+            /// Immediately reclaimable storage outside commitments.
+            pub idle_cache:u64,
+            /// At least one counter exceeded the public range.
+            pub overflow:bool,
+            $(#[doc=stringify!($field)] pub $field:u64,)+
+        }
+    }
+}
+memory_fields! {
+    generation, committed, net_releasable, reserved_uncommitted, preamble_unsent,
+    preamble_in_flight, flight_bytes, foreign, capsule_backing, datagram_metadata,
+    receive_descriptor_capacity, core_committed, carrier_committed, asyncio_committed,
+    asyncio_queued, asyncio_flushing, live_unique_backing, unfulfilled_credit_reserve,
+    metadata_reserve, unspent_progress_workspace, loaned, gap_pinned, workspace_in_use,
+    datagram_backing, carrier_backing, send_buffered, retained, recv_buffered,
+    outstanding_credit, datagram_send_bytes, datagram_receive_bytes, datagram_receive_entries,
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) struct Snapshot {
@@ -26,67 +196,554 @@ impl Snapshot {
 #[cfg(all(any(feature = "tokio", feature = "blocking"), not(loom)))]
 #[derive(Default)]
 pub(crate) struct BudgetWait {
+    ledger: std::sync::OnceLock<std::sync::Weak<Ledger>>,
     waker: Mutex<Option<std::task::Waker>>,
     rechecked: AtomicU64,
+    observing: AtomicBool,
+    age: AtomicU64,
 }
 
-type Notify = Box<dyn Fn(Snapshot) + Send + Sync>;
-
-#[derive(Default)]
-struct ReceiveGrowth {
-    limit: i64,
-    /// Counts of live session window grants by their physical byte charge.
-    holders: BTreeMap<u64, usize>,
-}
-
-impl ReceiveGrowth {
-    fn replace(&mut self, old: Option<u64>, new: Option<u64>) {
-        if let Some(old) = old {
-            let count = self.holders.get_mut(&old).expect("live receive window");
-            *count -= 1;
-            if *count == 0 {
-                self.holders.remove(&old);
+#[cfg(all(any(feature = "tokio", feature = "blocking"), not(loom)))]
+impl Drop for BudgetWait {
+    fn drop(&mut self) {
+        let Some(ledger) = self.ledger.get().and_then(std::sync::Weak::upgrade) else {
+            return;
+        };
+        let mut state = ledger.lock();
+        if let Some(index) = state.waits.as_deref_mut() {
+            let age = self.age.load(Ordering::Relaxed);
+            index.unregister(age);
+            if index.cancel(self.owner(&ledger)) {
+                ledger.released.fetch_add(2, Ordering::Release);
+                ledger.publish(state);
             }
         }
-        if let Some(new) = new {
-            *self.holders.entry(new).or_default() += 1;
-        }
-    }
-
-    fn room(&self, state: Snapshot, initial: u64, current: u64) -> u64 {
-        let growth_limit = match self.limit {
-            ..0 => u64::MAX,
-            0 => state.limit.map_or(u64::MAX, |limit| limit / 4),
-            limit => limit.unsigned_abs(),
-        };
-        let mut room = initial.saturating_add(growth_limit).saturating_sub(current);
-        if state.pressure
-            && let Some((&least, _)) = self.holders.first_key_value()
-            && let Some((&most, _)) = self.holders.last_key_value()
-            && least < most
-        {
-            // While pressure persists, let smaller windows catch up first.
-            room = room.min(most.saturating_sub(current));
-        }
-        room
     }
 }
 
+#[cfg(all(any(feature = "tokio", feature = "blocking"), not(loom)))]
+thread_local! {
+    // Scoped strictly to a synchronous core call. Never cross a poll or
+    // a limiter callback with another request's spending authority.
+    static CLAIM: std::cell::Cell<(usize, u64)> = const { std::cell::Cell::new((0,0)) };
+}
+
+#[cfg(all(any(feature = "tokio", feature = "blocking"), not(loom)))]
+impl BudgetWait {
+    fn owner(&self, ledger: &Ledger) -> (usize, u64) {
+        (
+            std::ptr::from_ref(ledger).addr(),
+            self.age.load(Ordering::Relaxed),
+        )
+    }
+
+    /// Bind this synchronous attempt to its offer. Return any part it
+    /// could not use, including on terminal, cancellation or unwind.
+    pub(crate) fn attempt<T>(slot: Option<&Self>, f: impl FnOnce() -> T) -> T {
+        struct Reset(Arc<Ledger>, (usize, u64), (usize, u64));
+        impl Drop for Reset {
+            fn drop(&mut self) {
+                CLAIM.set(self.2);
+                let mut state = self.0.lock();
+                if state.waits.as_deref_mut().is_some_and(|i| i.cancel(self.1)) {
+                    self.0.released.fetch_add(2, Ordering::Release);
+                    self.0.publish(state);
+                }
+            }
+        }
+        let Some(slot) = slot else { return f() };
+        let Some(ledger) = slot.ledger.get().and_then(std::sync::Weak::upgrade) else {
+            return f();
+        };
+        // A non-budget wake can race the previous registration. It must
+        // not receive a second offer during the new admission.
+        if let Some(index) = ledger.lock().waits.as_deref_mut() {
+            index.unregister(slot.age.load(Ordering::Relaxed));
+        }
+        let owner = slot.owner(&ledger);
+        let _reset = Reset(ledger, owner, CLAIM.replace(owner));
+        f()
+    }
+
+    fn arm(&self, waker: &std::task::Waker) {
+        let mut pending = self.waker.lock().unwrap_or_else(PoisonError::into_inner);
+        if let Some(previous) = pending.as_mut() {
+            previous.clone_from(waker);
+        } else {
+            *pending = Some(waker.clone());
+        }
+    }
+}
+
+use super::listener::PressureEvent;
+use std::sync::atomic::AtomicI64;
+
+/// A shared memory commitment limit for standalone sessions and listeners.
+/// Clones refer to the same ledger, including reservations that outlive a session.
+#[derive(Debug, Clone)]
+pub struct MemoryBudget(pub(crate) Arc<Ledger>);
+
+impl Default for MemoryBudget {
+    fn default() -> Self {
+        Self::new(Some(super::session::DEFAULT_MEMORY_BUDGET))
+    }
+}
+
+type Hook = Arc<dyn Fn(PressureEvent) + Send + Sync>;
+#[derive(Default)]
+struct Recipient {
+    hook: Option<Hook>,
+    pending: Option<PressureEvent>,
+    signal: Option<std::sync::mpsc::SyncSender<()>>,
+}
+
+impl Recipient {
+    fn notify(&mut self, event: PressureEvent) -> u64 {
+        if self.hook.is_none() {
+            return 0;
+        }
+        let replaced = self.pending.replace(event).is_some();
+        if let Some(tx) = &self.signal {
+            let _ = tx.try_send(());
+        }
+        u64::from(replaced)
+    }
+}
+
+pub(crate) struct Subscription(std::sync::Weak<Ledger>, u64);
+impl Drop for Subscription {
+    fn drop(&mut self) {
+        if let Some(ledger) = self.0.upgrade() {
+            let old = ledger
+                .lock()
+                .policy
+                .as_mut()
+                .and_then(|p| p.recipients.remove(&self.1));
+            drop(old);
+        }
+    }
+}
+
+impl MemoryBudget {
+    /// Creates an independent budget in bytes. `None` is unlimited.
+    /// Outstanding commitments remain charged in both modes.
+    #[must_use]
+    pub fn new(limit: Option<u64>) -> Self {
+        let ledger = Ledger::new(limit);
+        ledger.publish(ledger.lock());
+        Self(ledger)
+    }
+    /// The warm root slots belong to the shared registry, independently
+    /// of any session, until reused or the last active root leaves.
+    #[cfg(feature = "test-hooks")]
+    #[doc(hidden)]
+    #[must_use]
+    pub fn write_registry_storage(&self) -> [u64; 3] {
+        let state = self.0.lock();
+        state.write_roots.as_ref().map_or([0; 3], |r| {
+            [
+                (r.active.len() + usize::from(r.first.is_some())) as u64,
+                r.reusable_count as u64,
+                WriteSlot::OVERHEAD,
+            ]
+        })
+    }
+
+    /// Returns the maintained totals and pressure state at a single cut.
+    #[must_use]
+    pub fn snapshot(&self) -> MemorySnapshot {
+        let state = self.0.lock();
+        let cut = state.snapshot;
+        let host = state.host.as_deref();
+        let mut m = host.map(|h| h.gauges).unwrap_or_default();
+        m.limit = cut.limit;
+        m.pressure = cut.pressure;
+        m.committed = cut.used;
+        m.overflow = state.total.max(state.descriptors) > u128::from(u64::MAX);
+        m.receive_descriptor_capacity = u64::try_from(state.descriptors).unwrap_or(u64::MAX);
+        m.carrier_backing = u64::try_from(state.carrier_growth).unwrap_or(u64::MAX);
+        m.carrier_committed = m.carrier_committed.saturating_add(m.carrier_backing);
+        let (idle, delta) = self.0.cache_cut();
+        m.idle_cache += idle;
+        m.generation = cut.generation.wrapping_add(delta);
+        m.sequence = state.sequence;
+        m.pressure_coalesced = state.coalesced;
+        m.unfulfilled_credit_reserve =
+            u64::try_from(host.map_or(0, |h| h.windows)).unwrap_or(u64::MAX);
+        m.unspent_progress_workspace = m
+            .unspent_progress_workspace
+            .saturating_sub(m.workspace_in_use);
+        m.live_unique_backing = m
+            .committed
+            .saturating_sub(m.unfulfilled_credit_reserve)
+            .saturating_sub(m.metadata_reserve)
+            .saturating_sub(m.unspent_progress_workspace);
+        m.core_committed = m
+            .committed
+            .saturating_sub(m.asyncio_committed)
+            .saturating_sub(m.carrier_committed);
+        m.net_releasable = u64::try_from(state.total)
+            .unwrap_or(u64::MAX)
+            .saturating_sub(u64::try_from(host.map_or(0, |h| h.continuing)).unwrap_or(u64::MAX))
+            .saturating_sub(m.asyncio_committed);
+
+        m
+    }
+
+    /// Current limit in bytes.
+    #[must_use]
+    pub fn limit(&self) -> Option<u64> {
+        self.0.snapshot().limit
+    }
+    /// Total outstanding commitments, including unused reservations.
+    #[must_use]
+    pub fn used(&self) -> u64 {
+        self.0.snapshot().used
+    }
+    /// Whether the shared budget is under pressure.
+    #[must_use]
+    pub fn pressure(&self) -> bool {
+        self.0.pressure()
+    }
+    /// Changes the limit atomically. A lower limit must cover all commitments.
+    pub fn set_limit(&self, limit: Option<u64>) -> Result<(), crate::InvalidConfig> {
+        if self.0.set_limit(limit) {
+            Ok(())
+        } else {
+            Err(crate::InvalidConfig::new(
+                "memory_budget",
+                "below outstanding memory reservations",
+            ))
+        }
+    }
+    /// Replaces the callback for subsequent pressure transitions. Callbacks run
+    /// serially off the I/O path with the snapshot from each transition.
+    pub fn on_pressure(&self, hook: Option<Arc<dyn Fn(PressureEvent) + Send + Sync>>) {
+        self.install(0, hook);
+    }
+
+    pub(crate) fn subscribe(&self, hook: Hook, queue: u64) -> Result<Subscription, ReserveError> {
+        let cost = queue
+            .checked_add(
+                (size_of::<Recipient>() + size_of::<PressureEvent>() + size_of::<Subscription>())
+                    as u64,
+            )
+            .ok_or(ReserveError::Impossible)?;
+        let grant = self.0.reserve(cost).ok_or_else(|| {
+            if self.limit().is_some_and(|limit| cost > limit) {
+                ReserveError::Impossible
+            } else {
+                ReserveError::Exhausted
+            }
+        })?;
+        let grant = grant.continuation();
+        let id = {
+            let mut state = self.0.lock();
+            let policy = state.policy.get_or_insert_with(Box::default);
+            policy.next += 1;
+            let id = policy.next;
+            policy.recipients.insert(id, Recipient::default());
+            id
+        };
+        // The callback retains its payment across concurrent cancellation.
+        self.install(
+            id,
+            Some(Arc::new(move |edge| {
+                let _keep = &grant;
+                hook(edge);
+            })),
+        );
+        Ok(Subscription(Arc::downgrade(&self.0), id))
+    }
+
+    fn install(&self, id: u64, hook: Option<Hook>) {
+        let mut state = self.0.lock();
+        let r = if id == 0 && hook.is_some() {
+            state
+                .host
+                .as_mut()
+                .expect("public budget")
+                .recipient
+                .get_or_insert_with(Box::default)
+                .as_mut()
+        } else if let Some(r) = state.recipient(id) {
+            r
+        } else {
+            return;
+        };
+        r.pending = None;
+        let old = std::mem::replace(&mut r.hook, hook);
+        if r.hook.is_none() || r.signal.is_some() {
+            drop(state);
+            drop(old);
+            return;
+        }
+        let (signal, rx) = std::sync::mpsc::sync_channel(1);
+        let weak = Arc::downgrade(&self.0);
+        r.signal = Some(signal);
+        drop(state);
+        std::thread::spawn(move || {
+            while rx.recv().is_ok() {
+                let next = weak.upgrade().and_then(|ledger| {
+                    let mut state = ledger.lock();
+                    let r = state.recipient(id)?;
+                    Some((r.hook.clone()?, r.pending.take()?))
+                });
+                if let Some((callback, event)) = next {
+                    let _ =
+                        std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| callback(event)));
+                }
+            }
+        });
+    }
+}
+
+#[derive(Default)]
+struct Policy {
+    next: u64,
+    recipients: HashMap<u64, Recipient>,
+    #[cfg(all(any(feature = "tokio", feature = "blocking"), not(loom)))]
+    worker: Option<std::sync::mpsc::SyncSender<()>>,
+    #[cfg(all(any(feature = "tokio", feature = "blocking"), not(loom)))]
+    suspended: Vec<Arc<Suspended>>,
+    #[cfg(all(any(feature = "tokio", feature = "blocking"), not(loom)))]
+    observers: Vec<std::sync::Weak<BudgetWait>>,
+}
+
+#[cfg(all(any(feature = "tokio", feature = "blocking"), not(loom)))]
+pub(crate) struct Suspended {
+    pub(crate) size: Box<dyn Fn() -> Option<usize> + Send + Sync>,
+    pub(crate) close: Box<dyn Fn() + Send + Sync>,
+    pub(crate) alive: std::sync::Weak<()>,
+}
+
+/// Grant tokens keep their originating session projection, even if their
+/// final owner is a carrier or a read lease. All projections of a budget
+/// share exactly one admission lock, wait index and set of root identities.
 pub(crate) struct Ledger {
+    book: Arc<LedgerBook>,
+    // Only the session's Streams writes this part of the generation.
+    // It is atomic for readers outside the core lock.
+    private_flow: AtomicU64,
+    local: Option<Mutex<SessionTotals>>,
+}
+#[derive(Default, Clone, Copy, PartialEq)]
+pub(crate) struct SessionUses {
+    pub(crate) fulfilled: u64,
+    pub(crate) packet_roots: u64,
+    pub(crate) metadata: u64,
+    pub(crate) foreign: u64,
+    pub(crate) gap_pinned: u64,
+    pub(crate) loaned: u64,
+    pub(crate) workspace: u64,
+    pub(crate) continuing: u64,
+    pub(crate) idle: u64,
+    pub(crate) callback: u64,
+    pub(crate) core: u64,
+    pub(crate) queued: u64,
+    pub(crate) flushing: u64,
+    pub(crate) committed: u64,
+}
+
+#[derive(Default)]
+struct SessionTotals {
+    // Private roots can change owners without changing admission totals.
+    receive_generation: u64,
+    window: u64,
+    receive: Option<Box<ReceiveUses>>,
+    uses: Option<Box<SessionUses>>,
+    committed: u128,
+    carrier_growth: u128,
+}
+
+// A reader or a loan already pays for its root. Only a root kept by
+// reassembly alone materializes credit. A span can contain many ranges,
+// and multiple spans can name the very same allocation.
+#[derive(Default)]
+struct ReadRefs {
+    spans: u32,
+    paid: u32,
+}
+
+#[derive(Default)]
+struct ReceiveUses {
+    roots: HashMap<u64, ReadRefs, BuildHasherDefault<IdHasher>>,
+    materialized: u64,
+}
+
+// One index entry per backing at most, including hash control bytes,
+// spare buckets and overlap while the table grows. The minimum table
+// and reader/loan handoffs are covered by the store's turn allowance.
+pub(crate) const READ_ROOT_ENTRY: usize = 4 * (size_of::<(u64, ReadRefs)>() + 1);
+pub(crate) const READ_ROOT_INDEX: usize = size_of::<ReceiveUses>() + 2 * 16;
+
+impl ReceiveUses {
+    fn change(&mut self, backing: Backing, paid: bool, add: bool) {
+        if backing.size == 0 {
+            return;
+        }
+        let mut entry = match self.roots.entry(backing.id) {
+            std::collections::hash_map::Entry::Occupied(entry) => entry,
+            std::collections::hash_map::Entry::Vacant(entry) => {
+                assert!(add, "removing an unknown receive root");
+                entry.insert_entry(ReadRefs::default())
+            }
+        };
+        let refs = entry.get_mut();
+        let before = refs.spans != 0 && refs.paid == 0;
+        let count = if paid {
+            &mut refs.paid
+        } else {
+            &mut refs.spans
+        };
+        if add {
+            *count += 1;
+        } else {
+            *count -= 1;
+        }
+        let after = refs.spans != 0 && refs.paid == 0;
+        if before != after {
+            if after {
+                self.materialized += backing.size as u64;
+            } else {
+                self.materialized -= backing.size as u64;
+            }
+        }
+        if refs.spans == 0 && refs.paid == 0 {
+            entry.remove();
+        }
+    }
+}
+
+impl SessionTotals {
+    fn unfulfilled(&self) -> u64 {
+        self.window
+            .saturating_sub(self.receive.as_deref().map_or(0, |r| r.materialized))
+    }
+}
+
+impl std::ops::Deref for Ledger {
+    type Target = LedgerBook;
+    fn deref(&self) -> &Self::Target {
+        &self.book
+    }
+}
+
+pub(crate) struct LedgerBook {
     state: Mutex<LedgerState>,
+    transfer_done: std::sync::Condvar,
+    cache: Option<Arc<IdleCounter>>,
     pressure: AtomicBool,
-    notify: Option<Notify>,
-    ingress: u64,
     /// Release epoch in the upper bits, with a registered wait in bit zero.
     released: AtomicU64,
-    #[cfg(all(any(feature = "tokio", feature = "blocking"), not(loom)))]
-    waits: Mutex<Vec<std::sync::Weak<BudgetWait>>>,
+}
+
+#[cfg(all(any(feature = "tokio", feature = "blocking"), not(loom)))]
+type WaitRequest = ((usize, u64), std::sync::Weak<BudgetWait>);
+
+#[cfg(all(any(feature = "tokio", feature = "blocking"), not(loom)))]
+#[derive(Default)]
+struct WaitIndex {
+    next: u64,
+    requests: std::collections::BTreeMap<(u64, u64), WaitRequest>,
+    offers: std::collections::BTreeMap<(usize, u64), u64>,
+    held: u64,
+    by_age: std::collections::BTreeMap<u64, u64>,
+}
+
+#[cfg(all(any(feature = "tokio", feature = "blocking"), not(loom)))]
+impl WaitIndex {
+    fn unregister(&mut self, age: u64) {
+        if let Some(need) = self.by_age.remove(&age) {
+            self.requests.remove(&(need, age));
+        }
+    }
+
+    fn cancel(&mut self, owner: (usize, u64)) -> bool {
+        if let Some(n) = self.offers.remove(&owner) {
+            self.held -= n;
+            return true;
+        }
+        false
+    }
+
+    fn spend(&mut self, owner: (usize, u64), amount: u64) {
+        if let Some(left) = self.offers.get_mut(&owner) {
+            let n = amount.min(*left);
+            self.held -= n;
+            *left -= n;
+            if *left == 0 {
+                self.offers.remove(&owner);
+            }
+        }
+    }
+
+    fn offer(&mut self, mut room: u64) -> Vec<std::sync::Weak<BudgetWait>> {
+        let mut keys: Vec<_> = self
+            .requests
+            .range(..=(room, u64::MAX))
+            .map(|(&k, _)| k)
+            .collect();
+        keys.sort_unstable_by_key(|&(_, age)| age);
+        let mut ready = Vec::new();
+        for key in keys {
+            let (amount, _) = key;
+            if amount > room {
+                continue;
+            }
+            let (owner, weak) = self.requests.remove(&key).unwrap();
+            self.by_age.remove(&key.1);
+            if weak.strong_count() == 0 {
+                continue;
+            }
+            if amount > 0 {
+                room -= amount;
+                self.held += amount;
+                *self.offers.entry(owner).or_default() += amount;
+            }
+            ready.push(weak);
+        }
+        ready
+    }
+}
+
+impl LedgerState {
+    fn recipient(&mut self, id: u64) -> Option<&mut Recipient> {
+        if id == 0 {
+            self.host.as_mut()?.recipient.as_deref_mut()
+        } else {
+            self.policy.as_mut()?.recipients.get_mut(&id)
+        }
+    }
+}
+
+// Only shared budgets have an aggregate reader and competing windows.
+// Store their totals with the host callback, outside private ledgers.
+#[derive(Default)]
+struct BudgetHost {
+    recipient: Option<Box<Recipient>>,
+    gauges: MemorySnapshot,
+    windows: u128,
+    // Multiplicities let a quote replace just its own peak, even on a tie.
+    // These bytes are available to actual claims and never enter total.
+    turns: std::collections::BTreeMap<u64, usize>,
+    continuing: u128,
 }
 
 struct LedgerState {
+    transferring: bool,
+    #[cfg(all(any(feature = "tokio", feature = "blocking"), not(loom)))]
+    waits: Option<Box<WaitIndex>>,
+    host: Option<Box<BudgetHost>>,
     snapshot: Snapshot,
+    total: u128,
+    descriptors: u128,
+    carrier_growth: u128,
+
+    sequence: u64,
+    coalesced: u64,
+    policy: Option<Box<Policy>>,
     write_roots: Option<Box<WriteRegistry>>,
-    receive_growth: Option<Box<ReceiveGrowth>>,
 }
 
 impl fmt::Debug for Ledger {
@@ -95,82 +752,537 @@ impl fmt::Debug for Ledger {
     }
 }
 
+// Pool insertion and retirement run under the pool lock. Atomic byte
+// totals avoid taking a budget lock there. A reader under the budget
+// lock retries only when a deposit raced the withdrawal sample.
+#[derive(Default)]
+struct IdleCounter {
+    returned: AtomicU64,
+    taken: AtomicU64,
+}
+impl IdleCounter {
+    fn cut(&self) -> (u64, u64) {
+        loop {
+            let before = self.returned.load(Ordering::SeqCst);
+            let taken = self.taken.load(Ordering::SeqCst);
+            if before == self.returned.load(Ordering::SeqCst) {
+                return (before.wrapping_sub(taken), before.wrapping_add(taken));
+            }
+        }
+    }
+}
+
+/// An idle cell cannot keep the originating session or budget alive.
+pub(crate) struct IdleCell(std::sync::Weak<IdleCounter>, u64);
+impl Drop for IdleCell {
+    fn drop(&mut self) {
+        if let Some(cache) = self.0.upgrade() {
+            cache.taken.fetch_add(self.1, Ordering::SeqCst);
+        }
+    }
+}
+
+// A marker excludes normal operations during a transfer without holding
+// a leaf mutex while acquiring another. Competing transfers install their
+// markers in the same order. On failure the original charges remain live.
+struct Transfer<'a>(&'a Ledger);
+impl<'a> Transfer<'a> {
+    fn begin(ledger: &'a Ledger) -> Self {
+        ledger.lock().transferring = true;
+        Self(ledger)
+    }
+    fn state(&self) -> MutexGuard<'_, LedgerState> {
+        self.0.state.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+}
+impl Drop for Transfer<'_> {
+    fn drop(&mut self) {
+        self.state().transferring = false;
+        self.0.transfer_done.notify_all();
+    }
+}
+
 impl Ledger {
-    pub(crate) fn new(limit: Option<u64>, notify: Option<Notify>) -> Arc<Self> {
-        Self::create(limit, notify, 0, None)
+    pub(crate) fn idle_cell(&self, size: u64) -> Option<IdleCell> {
+        let cache = self.cache.as_ref()?;
+        cache.returned.fetch_add(size, Ordering::SeqCst);
+        Some(IdleCell(Arc::downgrade(cache), size))
+    }
+
+    fn cache_cut(&self) -> (u64, u64) {
+        self.cache.as_deref().map_or((0, 0), IdleCounter::cut)
     }
 
     #[cfg(all(any(feature = "tokio", feature = "blocking"), not(loom)))]
-    pub(crate) fn for_listener(
-        limit: Option<u64>,
-        notify: Option<Notify>,
-        ingress: u64,
-        session_growth_limit: i64,
-    ) -> Arc<Self> {
-        Self::create(limit, notify, ingress, Some(session_growth_limit))
+    pub(crate) fn suspended(self: &Arc<Self>, entry: Suspended) {
+        let mut state = self.lock();
+        let exhausted = state.snapshot.available() == Some(0);
+        let policy = state.policy.get_or_insert_with(Box::default);
+        policy.suspended.retain(|e| e.alive.strong_count() != 0);
+        policy.suspended.push(Arc::new(entry));
+        let tx = policy.worker.get_or_insert_with(|| {
+            let weak = Arc::downgrade(&self.book);
+            let (tx, rx) = std::sync::mpsc::sync_channel(1);
+            std::thread::spawn(move || {
+                while rx.recv().is_ok() {
+                    if let Some(book) = weak.upgrade() {
+                        Ledger {
+                            book,
+                            private_flow: AtomicU64::new(0),
+                            local: None,
+                        }
+                        .relieve();
+                    }
+                }
+            });
+            tx
+        });
+        if exhausted {
+            let _ = tx.try_send(());
+        }
     }
 
-    #[cfg(test)]
-    pub(crate) fn with_ingress(
-        limit: Option<u64>,
-        notify: Option<Notify>,
-        ingress: u64,
-    ) -> Arc<Self> {
-        Self::create(limit, notify, ingress, Some(0))
+    #[cfg(all(any(feature = "tokio", feature = "blocking"), not(loom)))]
+    fn relieve(&self) {
+        loop {
+            let entries = {
+                let state = self.lock();
+                if state.snapshot.available() != Some(0) {
+                    return;
+                }
+                state.policy.as_ref().unwrap().suspended.clone()
+            };
+            let Some((_, candidate)) = entries
+                .iter()
+                .filter(|e| e.alive.strong_count() != 0)
+                .filter_map(|e| Some(((e.size)()?, e)))
+                .filter(|(size, _)| *size > 0)
+                .max_by_key(|(size, _)| *size)
+            else {
+                return;
+            };
+            {
+                let mut state = self.lock();
+                if state.snapshot.available() != Some(0) {
+                    return;
+                }
+                let list = &mut state.policy.as_mut().unwrap().suspended;
+                if list.len() != entries.len() {
+                    continue;
+                }
+                list.retain(|e| !Arc::ptr_eq(e, candidate));
+            }
+            if candidate.alive.strong_count() != 0 {
+                (candidate.close)();
+            }
+        }
     }
 
-    fn create(
-        limit: Option<u64>,
-        notify: Option<Notify>,
-        ingress: u64,
-        session_growth_limit: Option<i64>,
-    ) -> Arc<Self> {
+    pub(crate) fn new(limit: Option<u64>) -> Arc<Self> {
+        Self::create(limit, true)
+    }
+
+    /// A private domain has no public budget handle, subscriptions or
+    /// independent aggregate reader. Its one session owns the counters.
+    pub(crate) fn private() -> Arc<Self> {
+        Self::create(Some(super::session::DEFAULT_MEMORY_BUDGET), false)
+    }
+
+    fn create(limit: Option<u64>, public: bool) -> Arc<Self> {
         Arc::new(Self {
-            state: Mutex::new(LedgerState {
-                snapshot: Snapshot {
-                    used: 0,
-                    limit,
-                    pressure: false,
-                    generation: 0,
-                },
-                write_roots: None,
-                receive_growth: session_growth_limit.map(|limit| {
-                    Box::new(ReceiveGrowth {
+            local: None,
+            private_flow: AtomicU64::new(0),
+            book: Arc::new(LedgerBook {
+                transfer_done: std::sync::Condvar::new(),
+                cache: public.then(Arc::default),
+                state: Mutex::new(LedgerState {
+                    transferring: false,
+                    #[cfg(all(any(feature = "tokio", feature = "blocking"), not(loom)))]
+                    waits: None,
+                    host: public.then(Box::default),
+                    total: 0,
+                    descriptors: 0,
+                    carrier_growth: 0,
+                    sequence: 0,
+                    coalesced: 0,
+                    snapshot: Snapshot {
+                        used: 0,
                         limit,
-                        ..ReceiveGrowth::default()
-                    })
+                        pressure: false,
+                        generation: 0,
+                    },
+                    policy: None,
+                    write_roots: None,
                 }),
+                pressure: AtomicBool::new(false),
+                released: AtomicU64::new(0),
             }),
-            pressure: AtomicBool::new(false),
-            notify,
-            ingress,
-            released: AtomicU64::new(0),
-            #[cfg(all(any(feature = "tokio", feature = "blocking"), not(loom)))]
-            waits: Mutex::new(Vec::new()),
         })
     }
 
+    #[cfg(test)]
+    pub(crate) fn same_budget(&self, other: &Self) -> bool {
+        Arc::ptr_eq(&self.book, &other.book)
+    }
+
+    pub(crate) fn session(&self) -> Arc<Self> {
+        Arc::new(Self {
+            book: self.book.clone(),
+            private_flow: AtomicU64::new(0),
+            local: Some(Mutex::default()),
+        })
+    }
+
+    /// Caller holds the budget lock, including during the session cut.
+    fn transfer(&self, old: u64, new: u64) {
+        if let Some(local) = &self.local {
+            let mut value = local.lock().unwrap_or_else(PoisonError::into_inner);
+            value.committed = value.committed - u128::from(old) + u128::from(new);
+        }
+    }
+
+    /// Adjust the aggregate by the change in this window's unmaterialized
+    /// part, under the same guard as its grants and workspace projections.
+    fn receive_change(
+        &self,
+        state: &mut LedgerState,
+        f: impl FnOnce(&mut SessionTotals, &mut LedgerState),
+    ) {
+        if let Some(local) = &self.local {
+            let mut t = local.lock().unwrap_or_else(PoisonError::into_inner);
+            let before = t.unfulfilled();
+            f(&mut t, state);
+            if let Some(host) = &mut state.host {
+                host.windows = host.windows - u128::from(before) + u128::from(t.unfulfilled());
+            }
+        }
+    }
+
+    fn resize_window(&self, state: &mut LedgerState, old: u64, new: u64) {
+        if self.local.is_some() {
+            self.receive_change(state, |t, _| t.window = t.window - old + new);
+        } else if let Some(host) = &mut state.host {
+            host.windows = host.windows - u128::from(old) + u128::from(new);
+        }
+    }
+
+    // Rehash only when returning the descriptor grant, not as the
+    // application drains each batch. Paid readers and loans may remain.
+    pub(crate) fn trim_receive_index(&self, funded: usize) {
+        if let Some(local) = &self.local {
+            let mut totals = local.lock().unwrap_or_else(PoisonError::into_inner);
+            if let Some(uses) = &mut totals.receive
+                && uses.roots.capacity() > funded
+            {
+                uses.roots.shrink_to_fit();
+            }
+        }
+    }
+
+    // Adjacent records often leave no spans between them. Keep the
+    // funded index warm until idle, then give back its empty storage.
+    pub(crate) fn release_idle_index(&self) {
+        if let Some(local) = &self.local {
+            let mut totals = local.lock().unwrap_or_else(PoisonError::into_inner);
+            if totals
+                .receive
+                .as_ref()
+                .is_some_and(|r| r.roots.is_empty() && r.materialized == 0)
+            {
+                totals.receive = None;
+            }
+            if totals.uses.as_deref() == Some(&SessionUses::default()) {
+                totals.uses = None;
+            }
+        }
+    }
+
+    pub(crate) fn tracks_idle_cache(&self) -> bool {
+        self.cache.is_some()
+    }
+
+    pub(crate) fn receive_roots(
+        &self,
+        old: Backing,
+        new: Backing,
+        paid: bool,
+        usage: impl FnOnce(&mut SessionUses),
+    ) {
+        let change = |t: &mut SessionTotals| {
+            let r = t.receive.get_or_insert_default();
+            r.change(old, paid, false);
+            r.change(new, paid, true);
+        };
+        // A private session has no aggregate window. The local guard
+        // alone serializes this reclassification with session_cut. Never
+        // take the admission lock while holding it.
+        if self.cache.is_none()
+            && let Some(local) = &self.local
+        {
+            let mut t = local.lock().unwrap_or_else(PoisonError::into_inner);
+            change(&mut t);
+            if paid {
+                usage(t.uses.get_or_insert_default());
+            }
+            t.receive_generation = t.receive_generation.wrapping_add(1);
+            return;
+        }
+        let mut state = self.lock();
+        self.receive_change(&mut state, |t, state| {
+            change(t);
+            if paid {
+                Self::project_locked(t, state, usage);
+            }
+        });
+        state.snapshot.generation = state.snapshot.generation.wrapping_add(1);
+    }
+
+    pub(crate) fn receive_pages(&self, old: usize, new: usize) {
+        let mut state = self.lock();
+        self.receive_change(&mut state, |t, _| {
+            let r = t.receive.get_or_insert_default();
+            r.materialized = r.materialized - old as u64 + new as u64;
+        });
+        state.snapshot.generation = state.snapshot.generation.wrapping_add(1);
+    }
+
+    /// Only cold uses allocate counters. A unique root changes its
+    /// projection and the aggregate under the same publication lock.
+    pub(crate) fn usage(&self, change: impl FnOnce(&mut SessionUses)) {
+        let mut state = self.lock();
+        self.project(&mut state, change);
+        state.snapshot.generation = state.snapshot.generation.wrapping_add(1);
+    }
+
+    /// Publish both sides of the transfer in the same budget snapshot.
+    #[cfg(all(any(feature = "tokio", feature = "blocking"), not(loom)))]
+    pub(crate) fn transfer_write(&self, added: u64, retire: impl FnOnce(&mut SessionUses)) {
+        let mut state = self.lock();
+        self.project(&mut state, retire);
+        if let Some(host) = &mut state.host {
+            host.gauges.send_buffered += added;
+        }
+        state.snapshot.generation = state.snapshot.generation.wrapping_add(1);
+    }
+
+    fn project(&self, state: &mut LedgerState, change: impl FnOnce(&mut SessionUses)) {
+        let Some(local) = &self.local else {
+            return;
+        };
+        let mut totals = local.lock().unwrap_or_else(PoisonError::into_inner);
+        Self::project_locked(&mut totals, state, change);
+    }
+
+    // Root payments and their classification always change together.
+    // Keep the session guard for both parts of this publication.
+    fn project_root(
+        &self,
+        state: &mut LedgerState,
+        old: u64,
+        new: u64,
+        change: impl FnOnce(&mut SessionUses),
+    ) {
+        if let Some(local) = &self.local {
+            let mut totals = local.lock().unwrap_or_else(PoisonError::into_inner);
+            totals.committed = totals.committed - u128::from(old) + u128::from(new);
+            Self::project_locked(&mut totals, state, change);
+        }
+    }
+
+    fn project_locked(
+        totals: &mut SessionTotals,
+        state: &mut LedgerState,
+        change: impl FnOnce(&mut SessionUses),
+    ) {
+        let uses = totals.uses.get_or_insert_with(Box::default);
+        if state.host.is_none() {
+            change(uses);
+            return;
+        }
+        let old = **uses;
+        change(uses);
+        let new = **uses;
+        if let Some(host) = &mut state.host {
+            let g = &mut host.gauges;
+            macro_rules! replace {
+                ($dst:ident, $src:ident) => {
+                    g.$dst = g.$dst - old.$src + new.$src
+                };
+            }
+            replace!(datagram_backing, packet_roots);
+            replace!(metadata_reserve, metadata);
+            replace!(reserved_uncommitted, core);
+            replace!(asyncio_queued, queued);
+            replace!(asyncio_flushing, flushing);
+            replace!(asyncio_committed, committed);
+            replace!(workspace_in_use, workspace);
+            replace!(loaned, loaned);
+            replace!(foreign, foreign);
+            replace!(gap_pinned, gap_pinned);
+            replace!(idle_cache, idle);
+            host.continuing =
+                host.continuing - u128::from(old.continuing) - u128::from(old.callback)
+                    + u128::from(new.continuing)
+                    + u128::from(new.callback);
+        }
+    }
+
+    pub(crate) fn session_cut(&self) -> (u64, u64, bool, u64, SessionUses) {
+        let state = self.lock();
+        let (bytes, growth, receive_generation, writes) = self.local.as_ref().map_or(
+            (state.total, state.carrier_growth, 0, SessionUses::default()),
+            |v| {
+                let local = v.lock().unwrap_or_else(PoisonError::into_inner);
+                (
+                    local.committed,
+                    local.carrier_growth,
+                    local.receive_generation,
+                    SessionUses {
+                        fulfilled: local.window - local.unfulfilled(),
+                        ..local.uses.as_deref().copied().unwrap_or_default()
+                    },
+                )
+            },
+        );
+        (
+            state
+                .snapshot
+                .generation
+                .wrapping_add(receive_generation)
+                .wrapping_add(self.cache_cut().1)
+                .wrapping_add(self.private_flow.load(Ordering::Relaxed)),
+            u64::try_from(bytes).unwrap_or(u64::MAX),
+            bytes > u128::from(u64::MAX),
+            u64::try_from(growth).unwrap_or(u64::MAX),
+            writes,
+        )
+    }
+
+    pub(crate) fn descriptor_capacity(&self, old: u64, new: u64) {
+        let mut state = self.lock();
+        state.descriptors = state.descriptors - u128::from(old) + u128::from(new);
+        state.snapshot.generation = state.snapshot.generation.wrapping_add(1);
+    }
+
     fn lock(&self) -> MutexGuard<'_, LedgerState> {
-        self.state.lock().unwrap_or_else(PoisonError::into_inner)
+        let mut state = self.state.lock().unwrap_or_else(PoisonError::into_inner);
+        while state.transferring {
+            state = self
+                .transfer_done
+                .wait(state)
+                .unwrap_or_else(PoisonError::into_inner);
+        }
+        state
     }
 
-    pub(crate) fn write_root_fits(&self, backing: crate::proto::session::Backing) -> bool {
-        self.snapshot()
-            .limit
-            .is_none_or(|limit| (backing.size as u64).saturating_add(WriteSlot::OVERHEAD) <= limit)
+    /// Available physical growth and reusable registry entries in one snapshot.
+    pub(crate) fn write_room(&self) -> (u64, usize) {
+        let state = self.lock();
+        (
+            self.growth_room(&state),
+            state.write_roots.as_ref().map_or(0, |r| r.reusable_count),
+        )
     }
 
-    pub(crate) fn reserve_write_root(
+    #[cfg(all(
+        test,
+        zmux_dev_checkout,
+        feature = "tokio",
+        feature = "test-hooks",
+        not(loom),
+        not(shuttle)
+    ))]
+    pub(crate) fn write_root_count(&self) -> usize {
+        self.lock().write_roots.as_ref().map_or(0, |roots| {
+            roots.active.len() + usize::from(roots.first.is_some())
+        })
+    }
+
+    pub(crate) const ROOT_COST: u64 = WriteSlot::OVERHEAD;
+
+    pub(crate) fn reserve_write_root(self: &Arc<Self>, backing: Backing) -> Option<WriteRoot> {
+        self.fund_root(backing, 0)
+    }
+
+    pub(crate) fn fund_root(
         self: &Arc<Self>,
-        backing: crate::proto::session::Backing,
+        backing: Backing,
+        packet_metadata: usize,
     ) -> Option<WriteRoot> {
         let mut state = self.lock();
+        let root = self.fund_root_locked(&mut state, backing, packet_metadata, 0, false)?;
+        self.publish(state);
+        Some(root)
+    }
+
+    #[cfg(all(any(feature = "tokio", feature = "blocking"), not(loom)))]
+    pub(crate) fn write_funding(self: &Arc<Self>) -> WriteFunding<'_> {
+        WriteFunding {
+            ledger: self,
+            state: self.lock(),
+        }
+    }
+
+    #[cfg(all(any(feature = "tokio", feature = "blocking"), not(loom)))]
+    pub(crate) fn root_increment(self: &Arc<Self>, chunk: &crate::Chunk) -> u64 {
+        self.root_price(&self.lock(), chunk)
+    }
+
+    #[cfg(all(any(feature = "tokio", feature = "blocking"), not(loom)))]
+    fn root_price(self: &Arc<Self>, state: &LedgerState, chunk: &crate::Chunk) -> u64 {
+        if chunk
+            .write
+            .as_ref()
+            .is_some_and(|root| root.belongs_to(self))
+        {
+            return 0;
+        }
+        let roots = state.write_roots.as_deref();
+        if roots.is_some_and(|r| r.get(chunk.backing.id).is_some()) {
+            return 0;
+        }
+        let slot = if roots.is_some_and(|r| r.reusable_count != 0) {
+            0
+        } else {
+            WriteSlot::OVERHEAD
+        };
+        (chunk.backing_capacity() as u64).saturating_add(slot)
+    }
+
+    /// Admit the directory or packet descriptor and its known root in
+    /// one critical section. No speculative payload charge for aliases.
+    #[cfg(all(any(feature = "tokio", feature = "blocking"), not(loom)))]
+    pub(crate) fn reserve_input(
+        self: &Arc<Self>,
+        bytes: u64,
+        input: Option<&crate::Chunk>,
+        attribution: Attribution,
+    ) -> Option<(Reservation, Option<crate::Chunk>)> {
+        self.write_funding().issue(bytes, input, attribution, 0)
+    }
+
+    fn fund_root_locked(
+        self: &Arc<Self>,
+        state: &mut LedgerState,
+        backing: Backing,
+        packet_metadata: usize,
+        extra: u64,
+        asyncio: bool,
+    ) -> Option<WriteRoot> {
         if let Some(slot) = state
             .write_roots
             .as_deref()
             .and_then(|roots| roots.get(backing.id))
         {
-            return Some(slot.share());
+            if !self.growth_fits(state, extra) {
+                return None;
+            }
+            let root = slot.share();
+            if extra != 0 {
+                state.total += u128::from(extra);
+                self.transfer(0, extra);
+            }
+            return Some(root);
         }
         let overhead = if state
             .write_roots
@@ -181,11 +1293,21 @@ impl Ledger {
         } else {
             0
         };
-        let bytes = (backing.size as u64).checked_add(overhead)?;
-        if !self.growth_fits(state.snapshot, bytes) {
+        let storage = (backing.size as u64).checked_add(packet_metadata as u64)?;
+        let bytes = storage.checked_add(overhead)?.checked_add(extra)?;
+        if !self.growth_fits(state, bytes) {
             return None;
         }
-        state.snapshot.used += bytes;
+        state.total += u128::from(bytes);
+        self.project_root(state, 0, storage + WriteSlot::OVERHEAD + extra, |u| {
+            if asyncio {
+                u.committed += backing.size as u64;
+            }
+            u.metadata += WriteSlot::OVERHEAD + packet_metadata as u64;
+            if packet_metadata != 0 {
+                u.packet_roots += backing.size as u64;
+            }
+        });
         let roots = state.write_roots.get_or_insert_with(Box::default);
         let slot = roots.pop().unwrap_or_else(WriteSlot::take);
         slot.start(
@@ -193,77 +1315,110 @@ impl Ledger {
             backing.id,
             WriteGrant::Ledger(Reservation {
                 ledger: self.clone(),
-                bytes: (backing.size as u64) + WriteSlot::OVERHEAD,
+                bytes: storage + WriteSlot::OVERHEAD,
             }),
         );
+        slot.asyncio.store(asyncio, Ordering::Relaxed);
+        slot.packet.store(
+            u16::try_from(packet_metadata).expect("packet descriptor"),
+            Ordering::Relaxed,
+        );
         roots.insert(backing.id, slot.clone());
-        self.publish(state);
         Some(WriteRoot(slot))
     }
+
+    pub(crate) const CONTROL: usize = size_of::<Self>()
+        + size_of::<LedgerBook>()
+        + 4 * size_of::<usize>()
+        + size_of::<WriteRegistry>()
+        + WriteRegistry::SMALL_INDEX
+        + size_of::<SessionUses>()
+        + size_of::<SessionTotals>();
 
     pub(crate) fn state_heap_bytes(&self) -> usize {
         let state = self.lock();
         size_of::<Self>()
-            + 2 * size_of::<usize>()
+            + size_of::<LedgerBook>()
+            + 4 * size_of::<usize>()
             + state.write_roots.as_deref().map_or(0, size_of_val)
-            + state.receive_growth.as_deref().map_or(0, size_of_val)
+    }
+
+    /// Only called by the unique Streams of this session, under the core
+    /// lock. Private snapshots already read the byte counts from those
+    /// flows. There is only one writer of this generation component, so
+    /// it needs no atomic read-modify-write on each frame.
+    #[inline]
+    pub(super) fn update_flow(&self, change: impl FnOnce(&mut MemorySnapshot)) {
+        if self.cache.is_none() {
+            let n = self.private_flow.load(Ordering::Relaxed);
+            self.private_flow
+                .store(n.wrapping_add(1), Ordering::Relaxed);
+        } else {
+            self.update(change);
+        }
+    }
+
+    pub(crate) fn update(&self, change: impl FnOnce(&mut MemorySnapshot)) {
+        let mut state = self.lock();
+        if let Some(host) = &mut state.host {
+            change(&mut host.gauges);
+        }
+        state.snapshot.generation = state.snapshot.generation.wrapping_add(1);
     }
 
     pub(crate) fn snapshot(&self) -> Snapshot {
-        self.lock().snapshot
+        let state = self.lock();
+        let mut cut = state.snapshot;
+        if self.cache.is_none()
+            && let Some(local) = &self.local
+        {
+            let t = local.lock().unwrap_or_else(PoisonError::into_inner);
+            cut.generation = cut.generation.wrapping_add(t.receive_generation);
+        }
+        cut.generation = cut
+            .generation
+            .wrapping_add(self.private_flow.load(Ordering::Relaxed));
+        cut
     }
 
-    #[cfg(all(any(feature = "tokio", feature = "blocking"), not(loom)))]
     pub(crate) fn pressure(&self) -> bool {
         self.pressure.load(Ordering::Acquire)
     }
 
-    #[cfg(any(test, all(any(feature = "tokio", feature = "blocking"), not(loom))))]
-    fn prune_write_cache(&self) {
-        let mut state = self.lock();
-        let Some(roots) = state.write_roots.as_deref_mut() else {
-            return;
-        };
-        let unused = roots.reusable_count as u64 * WriteSlot::OVERHEAD;
-        roots.empty_cache();
-        let needed = roots.active.len();
-        roots.resize_index(needed);
-        if unused != 0 {
-            state.snapshot.used -= unused;
-            self.publish(state);
-            self.release_event();
-        }
-    }
-
-    #[cfg(test)]
     pub(crate) fn set_limit(&self, limit: Option<u64>) -> bool {
-        self.set_limits(limit, None)
-    }
-
-    /// Changes limits atomically when the new budget covers every live grant.
-    #[cfg(any(test, all(any(feature = "tokio", feature = "blocking"), not(loom))))]
-    pub(crate) fn set_limits(&self, limit: Option<u64>, session_growth_limit: Option<i64>) -> bool {
-        let budget = self.snapshot().limit.unwrap_or(u64::MAX);
-        if limit.is_some_and(|limit| limit < budget) {
-            self.prune_write_cache();
-        }
         let mut state = self.lock();
         let old = state.snapshot;
-        if limit != old.limit && limit.is_some_and(|limit| limit < old.used) {
+        if limit != old.limit && limit.is_some_and(|limit| u128::from(limit) < state.total) {
             return false;
         }
+        if limit == old.limit {
+            return true;
+        }
         state.snapshot.limit = limit;
-        let mut policy_changed = false;
-        if let (Some(growth), Some(limit)) = (&mut state.receive_growth, session_growth_limit) {
-            policy_changed = growth.limit != limit;
-            growth.limit = limit;
-        }
-        let updated = self.publish(state);
-        if policy_changed
-            || updated.available().unwrap_or(u64::MAX) > old.available().unwrap_or(u64::MAX)
-        {
-            self.release_event();
-        }
+        self.released.fetch_add(2, Ordering::Release);
+        #[cfg(all(any(feature = "tokio", feature = "blocking"), not(loom)))]
+        let pending = if limit.is_some() && (old.limit.is_none() || limit < old.limit) {
+            // Changing the hard ceiling may turn any outstanding request
+            // into an impossible one. Invalidate offers and reclassify.
+            state
+                .waits
+                .as_deref_mut()
+                .map(|index| {
+                    index.held = 0;
+                    index.offers.clear();
+                    index.by_age.clear();
+                    std::mem::take(&mut index.requests)
+                        .into_values()
+                        .map(|(_, w)| w)
+                        .collect()
+                })
+                .unwrap_or_default()
+        } else {
+            Vec::new()
+        };
+        self.publish(state);
+        #[cfg(all(any(feature = "tokio", feature = "blocking"), not(loom)))]
+        Self::broadcast(pending, false);
         true
     }
 
@@ -277,16 +1432,49 @@ impl Ledger {
         })
     }
 
-    fn growth_fits(&self, state: Snapshot, bytes: u64) -> bool {
+    fn growth_fits(&self, state: &LedgerState, bytes: u64) -> bool {
         bytes <= self.growth_room(state)
     }
 
-    pub(crate) fn reserve_growth(self: &Arc<Self>, bytes: u64) -> Option<Reservation> {
+    /// Fund optional indexes before growth, retaining the old storage
+    /// until the move is complete. Missing observations never block credit.
+    pub(crate) fn grow_observations<T>(
+        self: &Arc<Self>,
+        grant: &mut Option<Reservation>,
+        old: usize,
+        grow: impl FnOnce(usize),
+    ) -> bool {
+        let new = old.saturating_mul(2).max(4);
+        let Some(bytes) = new.checked_mul(size_of::<T>()) else {
+            return false;
+        };
+        let Some(mut space) = self.reserve_observation(bytes as u64) else {
+            return false;
+        };
+        grow(new - old);
+        assert!(space.resize(((new - old) * size_of::<T>()) as u64));
+        if let Some(existing) = grant {
+            existing.absorb(space);
+        } else {
+            *grant = Some(space);
+        }
+        true
+    }
+
+    /// Timing evidence is optional. Preserve waiting writers and enough
+    /// space for the next receive turnover without entering pressure.
+    pub(crate) fn reserve_observation(self: &Arc<Self>, bytes: u64) -> Option<Reservation> {
         let mut state = self.lock();
-        if !self.growth_fits(state.snapshot, bytes) {
+        let turn = state
+            .host
+            .as_ref()
+            .and_then(|host| host.turns.last_key_value())
+            .map_or(0, |(&n, _)| n);
+        if self.optional_room(&state).saturating_sub(turn) <= bytes {
             return None;
         }
-        state.snapshot.used += bytes;
+        state.total += u128::from(bytes);
+        self.transfer(0, bytes);
         self.publish(state);
         Some(Reservation {
             ledger: self.clone(),
@@ -294,33 +1482,35 @@ impl Ledger {
         })
     }
 
-    /// The fixed workspace and minimum window may use ingress. Any
-    /// additional positions must leave the next minimum admission funded.
-    pub(crate) fn reserve_receive(
-        self: &Arc<Self>,
-        fixed: u64,
-        cost: u64,
-        minimum: u64,
-        wanted: u64,
-    ) -> Option<(Reservation, ReceiveWindow)> {
+    pub(crate) fn reserve_growth(self: &Arc<Self>, bytes: u64) -> Option<Reservation> {
         let mut state = self.lock();
-        let remaining = state.snapshot.limit.unwrap_or(u64::MAX) - state.snapshot.used;
-        let room = remaining.checked_sub(fixed);
-        let Some(room) = room.filter(|room| room / cost >= minimum) else {
-            self.publish(state);
+        if !self.growth_fits(&state, bytes) {
             return None;
-        };
-        let ingress = if state.snapshot.limit.is_some() {
-            self.ingress
-        } else {
-            0
-        };
-        let units = wanted.min((room.saturating_sub(ingress) / cost).max(minimum));
-        let bytes = units * cost;
-        state.snapshot.used += fixed + bytes;
-        if let Some(growth) = &mut state.receive_growth {
-            growth.replace(None, Some(bytes));
         }
+        state.total += u128::from(bytes);
+        self.transfer(0, bytes);
+        self.publish(state);
+        Some(Reservation {
+            ledger: self.clone(),
+            bytes,
+        })
+    }
+
+    /// Select the plan under the same lock as all competing admissions.
+    pub(crate) fn reserve_receive<T>(
+        self: &Arc<Self>,
+        plan: impl FnOnce(u64) -> Option<(u64, u64, T)>,
+    ) -> Option<(Reservation, ReceiveWindow, T)> {
+        let mut state = self.lock();
+        let remaining = self.growth_room(&state);
+        let (fixed, bytes, result) = plan(remaining)?;
+        let total = fixed.checked_add(bytes)?;
+        if total > remaining {
+            return None;
+        }
+        state.total += u128::from(total);
+        self.transfer(0, total);
+        self.resize_window(&mut state, 0, bytes);
         self.publish(state);
         Some((
             Reservation {
@@ -331,31 +1521,68 @@ impl Ledger {
                 ledger: self.clone(),
                 initial: bytes,
                 bytes,
+                peak: 0,
                 keep: 0,
+                growth_limit: None,
             },
+            result,
         ))
     }
 
-    fn growth_room(&self, state: Snapshot) -> u64 {
-        state
-            .available()
-            .unwrap_or(u64::MAX - state.used)
-            .saturating_sub(self.ingress)
+    #[cfg(all(any(feature = "tokio", feature = "blocking"), not(loom)))]
+    fn owner(&self) -> (usize, u64) {
+        let id = std::ptr::from_ref(self).addr();
+        let token = CLAIM.get();
+        if token.0 == id { token } else { (id, 0) }
+    }
+
+    fn growth_room(&self, state: &LedgerState) -> u64 {
+        let room = state.snapshot.available().unwrap_or(u64::MAX);
+        #[cfg(not(all(any(feature = "tokio", feature = "blocking"), not(loom))))]
+        let _ = self;
+        #[cfg(all(any(feature = "tokio", feature = "blocking"), not(loom)))]
+        if let Some(i) = &state.waits {
+            return room.saturating_add(i.offers.get(&self.owner()).copied().unwrap_or(0));
+        }
+        room
+    }
+
+    fn optional_room(&self, state: &LedgerState) -> u64 {
+        let room = self.growth_room(state);
+        #[cfg(all(any(feature = "tokio", feature = "blocking"), not(loom)))]
+        if let Some(index) = &state.waits
+            && !index.offers.contains_key(&self.owner())
+            && let Some((_, &need)) = index.by_age.first_key_value()
+        {
+            return room.saturating_sub(need);
+        }
+        room
     }
 
     fn resize(&self, old: u64, new: u64) -> Option<Snapshot> {
+        self.resize_grant(old, new, false)
+    }
+
+    fn resize_grant(&self, old: u64, new: u64, carrier: bool) -> Option<Snapshot> {
         let mut state = self.lock();
-        let unchanged = state.snapshot.used - old;
-        let used = unchanged.checked_add(new)?;
-        if new > old && state.snapshot.limit.is_some_and(|limit| used > limit) {
+        let unchanged = state.total - u128::from(old);
+        let used = unchanged.checked_add(u128::from(new))?;
+        if new > old && new - old > self.growth_room(&state) {
             self.publish(state);
             return None;
         }
-        state.snapshot.used = used;
-        let snapshot = self.publish(state);
-        if new < old {
-            self.release_event();
+        state.total = used;
+        self.transfer(old, new);
+        if carrier {
+            let replace = |n: u128| n - u128::from(old) + u128::from(new);
+            state.carrier_growth = replace(state.carrier_growth);
+            if let Some(local) = &self.local {
+                let mut local = local.lock().unwrap_or_else(PoisonError::into_inner);
+                local.carrier_growth = replace(local.carrier_growth);
+            }
         }
+        let snapshot = self.publish(state);
+
         Some(snapshot)
     }
 
@@ -364,82 +1591,208 @@ impl Ledger {
         self.released.load(Ordering::Acquire) >> 1
     }
 
-    fn release_event(&self) {
-        let previous = self.released.fetch_add(2, Ordering::Release);
-        #[cfg(not(all(any(feature = "tokio", feature = "blocking"), not(loom))))]
-        let _ = previous;
-        #[cfg(all(any(feature = "tokio", feature = "blocking"), not(loom)))]
-        if previous & 1 != 0 {
-            let waiting = {
-                let mut waits = self.waits.lock().unwrap_or_else(PoisonError::into_inner);
-                self.released.fetch_and(!1, Ordering::AcqRel);
-                std::mem::take(&mut *waits)
-            };
-            for waiter in waiting.into_iter().filter_map(|waiter| waiter.upgrade()) {
-                let waker = waiter
-                    .waker
-                    .lock()
-                    .unwrap_or_else(PoisonError::into_inner)
-                    .take();
-                if let Some(waker) = waker {
-                    waker.wake();
-                }
-            }
+    #[cfg(all(any(feature = "tokio", feature = "blocking"), not(loom)))]
+    pub(crate) fn release_event(&self) {
+        if self.released.fetch_add(2, Ordering::Release) & 1 != 0 {
+            self.publish(self.lock());
         }
     }
 
     #[cfg(all(any(feature = "tokio", feature = "blocking"), not(loom)))]
-    pub(crate) fn watch(
+    fn broadcast(waiting: Vec<std::sync::Weak<BudgetWait>>, edge: bool) {
+        // A user waker can run a different writer synchronously.
+        struct Restore((usize, u64));
+        impl Drop for Restore {
+            fn drop(&mut self) {
+                CLAIM.set(self.0);
+            }
+        }
+        if waiting.is_empty() {
+            return;
+        }
+        let _restore = Restore(CLAIM.replace((0, 0)));
+        for waiter in waiting.into_iter().filter_map(|waiter| waiter.upgrade()) {
+            if edge {
+                waiter.observing.store(false, Ordering::Release);
+            }
+            let waker = waiter
+                .waker
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .take();
+            if let Some(waker) = waker {
+                waker.wake();
+            }
+        }
+    }
+
+    /// Idle sessions only need pressure transitions. Ordinary releases
+    /// wake the (usually much smaller) set of unsatisfied grant requests.
+    #[cfg(all(any(feature = "tokio", feature = "blocking"), not(loom)))]
+    pub(crate) fn observe(
         &self,
-        expected: u64,
+        seen: bool,
         slot: &mut Option<Arc<BudgetWait>>,
         waker: &std::task::Waker,
     ) -> bool {
-        let mut waits = self.waits.lock().unwrap_or_else(PoisonError::into_inner);
-        let current = self.released.fetch_or(1, Ordering::AcqRel) >> 1;
+        // Observation carries no entitlement to the last blocked operation.
+        if slot
+            .as_ref()
+            .is_some_and(|s| s.age.load(Ordering::Relaxed) != 0)
+        {
+            *slot = None;
+        }
         let slot = slot.get_or_insert_with(Arc::default);
+        slot.arm(waker);
+        if !slot.observing.swap(true, Ordering::AcqRel) {
+            let mut state = self.lock();
+            let list = &mut state.policy.get_or_insert_with(Box::default).observers;
+            if list.len() == list.capacity() {
+                list.retain(|entry| entry.strong_count() != 0);
+            }
+            list.push(Arc::downgrade(slot));
+        }
+        self.pressure() != seen
+    }
+
+    #[cfg(all(any(feature = "tokio", feature = "blocking"), not(loom)))]
+    pub(crate) fn watch(
+        self: &Arc<Self>,
+        expected: u64,
+        need: u64,
+        slot: &mut Option<Arc<BudgetWait>>,
+        waker: &std::task::Waker,
+    ) -> bool {
+        let slot = slot.get_or_insert_with(Arc::default);
+        slot.arm(waker);
+        let mut state = self.lock();
+        let waits = state.waits.get_or_insert_with(Box::default);
+        let current = self.released.fetch_or(1, Ordering::AcqRel) >> 1;
         // One immediate recheck covers a release before subscription. If
         // the carrier still cannot take a batch, its own writable event
         // must drive it, without repeatedly polling this old mismatch.
+        slot.ledger.get_or_init(|| Arc::downgrade(self));
+        let age = slot.age.load(Ordering::Relaxed);
+        if age != 0 {
+            waits.unregister(age);
+        }
         if current != expected && slot.rechecked.swap(current, Ordering::Relaxed) != current {
-            if waits.is_empty() {
+            if waits.requests.is_empty() {
                 self.released.fetch_and(!1, Ordering::AcqRel);
             }
             return true;
         }
-        let weak = Arc::downgrade(slot);
-        waits.retain(|wait| wait.strong_count() > 0);
-        if !waits.iter().any(|wait| wait.ptr_eq(&weak)) {
-            waits.push(weak);
-        }
-        let mut pending = slot.waker.lock().unwrap_or_else(PoisonError::into_inner);
-        if let Some(pending) = &mut *pending {
-            pending.clone_from(waker);
+        let age = if age == 0 {
+            waits.next += 1;
+            slot.age.store(waits.next, Ordering::Relaxed);
+            waits.next
         } else {
-            *pending = Some(waker.clone());
-        }
+            age
+        };
+        waits.by_age.insert(age, need);
+        let owner = slot.owner(self);
+        waits
+            .requests
+            .insert((need, age), (owner, Arc::downgrade(slot)));
         false
     }
 
     fn publish(&self, mut state: MutexGuard<'_, LedgerState>) -> Snapshot {
-        let pressure = state.snapshot.limit.is_some_and(|limit| {
-            let remaining = limit.saturating_sub(state.snapshot.used);
-            remaining < self.ingress
-                || remaining == 0
-                || state.snapshot.pressure && state.snapshot.used >= limit - limit / 4
-        });
-        if pressure == state.snapshot.pressure {
-            return state.snapshot;
-        }
-        state.snapshot.pressure = pressure;
-        self.pressure.store(pressure, Ordering::Release);
-        state.snapshot.generation += 1;
-        let event = state.snapshot;
+        let deliver = self.prepare(&mut state);
         drop(state);
-        if let Some(notify) = &self.notify {
-            notify(event);
+        deliver()
+    }
+
+    // An ownership move publishes two cuts before unlocking either book.
+    // No wake, allocator purge or application code can run under those locks.
+    fn prepare(&self, state: &mut LedgerState) -> impl FnOnce() -> Snapshot + use<> {
+        let used = state.total;
+        #[cfg(all(any(feature = "tokio", feature = "blocking"), not(loom)))]
+        let old_held = state.waits.as_deref().map_or(0, |i| i.held);
+        #[cfg(not(all(any(feature = "tokio", feature = "blocking"), not(loom))))]
+        let old_held = 0u64;
+        if used + u128::from(old_held) < u128::from(state.snapshot.used) {
+            self.released.fetch_add(2, Ordering::Release);
         }
-        event
+        #[cfg(all(any(feature = "tokio", feature = "blocking"), not(loom)))]
+        let (ready, used) = {
+            let previous = state.snapshot.used;
+            let limit = state.snapshot.limit.unwrap_or(u64::MAX);
+            if let Some(index) = state.waits.as_deref_mut() {
+                let increase = (used + u128::from(index.held)).saturating_sub(u128::from(previous));
+                if increase > 0 {
+                    index.spend(self.owner(), u64::try_from(increase).unwrap_or(u64::MAX));
+                }
+                let room = u128::from(limit).saturating_sub(used + u128::from(index.held));
+                let ready = index.offer(u64::try_from(room).unwrap_or(u64::MAX));
+                if index.requests.is_empty() {
+                    self.released.fetch_and(!1, Ordering::AcqRel);
+                }
+                (ready, used + u128::from(index.held))
+            } else {
+                (Vec::new(), used)
+            }
+        };
+        state.snapshot.used = u64::try_from(used).unwrap_or(u64::MAX);
+        state.snapshot.generation = state.snapshot.generation.wrapping_add(1);
+        let exhausted = state.snapshot.available() == Some(0);
+        #[cfg(all(any(feature = "tokio", feature = "blocking"), not(loom)))]
+        if exhausted && let Some(tx) = state.policy.as_ref().and_then(|p| p.worker.as_ref()) {
+            let _ = tx.try_send(());
+        }
+        let pressure = exhausted
+            || state.snapshot.pressure
+                && state
+                    .snapshot
+                    .limit
+                    .is_some_and(|limit| state.snapshot.used >= limit - limit / 4);
+        let transition = pressure != state.snapshot.pressure;
+        #[cfg(all(any(feature = "tokio", feature = "blocking"), not(loom)))]
+        let mut observers = Vec::new();
+        if transition {
+            state.snapshot.pressure = pressure;
+            self.pressure.store(pressure, Ordering::Release);
+            state.sequence += 1;
+            let event = state.snapshot;
+            let edge = PressureEvent {
+                sequence: state.sequence,
+                used: event.used,
+                limit: event.limit,
+                pressure,
+            };
+            let mut replaced = state
+                .host
+                .as_deref_mut()
+                .and_then(|host| host.recipient.as_deref_mut())
+                .map_or(0, |recipient| recipient.notify(edge));
+            if let Some(policy) = state.policy.as_mut() {
+                for r in policy.recipients.values_mut() {
+                    replaced += r.notify(edge);
+                }
+            }
+            state.coalesced = state.coalesced.saturating_add(replaced);
+            #[cfg(all(any(feature = "tokio", feature = "blocking"), not(loom)))]
+            {
+                observers = state
+                    .policy
+                    .as_mut()
+                    .map(|p| std::mem::take(&mut p.observers))
+                    .unwrap_or_default();
+            }
+            self.released.fetch_add(2, Ordering::Release);
+        }
+        let event = state.snapshot;
+        move || {
+            if transition && pressure {
+                super::receive::reclaim();
+            }
+            #[cfg(all(any(feature = "tokio", feature = "blocking"), not(loom)))]
+            {
+                Self::broadcast(observers, true);
+                Self::broadcast(ready, false);
+            }
+            event
+        }
     }
 }
 
@@ -448,12 +1801,292 @@ impl Ledger {
 pub(crate) struct WriteRoot(Arc<WriteSlot>);
 
 impl WriteRoot {
+    /// One identity per loan pool. The bytes carry the actual lease and
+    /// keep the pool funded. A same-domain handoff only needs its proof.
+    pub(crate) fn prepaid(ledger: &Arc<Ledger>) -> Self {
+        let slot = WriteSlot::take();
+        slot.start(ledger, 0, WriteGrant::Prepaid);
+        Self(slot)
+    }
+
+    pub(crate) fn gap(&self, domain: &Arc<Ledger>, size: u64) -> GapPin {
+        let ledger = self.owner().unwrap_or_else(|| domain.clone());
+        let mut state = ledger.lock();
+        if self.0.gaps.fetch_add(1, Ordering::Relaxed) == 0 {
+            ledger.project(&mut state, |u| u.gap_pinned += size);
+            state.snapshot.generation = state.snapshot.generation.wrapping_add(1);
+        }
+        drop(state);
+        GapPin(self.clone(), ledger, size)
+    }
+
+    /// The first handoff of any alias transfers the whole backing.
+    #[cfg(all(any(feature = "tokio", feature = "blocking"), not(loom)))]
+    pub(crate) fn accept_root(&self, size: usize) {
+        if self.0.asyncio.swap(false, Ordering::AcqRel) {
+            self.owner()
+                .expect("queued root")
+                .usage(|u| u.committed -= size as u64);
+        }
+    }
+
+    fn owner(&self) -> Option<Arc<Ledger>> {
+        self.owner_except(None)
+    }
+
+    fn owner_except(&self, target: Option<&Arc<Ledger>>) -> Option<Arc<Ledger>> {
+        let slot = self.0.state.lock().unwrap_or_else(PoisonError::into_inner);
+        match &slot.as_ref()?.1 {
+            WriteGrant::Ledger(grant) => {
+                let owner = grant.domain();
+                if target.is_some_and(|other| Arc::ptr_eq(other, owner)) {
+                    return None;
+                }
+                Some(owner.clone())
+            }
+            WriteGrant::Prepaid => None,
+            #[cfg(all(feature = "tokio", not(loom)))]
+            WriteGrant::Workspace(_) => None,
+        }
+    }
+
+    /// Transfer an exclusive root between projections at one generation.
+    pub(crate) fn reassign(&self, to: &Arc<Ledger>) {
+        let Some(from) = self.owner() else { return };
+        if Arc::ptr_eq(&from, to) || !self.belongs_to(to) {
+            return;
+        }
+        let mut state = from.lock();
+        if self.0.refs.load(Ordering::Acquire) != 1 || self.0.packet.load(Ordering::Relaxed) != 0 {
+            return;
+        }
+        let mut slot = self.0.state.lock().unwrap_or_else(PoisonError::into_inner);
+        let Some((_, WriteGrant::Ledger(grant))) = slot.as_mut() else {
+            return;
+        };
+        let bytes = grant.bytes;
+        let size = bytes - WriteSlot::OVERHEAD;
+        from.transfer(bytes, 0);
+        to.transfer(0, bytes);
+        from.project(&mut state, |u| {
+            u.metadata -= WriteSlot::OVERHEAD;
+            if self.0.foreign.load(Ordering::Relaxed) {
+                u.foreign -= size;
+            }
+        });
+        to.project(&mut state, |u| {
+            u.metadata += WriteSlot::OVERHEAD;
+            u.foreign += size;
+        });
+        self.0.foreign.store(true, Ordering::Relaxed);
+        grant.ledger = to.clone();
+        state.snapshot.generation = state.snapshot.generation.wrapping_add(1);
+    }
+
+    pub(crate) fn transferable(&self) -> bool {
+        self.0.refs.load(Ordering::Acquire) == 1
+            && self.owner().is_some()
+            && self.0.packet.load(Ordering::Relaxed) == 0
+    }
+
+    /// Move the existing slot. Order the transfer markers by
+    /// budget address so transfers in opposite directions cannot deadlock.
+    pub(crate) fn move_exclusive(&self, to: &Arc<Ledger>) -> bool {
+        let Some(from) = self.owner() else {
+            return false;
+        };
+        let a = Arc::as_ptr(&from.book);
+        let b = Arc::as_ptr(&to.book);
+        debug_assert_ne!(a, b);
+        let (source, destination) = if a < b {
+            (Transfer::begin(&from), Transfer::begin(to))
+        } else {
+            let dst = Transfer::begin(to);
+            (Transfer::begin(&from), dst)
+        };
+        if self.0.refs.load(Ordering::Acquire) != 1 || self.0.packet.load(Ordering::Relaxed) != 0 {
+            return false;
+        }
+        let (id, bytes) = {
+            let slot = self.0.state.lock().unwrap_or_else(PoisonError::into_inner);
+            let Some((id, WriteGrant::Ledger(grant))) = slot.as_ref() else {
+                return false;
+            };
+            (*id, grant.bytes)
+        };
+        let size = bytes - WriteSlot::OVERHEAD;
+        let dst = destination.state();
+        let cached = dst
+            .write_roots
+            .as_deref()
+            .is_some_and(|r| r.reusable_count != 0);
+        let cost = if cached { size } else { bytes };
+        if !to.growth_fits(&dst, cost)
+            || dst
+                .write_roots
+                .as_deref()
+                .is_some_and(|r| r.get(id).is_some())
+        {
+            return false;
+        }
+
+        drop(dst);
+
+        let mut src = source.state();
+        let roots = src.write_roots.as_deref_mut().expect("source registry");
+        let moved = roots.remove(id).expect("exclusive slot");
+        let mut refund = bytes;
+        if roots.first.is_none() && roots.active.is_empty() {
+            refund += roots.reusable_count as u64 * WriteSlot::OVERHEAD;
+            roots.empty_cache();
+        }
+        let foreign = self.0.foreign.swap(true, Ordering::Relaxed);
+        src.total -= u128::from(refund);
+        from.transfer(bytes, 0);
+        from.project(&mut src, |u| {
+            u.metadata -= WriteSlot::OVERHEAD;
+            if foreign {
+                u.foreign -= size;
+            }
+        });
+        let returned = from.prepare(&mut src);
+        drop(src);
+
+        self.0.domain.store(b.addr(), Ordering::Release);
+        {
+            let mut slot = self.0.state.lock().unwrap_or_else(PoisonError::into_inner);
+            let Some((_, WriteGrant::Ledger(grant))) = slot.as_mut() else {
+                unreachable!()
+            };
+            grant.ledger = to.clone();
+        }
+        let mut dst = destination.state();
+        let roots = dst.write_roots.get_or_insert_with(Box::default);
+        let spare = roots.pop();
+        roots.insert(id, moved);
+        dst.total += u128::from(cost);
+        to.transfer(0, bytes);
+        to.project(&mut dst, |u| {
+            u.metadata += WriteSlot::OVERHEAD;
+            u.foreign += size;
+        });
+        let charged = to.prepare(&mut dst);
+        drop(dst);
+        drop((source, destination));
+        if let Some(spare) = spare {
+            WriteSlot::recycle(spare);
+        }
+        returned();
+        charged();
+        true
+    }
+
+    /// An exported view can outlast the session that paid for the root.
+    /// Count the continuing commitment on the first export only.
+    pub(crate) fn export(&self, target: Option<&Arc<Ledger>>, size: usize) -> Option<ExternalHold> {
+        let owner = self.owner_except(target)?;
+        let bytes =
+            size as u64 + WriteSlot::OVERHEAD + u64::from(self.0.packet.load(Ordering::Relaxed));
+        let mut state = owner.lock();
+        if self.0.external.fetch_add(1, Ordering::Relaxed) == 0 {
+            owner.project(&mut state, |u| u.continuing += bytes);
+            state.snapshot.generation = state.snapshot.generation.wrapping_add(1);
+        }
+        drop(state);
+        Some(ExternalHold(self.clone(), owner, bytes))
+    }
+
+    /// Each datagram has a descriptor. The capacity gauge is per root.
+    #[cfg(all(any(feature = "tokio", feature = "blocking"), not(loom)))]
+    pub(crate) fn packet_view(
+        &self,
+        bytes: bytes::Bytes,
+        size: usize,
+        descriptor: Reservation,
+    ) -> bytes::Bytes {
+        let owner = self.owner().unwrap_or_else(|| descriptor.domain().clone());
+        if self.0.packet.load(Ordering::Relaxed) == 0 {
+            owner.usage(|u| {
+                if self.0.packets.fetch_add(1, Ordering::Relaxed) == 0 {
+                    u.packet_roots += size as u64;
+                }
+            });
+        }
+        bytes::Bytes::from_owner(PacketView {
+            bytes,
+            _payment: PacketPayment {
+                root: self.clone(),
+                descriptor,
+                size,
+            },
+        })
+    }
+
     pub(crate) fn domain_id(&self) -> usize {
         self.0.domain.load(Ordering::Relaxed)
     }
 
     pub(crate) fn belongs_to(&self, ledger: &Arc<Ledger>) -> bool {
-        self.domain_id() == Arc::as_ptr(ledger).addr()
+        self.domain_id() == Arc::as_ptr(&ledger.book).addr()
+    }
+}
+
+#[cfg(all(any(feature = "tokio", feature = "blocking"), not(loom)))]
+pub(crate) struct PacketView {
+    bytes: bytes::Bytes,
+    _payment: PacketPayment,
+}
+
+#[cfg(all(any(feature = "tokio", feature = "blocking"), not(loom)))]
+impl AsRef<[u8]> for PacketView {
+    fn as_ref(&self) -> &[u8] {
+        &self.bytes
+    }
+}
+
+#[cfg(all(any(feature = "tokio", feature = "blocking"), not(loom)))]
+struct PacketPayment {
+    root: WriteRoot,
+    descriptor: Reservation,
+    size: usize,
+}
+
+#[cfg(all(any(feature = "tokio", feature = "blocking"), not(loom)))]
+impl Drop for PacketPayment {
+    fn drop(&mut self) {
+        let domain = self.descriptor.domain();
+        domain.usage(|u| u.metadata -= self.descriptor.bytes());
+        if self.root.0.packet.load(Ordering::Relaxed) == 0 {
+            let owner = self.root.owner().unwrap_or_else(|| domain.clone());
+            owner.usage(|u| {
+                if self.root.0.packets.fetch_sub(1, Ordering::Relaxed) == 1 {
+                    u.packet_roots -= self.size as u64;
+                }
+            });
+        }
+    }
+}
+
+#[derive(Debug)]
+pub(crate) struct GapPin(WriteRoot, Arc<Ledger>, u64);
+impl Drop for GapPin {
+    fn drop(&mut self) {
+        let mut state = self.1.lock();
+        if self.0.0.gaps.fetch_sub(1, Ordering::Relaxed) == 1 {
+            self.1.project(&mut state, |u| u.gap_pinned -= self.2);
+            state.snapshot.generation = state.snapshot.generation.wrapping_add(1);
+        }
+    }
+}
+
+pub(crate) struct ExternalHold(WriteRoot, Arc<Ledger>, u64);
+impl Drop for ExternalHold {
+    fn drop(&mut self) {
+        let mut state = self.1.lock();
+        if self.0.0.external.fetch_sub(1, Ordering::Relaxed) == 1 {
+            self.1.project(&mut state, |u| u.continuing -= self.2);
+            state.snapshot.generation = state.snapshot.generation.wrapping_add(1);
+        }
     }
 }
 
@@ -492,6 +2125,13 @@ impl WriteRoot {
             let (_, grant) = state.as_ref().expect("a live token holds a grant");
             match grant {
                 WriteGrant::Ledger(grant) => grant.domain().clone(),
+                WriteGrant::Prepaid => {
+                    let mut state = state;
+                    state.take();
+                    drop(state);
+                    WriteSlot::recycle(self.0.clone());
+                    return;
+                }
                 #[cfg(all(feature = "tokio", not(loom)))]
                 WriteGrant::Workspace(_charge) => {
                     // Workspace roots are never looked up in the registry.
@@ -519,28 +2159,53 @@ impl WriteRoot {
             .unwrap_or_else(PoisonError::into_inner)
             .take()
             .expect("the last view returns the grant");
-        #[cfg(all(feature = "tokio", not(loom)))]
         let WriteGrant::Ledger(mut grant) = grant else {
-            unreachable!("workspace roots are private");
+            unreachable!("only ledger roots enter the registry");
         };
-        #[cfg(not(all(feature = "tokio", not(loom))))]
-        let WriteGrant::Ledger(mut grant) = grant;
+        // No token remains and the registry guard excludes new aliases.
+        // Clear only non-default annotations before recycling the slot.
+        let asyncio = self.0.asyncio.load(Ordering::Relaxed);
+        let foreign = self.0.foreign.load(Ordering::Relaxed);
+        let packet = u64::from(self.0.packet.load(Ordering::Relaxed));
+        if asyncio {
+            self.0.asyncio.store(false, Ordering::Relaxed);
+        }
+        if foreign {
+            self.0.foreign.store(false, Ordering::Relaxed);
+        }
+        if packet != 0 {
+            self.0.packet.store(0, Ordering::Relaxed);
+        }
+        let capacity = grant.bytes - WriteSlot::OVERHEAD;
+        let paid = grant.bytes;
         let slot = roots.remove(id).expect("live backing");
         // A tiny charged cache of the metadata alone makes repeated buf
         // writes allocate nothing after their first use.
-        if roots.cache(slot) {
+        if roots.first.is_none() && roots.active.is_empty() {
+            grant.bytes += roots.reusable_count as u64 * WriteSlot::OVERHEAD;
+            roots.empty_cache();
+            WriteSlot::recycle(slot);
+        } else if roots.cache(slot) {
             grant.bytes -= WriteSlot::OVERHEAD;
         }
-        if roots.active.capacity() > 32 && roots.active.len() < roots.active.capacity() / 4 {
-            let retain = roots.active.len().saturating_mul(2).max(16);
-            roots.resize_index(retain);
-        }
         let bytes = std::mem::take(&mut grant.bytes);
-        state.snapshot.used -= bytes;
-        ledger.publish(state);
-        if bytes != 0 {
-            ledger.release_event();
+        state.total -= u128::from(bytes);
+        {
+            ledger.project_root(&mut state, paid, 0, |u| {
+                u.metadata -= WriteSlot::OVERHEAD;
+                if asyncio {
+                    u.committed -= capacity;
+                }
+                if foreign {
+                    u.foreign -= capacity;
+                }
+                if packet != 0 {
+                    u.metadata -= packet;
+                    u.packet_roots -= capacity - packet;
+                }
+            });
         }
+        ledger.publish(state);
     }
 }
 
@@ -556,6 +2221,10 @@ struct WriteRegistry {
 }
 
 impl WriteRegistry {
+    // Last directory retained when there are no more active roots. Include
+    // the control group at the end of the hash table.
+    const SMALL_INDEX: usize = 32 * (size_of::<(u64, Arc<WriteSlot>)>() + 1) + 16;
+
     #[inline]
     fn get(&self, id: u64) -> Option<&Arc<WriteSlot>> {
         if let Some((_, first)) = self.first.as_ref().filter(|(known, _)| *known == id) {
@@ -579,7 +2248,12 @@ impl WriteRegistry {
         if self.first.as_ref().is_some_and(|(known, _)| *known == id) {
             return self.first.take().map(|(_, slot)| slot);
         }
-        self.active.remove(&id)
+        let slot = self.active.remove(&id);
+        // Transfers and final drops use the same capacity policy.
+        if self.active.capacity() > 32 && self.active.len() < self.active.capacity() / 4 {
+            self.resize_index(self.active.len().max(16));
+        }
+        slot
     }
 
     #[cold]
@@ -625,6 +2299,11 @@ impl Drop for WriteRegistry {
 /// Idle index buffers, bounded by actual capacity.
 static WRITE_INDICES: Mutex<CapacityPool<WriteIndex>> = Mutex::new(CapacityPool::new(2048));
 
+pub(super) fn storage_pressure(active: bool) {
+    CapacityPool::pressure(&WRITE_INDICES, active);
+    CapacityPool::pressure(&WRITE_SLOTS, active);
+}
+
 fn take_index_storage(wanted: usize) -> WriteIndex {
     let range = wanted..=wanted.saturating_mul(2).saturating_add(1);
     let cached = WRITE_INDICES
@@ -654,11 +2333,23 @@ static WRITE_SLOTS: Mutex<CapacityPool<Arc<WriteSlot>>> = Mutex::new(CapacityPoo
 struct WriteSlot {
     domain: AtomicUsize,
     refs: AtomicUsize,
+    foreign: AtomicBool,
+    asyncio: AtomicBool,
+    packet: std::sync::atomic::AtomicU16,
+    packets: AtomicUsize,
+    external: AtomicUsize,
+    gaps: AtomicUsize,
     state: Mutex<Option<(u64, WriteGrant)>>,
 }
 
 impl WriteSlot {
-    const OVERHEAD: u64 = (size_of::<Self>() + 12 * size_of::<usize>()) as u64;
+    // Arc strong/weak counters, shared BytesMut owner (Vec + original
+    // capacity and refcount), and the active root directory. At 7/8 load,
+    // moving a quarter-full table to at most twice its live count takes
+    // fewer than eight buckets per key including both allocations.
+    const OVERHEAD: u64 = (size_of::<Self>()
+        + 7 * size_of::<usize>()
+        + 8 * (size_of::<(u64, Arc<Self>)>() + 1)) as u64;
 
     fn take() -> Arc<Self> {
         let saved = WRITE_SLOTS
@@ -676,8 +2367,9 @@ impl WriteSlot {
     }
 
     fn start(&self, ledger: &Arc<Ledger>, id: u64, grant: WriteGrant) {
+        debug_assert_eq!(self.packets.load(Ordering::Relaxed), 0);
         self.domain
-            .store(Arc::as_ptr(ledger).addr(), Ordering::Relaxed);
+            .store(Arc::as_ptr(&ledger.book).addr(), Ordering::Relaxed);
         *self.state.lock().unwrap_or_else(PoisonError::into_inner) = Some((id, grant));
         self.refs.store(1, Ordering::Release);
     }
@@ -692,6 +2384,7 @@ impl WriteSlot {
 #[derive(Debug)]
 enum WriteGrant {
     Ledger(Reservation),
+    Prepaid,
     #[cfg(all(feature = "tokio", not(loom)))]
     Workspace(WorkspaceCharge),
 }
@@ -706,47 +2399,120 @@ struct WorkspaceCharge {
 #[cfg(all(feature = "tokio", not(loom)))]
 impl Drop for WorkspaceCharge {
     fn drop(&mut self) {
-        self.space.used.fetch_sub(self.bytes, Ordering::AcqRel);
-        self.space.grant.ledger.release_event();
+        let domain = self.space.domain();
+        let mut state = domain.lock();
+        let last = self.space.used.fetch_sub(self.bytes, Ordering::AcqRel) == self.bytes;
+        domain.project(&mut state, |u| {
+            u.workspace -= self.bytes;
+            if last {
+                u.continuing -= WriteWorkspace::COST;
+            }
+        });
+        state.snapshot.generation = state.snapshot.generation.wrapping_add(1);
+        drop(state);
+        let waiter = {
+            let mut blocked = self
+                .space
+                .blocked
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner);
+            if self
+                .space
+                .used
+                .load(Ordering::Acquire)
+                .saturating_add(blocked.0)
+                <= WriteWorkspace::COST
+            {
+                std::mem::take(&mut blocked.1)
+            } else {
+                std::sync::Weak::new()
+            }
+        };
+        if waiter.strong_count() != 0 {
+            Ledger::broadcast(vec![waiter], false);
+        }
     }
 }
 
-/// Committed writer space for the current batch and a replacement. Each
+/// One carrier record. Replacements need an incremental grant. Each
 /// root which uses it keeps the space alive through carrier retention.
 #[cfg(all(feature = "tokio", not(loom)))]
 #[derive(Debug)]
 pub(crate) struct WriteWorkspace {
     grant: Reservation,
     used: AtomicU64,
+    // One writer owns the workspace. A retained record can become
+    // reusable without freeing any bytes in the shared budget.
+    blocked: Mutex<(u64, std::sync::Weak<BudgetWait>)>,
 }
 
 #[cfg(all(feature = "tokio", not(loom)))]
 impl WriteWorkspace {
-    pub(crate) const MAX_ROOT: usize = crate::proto::receive::MAX_CLASS;
-    pub(crate) const COST: u64 = 2 * (Self::MAX_ROOT as u64 + WriteSlot::OVERHEAD);
+    pub(crate) const MAX_ROOT: usize = crate::proto::receive::FRAMED_RECORD;
+    pub(crate) const COST: u64 = Self::MAX_ROOT as u64 + WriteSlot::OVERHEAD;
 
     pub(crate) fn new(grant: Reservation) -> Arc<Self> {
         assert_eq!(grant.bytes(), Self::COST);
         Arc::new(Self {
             grant,
             used: AtomicU64::new(0),
+            blocked: Mutex::default(),
         })
+    }
+
+    pub(crate) fn watch(
+        &self,
+        epoch: u64,
+        slot: &mut Option<Arc<BudgetWait>>,
+        waker: &std::task::Waker,
+    ) -> bool {
+        let need = self
+            .blocked
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .0;
+        let (_, cached) = self.domain().write_room();
+        let growth = if cached == 0 {
+            need
+        } else {
+            need.saturating_sub(WriteSlot::OVERHEAD)
+        };
+        if self.domain().watch(epoch, growth, slot, waker) {
+            return true;
+        }
+        let mut blocked = self.blocked.lock().unwrap_or_else(PoisonError::into_inner);
+        blocked.1 = Arc::downgrade(slot.as_ref().unwrap());
+        self.used.load(Ordering::Acquire).saturating_add(need) <= Self::COST
     }
 
     pub(crate) fn domain(&self) -> &Arc<Ledger> {
         self.grant.domain()
     }
 
-    pub(crate) fn take(
-        self: &Arc<Self>,
-        backing: crate::proto::session::Backing,
-    ) -> Option<WriteRoot> {
+    pub(crate) fn take(self: &Arc<Self>, backing: Backing) -> Option<WriteRoot> {
         let bytes = (backing.size as u64).checked_add(WriteSlot::OVERHEAD)?;
-        self.used
+        let domain = self.domain();
+        let mut state = domain.lock();
+        let previous = self
+            .used
             .try_update(Ordering::AcqRel, Ordering::Acquire, |used| {
                 used.checked_add(bytes).filter(|&next| next <= Self::COST)
             })
-            .ok()?;
+            .ok();
+        let Some(previous) = previous else {
+            drop(state);
+            *self.blocked.lock().unwrap_or_else(PoisonError::into_inner) =
+                (bytes, std::sync::Weak::new());
+            return None;
+        };
+        domain.project(&mut state, |u| {
+            u.workspace += bytes;
+            if previous == 0 {
+                u.continuing += Self::COST;
+            }
+        });
+        state.snapshot.generation = state.snapshot.generation.wrapping_add(1);
+        drop(state);
         let slot = WriteSlot::take();
         slot.start(
             self.domain(),
@@ -760,6 +2526,36 @@ impl WriteWorkspace {
     }
 }
 
+/// Optional carrier capacity beyond the mandatory progress grant.
+#[cfg(all(any(feature = "tokio", feature = "blocking"), not(loom)))]
+#[derive(Debug)]
+pub(crate) struct CarrierGrant {
+    domain: Arc<Ledger>,
+    bytes: u64,
+}
+#[cfg(all(any(feature = "tokio", feature = "blocking"), not(loom)))]
+impl CarrierGrant {
+    pub(crate) fn grow(slot: &mut Option<Self>, domain: &Arc<Ledger>, bytes: u64) -> u64 {
+        let old = slot.as_ref().map_or(0, |s| s.bytes);
+        if old < bytes && domain.resize_grant(old, bytes, true).is_some() {
+            slot.get_or_insert_with(|| Self {
+                domain: domain.clone(),
+                bytes: 0,
+            })
+            .bytes = bytes;
+            bytes
+        } else {
+            old
+        }
+    }
+}
+#[cfg(all(any(feature = "tokio", feature = "blocking"), not(loom)))]
+impl Drop for CarrierGrant {
+    fn drop(&mut self) {
+        self.domain.resize_grant(self.bytes, 0, true);
+    }
+}
+
 /// An exclusive grant. Moving the token keeps the charge in the same
 /// ledger, and dropping it returns what the owner still holds.
 #[derive(Debug)]
@@ -768,7 +2564,41 @@ pub(crate) struct Reservation {
     bytes: u64,
 }
 
+/// In-flight callbacks keep their grants after a session closes.
+#[derive(Debug)]
+pub(crate) struct Continuation(Reservation);
+
+impl Drop for Continuation {
+    fn drop(&mut self) {
+        let grant = &mut self.0;
+        let owner = grant.domain().clone();
+        let mut state = owner.lock();
+        let cost = std::mem::take(&mut grant.bytes);
+        if owner.local.is_some() {
+            owner.project(&mut state, |u| u.callback -= cost);
+        } else if let Some(host) = &mut state.host {
+            host.continuing -= u128::from(cost);
+        }
+        state.total -= u128::from(cost);
+        owner.transfer(cost, 0);
+        owner.publish(state);
+    }
+}
+
 impl Reservation {
+    pub(crate) fn continuation(self) -> Continuation {
+        let mut state = self.ledger.lock();
+        if self.ledger.local.is_some() {
+            self.ledger
+                .project(&mut state, |u| u.callback += self.bytes);
+        } else if let Some(host) = &mut state.host {
+            host.continuing += u128::from(self.bytes);
+        }
+        state.snapshot.generation = state.snapshot.generation.wrapping_add(1);
+        drop(state);
+        Continuation(self)
+    }
+
     pub(crate) fn domain(&self) -> &Arc<Ledger> {
         &self.ledger
     }
@@ -784,11 +2614,12 @@ impl Reservation {
             return 0;
         }
         let mut state = self.ledger.lock();
-        let room = self.ledger.growth_room(state.snapshot);
-        let units = (room / cost).min(wanted);
+        let room = self.ledger.growth_room(&state);
+        let units = (room.min(u64::MAX - self.bytes) / cost).min(wanted);
         let bytes = units * cost;
         self.bytes += bytes;
-        state.snapshot.used += bytes;
+        state.total += u128::from(bytes);
+        self.ledger.transfer(0, bytes);
         self.ledger.publish(state);
         units
     }
@@ -799,10 +2630,11 @@ impl Reservation {
         }
         let mut state = self.ledger.lock();
         let added = bytes - self.bytes;
-        if !self.ledger.growth_fits(state.snapshot, added) {
+        if !self.ledger.growth_fits(&state, added) {
             return false;
         }
-        state.snapshot.used += added;
+        state.total += u128::from(added);
+        self.ledger.transfer(0, added);
         self.bytes = bytes;
         self.ledger.publish(state);
         true
@@ -816,14 +2648,58 @@ impl Reservation {
     pub(crate) fn watch(
         &self,
         expected: u64,
+        need: u64,
         slot: &mut Option<Arc<BudgetWait>>,
         waker: &std::task::Waker,
     ) -> bool {
-        self.ledger.watch(expected, slot, waker)
+        self.ledger.watch(expected, need, slot, waker)
     }
 
     pub(crate) fn reserve(&self, bytes: u64) -> Option<Self> {
         self.ledger.reserve(bytes)
+    }
+
+    /// Reuse an existing identity or convert a prepaid payload and slot
+    /// into its first grant. Lookup and publication share the budget lock.
+    #[cfg(all(any(feature = "tokio", feature = "blocking"), not(loom)))]
+    pub(crate) fn claim_root(&mut self, backing: Backing, len: usize) -> Option<WriteRoot> {
+        let ledger = self.ledger.clone();
+        let mut state = ledger.lock();
+        if let Some(slot) = state.write_roots.as_ref().and_then(|r| r.get(backing.id)) {
+            let root = slot.share();
+            ledger.project(&mut state, |u| u.metadata -= WriteSlot::OVERHEAD);
+            state.snapshot.generation = state.snapshot.generation.wrapping_add(1);
+            return Some(root);
+        }
+        let cost = (backing.size as u64).checked_add(WriteSlot::OVERHEAD)?;
+        let extra = backing.size.saturating_sub(len) as u64;
+        if extra != 0 {
+            let amount = self.bytes.checked_add(extra)?;
+            if !ledger.growth_fits(&state, extra) {
+                return None;
+            }
+            self.bytes = amount;
+            state.total += u128::from(extra);
+            ledger.transfer(0, extra);
+        }
+        let slot = WriteSlot::take();
+        slot.start(
+            &ledger,
+            backing.id,
+            WriteGrant::Ledger(self.split_off(cost)),
+        );
+        state
+            .write_roots
+            .get_or_insert_with(Box::default)
+            .insert(backing.id, slot.clone());
+        ledger.publish(state);
+        Some(WriteRoot(slot))
+    }
+
+    /// Transfer a payment between two owners in the same projection.
+    pub(crate) fn absorb(&mut self, mut other: Self) {
+        assert!(Arc::ptr_eq(&self.ledger, &other.ledger));
+        self.bytes += std::mem::take(&mut other.bytes);
     }
 
     /// Assigns part of an admitted grant to a different owner.
@@ -867,11 +2743,18 @@ pub(crate) struct ReceiveWindow {
     ledger: Arc<Ledger>,
     initial: u64,
     bytes: u64,
+    /// Absolute cost after one more replacement, before deducting reusable space.
+    peak: u64,
     /// Ledger room that growth leaves to the owner's other admissions.
     keep: u64,
+    pub(crate) growth_limit: Option<Arc<AtomicI64>>,
 }
 
 impl ReceiveWindow {
+    pub(crate) fn initial_bytes(&self) -> u64 {
+        self.initial.min(self.bytes)
+    }
+
     pub(crate) fn bytes(&self) -> u64 {
         self.bytes
     }
@@ -881,33 +2764,128 @@ impl ReceiveWindow {
         self.keep = bytes;
     }
 
-    fn room(&self, state: &LedgerState) -> u64 {
-        let room = self
-            .ledger
-            .growth_room(state.snapshot)
-            .saturating_sub(self.keep);
-        state.receive_growth.as_ref().map_or(room, |growth| {
-            room.min(growth.room(state.snapshot, self.initial, self.bytes))
-        })
+    fn listener_room(&self, state: &LedgerState) -> u64 {
+        let Some(limit) = &self.growth_limit else {
+            return u64::MAX;
+        };
+        let cap = match limit.load(Ordering::Relaxed) {
+            ..0 => u64::MAX,
+            0 => state.snapshot.limit.map_or(u64::MAX, |v| v / 4),
+            n => n.unsigned_abs(),
+        };
+        self.initial.saturating_add(cap).saturating_sub(self.bytes)
     }
 
-    pub(crate) fn growth_room(&self) -> u64 {
-        self.room(&self.ledger.lock())
+    fn turn(&self) -> u64 {
+        self.peak.saturating_sub(self.bytes)
     }
 
-    pub(crate) fn grow_units(&mut self, cost: u64, wanted: u64) {
-        if wanted == 0 {
+    fn replace_turn(state: &mut LedgerState, old: u64, new: u64) {
+        let Some(host) = &mut state.host else { return };
+        if old == new {
             return;
         }
-        let mut state = self.ledger.lock();
-        let extra = (self.room(&state) / cost).min(wanted) * cost;
-        if extra == 0 {
-            return;
+        if old != 0 {
+            let count = host.turns.get_mut(&old).expect("registered receive window");
+            *count -= 1;
+            if *count == 0 {
+                host.turns.remove(&old);
+            }
         }
-        let new = self.bytes + extra;
-        Self::replace(&mut state, self.bytes, Some(new));
-        self.bytes = new;
-        self.ledger.publish(state);
+        if new != 0 {
+            *host.turns.entry(new).or_default() += 1;
+        }
+    }
+
+    pub(crate) fn set_peak(&mut self, peak: u64) {
+        let turn = peak.saturating_sub(self.bytes);
+        if self.ledger.cache.is_some() && self.turn() != turn {
+            Self::replace_turn(&mut self.ledger.lock(), self.turn(), turn);
+        }
+        self.peak = peak;
+    }
+
+    // Two absolute ceilings implement g + max(own turn, other turns).
+    // Only the first ceiling covers the other receivers. The second also
+    // bounds this receiver's peak against its listener allowance.
+    fn limits(&self, state: &LedgerState) -> (u64, u64) {
+        if state.snapshot.pressure {
+            return (0, 0);
+        }
+        let listener = self.listener_room(state);
+        let (window, peak) = if state.snapshot.limit.is_some() {
+            let other = state
+                .host
+                .as_deref()
+                .and_then(|host| {
+                    host.turns
+                        .iter()
+                        .rev()
+                        .find(|&(&turn, &count)| turn != self.turn() || count > 1)
+                })
+                .map_or(0, |(&turn, _)| turn);
+            let host = self
+                .ledger
+                .optional_room(state)
+                .saturating_sub(self.keep)
+                .saturating_sub(1);
+            (host.saturating_sub(other).min(listener), host.min(listener))
+        } else {
+            (listener, listener)
+        };
+        (
+            self.bytes.saturating_add(window),
+            self.bytes.saturating_add(peak),
+        )
+    }
+
+    pub(crate) fn limits_now(&self) -> (u64, u64) {
+        self.limits(&self.ledger.lock())
+    }
+
+    /// Re-price both the proposal and its turnover under the admission lock.
+    pub(crate) fn grow_optional<T>(
+        &mut self,
+        plan: impl FnOnce((u64, u64)) -> Option<(u64, u64, T)>,
+    ) -> Option<T> {
+        let ledger = self.ledger.clone();
+        let state = ledger.lock();
+        let limits = self.limits(&state);
+        let (bytes, peak, result) = plan(limits)?;
+        assert!(bytes <= limits.0 && peak <= limits.1);
+        self.commit(state, bytes, peak);
+        Some(result)
+    }
+
+    /// Required credit can spend the headroom. It never requests another
+    /// record in addition to the one being replaced.
+    pub(crate) fn grow(&mut self, price: impl FnOnce(u64) -> (u64, u64)) {
+        let ledger = self.ledger.clone();
+        let state = ledger.lock();
+        let room = if state.snapshot.pressure {
+            0
+        } else {
+            self.ledger
+                .optional_room(&state)
+                .saturating_sub(self.keep)
+                .min(self.listener_room(&state))
+        };
+        let limit = self.bytes.saturating_add(room);
+        let (bytes, peak) = price(limit);
+        assert!(bytes <= limit);
+        self.commit(state, bytes, peak);
+    }
+
+    fn commit(&mut self, mut state: MutexGuard<'_, LedgerState>, bytes: u64, peak: u64) {
+        let new = bytes.max(self.bytes);
+        Self::replace_turn(&mut state, self.turn(), peak.saturating_sub(new));
+        self.peak = peak;
+        if new > self.bytes {
+            self.ledger.transfer(self.bytes, new);
+            self.replace(&mut state, new);
+            self.bytes = new;
+            self.ledger.publish(state);
+        }
     }
 
     pub(crate) fn shrink(&mut self, bytes: u64) {
@@ -916,19 +2894,22 @@ impl ReceiveWindow {
         }
     }
 
-    fn replace(state: &mut LedgerState, old: u64, new: Option<u64>) {
-        state.snapshot.used = state.snapshot.used - old + new.unwrap_or(0);
-        if let Some(growth) = &mut state.receive_growth {
-            growth.replace(Some(old), new);
-        }
+    fn replace(&self, state: &mut LedgerState, new: u64) {
+        state.total = state.total - u128::from(self.bytes) + u128::from(new);
+        self.ledger.resize_window(state, self.bytes, new);
     }
 
     fn release(&mut self, new: Option<u64>) {
         let mut state = self.ledger.lock();
-        Self::replace(&mut state, self.bytes, new);
+        Self::replace_turn(
+            &mut state,
+            self.turn(),
+            new.map_or(0, |n| self.peak.saturating_sub(n)),
+        );
+        self.ledger.transfer(self.bytes, new.unwrap_or(0));
+        self.replace(&mut state, new.unwrap_or(0));
         self.bytes = new.unwrap_or(0);
         self.ledger.publish(state);
-        self.ledger.release_event();
     }
 }
 
@@ -943,74 +2924,193 @@ mod tests {
     use super::*;
 
     #[test]
-    fn growth_preserves_ingress_and_reports_pressure_below_one_admission() {
-        let ledger = Ledger::with_ingress(Some(100), None, 20);
-        let mut first = ledger.reserve(17).unwrap();
-        assert_eq!(first.grow_units(8, 100), 7);
-        assert_eq!(ledger.snapshot().used, 73);
-        assert_eq!(ledger.growth_room(ledger.snapshot()), 7);
-        assert!(!ledger.snapshot().pressure);
+    fn private_gauge_updates_advance_the_same_session_cut_as_grants() {
+        let session = Ledger::private().session();
+        let initial = session.session_cut().0;
+        session.update(|_| panic!("private ledger has no host gauges"));
+        let grant = session.reserve(1).unwrap();
+        let (generation, committed, ..) = session.session_cut();
+        assert_eq!(generation, initial + 2);
+        assert_eq!(session.snapshot().generation, generation);
+        assert_eq!(committed, 1);
+        drop(grant);
+        assert_eq!(session.session_cut().1, 0);
+    }
 
-        let second = ledger.reserve(20).unwrap();
-        assert_eq!(ledger.snapshot().used, 93);
-        assert!(ledger.snapshot().pressure);
+    #[test]
+    fn private_reclassification_preserves_grants_and_combines_generations() {
+        let session = Ledger::private().session();
+        let (_, window, ()) = session.reserve_receive(|_| Some((0, 4096, ()))).unwrap();
+        let root = Backing::new(4096);
+        let empty = Backing::default();
+        let initial = session.session_cut().0;
+        session.receive_roots(empty, root, false, |_| {});
+        assert_eq!(session.session_cut().4.fulfilled, 4096);
+        let payment = session.reserve(4096).unwrap();
+        session.receive_roots(empty, root, true, |u| u.workspace += 4096);
+        session.update_flow(|_| unreachable!());
+        session.update(|_| unreachable!());
+        let (generation, committed, _, _, uses) = session.session_cut();
+        assert_eq!(generation, initial + 5);
+        assert_eq!(session.snapshot().generation, generation);
+        assert_eq!((committed, uses.workspace, uses.fulfilled), (8192, 4096, 0));
+        session.receive_roots(root, empty, true, |u| u.workspace -= 4096);
+        drop(payment);
+        assert_eq!(session.session_cut().4.fulfilled, 4096);
+        session.receive_roots(root, empty, false, |_| {});
+        drop(window);
+        assert_eq!(session.session_cut().1, 0);
+    }
+
+    #[test]
+    fn receive_index_reuses_a_batch_and_preserves_paid_roots_on_trim() {
+        let session = Ledger::new(None).session();
+        let totals = || session.local.as_ref().unwrap().lock().unwrap();
+        let capacity = || totals().receive.as_ref().unwrap().roots.capacity();
+        let paid = Backing::new(1024);
+        let empty = Backing::default();
+        session.receive_roots(empty, paid, true, |_| {});
+        let roots = (0..80).map(|_| Backing::new(256)).collect::<Vec<_>>();
+        for &root in &roots {
+            session.receive_roots(empty, root, false, |_| {});
+        }
+        let warm = capacity();
+        for root in roots {
+            session.receive_roots(root, empty, false, |_| {});
+        }
+        assert!(capacity() >= 80);
+        session.trim_receive_index(warm);
+        assert!(capacity() >= 80);
+        session.trim_receive_index(0);
+        assert!(capacity() < warm);
+        session.receive_roots(paid, empty, true, |_| {});
+        session.release_idle_index();
+        assert!(totals().receive.is_none());
+    }
+
+    #[test]
+    #[cfg(all(feature = "tokio", not(loom)))]
+    fn z19_workspace_wait_is_local_until_enough_room_returns() {
+        use std::task::{Wake, Waker};
+        #[derive(Default)]
+        struct Count(AtomicU64);
+        impl Wake for Count {
+            fn wake(self: Arc<Self>) {
+                self.0.fetch_add(1, Ordering::Relaxed);
+            }
+        }
+        let budget = MemoryBudget::new(Some(WriteWorkspace::COST + 10));
+        let session = budget.0.session();
+        let space = WriteWorkspace::new(session.reserve(WriteWorkspace::COST).unwrap());
+        let root = || Backing::new(WriteWorkspace::MAX_ROOT);
+        let held = space.take(root()).unwrap();
+        assert!(space.take(root()).is_none());
+        let epoch = space.domain().release_epoch();
+        let count = Arc::new(Count::default());
+        let w = Waker::from(count.clone());
+        let mut slot = None;
+        assert!(!space.watch(epoch, &mut slot, &w));
+        drop(session.reserve(10).unwrap());
+        assert_eq!(count.0.load(Ordering::Relaxed), 0);
+        drop(held);
+        assert_eq!(count.0.load(Ordering::Relaxed), 1);
+        let next = BudgetWait::attempt(slot.as_deref(), || space.take(root())).unwrap();
+        drop((next, space, slot));
+        assert_eq!(budget.used(), 0);
+    }
+
+    #[test]
+    #[cfg(all(feature = "tokio", not(loom)))]
+    fn z19_retained_record_holds_the_workspace_once() {
+        let budget = MemoryBudget::new(Some(WriteWorkspace::COST));
+        let workspace =
+            WriteWorkspace::new(budget.0.session().reserve(WriteWorkspace::COST).unwrap());
+        let first = workspace.take(Backing::new(200)).unwrap();
+        let second = workspace.take(Backing::new(300)).unwrap();
+        assert_eq!(
+            budget.snapshot().workspace_in_use,
+            500 + 2 * WriteSlot::OVERHEAD
+        );
+        assert_eq!(budget.snapshot().net_releasable, 0);
+        drop((first, workspace));
+        assert_eq!(budget.snapshot().net_releasable, 0);
         drop(second);
-        assert!(!ledger.snapshot().pressure);
-        assert!(ledger.set_limit(Some(85)));
-        assert!(ledger.snapshot().pressure);
+        assert_eq!(budget.snapshot().workspace_in_use, 0);
+        assert_eq!(budget.used(), 0);
     }
 
     #[test]
-    fn bootstrap_extra_positions_leave_room_for_the_next_admission() {
-        let ledger = Ledger::with_ingress(Some(100), None, 30);
-        let (first, window) = ledger.reserve_receive(10, 4, 5, 25).unwrap();
-        assert_eq!(window.bytes(), 60);
-        assert!(first.domain().reserve_growth(1).is_none());
-        let (_second, second_window) = ledger.reserve_receive(10, 4, 5, 25).unwrap();
-        assert_eq!(second_window.bytes(), 20);
-        assert!(ledger.snapshot().pressure);
+    fn z19_callback_survives_session_close() {
+        let budget = MemoryBudget::new(None);
+        let ledger = budget.0.session();
+        let owner = ledger.reserve(512).unwrap();
+        let callback = ledger.reserve(256).unwrap().continuation();
+        assert_eq!(budget.snapshot().net_releasable, 512);
+        drop((ledger, owner));
+        assert_eq!((budget.used(), budget.snapshot().net_releasable), (256, 0));
+        drop(callback);
+        assert_eq!(budget.used(), 0);
     }
 
     #[test]
-    fn under_pressure_smaller_receive_windows_have_priority() {
-        let ledger = Ledger::with_ingress(Some(1000), None, 100);
-        let (_first, mut first) = ledger.reserve_receive(0, 1, 400, 400).unwrap();
-        let (_second, mut second) = ledger.reserve_receive(0, 1, 250, 250).unwrap();
-        let steady = ledger.reserve(150).unwrap();
-        let transient = ledger.reserve(105).unwrap();
-        drop(transient);
-        assert!(ledger.snapshot().pressure);
-        assert_eq!(ledger.growth_room(ledger.snapshot()), 100);
+    fn bootstrap_prices_the_current_room() {
+        let ledger = Ledger::new(Some(100));
+        let (_, window, ()) = ledger
+            .reserve_receive(|room| Some((10, room - 10, ())))
+            .unwrap();
+        assert_eq!(window.bytes(), 90);
+    }
 
-        first.grow_units(1, 100);
-        assert_eq!(first.bytes(), 400);
-        second.grow_units(1, 100);
-        assert_eq!(second.bytes(), 350);
-        drop(steady);
-        second.shrink(349);
-        assert!(!ledger.snapshot().pressure);
-        first.grow_units(1, 150);
-        assert_eq!(first.bytes(), 550);
+    #[test]
+    fn byte_exact_turnover_keeps_dispatch_and_one_free_byte() {
+        const LIMIT: u64 = 1 << 30;
+        const RECORD: u64 = 65535;
+        for keep in [0, 8192] {
+            let budget = MemoryBudget::new(Some(LIMIT));
+            let (_fixed, mut window, ()) = budget.0.reserve_receive(|_| Some((0, 1, ()))).unwrap();
+            window.keep_free(keep);
+            let quote = |(window, peak): (u64, u64)| window.min(peak.saturating_sub(RECORD));
+            let allowed = quote(window.limits_now());
+            assert_eq!(allowed, LIMIT - keep - 65536);
+            assert_eq!(budget.used(), 1);
+            window
+                .grow_optional(|limits| {
+                    let granted = quote(limits);
+                    Some((granted, granted + RECORD, ()))
+                })
+                .unwrap();
+            assert_eq!(quote(window.limits_now()), allowed);
+            assert_eq!(LIMIT - budget.used(), keep + 65536);
+            window.grow(|room| {
+                assert!(room >= allowed + RECORD);
+                (allowed + RECORD, allowed + 2 * RECORD)
+            });
+            let _dispatch = budget.0.reserve(keep).unwrap();
+            assert_eq!(LIMIT - budget.used(), 1);
+            assert_eq!(budget.snapshot().sequence, 0);
+        }
     }
 
     #[test]
     fn receive_growth_limit_changes_leave_existing_grants_live() {
-        let ledger = Ledger::with_ingress(Some(1000), None, 100);
-        let (_fixed, mut window) = ledger.reserve_receive(0, 1, 100, 100).unwrap();
-        window.grow_units(1, 1000);
+        let ledger = Ledger::new(Some(1000));
+        let (_fixed, mut window, ()) = ledger.reserve_receive(|_| Some((0, 100, ()))).unwrap();
+        let limit = Arc::new(AtomicI64::new(0));
+        window.growth_limit = Some(limit.clone());
+        window.grow(|room| (room, room));
         assert_eq!(window.bytes(), 350, "zero means a quarter of the budget");
 
-        assert!(ledger.set_limits(Some(1000), Some(100)));
+        limit.store(100, Ordering::Relaxed);
         assert_eq!(window.bytes(), 350);
-        window.grow_units(1, 1000);
+        window.grow(|room| (room, room));
         assert_eq!(window.bytes(), 350);
         window.shrink(150);
-        window.grow_units(1, 1000);
+        window.grow(|room| (room, room));
         assert_eq!(window.bytes(), 200);
 
-        assert!(ledger.set_limits(Some(1000), Some(-1)));
-        window.grow_units(1, 1000);
-        assert_eq!(window.bytes(), 900, "negative still preserves ingress");
+        limit.store(-1, Ordering::Relaxed);
+        window.grow(|room| (room, room));
+        assert_eq!(window.bytes(), 1000, "negative removes the growth cap");
     }
 
     #[cfg(all(any(feature = "tokio", feature = "blocking"), not(loom)))]
@@ -1024,31 +3124,155 @@ mod tests {
                 self.0.fetch_add(1, Ordering::Relaxed);
             }
         }
-        let ledger = Ledger::new(Some(100), None);
+        let ledger = Ledger::new(Some(100));
         let watched = ledger.reserve(80).unwrap();
         let excess = ledger.reserve(20).unwrap();
         let count = Arc::new(Count::default());
         let waker = Waker::from(count.clone());
         let mut waiter = None;
         let epoch = watched.release_epoch();
-        assert!(!watched.watch(epoch, &mut waiter, &waker));
+        assert!(!watched.watch(epoch, 12, &mut waiter, &waker));
+        let mut other = None;
+        assert!(!watched.watch(epoch, 21, &mut other, &waker));
         drop(excess);
         assert_eq!(count.0.load(Ordering::Relaxed), 1);
-        assert!(watched.watch(epoch, &mut waiter, &waker));
-        assert!(!watched.watch(epoch, &mut waiter, &waker));
+        assert!(watched.watch(epoch, 12, &mut waiter, &waker));
+        assert!(!watched.watch(epoch, 12, &mut waiter, &waker));
+    }
+
+    #[cfg(all(any(feature = "tokio", feature = "blocking"), not(loom)))]
+    #[test]
+    fn z19_grants_are_exclusive_cancel_safe_and_age_ordered() {
+        let budget = MemoryBudget::new(Some(100));
+        let ledger = budget.0.session();
+        let mut hold = ledger.reserve(100).unwrap();
+        let mut first = None;
+        let mut second = None;
+        let mut small = None;
+        let w = std::task::Waker::noop();
+        let epoch = hold.release_epoch();
+        for (n, slot) in [(50, &mut first), (50, &mut second), (10, &mut small)] {
+            assert!(!ledger.watch(epoch, n, slot, w));
+        }
+        assert!(hold.resize(90));
+        assert!(ledger.reserve(1).is_none());
+        let tiny = BudgetWait::attempt(small.as_deref(), || ledger.reserve(10)).unwrap();
+        assert!(hold.resize(40));
+        assert_eq!(budget.used(), 100);
+        assert!(ledger.reserve(1).is_none());
+        assert!(BudgetWait::attempt(second.as_deref(), || ledger.reserve(1)).is_none());
+        assert!(!ledger.watch(hold.release_epoch(), 50, &mut second, w));
+        // Abort the oldest offer before claiming it. Its successor owns
+        // it before even a competing thread can observe a free byte.
+        drop(first);
+        assert!(ledger.reserve(1).is_none());
+        let claim = BudgetWait::attempt(second.as_deref(), || ledger.reserve(42)).unwrap();
+        assert_eq!(budget.used(), 92);
+        drop((claim, small, second, tiny, hold));
+        assert_eq!(budget.used(), 0);
+    }
+
+    #[cfg(all(any(feature = "tokio", feature = "blocking"), not(loom)))]
+    #[test]
+    fn z19_aging_ends_on_cancel_and_failed_claim_passes_room_on() {
+        let ledger = Ledger::new(Some(100));
+        let mut live = ledger.reserve(100).unwrap();
+        let (mut big, mut a, mut b) = (None, None, None);
+        let w = std::task::Waker::noop();
+        for (n, s) in [(90, &mut big), (50, &mut a), (50, &mut b)] {
+            assert!(!ledger.watch(live.release_epoch(), n, s, w));
+        }
+        assert!(live.resize(80));
+        assert_eq!(ledger.optional_room(&ledger.lock()), 0);
+        drop(big);
+        assert!(live.resize(40));
+        assert!(BudgetWait::attempt(a.as_deref(), || ledger.reserve(61)).is_none());
+        assert!(ledger.reserve(11).is_none());
+        let held = BudgetWait::attempt(b.as_deref(), || ledger.reserve(50)).unwrap();
+        assert_eq!(ledger.optional_room(&ledger.lock()), 10);
+        drop((live, held));
+        assert_eq!(ledger.snapshot().used, 0);
+    }
+
+    #[test]
+    fn pressure_edges_do_not_require_a_recipient() {
+        let budget = MemoryBudget::new(Some(1));
+        budget.on_pressure(None);
+        drop(budget.0.reserve(1).unwrap());
+        let state = budget.0.lock();
+        assert_eq!(state.sequence, 2);
+        assert!(state.host.as_ref().unwrap().recipient.is_none());
+        assert!(state.policy.is_none());
+    }
+
+    #[cfg(all(any(feature = "tokio", feature = "blocking"), not(loom)))]
+    #[test]
+    fn z19_pressure_coalesces_and_does_not_block_reentrant_limits() {
+        let budget = MemoryBudget::new(Some(100));
+        let (tx, rx) = std::sync::mpsc::channel();
+        let barrier = Arc::new(std::sync::Barrier::new(2));
+        let wait = barrier.clone();
+        let alias = budget.clone();
+        budget.on_pressure(Some(Arc::new(move |event| {
+            let _ = alias.used();
+            tx.send(event).unwrap();
+            if event.sequence == 1 {
+                wait.wait();
+            }
+        })));
+        assert!(budget.0.reserve(101).is_none());
+        assert!(!budget.pressure());
+        let held = budget.0.reserve(100).unwrap();
+        assert_eq!(rx.recv().unwrap().sequence, 1);
+        budget.set_limit(None).unwrap();
+        budget.set_limit(Some(100)).unwrap();
+        drop(held);
+        barrier.wait();
+        let edge = rx.recv().unwrap();
+        assert_eq!(
+            (edge.sequence, edge.pressure, edge.limit, edge.used),
+            (4, false, Some(100), 0)
+        );
+        assert_eq!(budget.0.lock().coalesced, 2);
+        budget.on_pressure(None);
+    }
+
+    #[cfg(all(any(feature = "tokio", feature = "blocking"), not(loom)))]
+    #[test]
+    fn shared_memory_relief_skips_resumed_sessions_and_orders_by_size() {
+        let budget = MemoryBudget::new(None);
+        let (tx, rx) = std::sync::mpsc::channel();
+        let mut live = Vec::new();
+        for bytes in [32, 128, 64, 256] {
+            let tx = tx.clone();
+            let token = Arc::new(());
+            budget.0.suspended(Suspended {
+                size: Box::new(move || Some(bytes)),
+                close: Box::new(move || tx.send(bytes).unwrap()),
+                alive: Arc::downgrade(&token),
+            });
+            live.push(token);
+        }
+        live.pop();
+        budget.set_limit(Some(0)).unwrap();
+        for bytes in [128, 64, 32] {
+            assert_eq!(rx.recv().unwrap(), bytes);
+        }
     }
 
     #[test]
     fn refusal_preserves_live_grants_and_limit() {
-        let ledger = Ledger::new(Some(900), None);
+        let ledger = Ledger::new(Some(900));
         let mut carrier = ledger.reserve(200).unwrap();
-        let (receive, window) = ledger.reserve_receive(100, 4, 100, 250).unwrap();
+        let (receive, window, ()) = ledger
+            .reserve_receive(|room| Some((100, room - 100, ())))
+            .unwrap();
         assert_eq!(window.bytes(), 600);
         assert_eq!(receive.bytes(), 100);
         assert!(Arc::ptr_eq(&receive.ledger, &ledger));
         assert_eq!(ledger.snapshot().available(), Some(0));
         assert!(!carrier.resize(201));
-        assert!(ledger.reserve_receive(0, 4, 1, 10).is_none());
+        assert!(ledger.reserve_receive(|_| Some((0, 4, ()))).is_none());
         assert!(!ledger.set_limit(Some(899)));
         assert_eq!(ledger.snapshot().used, 900);
         assert_eq!(ledger.snapshot().limit, Some(900));
@@ -1060,7 +3284,7 @@ mod tests {
 
     #[test]
     fn pressure_uses_the_live_sum_and_three_quarter_hysteresis() {
-        let ledger = Ledger::new(Some(100), None);
+        let ledger = Ledger::new(Some(100));
         let mut grant = ledger.reserve(100).unwrap();
         assert!(ledger.snapshot().pressure);
         assert!(grant.resize(75));
@@ -1075,7 +3299,7 @@ mod tests {
 
     #[test]
     fn competing_reservations_cannot_overcommit_a_domain() {
-        let ledger = Ledger::new(Some(100), None);
+        let ledger = Ledger::new(Some(100));
         let entered = std::sync::Barrier::new(3);
         let attempted = std::sync::Barrier::new(3);
         std::thread::scope(|scope| {
@@ -1092,5 +3316,23 @@ mod tests {
             assert_ne!(left.join().unwrap(), right.join().unwrap());
         });
         assert_eq!(ledger.snapshot().used, 0);
+    }
+    #[test]
+    fn z19_fixed_hook_and_paid_subscription() {
+        let budget = MemoryBudget::new(Some(1));
+        budget.on_pressure(Some(Arc::new(|_| {})));
+        budget.on_pressure(None);
+        assert_eq!(budget.used(), 0);
+        let mut cfg = crate::ListenerConfig {
+            memory_budget: Some(budget.clone()),
+            ..crate::ListenerConfig::default()
+        };
+        assert!(matches!(cfg.events(8), Err(ReserveError::Impossible)));
+        assert!(cfg.logger.is_none());
+        budget.set_limit(None).unwrap();
+        let events = cfg.events(8).unwrap();
+        assert!(budget.used() > 0);
+        events.close();
+        assert_eq!(budget.used(), 0);
     }
 }

@@ -949,15 +949,9 @@ impl MemberFaults {
         }
         state.sampled_rtt = Some(at);
         let source = state.source.clone()?;
-        Some(MemberRttObservation(Some((
-            source,
-            CarrierObservation {
-                at: Some(at),
-                rtt,
-                valid_for,
-                ..CarrierObservation::default()
-            },
-        ))))
+        let mut observation = CarrierObservation::measured(Some(at), Some(rtt), 0);
+        observation.valid_for = valid_for;
+        Some(MemberRttObservation(Some((source, observation))))
     }
 
     fn advance(&self, state: &mut MemberFaultState, now: Instant) -> Option<Instant> {
@@ -1207,12 +1201,10 @@ impl<D: Driver> ChoiceSource<D> {
                 .iter()
                 .filter_map(|rank| {
                     let candidate = &*rank.candidate;
-                    self.dial_after
-                        .blocked(candidate.id.as_ref()?, now)
-                        .or_else(|| {
-                            self.cache
-                                .next_candidate_retry(candidate.key(), candidate, false, None)
-                        })
+                    self.dial_after.blocked(candidate.id.as_ref()?, now).max(
+                        self.cache
+                            .next_candidate_retry(candidate.key(), candidate, false, None),
+                    )
                 })
                 .min()
                 .unwrap_or(deadline)

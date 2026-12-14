@@ -219,46 +219,53 @@ fn run_handshake(v: &Value, framing: Framing) {
         "wire_message"
     };
 
-    let (hello, await_reply) = initiator(v, framing).unwrap().write_hello(&p(0)).unwrap();
-    check_step(name, &msgs[0], &hello, framing, await_reply.transcript());
     let reply_wire = hx(&msgs[1], key);
-    let verify = await_reply
-        .read_reply(cut(framing, &reply_wire).unwrap())
-        .unwrap();
-    assert_eq!(
-        verify.payload().as_bytes(),
-        p(1),
-        "{name}: i reads payload 2"
-    );
-    check_read(name, &msgs[1], verify.payload());
-    check_step(name, &msgs[1], &reply_wire, framing, verify.transcript());
-    check_verify(
-        name,
-        v.get("verify_server"),
-        verify.peer_static(),
-        |k, r| verify.check_proof(k, r),
-    );
-    let finish = verify.accept();
-    // A message over the handshake message floor of 8192 bytes is read, never written.
-    let too_large = hx(&msgs[2], key).len() > 8192;
-    let init_done = if too_large {
-        assert!(
-            matches!(finish.write_finish(&p(2)), Err(Error::TooLarge)),
-            "{name}: a Finish over the floor is too_large"
-        );
-        None
-    } else {
-        let (f, d) = match signer(&msgs[2]) {
-            Some(k) => {
-                let s = finish.write_finish_signed(&p(2)).unwrap();
-                let sig = sign(name, &msgs[2], &k, s.message());
-                s.finish(&sig).unwrap()
+    // A message 1 with an item this end does not know is never written here: only the
+    // responder half runs, which skips the item.
+    let init_done = match initiator(v, framing).unwrap().write_hello(&p(0)) {
+        Err(Error::InvalidConfig) if has_unknown_item(&p(0), &[0, 2]) => None,
+        hello => {
+            let (hello, await_reply) = hello.unwrap();
+            check_step(name, &msgs[0], &hello, framing, await_reply.transcript());
+            let verify = await_reply
+                .read_reply(cut(framing, &reply_wire).unwrap())
+                .unwrap();
+            assert_eq!(
+                verify.payload().as_bytes(),
+                p(1),
+                "{name}: i reads payload 2"
+            );
+            check_read(name, &msgs[1], verify.payload());
+            check_step(name, &msgs[1], &reply_wire, framing, verify.transcript());
+            check_verify(
+                name,
+                v.get("verify_server"),
+                verify.peer_static(),
+                |k, r| verify.check_proof(k, r),
+            );
+            let finish = verify.accept();
+            // A message over the handshake message floor of 8192 bytes is read, never written.
+            let too_large = hx(&msgs[2], key).len() > 8192;
+            if too_large {
+                assert!(
+                    matches!(finish.write_finish(&p(2)), Err(Error::TooLarge)),
+                    "{name}: a Finish over the floor is too_large"
+                );
+                None
+            } else {
+                let (f, d) = match signer(&msgs[2]) {
+                    Some(k) => {
+                        let s = finish.write_finish_signed(&p(2)).unwrap();
+                        let sig = sign(name, &msgs[2], &k, s.message());
+                        s.finish(&sig).unwrap()
+                    }
+                    None => finish.write_finish(&p(2)).unwrap(),
+                };
+                check_step(name, &msgs[2], &f, framing, d.transcript());
+                check_complete(v, &d);
+                Some(d)
             }
-            None => finish.write_finish(&p(2)).unwrap(),
-        };
-        check_step(name, &msgs[2], &f, framing, d.transcript());
-        check_complete(v, &d);
-        Some(d)
+        }
     };
 
     let (reply, payload) = responder(v, framing, &hx(&msgs[0], key)).unwrap();
@@ -588,4 +595,30 @@ fn derive_establish() {
         count += 1;
     }
     println!("derive establish: {count} vectors");
+}
+
+/// Whether a payload carries an item whose type is not among `known`.
+fn has_unknown_item(b: &[u8], known: &[u64]) -> bool {
+    fn varint(b: &[u8], at: &mut usize) -> Option<u64> {
+        let first = *b.get(*at)?;
+        let n = 1usize << (first >> 6);
+        let bytes = b.get(*at..*at + n)?;
+        *at += n;
+        Some(
+            bytes[1..]
+                .iter()
+                .fold(u64::from(first & 0x3f), |v, &x| v << 8 | u64::from(x)),
+        )
+    }
+    let mut at = 0;
+    while at < b.len() {
+        let (Some(typ), Some(len)) = (varint(b, &mut at), varint(b, &mut at)) else {
+            return false;
+        };
+        if !known.contains(&typ) {
+            return true;
+        }
+        at += usize::try_from(len).unwrap_or(usize::MAX);
+    }
+    false
 }

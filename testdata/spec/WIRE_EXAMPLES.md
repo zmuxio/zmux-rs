@@ -14,18 +14,18 @@ format, byte strings in hex), a field table, and the complete record
 
 ### 1.1 Transport parameters of a zmux endpoint
 
-The first record of a bootstrap pipe: QX_TRANSPORT_PARAMETERS with the recommended values, `max_incoming_uni_streams` configured to 256 (unset, it would send 16 and raise the limit to 256 on the first accept), `zmux_max_lanes` with Max Lanes 258 and a Lane Key (a fixed example here; an endpoint chooses it at random for each session), and one GREASE parameter (31 x 3 + 27 = 120).
+The first record of a bootstrap pipe: QX_TRANSPORT_PARAMETERS with the recommended values, `zmux_max_lanes` with Max Lanes 258 and a Lane Key (a fixed example here; an endpoint chooses it at random for each session), and one GREASE parameter (31 x 3 + 27 = 120).
 
 <!-- zmux-example tp-zmux-default -->
 ```json
-{"id": "tp-zmux-default", "record": [{"type": "QX_TRANSPORT_PARAMETERS", "params": [{"id": "max_idle_timeout", "value": 30000}, {"id": "initial_max_data", "value": 1048576}, {"id": "initial_max_stream_data_bidi_local", "value": 262144}, {"id": "initial_max_stream_data_bidi_remote", "value": 262144}, {"id": "initial_max_stream_data_uni", "value": 262144}, {"id": "initial_max_streams_bidi", "value": 256}, {"id": "initial_max_streams_uni", "value": 256}, {"id": "reset_stream_at", "value": null}, {"id": "zmux_datagram_family", "value": null}, {"id": "zmux_goaway", "value": null}, {"id": "zmux_preamble", "value": 4096}, {"id": "zmux_priority", "value": null}, {"id": "zmux_pipe_ack", "value": null}, {"id": "zmux_max_lanes", "value": {"max_lanes": 258, "lane_key": "8d2f6a01c7e4b35a90f1d26e4b7c0a39"}}, {"id": "max_record_size", "value": 65535}, {"id": 120, "raw": "9a7b"}]}]}
+{"id": "tp-zmux-default", "record": [{"type": "QX_TRANSPORT_PARAMETERS", "params": [{"id": "max_idle_timeout", "value": 30000}, {"id": "initial_max_data", "value": 1048576}, {"id": "initial_max_stream_data_bidi_local", "value": 262144}, {"id": "initial_max_stream_data_bidi_remote", "value": 262144}, {"id": "initial_max_stream_data_uni", "value": 262144}, {"id": "initial_max_streams_bidi", "value": 128}, {"id": "initial_max_streams_uni", "value": 16}, {"id": "reset_stream_at", "value": null}, {"id": "zmux_family", "value": null}, {"id": "zmux_goaway", "value": null}, {"id": "zmux_preamble", "value": 4096}, {"id": "zmux_priority", "value": null}, {"id": "zmux_pipe_ack", "value": null}, {"id": "zmux_max_lanes", "value": {"max_lanes": 258, "lane_key": "8d2f6a01c7e4b35a90f1d26e4b7c0a39"}}, {"id": "max_record_size", "value": 65535}, {"id": 120, "raw": "9a7b"}]}]}
 ```
 
 | Field | Bytes | Value |
 |---|---|---|
-| Record Size | `40 76` | 118 |
+| Record Size | `40 75` | 117 |
 | Type | `ff 51 53 30 0d 0a 0d 0a` | 0x3f5153300d0a0d0a QX_TRANSPORT_PARAMETERS |
-| Length | `40 6c` | 108 |
+| Length | `40 6b` | 107 |
 |   max_idle_timeout: ID | `01` | 0x1 |
 |   max_idle_timeout: Length | `04` | 4 |
 |   max_idle_timeout: Value | `80 00 75 30` | 30000 |
@@ -43,14 +43,14 @@ The first record of a bootstrap pipe: QX_TRANSPORT_PARAMETERS with the recommend
 |   initial_max_stream_data_uni: Value | `80 04 00 00` | 262144 |
 |   initial_max_streams_bidi: ID | `08` | 0x8 |
 |   initial_max_streams_bidi: Length | `02` | 2 |
-|   initial_max_streams_bidi: Value | `41 00` | 256 |
+|   initial_max_streams_bidi: Value | `40 80` | 128 |
 |   initial_max_streams_uni: ID | `09` | 0x9 |
-|   initial_max_streams_uni: Length | `02` | 2 |
-|   initial_max_streams_uni: Value | `41 00` | 256 |
+|   initial_max_streams_uni: Length | `01` | 1 |
+|   initial_max_streams_uni: Value | `10` | 16 |
 |   reset_stream_at: ID | `1d` | 0x1d |
 |   reset_stream_at: Length | `00` | 0 |
-|   zmux_datagram_family: ID | `a7 e7 a0 42` | 0x27e7a042 |
-|   zmux_datagram_family: Length | `00` | 0 |
+|   zmux_family: ID | `a7 e7 a0 42` | 0x27e7a042 |
+|   zmux_family: Length | `00` | 0 |
 |   zmux_goaway: ID | `84 52 8a 5f` | 0x4528a5f |
 |   zmux_goaway: Length | `00` | 0 |
 |   zmux_preamble: ID | `84 39 e0 7a` | 0x439e07a |
@@ -71,10 +71,10 @@ The first record of a bootstrap pipe: QX_TRANSPORT_PARAMETERS with the recommend
 |   GREASE (31*3+27): Value | `9a 7b` | opaque |
 
 ```hex
-4076ff5153300d0a0d0a406c0104800075300404801000000504800400000604
-8004000007048004000008024100090241001d00a7e7a0420084528a5f008439
-e07a025000b1e7139d00b4b4762100a7856ef01241028d2f6a01c7e4b35a90f1
-d26e4b7c0a39c571c59429cd0845048000ffff4078029a7b
+4075ff5153300d0a0d0a406b0104800075300404801000000504800400000604
+80040000070480040000080240800901101d00a7e7a0420084528a5f008439e0
+7a025000b1e7139d00b4b4762100a7856ef01241028d2f6a01c7e4b35a90f1d2
+6e4b7c0a39c571c59429cd0845048000ffff4078029a7b
 ```
 
 ### 1.2 Transport parameters of a plain QMux peer
@@ -111,7 +111,7 @@ zmux_role auto with nonce 0x0123456789abcdef; zmux_multipath with the PSK flag, 
 
 <!-- zmux-example tp-zmux-multipath -->
 ```json
-{"id": "tp-zmux-multipath", "record": [{"type": "QX_TRANSPORT_PARAMETERS", "params": [{"id": "zmux_datagram_family", "value": null}, {"id": "zmux_role", "value": {"role": "auto", "nonce": 81985529216486895}}, {"id": "zmux_multipath", "value": {"flags": 4, "nonce": "ffeeddccbbaa99887766554433221100", "locator": "4c4f43414c"}}, {"id": "zmux_session_crypto", "value": {"suites": [1, 2], "groups": [1, 2]}}, {"id": "zmux_ack_threshold", "value": 65536}, {"id": "zmux_max_ack_delay", "value": 25}, {"id": "zmux_resume", "value": 30000}]}]}
+{"id": "tp-zmux-multipath", "record": [{"type": "QX_TRANSPORT_PARAMETERS", "params": [{"id": "zmux_family", "value": null}, {"id": "zmux_role", "value": {"role": "auto", "nonce": 81985529216486895}}, {"id": "zmux_multipath", "value": {"flags": 4, "nonce": "ffeeddccbbaa99887766554433221100", "locator": "4c4f43414c"}}, {"id": "zmux_session_crypto", "value": {"suites": [1, 2], "groups": [1, 2]}}, {"id": "zmux_ack_threshold", "value": 65536}, {"id": "zmux_max_ack_delay", "value": 25}, {"id": "zmux_resume", "value": 30000}]}]}
 ```
 
 | Field | Bytes | Value |
@@ -119,8 +119,8 @@ zmux_role auto with nonce 0x0123456789abcdef; zmux_multipath with the PSK flag, 
 | Record Size | `40 5c` | 92 |
 | Type | `ff 51 53 30 0d 0a 0d 0a` | 0x3f5153300d0a0d0a QX_TRANSPORT_PARAMETERS |
 | Length | `40 52` | 82 |
-|   zmux_datagram_family: ID | `a7 e7 a0 42` | 0x27e7a042 |
-|   zmux_datagram_family: Length | `00` | 0 |
+|   zmux_family: ID | `a7 e7 a0 42` | 0x27e7a042 |
+|   zmux_family: Length | `00` | 0 |
 |   zmux_role: ID | `97 24 02 07` | 0x17240207 |
 |   zmux_role: Length | `09` | 9 |
 |   zmux_role: Value | `02 01 23 45 67 89 ab cd ef` | role auto, nonce 81985529216486895 |
@@ -175,7 +175,7 @@ A client with remembered plain QMux parameters sends STREAM data in carrier 0-RT
 
 <!-- zmux-example early-data -->
 ```json
-{"id": "early-data", "record": [{"type": "QX_TRANSPORT_PARAMETERS", "params": [{"id": "initial_max_data", "value": 1048576}, {"id": "zmux_datagram_family", "value": null}]}, {"type": "STREAM", "id": 0, "off": 0, "data": "474554", "fin": true}]}
+{"id": "early-data", "record": [{"type": "QX_TRANSPORT_PARAMETERS", "params": [{"id": "initial_max_data", "value": 1048576}, {"id": "zmux_family", "value": null}]}, {"type": "STREAM", "id": 0, "off": 0, "data": "474554", "fin": true}]}
 ```
 
 | Field | Bytes | Value |
@@ -186,8 +186,8 @@ A client with remembered plain QMux parameters sends STREAM data in carrier 0-RT
 |   initial_max_data: ID | `04` | 0x4 |
 |   initial_max_data: Length | `04` | 4 |
 |   initial_max_data: Value | `80 10 00 00` | 1048576 |
-|   zmux_datagram_family: ID | `a7 e7 a0 42` | 0x27e7a042 |
-|   zmux_datagram_family: Length | `00` | 0 |
+|   zmux_family: ID | `a7 e7 a0 42` | 0x27e7a042 |
+|   zmux_family: Length | `00` | 0 |
 | Type | `0b` | 0xb STREAM (LEN|FIN) |
 | Stream ID | `00` | 0 |
 | Length | `03` | 3 |

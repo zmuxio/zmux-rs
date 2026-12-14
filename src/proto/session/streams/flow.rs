@@ -11,8 +11,7 @@ use super::super::stream::{RecvState, StreamKey};
 use super::super::tuner::LazyTuner;
 use super::Streams;
 
-/// The regular update floor.
-const UPDATE_FLOOR: u64 = 256 * 1024;
+use super::super::tuner::regular_delta;
 
 /// The regular-update and blocked-liveness rules: whether released credit `unsent`
 /// (C - L > 0) must be sent now, given the window, the peer's remaining
@@ -23,7 +22,7 @@ fn credit_due(unsent: u64, window: u64, remaining: u64, blocked_reported: bool) 
     // max(W/16, 256 KiB)) released. Blocked liveness:
     // a blocked peer gets any credit at once; a nearly blocked one from a
     // minimum increment on.
-    unsent >= quarter.min((window / 16).max(UPDATE_FLOOR))
+    unsent >= regular_delta(window)
         || remaining == 0
         || blocked_reported
         || (remaining < quarter && unsent >= quarter.min(32 * 1024))
@@ -207,13 +206,6 @@ impl RemoteDir {
     }
 }
 
-/// The point at which buffered data can replenish the receive window.
-#[derive(Debug, PartialEq, Eq)]
-enum ReleasePoint {
-    Receipt,
-    Consumption,
-}
-
 /// Session-level receive flow control.
 #[derive(Debug)]
 pub(in super::super) struct RecvFlow {
@@ -222,8 +214,6 @@ pub(in super::super) struct RecvFlow {
     /// The session window W (auto-tuned).
     pub(in super::super) window: u64,
     pub(in super::super) initial_window: u64,
-    /// A shared domain reuses credit when the application consumes bytes.
-    release_point: ReleasePoint,
     /// Sum over streams of max(received, final size).
     pub(in super::super) used: u64,
     /// Bytes consumed or known to be unable to occupy receive storage.
@@ -233,7 +223,7 @@ pub(in super::super) struct RecvFlow {
     protected_history: u64,
     /// Credit released.
     pub(in super::super) released: u64,
-    /// Bytes received at or above the buffer cap, not released yet.
+    /// Unread bytes still awaiting replacement funding or cap room.
     pub(in super::super) held: u64,
     /// The buffer cap was reached; window growth stops until the buffered
     /// bytes fall below half of it.
@@ -255,7 +245,6 @@ impl RecvFlow {
             limit_sent: window,
             window,
             initial_window: window,
-            release_point: ReleasePoint::Receipt,
             used: 0,
             settled: 0,
             protected_history: 0,
@@ -292,7 +281,6 @@ impl RecvFlow {
 
     /// Advertised positions that may still require backing. Highest stream
     /// offsets include gaps, so the sum of those offsets cannot be used here.
-    #[cfg(test)]
     pub(in super::super) fn unbacked_credit(&self) -> u64 {
         self.unsettled(self.limit_sent)
             .saturating_sub(self.buffered)
@@ -316,17 +304,9 @@ impl RecvFlow {
         fresh_buffered: u64,
         fresh_consumed: u64,
     ) {
-        if fresh_buffered > 0 {
-            if self.buffered < cap && self.release_point == ReleasePoint::Receipt {
-                self.released += fresh_buffered;
-            } else {
-                self.held += fresh_buffered;
-            }
-        }
+        self.held += fresh_buffered;
         self.buffered += buffered;
-        if self.buffered >= cap {
-            self.at_cap = true;
-        }
+        self.refresh_cap(cap);
         self.released += fresh_consumed;
         self.settled += fresh_consumed;
         self.check_credit();
@@ -335,22 +315,32 @@ impl RecvFlow {
     /// `n` bytes left stream buffers; under memory `pressure` held credit
     /// is released only as it is consumed.
     pub(super) fn consumed(&mut self, cap: u64, n: u64, pressure: bool) {
+        let funded = self.credit();
         self.buffered -= n;
         self.settled += n;
         let from_held = n.min(self.held);
         self.held -= from_held;
         self.released += from_held;
-        if self.buffered < cap
-            && self.held > 0
-            && !pressure
-            && self.release_point == ReleasePoint::Receipt
-        {
-            self.released += self.held;
-            self.held = 0;
+        if pressure && self.window > self.initial_window {
+            self.window = self
+                .initial_window
+                .max(funded.saturating_sub(self.released));
         }
-        if self.buffered < cap / 2 {
+        self.refresh_cap(cap);
+        self.check_credit();
+    }
+
+    fn refresh_cap(&mut self, cap: u64) {
+        if self.buffered >= cap {
+            self.at_cap = true;
+        } else if self.buffered < cap.div_ceil(2) {
             self.at_cap = false;
         }
+    }
+
+    fn release_held(&mut self, funded: u64) {
+        self.held -= funded;
+        self.released += funded;
         self.check_credit();
     }
 
@@ -375,13 +365,20 @@ impl RecvFlow {
     /// `MAX_DATA` was written with `value`: the credit loop's entry when it
     /// raised the limit, and whether the peer was (nearly) blocked at the
     /// previous limit (a bottleneck, copied in a multipath session).
-    pub(super) fn update_written(&mut self, value: u64, now: Instant) -> bool {
+    pub(super) fn update_written(
+        &mut self,
+        value: u64,
+        now: Instant,
+        domain: Option<&std::sync::Arc<crate::proto::memory::Ledger>>,
+    ) -> bool {
         let remaining = self.limit_sent.saturating_sub(self.used);
         let bottleneck = remaining < self.window / 4 || self.blocked_seen == Some(self.limit_sent);
         let old = self.limit_sent;
         self.limit_sent = value;
         if value > old {
-            self.tuner.sent(old, self.used, now);
+            self.tuner.window(self.window, old, now);
+            self.tuner
+                .sent(old, self.used, self.blocked_seen.take(), now, domain);
         }
         bottleneck
     }
@@ -401,6 +398,7 @@ impl RecvFlow {
         pipe_rtt: Option<Duration>,
     ) -> Option<Duration> {
         let used = self.used;
+        self.tuner.window(self.window, self.limit_sent, now);
         self.tuner.on_data(used, now, rtt, pipe_rtt)
     }
 }
@@ -408,6 +406,10 @@ impl RecvFlow {
 /// Session-level send flow control.
 #[derive(Debug, Default)]
 pub(in super::super) struct SendFlow {
+    pub(in super::super) preamble_unsent: u64,
+    pub(in super::super) flight: (u64, u64),
+    pub(in super::super) reserved: u64,
+
     /// The peer's `MAX_DATA`.
     pub(in super::super) max: u64,
     /// Bytes counted against it.
@@ -498,7 +500,12 @@ impl Streams {
     /// `MAX_DATA` was written with `value` at `now`: whether the limit it
     /// raised was a bottleneck.
     pub(in super::super) fn max_data_written(&mut self, value: u64, now: Instant) -> bool {
-        self.recv_flow.update_written(value, now)
+        let old = self.recv_flow.unbacked_credit();
+        let blocked = self
+            .recv_flow
+            .update_written(value, now, self.chunks.domain.as_ref());
+        self.sync_received(old, 0, 0);
+        blocked
     }
 
     /// The outstanding part of a limited increase waits for a new grant.
@@ -581,8 +588,8 @@ impl Streams {
 
     // ---- session flow control ------------------------------------------------
 
-    pub(super) fn reuse_receive_credit_on_consumption(&mut self) {
-        self.recv_flow.release_point = ReleasePoint::Consumption;
+    pub(in super::super) fn release_held(&mut self, funded: u64) {
+        self.recv_flow.release_held(funded);
     }
 
     /// Bytes received on streams (see [`RecvFlow::received`]), `cap` the
@@ -594,19 +601,42 @@ impl Streams {
         fresh_buffered: u64,
         fresh_consumed: u64,
     ) {
+        let old = self.recv_flow.unbacked_credit();
         self.recv_flow
             .received(cap, buffered, fresh_buffered, fresh_consumed);
+        self.sync_received(old, buffered, 0);
     }
 
     /// `n` bytes left stream buffers (read, or discarded by a stop or
     /// release), `cap` the session receive buffer cap.
     pub(in super::super) fn credit_consumed(&mut self, cap: u64, n: u64) {
         let pressure = self.memory_pressure;
+        let old = self.recv_flow.unbacked_credit();
         self.recv_flow.consumed(cap, n, pressure);
+        self.sync_received(old, 0, n);
     }
 
     pub(in super::super) fn replace_protected_history(&mut self, previous: u64, current: u64) {
+        if previous == current {
+            return;
+        }
+        let old = self.recv_flow.unbacked_credit();
         self.recv_flow.replace_protected_history(previous, current);
+        self.sync_received(old, 0, 0);
+    }
+
+    fn sync_received(&mut self, old: u64, added: u64, removed: u64) {
+        if let Some(domain) = &self.chunks.domain {
+            domain.update_flow(|g| {
+                g.recv_buffered = g.recv_buffered - removed + added;
+                g.outstanding_credit =
+                    g.outstanding_credit - old + self.recv_flow.unbacked_credit();
+            });
+        }
+    }
+
+    pub(in super::super) fn refresh_receive_cap(&mut self, cap: u64) {
+        self.recv_flow.refresh_cap(cap);
     }
 
     /// Decides whether `MAX_DATA` is due.
@@ -620,14 +650,22 @@ impl Streams {
         self.check_session_credit();
     }
 
+    pub(in super::super) fn session_proposal(
+        &mut self,
+        rtt: Option<Duration>,
+        b: Duration,
+        paused: bool,
+    ) -> Option<u64> {
+        self.recv_flow
+            .tuner
+            .proposal(rtt, b, self.recv_flow.window, paused)
+    }
+
     /// Whether auto-tuning is paused: at the buffer cap until the buffered
     /// bytes fall below half of it, or under
     /// the listener's memory pressure.
     pub(in super::super) fn growth_paused(&self) -> bool {
-        self.recv_flow.at_cap
-            || self.memory_pressure
-            || (self.recv_flow.release_point == ReleasePoint::Consumption
-                && self.recv_flow.buffered >= self.recv_flow.window / 2)
+        self.recv_flow.at_cap || self.memory_pressure
     }
 
     /// `increase` more bytes count against the session's receive credit.
@@ -636,11 +674,12 @@ impl Streams {
         self.recv_flow.used += increase;
     }
 
-    /// `DATA_BLOCKED` from the peer at `limit`, new: auto-tuning learns of
-    /// it and credit may be due.
+    /// `DATA_BLOCKED` from the peer at `limit`, new: credit may be due.
     pub(in super::super) fn data_blocked_received(&mut self, limit: u64) {
+        if limit != self.recv_flow.limit_sent {
+            return;
+        }
         self.recv_flow.blocked_seen = Some(limit);
-        self.recv_flow.tuner.on_blocked(limit);
         self.check_session_credit();
     }
 
@@ -657,13 +696,34 @@ impl Streams {
     ) -> [Option<Duration>; 2] {
         let mut samples = [None, None];
         if let Some(r) = self.slab.get_mut(key).and_then(|s| s.recv.as_mut()) {
-            if r.tuner.is_empty() {
-                r.tuner.install(self.spare.tuner());
+            if r.tuner.is_empty() && r.first_arrival.is_none() && pipe_rtt.is_none() {
+                r.first_arrival = Some((now, off));
+            } else {
+                r.ensure_tuner(|| self.index.get_or_insert_default().spare.tuner());
+                r.tuner.window(r.window, r.limit, now);
+                samples[0] = r.tuner.on_data(off, now, rtts.0, pipe_rtt);
             }
-            samples[0] = r.tuner.on_data(off, now, rtts.0, pipe_rtt);
         }
         samples[1] = self.recv_flow.on_data(now, rtts.1, pipe_rtt);
         samples
+    }
+
+    /// New bytes below the high-water mark update only the RTT of the
+    /// carrying pipes, in both scopes. Duplicates supply no evidence.
+    pub(in super::super) fn activate_class(&mut self, key: StreamKey, generation: u64) {
+        if let Some(r) = self.slab.get_mut(key).and_then(|s| s.recv.as_mut()) {
+            r.ensure_tuner(|| self.index.get_or_insert_default().spare.tuner());
+            r.tuner.class_generation(generation);
+        }
+        self.recv_flow.tuner.class_generation(generation);
+    }
+
+    pub(in super::super) fn autotune_gap(&mut self, key: StreamKey, rtt: Duration, now: Instant) {
+        if let Some(r) = self.slab.get_mut(key).and_then(|s| s.recv.as_mut()) {
+            r.ensure_tuner(|| self.index.get_or_insert_default().spare.tuner());
+            r.tuner.observe_pipe(rtt, now);
+        }
+        self.recv_flow.tuner.observe_pipe(rtt, now);
     }
 
     /// A stream's credit-loop entry for an update that raised its limit.
@@ -674,18 +734,18 @@ impl Streams {
         now: Instant,
     ) {
         if let Some(r) = self.slab.get_mut(key).and_then(|s| s.recv.as_mut()) {
-            if r.tuner.is_empty() {
-                r.tuner.install(self.spare.tuner());
+            r.ensure_tuner(|| self.index.get_or_insert_default().spare.tuner());
+            r.tuner.window(r.window, old, now);
+            r.tuner.sent(
+                old,
+                r.received,
+                r.cold().blocked_seen,
+                now,
+                self.chunks.domain.as_ref(),
+            );
+            if r.cold().blocked_seen.is_some() {
+                r.cold_mut().blocked_seen = None;
             }
-            let highest = r.received;
-            r.tuner.sent(old, highest, now);
-        }
-    }
-
-    /// `STREAM_DATA_BLOCKED` at `limit` for a stream.
-    pub(in super::super) fn autotune_blocked(&mut self, key: StreamKey, limit: u64) {
-        if let Some(r) = self.recv_mut(key) {
-            r.tuner.on_blocked(limit);
         }
     }
 
@@ -731,8 +791,7 @@ impl Streams {
         r.cold_mut().stopped = Some(code);
         let dropped = r.drop_all(store);
         r.discard_arrival_data();
-        self.recv_flow
-            .replace_protected_history(0, r.protected_history());
+        let history = r.protected_history();
         r.read_offset = r.received.max(r.read_offset);
         r.contig = r.contig.max(r.read_offset);
         let was = std::mem::replace(&mut r.update_pending, false);
@@ -744,6 +803,7 @@ impl Streams {
             _ => r.stop_pending = true,
         }
         let stop_pending = r.stop_pending;
+        self.replace_protected_history(0, history);
         if was {
             self.stream_updates -= 1;
         }
@@ -776,30 +836,24 @@ impl Streams {
     #[inline]
     pub(in super::super) fn sent(&mut self, n: u64, app: u64) {
         self.send_flow.used += n;
-        self.send_flow.buffered -= app;
+        self.sync_unsent(0, app);
     }
 
-    /// `n` written bytes were dropped unsent (a reset or a failure).
-    #[inline]
-    pub(in super::super) fn drop_unsent(&mut self, n: u64) {
-        self.send_flow.buffered -= n;
+    /// Sole transfer point for application bytes entering or leaving the queue.
+    pub(in super::super) fn sync_unsent(&mut self, added: u64, removed: u64) {
+        self.send_flow.buffered = self.send_flow.buffered - removed + added;
+        if let Some(domain) = &self.chunks.domain {
+            domain.update_flow(|g| g.send_buffered = g.send_buffered - removed + added);
+        }
     }
 
     /// Writes `data` to a stream's sending part, copied into its buffer.
     #[inline]
-    pub(in super::super) fn write_slice(
-        &mut self,
-        key: StreamKey,
-        data: &[u8],
-        send_buffer: u64,
-    ) -> Option<usize> {
-        // Multipath may grow its effective send buffer above the configured
-        // starting value. Retain anchors up to the same current bound.
-        self.chunks.set_limit(send_buffer);
+    pub(in super::super) fn write_slice(&mut self, key: StreamKey, data: &[u8]) -> Option<usize> {
         let send = self.slab.get_mut(key)?.send.as_mut()?;
         let n = send.buf.push_slice(data, &mut self.chunks);
         send.written += n as u64;
-        self.send_flow.buffered += n as u64;
+        self.sync_unsent(n as u64, 0);
         Some(n)
     }
 
@@ -808,7 +862,22 @@ impl Streams {
     pub(in super::super) fn write_bytes(
         &mut self,
         key: StreamKey,
-        data: super::super::Chunk,
+        data: &mut super::super::Chunk,
+    ) -> Option<bool> {
+        let n = data.len() as u64;
+        let accepted = self.stage_bytes(key, data)?;
+        if accepted {
+            self.sync_unsent(n, 0);
+        }
+        Some(accepted)
+    }
+
+    /// Install the bytes before publishing the ordinary write or the
+    /// transfer from an existing reservation.
+    pub(in super::super) fn stage_bytes(
+        &mut self,
+        key: StreamKey,
+        data: &mut super::super::Chunk,
     ) -> Option<bool> {
         let n = data.len() as u64;
         let send = self.slab.get_mut(key)?.send.as_mut()?;
@@ -816,7 +885,6 @@ impl Streams {
             return Some(false);
         }
         send.written += n;
-        self.send_flow.buffered += n;
         Some(true)
     }
 }
@@ -861,19 +929,21 @@ mod tests {
         let mut f = RecvFlow::new(4000);
         // Below the cap: released at once, whether read or not.
         f.received(CAP, 600, 600, 0);
+        f.release_held(600);
         assert_eq!((f.released, f.held, f.at_cap), (600, 0, false));
-        // A chunk that starts below the cap is released whole.
+        // Only the funded prefix fits below the cap.
         f.received(CAP, 500, 500, 0);
+        f.release_held(400);
         assert_eq!(
             (f.released, f.held, f.buffered, f.at_cap),
-            (1100, 0, 1100, true)
+            (1000, 100, 1100, true)
         );
         // At the cap: held.
         f.received(CAP, 300, 300, 0);
-        assert_eq!((f.released, f.held), (1100, 300));
+        assert_eq!((f.released, f.held), (1000, 400));
         // Reading releases what was held, in order, as it is consumed...
         f.consumed(CAP, 50, true);
-        assert_eq!((f.released, f.held), (1150, 250));
+        assert_eq!((f.released, f.held), (1050, 350));
         // ... and, without memory pressure, all of it once below the cap.
         f.consumed(CAP, 450, false);
         assert_eq!((f.buffered, f.released, f.held), (900, 1400, 0));

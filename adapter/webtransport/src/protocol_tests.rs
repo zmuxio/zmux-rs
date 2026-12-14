@@ -475,3 +475,25 @@ async fn finished_streams_return_real_quic_credit() {
     .await
     .unwrap();
 }
+
+#[tokio::test]
+async fn close_capsule_without_fin_times_out() {
+    let fixture = Wt::new(&Options::default());
+    let (client, server) = connected(&fixture).await;
+    let client = tokio::spawn(Session::connect(client, fixture.url.clone()));
+    let mut request = Request::accept(server).await.unwrap();
+    h3::write_response(&mut request.connect.stream().0, StatusCode::OK)
+        .await
+        .unwrap();
+    let session = client.await.unwrap().unwrap();
+    let mut body = Vec::new();
+    h3::put(&mut body, WT_CLOSE_SESSION);
+    body.extend_from_slice(&[4, 0, 0, 0, 42]);
+    h3::write_frame(&mut request.connect.stream().0, h3::DATA, body)
+        .await
+        .unwrap();
+    let end = tokio::time::timeout(Duration::from_secs(5), session.closed())
+        .await
+        .unwrap();
+    assert!(matches!(end, SessionEnd::Failed(_)));
+}

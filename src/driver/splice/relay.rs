@@ -62,6 +62,7 @@ pub fn controlled_splice(
 }
 
 /// Construct a controlled splice of two streams carrying capsules.
+/// Uses the per-direction packet policies described in [`super::splice_packets`].
 ///
 /// # Errors
 ///
@@ -691,6 +692,7 @@ struct Relay<'a> {
     assembly: Option<Assembly>,
     dg_wait: Option<WaitSlot<'a, Tokio>>,
     dg_options: DatagramSendOptions,
+    packet_policy: SendPolicy,
     source_offset: u64,
     output_start: u64,
     complete_output: u64,
@@ -730,9 +732,17 @@ impl<'a> Relay<'a> {
         mut commands: Option<Inbox>,
     ) -> Self {
         let forwarding = opts.forwarding;
-        let (limiter, dg_options) = match route {
-            SpliceRoute::AtoB => (&forwarding.a_to_b, forwarding.a_to_b_datagrams),
-            SpliceRoute::BtoA => (&forwarding.b_to_a, forwarding.b_to_a_datagrams),
+        let (limiter, dg_options, packet_policy) = match route {
+            SpliceRoute::AtoB => (
+                &forwarding.a_to_b,
+                forwarding.a_to_b_datagrams,
+                forwarding.a_to_b_packets,
+            ),
+            SpliceRoute::BtoA => (
+                &forwarding.b_to_a,
+                forwarding.b_to_a_datagrams,
+                forwarding.b_to_a_packets,
+            ),
         };
         let (hooks, label, mirror) = match (route, opts.policy) {
             (SpliceRoute::AtoB, Some(policy)) => (
@@ -813,6 +823,7 @@ impl<'a> Relay<'a> {
             assembly: None,
             dg_wait: Some(r.splice_datagram_slot()),
             dg_options,
+            packet_policy,
             source_offset: r.meter().bytes_read(),
             output_start,
             complete_output: output_start,
@@ -1734,7 +1745,7 @@ impl<'a> Relay<'a> {
 
     fn datagram_policy(&self) -> SendPolicy {
         if self.packets && self.source.open() && self.end.is_none() {
-            SendPolicy::PreferDatagram
+            self.packet_policy
         } else {
             SendPolicy::DatagramOnly
         }

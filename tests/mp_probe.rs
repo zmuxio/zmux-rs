@@ -7,6 +7,8 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, Instant};
 
+#[path = "common/budgets.rs"]
+mod budgets;
 #[path = "common/mp_net.rs"]
 mod mp_net;
 
@@ -453,14 +455,9 @@ fn the_bootstrap_pipe_draws_its_first_wait_from_the_whole_interval() {
 }
 
 fn install_probe_shaper(core: &mut SessionCore, factory: Arc<dyn zmux::shaping::Factory>) {
-    use zmux::shaping::{Budget, ProfileLimits};
     core.set_shaper_budgeted(
         Some(factory),
-        Budget::new(
-            None,
-            Some(ProfileLimits::new(10, 50_000, 540, Duration::from_secs(3))),
-            false,
-        ),
+        budgets::window(10, 50_000, 540, Duration::from_secs(3)),
     )
     .unwrap();
 }

@@ -206,8 +206,6 @@ pub(crate) struct Presented {
     pub(crate) core: Option<SessionCore>,
     pub(crate) config: Arc<Config>,
     pub(crate) locator: Option<Vec<u8>>,
-    /// The listener's memory pressure before the core took its memory.
-    pub(crate) pressure: bool,
     /// The batch of the core's first flight, until it is reported written.
     pub(crate) flight: Option<TransmitBuf>,
     /// The hold on the core's Locator, whose joins wait for the session's
@@ -215,16 +213,23 @@ pub(crate) struct Presented {
     pub(crate) pending: Option<super::handle::PendingLocator>,
 }
 
+impl Presented {
+    pub(crate) fn discard_flight(&mut self) {
+        self.core = None;
+        self.flight = None;
+        self.pending = None;
+    }
+}
+
 /// Whether a listener in this state would start a new session now, and so
 /// presents one: one that refuses writes its refusal instead, once the
 /// carrier is classified.
-pub(crate) fn presents(core: &ListenerCore, closed: bool, pressure: bool, queued: usize) -> bool {
+pub(crate) fn presents(core: &ListenerCore, closed: bool, queued: usize) -> bool {
     // A full queue can drain before publication. Leave the first flight
     // to the session driver so it can send parameters and a refusal together.
     !closed
         && !core.shutting_down()
         && core.bootstrap_refusal().is_none()
-        && !pressure
         && !core.accept_queue_full(queued)
 }
 
@@ -246,16 +251,11 @@ pub(crate) fn present_core<D: Driver>(
         Arc<crate::proto::memory::Ledger>,
         &Arc<super::handle::PendingLocators>,
     ),
-    pressure: bool,
-    now: Instant,
 ) -> Option<Vec<Vec<u8>>> {
-    presented.core = None;
-    presented.flight = None;
-    presented.pending = None;
+    presented.discard_flight();
     if presented.config.before_active.is_some() {
         return None;
     }
-    presented.pressure = pressure;
     let mut core = bootstrap_core::<D>(
         bootstrap,
         presented.config.clone(),
@@ -264,6 +264,7 @@ pub(crate) fn present_core<D: Driver>(
         Some(ledger),
     )
     .ok()?;
+    let now = core.config().clock_domain.now_with(D::now);
     let (units, flight) = first_flight(&mut core, now);
     // Its parameters may reach the peer before the listener registers the
     // session: joins naming its Locator wait for that.
@@ -283,12 +284,12 @@ pub(crate) fn present_core<D: Driver>(
 /// without one the transport error `transport` (`NO_ERROR` for a carrier
 /// the listener drops, `CONNECTION_REFUSED` for a refusal). The units to
 /// write, as [`batch_units`] groups them.
-pub(crate) fn unstarted_close(
+pub(crate) fn unstarted_close<D: Driver>(
     core: &mut SessionCore,
     transport: crate::proto::TransportErrorCode,
     application: Option<(crate::VarInt, &[u8])>,
-    now: Instant,
 ) -> Vec<Vec<u8>> {
+    let now = core.config().clock_domain.now_with(D::now);
     core.close_unstarted(transport, application, now);
     let mut out = TransmitBuf::default();
     core.poll_transmit(PipeId(0), now, &mut out);

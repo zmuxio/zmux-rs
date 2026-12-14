@@ -81,10 +81,6 @@ pub struct CarrierCacheConfig {
     /// in-flight attempt, recovery demand or healthy member are evicted.
     /// `None` is unlimited. Default [`DEFAULT_CARRIER_CACHE_ENTRIES`].
     pub max_entries: Option<NonZeroUsize>,
-    /// Maximum age of history kept without fresh evidence or active cooling.
-    pub max_age: Option<Duration>,
-    /// Evict history below this effective weight when no other evidence remains.
-    pub min_weight: f64,
     quantize_rtt: Option<RttQuantizer>,
 }
 
@@ -216,8 +212,6 @@ impl Default for CarrierCacheConfig {
             import_limit: Some(DEFAULT_CARRIER_CACHE_IMPORT_ENTRIES),
             import_byte_limit: Some(DEFAULT_CARRIER_CACHE_IMPORT_BYTES),
             max_entries: Some(DEFAULT_CARRIER_CACHE_ENTRIES),
-            max_age: None,
-            min_weight: 0.0,
             quantize_rtt: None,
         }
     }
@@ -363,7 +357,7 @@ pub enum CooldownEvent {
         /// Monotonic retraction commit time.
         retracted_at: Instant,
     },
-    /// A cooling entry left the resident bound or age/weight pruning. The key
+    /// A cooling entry left the resident bound. The key
     /// now reads as never seen. Entries that were not cooling leave silently
     /// and are counted in [`CarrierCacheStats::evictions`].
     Evicted {
@@ -451,8 +445,8 @@ pub struct CarrierObservation {
     pub at: Option<Instant>,
     /// Newly observed lifetime or continuous recovery interval.
     pub duration: Duration,
-    /// Protocol RTT, zero when absent.
-    pub rtt: Duration,
+    /// Protocol RTT, or `None` when no sample was measured.
+    pub rtt: Option<Duration>,
     /// ACK delivery rate in bytes per second, zero when absent.
     pub rate: u64,
     /// Expiry from the estimator, replacing the performance window; zero when absent.
@@ -464,7 +458,7 @@ pub struct CarrierObservation {
 impl CarrierObservation {
     /// Creates an observation with the sample time, protocol RTT and delivery rate.
     #[must_use]
-    pub fn measured(at: Option<Instant>, rtt: Duration, rate: u64) -> Self {
+    pub fn measured(at: Option<Instant>, rtt: Option<Duration>, rate: u64) -> Self {
         Self {
             at,
             rtt,
@@ -498,7 +492,7 @@ pub struct CarrierCacheStats {
     pub entries: usize,
     /// Resident entries that cannot be evicted now.
     pub pinned: usize,
-    /// Entries removed by the resident bound or age/weight pruning.
+    /// Entries removed by the resident bound.
     pub evictions: u64,
     /// Imported rows skipped because they would be evicted at once.
     pub import_truncated: u64,
@@ -651,7 +645,9 @@ impl Performance {
     }
 
     fn fresh(&self, now: Instant, window: Duration) -> bool {
-        self.value > 0.0 && self.point.age(now) < self.valid_for(window)
+        self.point
+            .known_age(now)
+            .is_some_and(|age| age < self.valid_for(window))
     }
 
     fn measurement(&self, now: Instant, window: Duration) -> Option<CarrierMeasurement> {
@@ -671,7 +667,7 @@ impl Performance {
         valid_for: Duration,
         source: CarrierMeasurementSource,
     ) {
-        if value > 0.0 && point.at > self.point.at {
+        if point.at > self.point.at {
             self.point = point.clone();
             self.value = value;
             self.source = Some(source);
@@ -885,7 +881,10 @@ impl Entry {
         let window = config.drop_window.as_secs_f64();
         let stability = survival / (1.0 + h.late_drop * window / (window + h.late_seconds));
         let rtt = if self.rtt.fresh(now, config.performance_window) {
-            (0.1 / config.score_rtt(self.rtt.value)).clamp(0.5, 2.0)
+            (0.1 / config
+                .score_rtt(self.rtt.value)
+                .max(Duration::from_nanos(1).as_secs_f64()))
+            .clamp(0.5, 2.0)
         } else {
             1.0
         };
@@ -947,36 +946,6 @@ impl Entry {
         .into_iter()
         .max()
         .unwrap_or_else(zero_time)
-    }
-
-    /// Optional age/weight pruning. Besides pinned entries it also keeps
-    /// cooling and hard-retry entries.
-    fn keep(&self, config: &CarrierCacheConfig, now: Instant) -> bool {
-        if self.pins.pinned() || self.retry_at(now).is_some() {
-            return true;
-        }
-        let age = [
-            &self.history.point,
-            &self.cooling.point,
-            &self.rtt.point,
-            &self.rate.point,
-        ]
-        .into_iter()
-        .filter(|point| point.observed.is_some())
-        .map(|point| point.age(now))
-        .min();
-        let history_weight = self.history.success
-            + self.history.failure
-            + self.history.survived
-            + self.history.short_drop
-            + self.history.late_drop;
-        config
-            .max_age
-            .is_none_or(|max| age.is_some_and(|age| age < max))
-            && (history_weight * decay(self.history.point.age(now), config.half_life)
-                >= config.min_weight
-                || self.rtt.fresh(now, config.performance_window)
-                || self.rate.fresh(now, config.performance_window))
     }
 
     fn retry_at(&self, now: Instant) -> Option<Instant> {
@@ -1053,22 +1022,6 @@ impl Inner {
                 break;
             };
             let now = *now.get_or_insert_with(|| self.config.clock_domain.now());
-            self.remove(table, &key, Removal::Evict, now);
-        }
-    }
-
-    /// Optional age/weight pruning through the same removal path.
-    fn prune(&self, table: &mut Table, now: Instant) {
-        let config = &self.config;
-        if config.max_age.is_none() && config.min_weight == 0.0 {
-            return;
-        }
-        let doomed: Vec<Key> = table
-            .iter()
-            .filter(|(_, entry)| !entry.keep(config, now))
-            .map(|(key, _)| key.clone())
-            .collect();
-        for key in doomed {
             self.remove(table, &key, Removal::Evict, now);
         }
     }
@@ -1191,15 +1144,10 @@ impl CarrierCache {
             }
             checked_clock_deadline(now, duration, field)?;
         }
-        if let Some(max_age) = config.max_age {
-            checked_clock_deadline(now, max_age, "CarrierCacheConfig::max_age")?;
-        }
-        if !config.min_weight.is_finite()
-            || config.min_weight < 0.0
-            || config
-                .kind_priors
-                .values()
-                .any(|&prior| !prior.is_finite() || prior <= 0.0)
+        if config
+            .kind_priors
+            .values()
+            .any(|&prior| !prior.is_finite() || prior <= 0.0)
         {
             return Err(InvalidConfig::new(
                 "CarrierCacheConfig",
@@ -1414,7 +1362,7 @@ impl CarrierCache {
         if uses {
             entries.touch(&key);
         }
-        let entry = entries.get(&key).filter(|entry| entry.keep(config, now));
+        let entry = entries.get(&key);
         match entry {
             Some(entry) => query(entry, config, now, prior),
             None => query(&Entry::default(), config, now, prior),
@@ -1627,7 +1575,6 @@ impl CarrierCache {
         if at > now.mono {
             return Err(CarrierCacheError::Value);
         }
-        self.0.prune(&mut entries, now.mono);
         let entry = entries.use_entry(key);
         let start_cooling = start_cooling
             && observation
@@ -1700,18 +1647,22 @@ impl CarrierCache {
             }
             CacheOutcome::Performance => {
                 let point = Point::new(now, at);
-                entry.rtt.update(
-                    &point,
-                    observation.rtt.as_secs_f64(),
-                    observation.valid_for,
-                    observation.source,
-                );
-                entry.rate.update(
-                    &point,
-                    crate::util::f64_of(observation.rate),
-                    observation.valid_for,
-                    observation.source,
-                );
+                if let Some(rtt) = observation.rtt {
+                    entry.rtt.update(
+                        &point,
+                        rtt.as_secs_f64(),
+                        observation.valid_for,
+                        observation.source,
+                    );
+                }
+                if observation.rate > 0 {
+                    entry.rate.update(
+                        &point,
+                        crate::util::f64_of(observation.rate),
+                        observation.valid_for,
+                        observation.source,
+                    );
+                }
             }
             CacheOutcome::Recovered => {
                 if observation.duration >= config.health_reset
@@ -1929,6 +1880,9 @@ impl CarrierCache {
         if entry.hard_retry.is_some_and(|retry_at| retry_at > now) {
             return Err(RetryAdmission::PeerRetry);
         }
+        if cooling && !recovery {
+            return Err(RetryAdmission::RefusalBackoff);
+        }
         host.check()?;
         Ok(cooling)
     }
@@ -1943,7 +1897,11 @@ impl CarrierCache {
             return Err(RetryAdmission::RecoveryWait);
         }
         let cooling = entry.cooling.active(now).is_some();
-        if cooling && !recovery {
+        let rejected = entry
+            .cooling
+            .local
+            .is_some_and(|local| local.reason == CooldownReason::Rejected);
+        if cooling && !recovery && !rejected {
             return Err(RetryAdmission::Cooling);
         }
         Ok(cooling)
@@ -2012,7 +1970,7 @@ impl CarrierCache {
         let mut entries: Vec<_> = self
             .entries()
             .iter()
-            .filter(|(_, entry)| entry.has_snapshot_data() && entry.keep(&self.0.config, now.mono))
+            .filter(|(_, entry)| entry.has_snapshot_data())
             .map(|((key, kind, variant), entry)| Row {
                 key: key.clone(),
                 kind: kind.name().into(),
@@ -2101,7 +2059,6 @@ impl CarrierCache {
             entry.merge(row, now, elapsed);
             entries.insert_cold(key, entry);
         }
-        self.0.prune(&mut entries, now.mono);
         drop(entries);
         self.notify();
         Ok(())
@@ -2612,7 +2569,7 @@ mod quantize_tests {
         let cache = CarrierCache::new(config).unwrap();
         let source = cache.register_report_source("key", CarrierKind::Streaming, "");
         let observation = CarrierObservation {
-            rtt,
+            rtt: Some(rtt),
             valid_for: Duration::from_mins(1),
             ..CarrierObservation::default()
         };
@@ -2622,6 +2579,17 @@ mod quantize_tests {
                 .unwrap()
         );
         cache.score("key", CarrierKind::Streaming, "")
+    }
+
+    #[test]
+    fn zero_rtt_is_cache_evidence() {
+        let score = score(None, Duration::ZERO);
+        assert!(
+            score
+                .rtt
+                .is_some_and(|sample| sample.value.abs() < f64::EPSILON)
+        );
+        assert!(score.score.is_finite());
     }
 
     fn bucket(rtt: Duration) -> Duration {

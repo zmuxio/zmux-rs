@@ -1,6 +1,6 @@
 [package]
 name = "zmux-h3"
-version = "1.4.4"
+version = "1.4.5"
 edition = "2024"
 rust-version = "1.95"
 license = "Apache-2.0"
@@ -15,7 +15,6 @@ categories = ["network-programming"]
 # quinn's ring provider (quinn's default) or its aws-lc-rs one. Without
 # either, no crypto provider is chosen here.
 default = ["rustls-ring"]
-test-hooks = ["zmux/test-hooks"]
 rustls-ring = ["quinn/rustls-ring", "zmux-quinn/rustls-ring"]
 rustls-aws-lc-rs = ["quinn/rustls-aws-lc-rs", "zmux-quinn/rustls-aws-lc-rs"]
 
@@ -23,20 +22,20 @@ rustls-aws-lc-rs = ["quinn/rustls-aws-lc-rs", "zmux-quinn/rustls-aws-lc-rs"]
 bytes = "1.12.2"
 # The opt-in feature exposes the peer's SETTINGS (`ConnectionState`), which
 # tell whether it enabled HTTP Datagrams; the version is pinned.
-h3 = { version = "0.0.8", features = ["i-implement-a-third-party-backend-and-opt-into-breaking-changes"] }
-h3-quinn = "0.0.10"
+h3 = { version = "0.0.9", features = ["i-implement-a-third-party-backend-and-opt-into-breaking-changes"] }
+h3-quinn = "0.0.12"
 http = "1.6.0"
 quinn = { version = "0.11.12", default-features = false, features = ["runtime-tokio"] }
-tokio = { version = "1.54.1", default-features = false, features = ["rt", "sync"] }
-zmux = { version = "1.4.4", path = "../.." }
-zmux-quinn = { version = "1.4.4", path = "../quinn", default-features = false }
+tokio = { version = "1.54.2", default-features = false, features = ["rt", "sync"] }
+zmux = { version = "1.4.5", path = "../.." }
+zmux-quinn = { version = "1.4.5", path = "../quinn", default-features = false }
 
 [dev-dependencies]
 zmux = { path = "../..", features = ["test-hooks"] }
 quinn = { version = "0.11.12", default-features = false, features = ["runtime-tokio", "rustls-ring"] }
 zmux-testcert = { path = "../../testcert" }
-rustls = { version = "0.23.48", default-features = false, features = ["ring", "std"] }
-tokio = { version = "1.54.1", features = ["full", "test-util"] }
+rustls = { version = "0.23.49", default-features = false, features = ["ring", "std"] }
+tokio = { version = "1.54.2", features = ["full", "test-util"] }
 
 [lints]
 workspace = true
