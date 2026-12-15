@@ -261,6 +261,12 @@ async fn window_transfer(approve: bool, panic: bool) -> (u64, u64) {
     let rtt = Duration::from_millis(5);
     let (clock, domain) = clock::ManualClock::domain(Duration::ZERO);
     config.clock_domain = domain;
+    // Keep the receive clock fixed between tuning samples. A paced sender can
+    // reach its in-flight limit below the byte threshold for an immediate
+    // PIPE_ACK, so this receiver must acknowledge without waiting for its clock.
+    let mut params = config.initial_parameters();
+    params.zmux_max_ack_delay = Some(0);
+    config.test_hooks().transport_parameters = Some(params);
     config.test_hooks().rtt = Some(rtt);
     let receiver = tokio::spawn(async move {
         let (c, _) = tcp.accept().await.unwrap();
