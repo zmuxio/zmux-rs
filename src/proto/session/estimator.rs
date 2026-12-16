@@ -29,6 +29,9 @@ pub(crate) struct Batch {
     pub(crate) timed: (u64, u64),
     /// The batch holds an ack-eliciting frame.
     pub(crate) eliciting: bool,
+    /// The last record itself elicits an ACK. Earlier records have
+    /// separate boundaries so that a padding-only tail cannot sample twice.
+    pub(crate) last_elicits: bool,
     /// Its acknowledgement is waited for by failure detection: false for
     /// what was sent before multipath was in use (failure detection starts
     /// with the multipath session's data).

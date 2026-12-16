@@ -512,17 +512,18 @@ mod tests {
         assert_eq!(t.rate(), Some(100_000_000));
     }
 
-    /// A window whose base RTT is a minimum from before the path grew
-    /// longer (0.6 ms; the path now takes 200 or 400 ms at 25 MB/s): blocked at
-    /// each limit, the sender delivers one window per round trip, and the
-    /// blocked credit-loop samples raise the RTT the window targets, so it
-    /// reaches the path's BDP instead of holding the rate at one window per
-    /// round trip.
+    /// The carrier still reports the old 0.6 ms minimum. Advance offsets by
+    /// one window per RTT in a single tick, without allocating the payload.
     #[test]
     fn stale_minimum_rtt_gives_way_to_the_blocked_loop() {
         for ms in [200, 400] {
             check_recovery(Duration::from_millis(ms), 25_000 * ms);
         }
+        check_recovery(Duration::from_millis(600), 75_000_000); // 1 Gbit/s
+        check_recovery(Duration::from_secs(5), 62_500_000); // 100 Mbit/s
+        check_recovery(Duration::from_secs(5), 6_250_000_000); // 10 Gbit/s
+        check_recovery(Duration::from_millis(1), 100_000_000); // 800 Gbit/s
+        check_recovery(Duration::from_millis(100), 5_000_000_000); // 400 Gbit/s
     }
 
     fn check_recovery(rtt: Duration, bdp: u64) {
@@ -530,16 +531,18 @@ mod tests {
         let mut t = Tuner::default();
         let mut now = Instant::now();
         let mut window: u64 = 1 << 20;
-        let mut off = 0;
+        let mut off = window;
+        let scope_rtt = Some(stale);
+        t.window(window, 0, now);
+        t.on_data(off, now, scope_rtt, None);
         for _ in 0..20 {
-            let scope_rtt = Some(stale);
+            if window >= bdp {
+                break;
+            }
             t.window(window, off, now);
-            // The receiver raises the limit to off + window; the peer is
-            // blocked at off when the window is at most the path's BDP.
-            t.sent(off, if window <= bdp { off } else { 0 }, None, now);
-            t.on_data(off, now, scope_rtt, None);
+            t.sent(off, off, None, now);
             now += rtt;
-            off += window.min(bdp);
+            off += window;
             t.on_data(off, now, scope_rtt, None);
             window = window.max(
                 t.proposal(scope_rtt, B, window, false)

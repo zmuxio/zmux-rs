@@ -174,14 +174,11 @@ pub(crate) struct OutPipe {
     sent: u64,
     /// The largest acknowledged position.
     acked: u64,
-    /// With lanes, one past the send-order number of the newest byte of
-    /// the lane whose entry last advanced the cumulative point, 0 when not
-    /// known: the entry's ACK Delay counts from that byte's arrival, so the
-    /// RTT sample is that byte's. Set by `ack_lane`, taken by `sample_ack`.
-    entry_top: Option<u64>,
     /// The last acknowledgement advance, or when the pipe became usable.
     last_advance: Instant,
     batches: Samples,
+    // Earlier ack-eliciting record ends within multi-record writes.
+    prefix_ends: Samples<u64, u64>,
     /// Positions up to which every batch is acknowledged or not
     /// ack-eliciting, respectively not watched: where the searches for the
     /// oldest unacknowledged ones resume, so that a run of batches without
@@ -502,9 +499,9 @@ impl OutPipe {
             abort_reported: false,
             sent: 0,
             acked: 0,
-            entry_top: None,
             last_advance: now,
             batches: Samples::default(),
+            prefix_ends: Samples::default(),
             eliciting_from: Cell::new(0),
             watched_from: Cell::new(0),
             est: Estimator::new(initial_rtt, now),
@@ -580,7 +577,7 @@ impl OutPipe {
     pub(crate) fn idle_evidence_bytes(&self) -> [usize; 4] {
         [
             size_of_val(&self.est) + self.est.min_rtt.heap_bytes(),
-            self.batches.allocated(),
+            self.batches.allocated() + self.prefix_ends.allocated(),
             self.limiter
                 .as_ref()
                 .map_or(0, |l| size_of::<Limiter>() + l.memory()),
@@ -601,7 +598,7 @@ impl OutPipe {
             .map_or(0, |l| l.logs().map(|(_, log)| log.heap_bytes()).sum());
         [
             self.mp().log.heap_bytes() + lanes,
-            self.batches.allocated(),
+            self.batches.allocated() + self.prefix_ends.allocated(),
             self.mp().activity_ends.allocated(),
             self.est.rate_bytes(),
             self.mp().probes.capacity() * size_of::<SentProbe>()
@@ -623,6 +620,7 @@ impl OutPipe {
             })
             + self.est.min_rtt.heap_bytes()
             + self.batches.allocated()
+            + self.prefix_ends.allocated()
             + self.channel.as_ref().map_or(0, |_| size_of::<Channel>())
             + self.lanes.as_deref().map_or(0, OutLanes::heap_bytes)
             + self
@@ -1051,7 +1049,7 @@ impl OutPipe {
         self.lost = self.bytes_written().saturating_sub(self.acked_total());
         self.state = OutState::Failed;
         // The storage goes too: a failed pipe waits for its retirement.
-        self.batches.reset();
+        self.forget_batches();
         if let Some(l) = self.lanes.as_deref_mut() {
             l.forget();
         }
@@ -1553,6 +1551,7 @@ impl OutPipe {
             self.forget_batches();
         }
         self.batches.release_idle();
+        self.prefix_ends.release_idle();
         self.est.release_idle();
         if let Some(lanes) = &mut self.lanes {
             lanes.release_spare();
@@ -1570,6 +1569,7 @@ impl OutPipe {
     /// acknowledgement).
     pub(crate) fn forget_batches(&mut self) {
         self.batches.reset();
+        self.prefix_ends.reset();
     }
 
     pub(in crate::proto::session) fn fund_batches(
@@ -1581,6 +1581,51 @@ impl OutPipe {
         if activity && let Some(mp) = self.mp.as_deref_mut() {
             mp.activity_ends.bind(ledger);
         }
+    }
+
+    /// Keep only boundaries earlier than the one already in the batch.
+    /// An omitted or merged timing entry cannot supply a prefix sample.
+    pub(in crate::proto::session) fn record_prefixes(
+        &mut self,
+        records: &[super::super::transmit::RecordWrite],
+        ledger: Option<&std::sync::Arc<crate::proto::memory::Ledger>>,
+    ) {
+        if records.len() < 2 || self.batches.is_empty() {
+            return;
+        }
+        let base = self.sent - self.last_batch;
+        let Some(batch) = self.batches.back_mut() else {
+            return;
+        };
+        if batch.timed != (base, self.sent) {
+            return;
+        }
+        for r in &records[..records.len() - 1] {
+            if !r.flags.eliciting {
+                continue;
+            }
+            if let Some(domain) = ledger {
+                self.prefix_ends.bind(domain);
+            }
+            if matches!(self.prefix_ends, Samples::Omitted(_))
+                || self.prefix_ends.len() >= super::super::pipe_ack::SAMPLE_ENTRIES
+            {
+                break;
+            }
+            self.prefix_ends.push_back(base + r.end);
+        }
+    }
+
+    fn take_prefix(&mut self, pos: u64) -> u64 {
+        let mut covered = 0;
+        while let Some(&end) = self.prefix_ends.front().filter(|&&end| end <= pos) {
+            covered = end;
+            self.prefix_ends.pop_front();
+        }
+        if covered != 0 {
+            self.prefix_ends.reclaim();
+        }
+        covered
     }
 
     /// Keeps the sample state of the batch just handed to the carrier, the
@@ -1620,6 +1665,7 @@ impl OutPipe {
             time: now,
             timed: (start, self.sent),
             eliciting,
+            last_elicits: eliciting && self.eliciting_end == self.sent,
             watched: eliciting,
             delivered: self.acked,
             delivered_time: self.est.delivered_time,
@@ -1714,7 +1760,11 @@ impl OutPipe {
         // top - 1 in send order: the RTT sample is that byte's (MULTIPATH.md
         // Section 6.2). Without lanes it is byte pos - 1. A byte whose batch
         // joined a coarser entry has no known send time.
-        let top = self.entry_top.take().unwrap_or(pos);
+        let top = self
+            .lanes
+            .as_mut()
+            .and_then(|l| l.entry_top.take())
+            .unwrap_or(pos);
         let timed = self
             .batches
             .iter()
@@ -1787,11 +1837,15 @@ impl OutPipe {
                     && drain_time(b.start.saturating_sub(b.delivered), rate) >= m.saturating_mul(4)
             })
         };
+        let prefix = self.take_prefix(pos);
         if let Some(b) = self
             .batches
             .iter()
-            .take_while(|b| b.end <= pos)
-            .filter(|b| b.eliciting)
+            .take_while(|b| b.start < pos)
+            .filter(|b| {
+                (b.last_elicits && old < b.timed.1 && b.timed.1 <= pos)
+                    || (b.timed.0 < prefix && prefix <= b.timed.1)
+            })
             .last()
             .copied()
             .filter(|b| b.timed.1 != 0 && (usable(b) || (proven(b) && proven_ok(b))))
@@ -1807,7 +1861,7 @@ impl OutPipe {
             let ack = now.saturating_duration_since(b.delivered_time);
             let rate_over =
                 |bytes: u64, d: Duration| (!d.is_zero()).then(|| f64_of(bytes) / d.as_secs_f64());
-            let sent_rate = rate_over(b.end - b.delivered.min(b.end), send);
+            let sent_rate = rate_over(b.timed.1.min(pos).saturating_sub(b.delivered), send);
             let acked_rate = rate_over(pos - b.delivered, ack);
             let rate = match (sent_rate, acked_rate) {
                 (Some(s), Some(a)) => Some(s.min(a)),
@@ -1854,7 +1908,9 @@ impl OutPipe {
                     s.rate = Some((rate, app_limited));
                 }
             }
-            self.est.first_sent_time = b.time;
+            if b.end <= pos {
+                self.est.first_sent_time = b.time;
+            }
         }
         self.est.delivered_time = now;
         if pos >= self.est.round_end {
@@ -1872,6 +1928,9 @@ impl OutPipe {
             self.batches.pop_front();
         }
         self.batches.reclaim();
+        if matches!(self.prefix_ends, Samples::Omitted(_)) && pos >= self.eliciting_end {
+            self.prefix_ends = Samples::Empty;
+        }
         if matches!(self.batches, Samples::Omitted(_)) && pos >= self.eliciting_end {
             self.batches = Samples::Empty;
         }
@@ -2264,7 +2323,7 @@ impl OutPipe {
         }
         l.note_held(self.sent, now, span);
         let cum = l.cumulative(self.sent);
-        self.entry_top = (cum > self.acked).then_some(top.unwrap_or(0));
+        l.entry_top = (cum > self.acked).then_some(top.unwrap_or(0));
         (true, (cum > self.acked).then_some(cum))
     }
 
@@ -3277,6 +3336,46 @@ mod tests {
             o.mp_acked(c, Duration::ZERO, MS * 25, false, |_| true, now);
         }
         cum
+    }
+
+    #[test]
+    fn multipath_samples_only_newly_covered_eliciting_records() {
+        use crate::proto::session::transmit::RecordWrite;
+
+        let now = Instant::now();
+        let mut o = pipe(now);
+        let budget = crate::MemoryBudget::new(Some(1 << 20));
+        let ledger = budget.0.session();
+        o.fund_batches(&ledger, false);
+        let mut end = 0;
+        let records = [false, true, false, true, false].map(|eliciting| {
+            end += 8000;
+            let mut record = RecordWrite::default();
+            record.end = end;
+            record.flags.eliciting = eliciting;
+            record
+        });
+        o.batch_sent(0, end, 5, Some(32_000));
+        o.mp_batch_sent(0, true, None, now);
+        o.record_prefixes(&records, Some(&ledger));
+        o.release_idle();
+        for (i, record) in records.iter().enumerate() {
+            let at = now + MS * u32::try_from(i + 1).unwrap();
+            let sample = o.sample_ack(
+                record.end,
+                Duration::ZERO,
+                MS * 25,
+                true,
+                false,
+                |_| true,
+                |_| true,
+                at,
+            );
+            assert_eq!(sample.rate.is_some(), record.flags.eliciting);
+            assert_eq!(o.in_flight(), end - record.end);
+        }
+        assert_eq!(o.est.rate, 8_000_000);
+        assert_eq!(budget.used(), 0);
     }
 
     #[test]

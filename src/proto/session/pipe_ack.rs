@@ -97,7 +97,12 @@ impl SessionCore {
     /// entry with its own send time), so that a peer that
     /// acknowledges late (a large `zmux_max_ack_delay`) cannot make the
     /// state grow with the batches sent meanwhile.
-    pub(super) fn single_batch_sent(&mut self, eliciting: bool, now: Instant) {
+    pub(super) fn single_batch_sent(
+        &mut self,
+        eliciting: bool,
+        records: &[super::transmit::RecordWrite],
+        now: Instant,
+    ) {
         if self.pipe_ack.is_none()
             && (self.peer_tp.is_some()
                 || !(self.local_tp().pipe_ack || self.local_tp().multipath.is_some()))
@@ -115,6 +120,9 @@ impl SessionCore {
                 o.fund_batches(ledger, false);
             }
             o.record_single_batch(lane, eliciting, SAMPLE_ENTRIES, now);
+            if eliciting {
+                o.record_prefixes(records, domain.as_ref());
+            }
         }
     }
 

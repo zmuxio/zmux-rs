@@ -80,7 +80,6 @@ struct HeldDelivery {
     out: TransmitBuf,
     log: Vec<(u32, super::pipes::SentFrame)>,
     activity: Vec<u32>,
-    eliciting: Option<usize>,
 }
 
 // The ordinary bytes stay unsealed. Only the current intent can own this
@@ -2281,15 +2280,8 @@ impl SessionCore {
 
     /// Splits the ordinary batch before its send positions are published. Each
     /// delivery's final record lengths determine its retained frame positions.
-    pub(super) fn park_suffix(
-        &mut self,
-        lane: LaneId,
-        out: &mut TransmitBuf,
-        eliciting: Option<u64>,
-        ack_activity: bool,
-    ) -> Option<u64> {
+    pub(super) fn park_suffix(&mut self, lane: LaneId, out: &mut TransmitBuf, ack_activity: bool) {
         let now = self.now;
-        let eliciting = eliciting.and_then(|end| out.records().iter().position(|r| r.end == end));
         let mut parts = out.deliveries(now, self.accounts_mut());
         let write = out.take_shape_write().expect("original dispatch");
         self.observe_progress(lane.pipe.0, write.observation, 0, true);
@@ -2318,9 +2310,6 @@ impl SessionCore {
                 out: part,
                 log: Vec::new(),
                 activity: Vec::new(),
-                eliciting: eliciting
-                    .filter(|i| (first..end).contains(i))
-                    .map(|i| i - first),
             };
             let base = u32::try_from(first).expect("bounded batch");
             while let Some((i, f)) = log.next_if(|(i, _)| (*i as usize) < end) {
@@ -2351,7 +2340,6 @@ impl SessionCore {
                 deliveries,
             },
         );
-        prefix.eliciting.map(|i| out.records()[i].end)
     }
 
     pub(super) fn held_records_ready(&self, lane: LaneId) -> Option<bool> {
@@ -2412,9 +2400,8 @@ impl SessionCore {
             b.txlog = delivery.log;
             b.txactivity = delivery.activity;
         }
-        let eliciting = delivery.eliciting.map(|i| part.records()[i].end);
         self.count_sent(part.len(), part.records().len() as u64);
-        self.after_batch(lane.pipe.0, &part, eliciting, self.now);
+        self.after_batch(lane.pipe.0, &part, part.eliciting_end(), self.now);
         if ack_activity
             && !self.is_multipath()
             && self.pipe_ack.is_some()
@@ -3285,8 +3272,8 @@ impl SessionCore {
                             lane.lane.0,
                             generation,
                             len,
-                            record.data,
-                            record.control,
+                            record.flags.data,
+                            record.flags.control,
                             false,
                         );
                 }
@@ -4041,11 +4028,16 @@ mod tests {
         let mut transmit = TransmitBuf::default();
         let mut records = Records::new(&mut transmit, 8192);
         records.shape = core.shape_lend(1, 0, 8192, now);
-        for _ in 0..3 {
+        for i in 0..3 {
             assert!(records.ensure(40));
+            if i != 1 {
+                records.elicit();
+            }
             records.payload(&[1; 40]);
         }
         assert_eq!(core.shape_finish(&mut records), 3);
+        let ends = transmit.records();
+        assert!(ends[0].flags.eliciting && !ends[1].flags.eliciting && ends[2].flags.eliciting);
         let stats = core.shaping_stats();
         let ongoing = stats.account("ongoing").unwrap();
         let other = stats.account("other").unwrap();

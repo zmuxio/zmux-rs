@@ -573,11 +573,14 @@ impl SessionCore {
             // Pipe acknowledgement keeps the sample state of each batch
             // even without multipath; so does the first batch, sent
             // before the peer's parameters tell whether it is in use.
-            self.single_batch_sent(eliciting, now);
+            self.single_batch_sent(eliciting, out.records(), now);
             return;
         }
         if let Some(o) = self.out_mut(id) {
             o.mp_batch_sent(lane, eliciting, confirmation, now);
+            if eliciting {
+                o.record_prefixes(out.records(), domain.as_ref());
+            }
         }
         self.batch_stream_bytes = 0;
     }
@@ -693,6 +696,7 @@ impl SessionCore {
         if original {
             w.note_own(data.len(), true, false);
         }
+        w.elicit();
         if last {
             self.shape_tail(w, n + data.len());
         }
@@ -706,7 +710,6 @@ impl SessionCore {
         }
         w.activity = true;
         w.traffic = true;
-        w.elicit();
         self.note_activity(w);
         if last {
             w.end_record();

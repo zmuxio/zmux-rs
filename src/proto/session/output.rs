@@ -14,7 +14,7 @@ use super::sched::Decision;
 use super::stream::{self, RecvState, SendPart, SendState, StreamKey};
 use super::tier::{Backlog, Gate, GateInputs};
 use super::tp::TpValues;
-use super::transmit::{COPY_THRESHOLD, TransmitBuf};
+use super::transmit::{COPY_THRESHOLD, RecordFlags, TransmitBuf};
 use super::{
     BIDI, CloseFrame, LaneId, SessionCore, State, Transmit, UNI, config, di, dir_of_index, mpath,
     pipes,
@@ -664,7 +664,7 @@ impl SessionCore {
             // record alone, as the shaping plan builds it; everything else
             // waits for the release.
             w.end_record();
-            let eliciting = w.eliciting_end();
+            let eliciting = w.out.eliciting_end();
             self.finish_sent_batch(id, &mut w, eliciting, now);
             self.boot_tp_built();
             return if out.is_empty() {
@@ -705,7 +705,7 @@ impl SessionCore {
                 self.write_close_wait_lost(id, &mut w);
             }
             w.end_record();
-            let eliciting = w.eliciting_end();
+            let eliciting = w.out.eliciting_end();
             self.finish_sent_batch(id, &mut w, eliciting, now);
             return if out.is_empty() {
                 Transmit::Idle
@@ -946,8 +946,7 @@ impl SessionCore {
 
     fn finish_data_batch(&mut self, pipe: u64, w: &mut Records<'_>, now: Instant) {
         w.end_record();
-        let eliciting = w.eliciting_end();
-        self.finish_sent_batch(pipe, w, eliciting, now);
+        self.finish_sent_batch(pipe, w, w.out.eliciting_end(), now);
         if w.traffic {
             self.note_traffic(pipe, now);
         }
@@ -959,16 +958,15 @@ impl SessionCore {
         &mut self,
         pipe: u64,
         w: &mut Records<'_>,
-        eliciting: Option<u64>,
+        mut eliciting: Option<u64>,
         now: Instant,
     ) {
         self.shape_finish(w);
-        let eliciting = if w.out.has_deferred_records() {
+        if w.out.has_deferred_records() {
             let lane = super::PipeId(pipe).lane(self.tx_lane);
-            self.park_suffix(lane, w.out, eliciting, w.traffic || w.ping)
-        } else {
-            eliciting
-        };
+            self.park_suffix(lane, w.out, w.traffic || w.ping);
+            eliciting = w.out.eliciting_end();
+        }
         self.count_sent(w.out.len(), w.out.records().len() as u64);
         self.after_batch(pipe, w.out, eliciting, now);
     }
@@ -2857,9 +2855,6 @@ pub(super) struct Records<'a> {
     /// A frame other than a `QX_PING` request (or PADDING) was written: the
     /// batch restarts the idle timer.
     pub(super) activity: bool,
-    /// The record of the last ack-eliciting frame written, by its index in the batch: the bytes in
-    /// flight end with it.
-    eliciting: Option<u64>,
     /// A frame that goes ahead of bulk data was written, other than an
     /// acknowledgement or credit.
     pub(super) exchange: bool,
@@ -2872,6 +2867,7 @@ pub(super) struct Records<'a> {
     /// The pipe's shaping state, lent for the batch.
     pub(super) shape: Option<super::shape::ShapeTx>,
     record_own: u32,
+    record_flags: RecordFlags,
     group: Vec<group::SelectedFrame>,
     // Virtual frame positions used by retained frame and first-frame logs.
     mapped: Vec<(u32, u32)>,
@@ -2885,8 +2881,6 @@ pub(super) struct Records<'a> {
     extra_len: usize,
     pub(super) offered_quality: Option<super::peer_quality::OfferedBatch>,
     pub(super) committed_quality: Option<super::peer_quality::OfferedBatch>,
-    record_data: bool,
-    record_control: bool,
     pub(super) record_cover_candidate: bool,
     pub(super) provisional: Option<u32>,
     pub(super) covers: Vec<super::shape::CoverOutcome>,
@@ -2904,12 +2898,12 @@ impl<'a> Records<'a> {
             max_record,
             count: 0,
             activity: false,
-            eliciting: None,
             exchange: false,
             traffic: false,
             ping: false,
             shape: None,
             record_own: 0,
+            record_flags: RecordFlags::default(),
             group: Vec::new(),
             mapped: Vec::new(),
             mapped_open: false,
@@ -2922,8 +2916,6 @@ impl<'a> Records<'a> {
             extra_len: 0,
             offered_quality: None,
             committed_quality: None,
-            record_data: false,
-            record_control: false,
             record_cover_candidate: false,
             provisional: None,
             covers: Vec::new(),
@@ -2999,15 +2991,14 @@ impl<'a> Records<'a> {
             }
             self.record_cover_candidate = false;
             self.count += 1;
-            self.out.attribute_split(
+            self.out.attribute_layout(
                 std::mem::take(&mut self.split_framing),
                 std::mem::take(&mut self.split_write),
                 std::mem::take(&mut self.stream_extra),
             );
             self.out.attribute_record(
                 std::mem::take(&mut self.record_own),
-                std::mem::take(&mut self.record_data),
-                std::mem::take(&mut self.record_control),
+                std::mem::take(&mut self.record_flags),
                 body,
                 std::mem::take(&mut self.extra_start),
                 std::mem::take(&mut self.extra_len),
@@ -3028,20 +3019,7 @@ impl<'a> Records<'a> {
     /// The frame just written to the open record elicits an
     /// acknowledgement (raw frames written directly mark it themselves).
     pub(super) fn elicit(&mut self) {
-        self.eliciting = Some(u64::from(self.log_index()));
-    }
-
-    /// Where the last ack-eliciting byte of the batch ends, in the batch's
-    /// byte stream, once its records are closed.
-    fn eliciting_end(&self) -> Option<u64> {
-        let at = usize::try_from(self.eliciting?).ok()?;
-        let i = self.mapped.get(at).map_or(at, |&(_, idx)| idx as usize);
-        Some(
-            self.out
-                .records()
-                .get(i)
-                .map_or_else(|| self.out.stream_len(), |record| record.end),
-        )
+        self.record_flags.eliciting = true;
     }
 
     fn size_width(&self) -> usize {
@@ -3050,8 +3028,8 @@ impl<'a> Records<'a> {
 
     pub(super) fn note_own(&mut self, n: usize, data: bool, control: bool) {
         self.record_own += u32::try_from(n).expect("bounded frame");
-        self.record_data |= data;
-        self.record_control |= control;
+        self.record_flags.data |= data;
+        self.record_flags.control |= control;
     }
 
     /// Stream data bytes written: the gate's room shrinks.

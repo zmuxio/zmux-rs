@@ -1,6 +1,6 @@
 //! Optional boundaries within one ordinary scheduler record.
 
-use super::{Records, StreamHeader};
+use super::{RecordFlags, Records, StreamHeader};
 use crate::shaping::{RecordPlan, RecordWire};
 use crate::util::usize_sat;
 
@@ -10,8 +10,7 @@ pub(super) struct SelectedFrame {
     len: usize,
     pub(super) stream: Option<(StreamHeader, usize)>,
     own: u32,
-    data: bool,
-    control: bool,
+    flags: RecordFlags,
     cover: bool,
     #[cfg(all(feature = "tokio", not(loom)))]
     handoffs: std::ops::Range<usize>,
@@ -163,8 +162,7 @@ impl Records<'_> {
         if let Some(frame) = self.group.last_mut() {
             frame.len = end - frame.start;
             frame.own = std::mem::take(&mut self.record_own);
-            frame.data = std::mem::take(&mut self.record_data);
-            frame.control = std::mem::take(&mut self.record_control);
+            frame.flags = std::mem::take(&mut self.record_flags);
             frame.cover = std::mem::take(&mut self.record_cover_candidate);
             #[cfg(all(feature = "tokio", not(loom)))]
             {
@@ -273,8 +271,7 @@ impl Records<'_> {
         if !ok || !accepted || splits == 0 {
             for f in &frames {
                 self.record_own += f.own;
-                self.record_data |= f.data;
-                self.record_control |= f.control;
+                self.record_flags.include(f.flags);
                 self.record_cover_candidate |= f.cover;
             }
             return;
@@ -331,8 +328,8 @@ impl Records<'_> {
                     });
                     handoffs.transfer(self.out, frame.handoffs.end, end);
                 }
+                let mut flags = frame.flags;
                 self.record_cover_candidate |= frame.cover;
-                self.record_control |= frame.control;
                 if let Some((h, offset)) = piece.stream {
                     let (original, preamble) = frame.stream.expect("stream piece");
                     if offset == 0 {
@@ -353,15 +350,14 @@ impl Records<'_> {
                     let bytes = usize_sat(h.len);
                     body.transfer(bytes, Some(self.out));
                     let own = bytes.saturating_sub(preamble.saturating_sub(offset));
-                    if frame.data {
-                        self.record_data |= own > 0;
+                    if flags.data {
+                        flags.data = own > 0;
                         self.record_own += u32::try_from(own).expect("bounded range");
                     } else if offset == 0 {
                         self.record_own += frame.own;
                     }
                 } else {
                     self.record_own += frame.own;
-                    self.record_data |= frame.data;
                     let absent = if piece.frame + 1 == frames.len() {
                         tail
                     } else {
@@ -369,6 +365,7 @@ impl Records<'_> {
                     };
                     body.transfer(frame.len - absent, Some(self.out));
                 }
+                self.record_flags.include(flags);
             }
             if i != splits {
                 self.out.set_max_len(max_batch.saturating_sub(remaining));

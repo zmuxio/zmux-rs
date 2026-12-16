@@ -824,3 +824,65 @@ fn an_unopened_stream_reset_ends_its_receiving_part() {
         "the peer never sees it"
     );
 }
+
+#[test]
+fn prompt_ack_samples_a_short_write_before_the_batch_ends() {
+    use zmux::proto::session::Transmit;
+
+    let ms = Duration::from_millis(1);
+    let mut cfg = Config::default();
+    cfg.enable_datagrams = true;
+    cfg.max_send_record = 8192;
+    let mut p = Pair::new(cfg.clone(), cfg);
+    // Settle the handshake ping response before starting a new burst.
+    p.now += 25 * ms;
+    p.b.handle_timeout(p.now);
+    p.pump();
+    let initial = p.a.pipe_info(P0).unwrap();
+    assert_eq!(initial.delivery_rate, Some(1_000_000));
+    let sent = p.now + 50 * ms;
+    for _ in 0..2 {
+        p.a.send_datagram(Bytes::from_static(&[7; 8000]), true, sent)
+            .unwrap();
+    }
+    assert_eq!(p.a.poll_transmit(P0, sent, &mut p.out), Transmit::Data);
+    let mut data = Vec::new();
+    p.out.copy_to_vec(&mut data);
+    let n = p.out.stream_len();
+    p.a.transmit_progress(P0.into(), &mut p.out, n, true, sent);
+    p.a.pipe_written(P0, n, sent);
+    let (body, width) = zmux::proto::varint::decode(&data).unwrap();
+    let first = width + usize::try_from(body).unwrap();
+    assert!(data.len() >= first + 8000);
+    assert_eq!(
+        p.b.receive_in_place(P0, &data[..first], sent + 2 * ms),
+        first
+    );
+    let mut prompt = Vec::new();
+    assert_eq!(
+        p.b.poll_transmit(P0, sent + 2 * ms, &mut p.out),
+        Transmit::Data
+    );
+    p.out.copy_to_vec(&mut prompt);
+    let m = p.out.stream_len();
+    p.b.transmit_progress(P0.into(), &mut p.out, m, true, sent + 2 * ms);
+    p.b.pipe_written(P0, m, sent + 2 * ms);
+    assert_eq!(
+        p.b.receive_in_place(P0, &data[first..], sent + 3 * ms),
+        data.len() - first
+    );
+    assert_eq!(
+        p.a.receive_in_place(P0, &prompt, sent + 4 * ms),
+        prompt.len()
+    );
+    let partial = p.a.pipe_info(P0).unwrap();
+    assert_eq!(partial.bytes_in_flight, Some(n - first as u64));
+    let expected = (partial.bytes_acked.unwrap() - initial.bytes_acked.unwrap()) * 250;
+    assert_eq!(partial.delivery_rate, Some(expected));
+    p.b.handle_timeout(sent + 28 * ms);
+    p.now = sent + 30 * ms;
+    assert!(p.send(false) > 0);
+    let complete = p.a.pipe_info(P0).unwrap();
+    assert_eq!(complete.bytes_in_flight, Some(0));
+    assert_eq!(complete.delivery_rate, Some(expected));
+}

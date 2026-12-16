@@ -191,6 +191,11 @@ pub(crate) struct OutLane {
 pub(crate) struct OutLanes {
     zero: LaneTx,
     pub(super) eliciting_zero: u64,
+    /// One past the send-order number of the newest byte of
+    /// the lane whose entry last advanced the cumulative point, 0 when not
+    /// known: the entry's ACK Delay counts from that byte's arrival, so the
+    /// RTT sample is that byte's. Set by `ack_lane`, taken by `sample_ack`.
+    pub(super) entry_top: Option<u64>,
     /// The send order written before the pipe had lanes, all on lane 0:
     /// whose directions are not bound.
     before: u64,
@@ -298,6 +303,7 @@ impl OutLanes {
     pub(crate) fn new(sent: u64, acked: u64, unsent: u64, eliciting_zero: u64) -> Self {
         Self {
             eliciting_zero,
+            entry_top: None,
             zero: LaneTx::identity(sent, acked),
             before: sent,
             zero_unsent: unsent,

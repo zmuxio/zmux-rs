@@ -102,13 +102,28 @@ pub struct PieceCursor {
 /// The first allocation of the copied bytes of a batch.
 const FIRST_COPY: usize = 1024;
 
+/// Frame properties accumulated for each record after layout.
+#[derive(Debug, Clone, Copy, Default)]
+pub(super) struct RecordFlags {
+    pub(super) data: bool,
+    pub(super) control: bool,
+    pub(super) eliciting: bool,
+}
+
+impl RecordFlags {
+    pub(super) fn include(&mut self, other: Self) {
+        self.data |= other.data;
+        self.control |= other.control;
+        self.eliciting |= other.eliciting;
+    }
+}
+
 /// Carrier progress at one immutable record boundary, using byte-stream offsets.
 #[derive(Debug, Clone, Copy, Default)]
 pub(crate) struct RecordWrite {
     pub(crate) end: u64,
     pub(super) own: u32,
-    pub(super) data: bool,
-    pub(super) control: bool,
+    pub(super) flags: RecordFlags,
     pub(super) body: u32,
     extra_start: u32,
     extra_len: u32,
@@ -663,7 +678,7 @@ impl TransmitBuf {
             self.begin_record(pad);
             self.grow(pad).fill(0);
             self.end_record();
-            self.attribute_record(0, false, false, pad, 0, pad);
+            self.attribute_record(0, RecordFlags::default(), pad, 0, pad);
             return (record_start, start);
         }
         let old = self.records[index];
@@ -718,6 +733,14 @@ impl TransmitBuf {
     /// Record boundaries and protocol-owned byte attribution.
     pub(crate) fn records(&self) -> &[RecordWrite] {
         &self.records
+    }
+
+    /// The last ack-eliciting record in this handoff, after any splits.
+    pub(super) fn eliciting_end(&self) -> Option<u64> {
+        self.records
+            .iter()
+            .rfind(|r| r.flags.eliciting)
+            .map(|r| r.end)
     }
 
     #[cfg(all(any(feature = "tokio", feature = "blocking"), not(loom)))]
@@ -1238,7 +1261,7 @@ impl TransmitBuf {
         RecordBody(body)
     }
 
-    pub(super) fn attribute_split(&mut self, framing: usize, write: bool, stream: (u32, u32)) {
+    pub(super) fn attribute_layout(&mut self, framing: usize, write: bool, stream: (u32, u32)) {
         let record = self.records.last_mut().expect("closed record");
         record.split_framing = framing as u64;
         record.split_write = write;
@@ -1248,16 +1271,14 @@ impl TransmitBuf {
     pub(super) fn attribute_record(
         &mut self,
         own: u32,
-        data: bool,
-        control: bool,
+        flags: RecordFlags,
         body: usize,
         extra_start: usize,
         extra_len: usize,
     ) {
         let record = self.records.last_mut().expect("closed record");
         record.own = own;
-        record.data = data;
-        record.control = control;
+        record.flags = flags;
         record.body = u32::try_from(body).expect("bounded record");
         record.extra_start = u32::try_from(extra_start).expect("bounded record");
         record.extra_len = u32::try_from(extra_len).expect("bounded record");
