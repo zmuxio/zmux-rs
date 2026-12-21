@@ -2101,6 +2101,13 @@ impl SessionCore {
     }
 
     /// The initial smoothed RTT of a pipe: a test hook, or 333 ms.
+    #[cfg_attr(
+        not(feature = "test-hooks"),
+        expect(
+            clippy::unused_self,
+            reason = "only the test hooks read the session here"
+        )
+    )]
     fn initial_rtt(&self, pipe: u64) -> Duration {
         configured!(
             {
@@ -3500,6 +3507,13 @@ impl SessionCore {
     }
 
     /// The hand-off limit of an application close.
+    #[cfg_attr(
+        not(feature = "test-hooks"),
+        expect(
+            clippy::unused_self,
+            reason = "only the test hooks read the session here"
+        )
+    )]
     fn handoff_limit(&self) -> Duration {
         configured!(None::<Duration>, self.config.test_hooks.close_handoff_limit)
             .unwrap_or(CLOSE_HANDOFF_LIMIT)

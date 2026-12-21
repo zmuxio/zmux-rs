@@ -1207,6 +1207,13 @@ impl Config {
         &self.locator
     }
 
+    #[cfg_attr(
+        not(feature = "test-hooks"),
+        expect(
+            clippy::unused_self,
+            reason = "only the test hooks read the session here"
+        )
+    )]
     pub(super) fn replay_parameters(&self) -> Option<&TransportParameters> {
         configured!(None, self.test_hooks.transport_parameters.as_ref())
     }
@@ -1313,6 +1320,13 @@ impl Config {
     }
 
     /// The GREASE parameter: the hook's, or a random one.
+    #[cfg_attr(
+        not(feature = "test-hooks"),
+        expect(
+            clippy::unused_self,
+            reason = "only the test hooks read the session here"
+        )
+    )]
     pub(crate) fn grease_parameter(&self, random: u64) -> (u64, Vec<u8>) {
         #[cfg(feature = "test-hooks")]
         if let Some(g) = &self.test_hooks.grease_tp {

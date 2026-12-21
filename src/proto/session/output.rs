@@ -2790,6 +2790,13 @@ impl SessionCore {
         clippy::cast_possible_truncation,
         reason = "takes 5-bit-spaced bytes of a random value"
     )]
+    #[cfg_attr(
+        not(feature = "test-hooks"),
+        expect(
+            clippy::unused_self,
+            reason = "only the test hooks read the session here"
+        )
+    )]
     fn grease_tlv(&self) -> (u64, Vec<u8>) {
         #[cfg(feature = "test-hooks")]
         if let Some(g) = &self.config.test_hooks.grease_tlv {

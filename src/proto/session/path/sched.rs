@@ -1066,6 +1066,13 @@ impl SessionCore {
     /// Whether ECF counts the round robin's share of a direction's level
     /// rather than all of it: an incremental direction, which the level
     /// serves in turns.
+    #[cfg_attr(
+        not(feature = "test-hooks"),
+        expect(
+            clippy::unused_self,
+            reason = "only the test hooks read the session here"
+        )
+    )]
     fn round_robin_share(&self, send: &SendPart) -> bool {
         send.priority.incremental() && !configured!(false, self.config.test_hooks.no_ecf_share)
     }

@@ -3,7 +3,7 @@ use std::sync::Arc;
 
 use super::*;
 use crate::driver::carrier_stats::TestCarrier;
-use crate::proto::frame::{PipeAck, PipeAckEntry, QxTransportParameters};
+use crate::proto::frame::{Padding, PipeAck, PipeAckEntry, QxTransportParameters};
 use crate::proto::params::TransportParameters;
 use crate::proto::record::Framing;
 use crate::proto::session::pipes::{InPipe, InState};
