@@ -517,7 +517,15 @@ async fn timer_response(alpn: &'static [u8], first: bool) {
         .unwrap();
     peer.flush().await.unwrap();
     assert!(read.as_mut().poll(&mut cx).is_pending());
-    assert_eq!(observe.peek(&mut [0]).unwrap(), 1);
+    // Wait until the bytes reach the reader's socket: a slow host can stretch the loopback delay.
+    let deadline = std::time::Instant::now() + Duration::from_secs(5);
+    while observe.peek(&mut [0]).map_or(true, |n| n == 0) {
+        assert!(
+            std::time::Instant::now() < deadline,
+            "the bytes never arrived"
+        );
+        std::thread::sleep(Duration::from_millis(1));
+    }
     let result = zmux::__private::with_timer_input(|| read.as_mut().poll(&mut cx));
     assert_eq!(
         observe.peek(&mut [0]).unwrap_err().kind(),
