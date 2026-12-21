@@ -1403,7 +1403,7 @@ async fn an_upgrade_without_memory_is_refused() {
 #[tokio::test]
 async fn timer_reads_websocket_before_reactor_wake() {
     use futures_util::SinkExt;
-    use std::task::{Context, Poll, Waker};
+    use std::task::{Context, Waker};
 
     let tcp = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let url = format!("ws://{}/", tcp.local_addr().unwrap());
@@ -1423,17 +1423,17 @@ async fn timer_reads_websocket_before_reactor_wake() {
         .await
         .unwrap();
     assert!(read.as_mut().poll(&mut cx).is_pending());
-    assert!(matches!(
-        zmux::__private::with_timer_input(|| read.as_mut().poll(&mut cx)),
-        Poll::Ready(Ok(5))
-    ));
+    assert_eq!(
+        zmux::__private::timer_input_ready(|| read.as_mut().poll(&mut cx)).unwrap(),
+        5
+    );
 }
 
 #[cfg(unix)]
 #[tokio::test]
 async fn timer_reads_wss_server_before_reactor_wake() {
     use futures_util::SinkExt;
-    use std::task::{Context, Poll, Waker};
+    use std::task::{Context, Waker};
     use zmux_rustls::TlsConnection;
     let (acceptor, connector) = tls_pair();
     let listener = Listener::new(Config::default(), ListenerConfig::default()).unwrap();
@@ -1470,8 +1470,8 @@ async fn timer_reads_wss_server_before_reactor_wake() {
     assert!(read.as_mut().poll(&mut cx).is_pending());
     peer.send(Message::binary(b"reply".to_vec())).await.unwrap();
     assert!(read.as_mut().poll(&mut cx).is_pending());
-    assert!(matches!(
-        zmux::__private::with_timer_input(|| read.as_mut().poll(&mut cx)),
-        Poll::Ready(Ok(5))
-    ));
+    assert_eq!(
+        zmux::__private::timer_input_ready(|| read.as_mut().poll(&mut cx)).unwrap(),
+        5
+    );
 }

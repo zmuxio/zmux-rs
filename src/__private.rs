@@ -19,7 +19,7 @@ pub use crate::{
     driver::{
         listen::{RequestFallback, SetupCancellation, TrackRequestFallback},
         setup_read::{ReadProbe, SetupRead},
-        tokio::{checking_input, timer_input, with_timer_input},
+        tokio::{checking_input, timer_input, timer_input_ready, with_timer_input},
     },
     util::{HmacSha256, random_u64},
 };

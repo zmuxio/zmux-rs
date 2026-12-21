@@ -55,6 +55,28 @@ pub fn with_timer_input<T>(poll: impl FnOnce() -> T) -> T {
     TIMER_INPUT.sync_scope(std::cell::Cell::new(READ_BUFFER), poll)
 }
 
+/// Polls under the timer budget until the poll is ready: bytes a test just
+/// wrote reach the reader's socket after a loopback delay a slow host can
+/// stretch, and the waker such tests use delivers no reactor wake.
+///
+/// # Panics
+///
+/// Panics if the poll stays pending for five seconds.
+#[doc(hidden)]
+pub fn timer_input_ready<T>(mut poll: impl FnMut() -> Poll<T>) -> T {
+    let deadline = Instant::now() + Duration::from_secs(5);
+    loop {
+        if let Poll::Ready(value) = with_timer_input(&mut poll) {
+            return value;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "the timer read never took the input"
+        );
+        std::thread::sleep(Duration::from_millis(1));
+    }
+}
+
 #[doc(hidden)]
 #[must_use]
 pub fn checking_input() -> bool {

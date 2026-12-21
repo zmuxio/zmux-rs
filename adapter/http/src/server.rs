@@ -1216,10 +1216,7 @@ async fn timer_reads_http_request_before_reactor_wake() {
     assert!(poll().is_pending());
     peer.write_all(b"5\r\nreply\r\n").await.unwrap();
     assert!(poll().is_pending());
-    assert!(matches!(
-        zmux::__private::with_timer_input(poll),
-        Poll::Ready(Ok(()))
-    ));
+    zmux::__private::timer_input_ready(poll).unwrap();
     assert_eq!(buf.filled(), b"reply");
     server.abort();
 }
