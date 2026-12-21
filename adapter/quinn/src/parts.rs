@@ -369,7 +369,7 @@ pub trait CarrierState<S: SendPart, R: RecvPart>: Send + Sync + 'static {
         PipeIo::reader(recv).with_carrier_transport(self.kind(), self.conn_id())
     }
     /// The connection's identity.
-    fn conn_id(&self) -> zmux::adapter::CarrierConnId;
+    fn conn_id(&self) -> zmux::CarrierConnId;
     /// The carrier's close responsibility.
     fn close(&self) -> &ConnectionClose;
     /// The carrier kind of its lanes.
@@ -558,7 +558,7 @@ impl Delivery {
             stream_open = true;
             Ok(io)
         };
-        let Some(accepted) = zmux::adapter::while_open(
+        let Some(accepted) = zmux::__private::while_open(
             stopping(self.stopped.clone(), Stop::Admission),
             entry.admit_first_with_info(first),
         )

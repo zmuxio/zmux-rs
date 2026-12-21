@@ -12,7 +12,7 @@ opens to zmux: to a `zmux::Listener` when one is given, else lanes to
 over HTTP/3, the carrier reaches servers through HTTP/3 front ends that
 forward WebTransport.
 
-`connect(&client, url, &options, config)` establishes a zmux session over a
+`dial(&client, url, &options)` obtains a carrier for `Session::start` over a
 new WebTransport session; `serve(listener, endpoint, options)` accepts
 WebTransport sessions on a QUIC endpoint, within the listener's setup
 limits, and hands their streams to a listener. With the listener's
@@ -25,12 +25,12 @@ reaches the listener before, and a first stream not accepted goes to the
 listener's fallback (`ListenerConfig::fallback`, a `zmux::Takeover`;
 `takeover_session` gives the session), which is closed once the fallback
 completed. A client's `zmux::CarrierCredential`
-(`Options::with_carrier_credential`) travels in a request header field, such as a
+(`Options::with_credential`) travels in a request header field, such as a
 `zmux::PrefixAuth` ticket in `Zmux-Prefix-Auth`. Apply `zmux_quinn::track_server_early_data`
 to the server's Quinn configuration before using ticket admission.
 The client's `dial` presents an encrypted bearer ticket. For a bound ticket,
 `dial_over` makes the session on the application's QUIC connection and
-uses its exporter. `candidate(client, url, &options)` is a `zmux::Candidate` for
+uses its exporter. `candidate(client, url, &options)` is a `zmux::control::Candidate` for
 carrier modes.
 
 For an established QUIC connection or WebTransport session, pass the host
@@ -49,7 +49,7 @@ lifetime, control streams, and routing for other requests stay with the host.
 The carrier wires:
 
 - the TLS 1.3 exporter of the QUIC connection under the session, for
-  `PipeAuth::exporter()` and Bound joins, declared secure with a Binding of the
+  `config.multipath.pipe_auth` with `exporter: true` and Bound joins, declared secure with a Binding of the
   connection, not the stream (behind a front end that
   terminates TLS, use a PSK);
 - flow control for lanes: the peer may open `LaneWindows::lanes` lanes at once,
@@ -86,9 +86,10 @@ the connection during negotiation.
 # async fn example(client: zmux_webtransport::Client) -> Result<(), Box<dyn std::error::Error>> {
 let url: zmux_webtransport::Url = "https://example.com/zmux".parse()?;
 let mut config = zmux::Config::default();
-config.pipe_auth = zmux::PipeAuth::exporter();
+config.multipath.pipe_auth = zmux::PipeAuth { exporter: true, ..Default::default() };
 let options = zmux_webtransport::Options::default();
-let session = zmux_webtransport::connect(&client, url, &options, config).await?;
+let pipe = zmux_webtransport::dial(&client, url, &options).await?;
+let session = zmux::Session::start(pipe, zmux::Role::Client, config).await?;
 # drop(session);
 # Ok(())
 # }

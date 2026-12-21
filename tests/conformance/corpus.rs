@@ -7,10 +7,12 @@
 )]
 
 use serde_json::{Value, json};
-use zmux::proto::frame::{Datagram, channel};
-use zmux::proto::payload::Flow;
-use zmux::proto::record::{Event, Framing, RecordReader};
-use zmux::proto::{Error, Frame, Gates};
+use zmux::__private::error::Error;
+use zmux::__private::frame::Frame;
+use zmux::__private::frame::Gates;
+use zmux::__private::frame::{Datagram, channel};
+use zmux::__private::payload::Flow;
+use zmux::__private::record::{Event, Framing, RecordReader};
 
 use crate::model::FrameSpec;
 use crate::support::{hex, read_ndjson, to_hex};
@@ -52,8 +54,8 @@ pub fn gates_of(entry: &Value) -> Gates {
 /// first-record check decides `expect` after exactly `decided_at` bytes, and
 /// the coarse dispatch of the secure carrier agrees on the whole input.
 fn check_first_bytes(id: &str, e: &Value) {
-    use zmux::proto::ident::{Classifier, FirstRecord, Verdict};
-    use zmux::proto::seal::{Dispatch, dispatch};
+    use zmux::__private::ident::{Classifier, FirstRecord, Verdict};
+    use zmux::__private::seal::{Dispatch, dispatch};
     let bytes = hex(e["hex"].as_str().unwrap());
     let lanes = e["accept_lane"].as_bool().unwrap();
     let want = e["expect"].as_str().unwrap();
@@ -286,10 +288,10 @@ fn valid_cases_round_trip() {
                 // The one-shot decoder re-encodes every record exactly.
                 let mut rest = bytes.as_slice();
                 let mut again = Vec::new();
-                while let Some((size, width)) = zmux::proto::varint::decode(rest) {
+                while let Some((size, width)) = zmux::__private::varint::decode(rest) {
                     let (head, tail) = rest.split_at(width + size as usize);
                     again.extend_from_slice(&head[..width]);
-                    for f in zmux::proto::Frames::new(&head[width..], gates) {
+                    for f in zmux::__private::frame::Frames::new(&head[width..], gates) {
                         wire::push(&mut again, &f.unwrap());
                     }
                     rest = tail;
@@ -325,7 +327,7 @@ fn valid_cases_round_trip() {
                         "{id}: reader and decoder agree"
                     );
                     let mut again = Vec::new();
-                    for f in zmux::proto::Frames::new(m, gates) {
+                    for f in zmux::__private::frame::Frames::new(m, gates) {
                         wire::push(&mut again, &f.unwrap());
                     }
                     assert_eq!(&again, m, "{id}: message re-encoding");

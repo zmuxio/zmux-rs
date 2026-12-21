@@ -85,11 +85,10 @@ async fn server(o: ExchangeOptions) -> Result<(), Error> {
     let local = tcp.local_addr()?;
     eprintln!("serving exchanges on {local} for {secs} s");
     println!("READY {local}");
-    let serving = tokio::spawn(zmux_http::serve(
-        listener.clone(),
-        tcp,
-        Options::default().with_exchange(exchange),
-    ));
+    let serving = tokio::spawn(
+        zmux_http::Endpoint::new(listener.clone(), Options::default().with_exchange(exchange))?
+            .serve(tcp),
+    );
     let l = listener.clone();
     let echo = tokio::spawn(async move {
         while let Some(s) = l.accept().await {
@@ -129,11 +128,11 @@ async fn client(o: ExchangeOptions) -> Result<(), Error> {
         ExchangeEndpoint::tcp(&down_host),
         &o,
     )?;
-    let session = Session::connect(pipe, Config::default()).await?;
+    let session = Session::start(pipe, zmux::Role::Client, Config::default()).await?;
     let mut msg = vec![0u8; n];
-    zmux::proto::seal::fill_random(&mut msg)?;
+    zmux::__private::seal::fill_random(&mut msg)?;
     let digest = Sha256::digest(&msg);
-    let (mut send, mut recv) = session.open_bi().await?;
+    let (mut send, mut recv) = session.open_bi(None).await?;
     let writer = tokio::spawn(async move {
         let r = send.write_all(&msg).await;
         let _ = send.finish();
@@ -145,7 +144,7 @@ async fn client(o: ExchangeOptions) -> Result<(), Error> {
         return Err(format!("echo: {} of {n} bytes, or a different hash", got.len()).into());
     }
     eprintln!("echoed {n} bytes");
-    session.close().await;
+    session.close(zmux::VarInt::ZERO, b"").await;
     let _ = tokio::time::timeout(Duration::from_secs(5), session.closing()).await;
     Ok(())
 }

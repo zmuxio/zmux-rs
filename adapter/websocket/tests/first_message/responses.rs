@@ -8,12 +8,13 @@ use futures_util::{SinkExt, StreamExt};
 use serde_json::Value;
 use tokio::io::{AsyncReadExt, AsyncWriteExt, duplex};
 use tokio_tungstenite::tungstenite::Message;
+use zmux::__private::seal::{Framing, cut_unit};
 use zmux::adapter::AdmitIo;
-use zmux::proto::seal::{Framing, cut_unit};
+use zmux::adapter::CarrierExporter;
 use zmux::{
-    Admission, AdmissionVerdict, CarrierExporter, CarrierInfo, Config, Fallback, Listener,
-    ListenerConfig, MemoryPrefixStore, OnReject, PipeHint, PipeIo, PrefixAuthVerifier,
-    PrefixBinding, PrefixGeneration, PrefixRejection, PrefixTicket, PrefixWindow, RejectAction,
+    Admission, AdmissionVerdict, CarrierInfo, Config, Fallback, Listener, ListenerConfig,
+    MemoryPrefixStore, OnReject, PipeHint, PipeIo, PrefixAuthVerifier, PrefixBinding,
+    PrefixGeneration, PrefixRejection, PrefixTicket, PrefixWindow, RejectAction,
 };
 use zmux_seal::{ModeCheck, ServerConfig, ServerOptions, StaticKey};
 use zmux_websocket::{Options, Upgrade};

@@ -10,8 +10,10 @@ use serde_json::Value;
 use time::{OffsetDateTime, format_description::well_known::Rfc3339};
 
 use super::zmux::{
-    self as zmux, Backoff, CacheOutcome, CarrierCache, CarrierCacheConfig, CarrierCacheError,
-    CarrierKind, CarrierObservation,
+    self as zmux, Backoff, CarrierKind,
+    control::{
+        CacheOutcome, CarrierCache, CarrierCacheConfig, CarrierCacheError, CarrierObservation,
+    },
 };
 
 #[derive(Clone, Copy, Deserialize)]
@@ -344,7 +346,7 @@ impl Corpus {
         };
         if case.profile.is_some() {
             // Keep the production profile intact and sample its nominal delays.
-            zmux::test_hooks::with_backoff_jitter(0.5, scenario);
+            zmux::__private::test_hooks::with_backoff_jitter(0.5, scenario);
         } else {
             scenario();
         }

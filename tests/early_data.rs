@@ -8,7 +8,10 @@ use zmux::{Config, Session};
 /// A server carrier that accepted early data: its exporter gives no value
 /// until the handshake.
 fn exporter_config() -> Config {
-    Config::multipath(zmux::PipeAuth::exporter())
+    Config::multipath(zmux::PipeAuth {
+        exporter: true,
+        ..Default::default()
+    })
 }
 
 fn fixed_exporter(_: &str, _: &[u8], out: &mut [u8]) -> bool {
@@ -54,10 +57,14 @@ fn parameters_wait_for_the_handshake_that_gives_the_exporter() {
                 }
             }),
         );
-        let client = Session::connect(a.with_exporter(fixed_exporter), exporter_config())
-            .await
-            .unwrap();
-        let (mut send, _recv) = client.open_bi().await.unwrap();
+        let client = Session::start(
+            a.with_exporter(fixed_exporter),
+            zmux::Role::Client,
+            exporter_config(),
+        )
+        .await
+        .unwrap();
+        let (mut send, _recv) = client.open_bi(None).await.unwrap();
         send.write_all(b"early").await.unwrap();
         send.finish().unwrap();
         watchdog(20, "the server's parameters", client.established())
@@ -76,7 +83,7 @@ fn parameters_wait_for_the_handshake_that_gives_the_exporter() {
         let server = watchdog(5, "accept", listener.accept()).await.unwrap();
         let (_s, mut r) = watchdog(5, "accept_bi", server.accept_bi()).await.unwrap();
         assert_eq!(r.read_to_end(16).await.unwrap(), b"early");
-        client.close().await;
+        client.close(zmux::VarInt::ZERO, b"").await;
         listener.close();
     });
 }
@@ -95,9 +102,13 @@ fn a_failed_handshake_under_the_exporter_wait_is_no_internal_error() {
                 }
             },
         ));
-        let client = Session::connect(a.with_exporter(fixed_exporter), exporter_config())
-            .await
-            .unwrap();
+        let client = Session::start(
+            a.with_exporter(fixed_exporter),
+            zmux::Role::Client,
+            exporter_config(),
+        )
+        .await
+        .unwrap();
         settle.send_replace(true);
         let e = watchdog(20, "closed", client.closing()).await;
         assert!(!format!("{e:?}").contains("xporter"), "{e:?}");

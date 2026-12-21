@@ -48,6 +48,14 @@ pub(crate) struct Batch {
     /// Sent while an application-limited bubble was in flight (BBR's
     /// `app_limited` mark).
     pub(crate) in_bubble: bool,
+    /// What keeps the bytes it acknowledges from proving a backlog; the
+    /// limits of batches absorbed into it are kept.
+    pub(crate) limits: super::delivery::Limits,
+    /// It carries stream data, absorbed batches' included.
+    pub(crate) stream: bool,
+    /// Its timing is that of several batches the sample state could not
+    /// keep apart: what a window covers is hidden.
+    pub(crate) coarse: bool,
     /// `unsent_ahead`: `Q_p` when the batch was
     /// handed over, without the batch itself: the bytes of the write calls
     /// in progress on the pipe's lanes plus the carrier's unsent count.
@@ -152,8 +160,11 @@ pub(crate) struct Estimator {
     /// only.
     pub(crate) placed_from: Cell<Option<u64>>,
     pub(super) delivery_version: u64,
-    pub(super) delivery_restricted_through: u64,
-    pub(super) ack_delivery: Option<super::AckDelivery>,
+    pub(super) delivered: Option<super::delivery::Latest>,
+    /// The delivery window, allocated with the first one opened and given
+    /// back by an idle pipe. Only a multipath session and one that reports
+    /// pipe quality open any.
+    pub(super) window: Option<Box<super::delivery::Window>>,
     /// The delivery-rate window: per round trip its largest sample, when
     /// taken, its round and value; `R_p` is their maximum.
     rate_window: VecDeque<(Instant, u64, u64)>,
@@ -170,6 +181,23 @@ impl Estimator {
 
     pub(super) fn rate_bytes(&self) -> usize {
         self.rate_window.capacity() * size_of::<(Instant, u64, u64)>()
+    }
+
+    /// The latest delivery sample.
+    pub(super) fn ack_delivery(&self) -> Option<super::AckDelivery> {
+        self.delivered.map(super::delivery::Latest::sample)
+    }
+
+    /// Whether the delivery window examines an advance at `now` that ends no
+    /// round trip.
+    pub(super) fn window_due(&self, now: Instant) -> bool {
+        self.window.as_ref().is_none_or(|w| w.due(now))
+    }
+
+    pub(super) fn discard_window(&mut self) {
+        if let Some(w) = &mut self.window {
+            w.discard();
+        }
     }
 
     pub(crate) fn release_idle(&mut self) {
@@ -194,9 +222,9 @@ impl Estimator {
             penalized: false,
             placed_from: Cell::new(None),
             rate_window: VecDeque::new(),
-            ack_delivery: None,
+            delivered: None,
             delivery_version: 0,
-            delivery_restricted_through: 0,
+            window: None,
             round: 0,
             round_end: 0,
             delivered_time: now,
@@ -375,8 +403,15 @@ pub(crate) struct RttSample {
 /// also the inputs of the carrier queue limiter.
 #[derive(Debug, Clone, Copy, Default)]
 pub(crate) struct AckSample {
-    /// This advance produced a new, nonempty ACK delivery interval.
-    pub(super) delivery: bool,
+    /// How far before the acknowledgement's arrival the peer received the
+    /// acknowledged bytes: the entry's ACK Delay, at most the peer's
+    /// maximum.
+    pub(super) held: Duration,
+    /// The peer's maximum ACK delay.
+    pub(super) peer_mad: Duration,
+    /// The peer's receipt of the acknowledged bytes on its own clock, in
+    /// microseconds, when the acknowledgement carries ACK Time.
+    pub(super) peer: Option<u64>,
     /// The RTT sample, when the advance gave one.
     pub(crate) rtt: Option<RttSample>,
     /// The delivery-rate sample in bytes per second, and whether it is

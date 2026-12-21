@@ -14,10 +14,8 @@ use std::time::Duration;
 
 use proxy::Profile;
 use tokio::net::{TcpListener, TcpStream};
-use zmux::{
-    Admission, CandidateOutcome, CarrierKind, Config, ControllerError, ControllerOptions, Listener,
-    ListenerConfig, Session, SessionController, SessionTarget,
-};
+use zmux::control::{ControllerError, ControllerOptions, SessionController, SessionTarget};
+use zmux::{Admission, CandidateOutcome, CarrierKind, Config, Listener, ListenerConfig, Session};
 use zmux_http::{Endpoint, ExchangeOptions, ExchangeServer, Options};
 
 const PSK: &[u8] = b"an exchange key";
@@ -106,21 +104,21 @@ fn connect(
 }
 
 /// The candidates of every HTTP kind through `addr`, by kind.
-fn candidate(kind: CarrierKind, addr: &str) -> zmux::Candidate {
+fn candidate(kind: CarrierKind, addr: &str) -> zmux::control::Candidate {
     let credential: Arc<dyn zmux::CarrierCredential> = Arc::new(FixtureCredential);
     let http = Options::default()
-        .with_carrier_credential(credential.clone())
+        .with_credential(credential.clone())
         .with_timeout(Duration::from_secs(3));
     match kind {
         CarrierKind::WebSocket => zmux_websocket::candidate(
             connect(addr),
             &format!("ws://{addr}/zmux"),
-            &zmux_websocket::Options::default().with_carrier_credential(credential),
+            &zmux_websocket::Options::default().with_credential(credential),
         ),
         CarrierKind::Streaming => zmux_http::candidate(connect(addr), addr, &http),
         CarrierKind::Split => zmux_http::candidate_split(connect(addr), addr, &http),
         CarrierKind::Exchange => {
-            let options = exchange_options().with_carrier_credential(credential);
+            let options = exchange_options().with_credential(credential);
             zmux_http::candidate_exchange(connect(addr), addr, &options)
         }
         _ => unreachable!(),
@@ -142,11 +140,7 @@ async fn open_controller(
     let candidates = order
         .iter()
         .zip(0..)
-        .map(|(&kind, tier)| {
-            candidate(kind, addr)
-                .with_tier(tier)
-                .with_identity(kind.name(), kind.name())
-        })
+        .map(|(&kind, tier)| candidate(kind, addr).with_tier(tier))
         .collect();
     let controller = SessionController::new(ControllerOptions::new(domain, candidates))?;
     let (session, control) = controller.open(config(), SessionTarget::default()).await?;
@@ -159,13 +153,13 @@ async fn open_controller(
 
 fn config() -> Config {
     let mut c = Config::default();
-    c.handshake_timeout = Some(Duration::from_secs(4));
+    c.timeouts.handshake_timeout = Some(Duration::from_secs(4));
     c
 }
 
 /// A stream each way over the session.
 async fn works(client: &Session) {
-    let (mut s, mut r) = client.open_bi().await.unwrap();
+    let (mut s, mut r) = client.open_bi(None).await.unwrap();
     s.write_all(b"through the proxy").await.unwrap();
     s.finish().unwrap();
     assert_eq!(r.read_to_end(1024).await.unwrap(), b"through the proxy");
@@ -186,7 +180,7 @@ fn auto_picks_the_best_kind_each_path_passes() {
         use CandidateOutcome::{Refused, TimedOut, Usable};
         use CarrierKind::{Exchange, Split, Streaming, WebSocket};
         tokio::time::timeout(Duration::from_secs(120), async {
-            let (origin, _listener) = origin(config()).await;
+            let (origin, _listener) = origin(Config::default()).await;
             let direct = origin.to_string();
             let cases: Vec<(&str, Option<Profile>, &[CarrierKind], Vec<_>)> = vec![
                 ("direct", None, &ORDER, vec![(WebSocket, Usable)]),
@@ -246,7 +240,7 @@ fn auto_picks_the_best_kind_each_path_passes() {
                     .unwrap_or_else(|e| panic!("{name}: {e}"));
                 assert_eq!(tries(&client), expect, "{name}");
                 works(&client).await;
-                client.close().await;
+                client.close(zmux::VarInt::ZERO, b"").await;
             }
         })
         .await
@@ -259,7 +253,7 @@ fn auto_picks_the_best_kind_each_path_passes() {
 fn explicit_never_falls_back() {
     support::run(4, 90, || async {
         tokio::time::timeout(Duration::from_secs(60), async {
-            let (origin, listener) = origin(config()).await;
+            let (origin, listener) = origin(Config::default()).await;
             let (addr, _p) = proxy::start(Profile::REVERSE_PROXY, origin).await;
             let Err(ControllerError::Bootstrap(first)) =
                 open_controller(&[CarrierKind::WebSocket], &addr, "single-ws").await
@@ -279,7 +273,7 @@ fn explicit_never_falls_back() {
                 .await
                 .unwrap();
             works(&client).await;
-            client.close().await;
+            client.close(zmux::VarInt::ZERO, b"").await;
         })
         .await
         .unwrap();
@@ -293,7 +287,7 @@ fn an_early_websocket_upgrade_is_too_early_and_a_setup_failure() {
     support::run(2, 90, || async {
         use tokio::io::{AsyncReadExt, AsyncWriteExt};
         tokio::time::timeout(Duration::from_secs(30), async {
-            let (addr, listener) = origin(config()).await;
+            let (addr, listener) = origin(Config::default()).await;
             let mut c = TcpStream::connect(addr).await.unwrap();
             c.write_all(
                 b"GET /zmux HTTP/1.1\r\nHost: x\r\nEarly-Data: 1\r\nConnection: Upgrade\r\n\

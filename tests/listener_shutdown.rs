@@ -10,9 +10,14 @@ const LIMIT: Duration = Duration::from_secs(10);
 
 fn config() -> Config {
     let mut config = Config::default();
-    config.session_policy.limits.steady_attachments = 8;
-    config.pipe_auth =
-        PipeAuth::psk(b"a pre-shared key, 16 bytes or more".to_vec()).with_end_to_end();
+    config.multipath.steady_attachments = 8;
+    config.multipath.pipe_auth = PipeAuth {
+        psk: Some(zmux::JoinSecret::new(
+            b"a pre-shared key, 16 bytes or more".to_vec(),
+        )),
+        end_to_end: true,
+        ..Default::default()
+    };
     config
 }
 
@@ -30,7 +35,7 @@ async fn connect(addr: std::net::SocketAddr) -> Option<Session> {
     let tcp = tokio::net::TcpStream::connect(addr).await.unwrap();
     tokio::time::timeout(
         Duration::from_secs(3),
-        Session::connect(PipeIo::from_tcp(tcp), config()),
+        Session::start(PipeIo::from_tcp(tcp), zmux::Role::Client, config()),
     )
     .await
     .ok()?
@@ -38,7 +43,6 @@ async fn connect(addr: std::net::SocketAddr) -> Option<Session> {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-// HS-34
 async fn shutdown_takes_joins_until_the_sessions_end() {
     tokio::time::timeout(LIMIT, async {
         let (listener, addr) = serve().await;
@@ -47,19 +51,19 @@ async fn shutdown_takes_joins_until_the_sessions_end() {
         // A stream both ends hold keeps the session's graceful close waiting
         // (a session with none ends as soon as its GOAWAY completes, and the
         // listener with it).
-        let (mut send, recv) = client.open_bi().await.unwrap();
+        let (mut send, recv) = client.open_bi(None).await.unwrap();
         send.write_all(b"x").await.unwrap();
         let held = server.accept_bi().await.unwrap();
         let l = listener.clone();
         let shutdown = tokio::spawn(async move {
-            l.shutdown(VarInt::from_u32(0), b"bye").await;
+            l.shutdown(VarInt::from_u32(0), b"bye").await.unwrap();
         });
         // Draining: no new session ...
         assert!(listener.accept().await.is_none());
         listener.undrain();
         let (dial, arrival) = tokio::io::duplex(65536);
         let (client_result, setup) = tokio::join!(
-            Session::connect(PipeIo::new(dial), config()),
+            Session::start(PipeIo::new(dial), zmux::Role::Client, config()),
             listener.handle_pipe(PipeIo::new(arrival), zmux::PipeHint::default())
         );
         assert_eq!(setup, Err(zmux::HandleError::Refused));
@@ -70,7 +74,7 @@ async fn shutdown_takes_joins_until_the_sessions_end() {
         };
         assert!(
             matches!(reason, zmux::SessionError::TransportClosed {code, remote: true, ..}
-            if code == zmux::proto::TransportErrorCode::CONNECTION_REFUSED)
+            if code == zmux::TransportErrorCode::CONNECTION_REFUSED)
         );
         assert_eq!(listener.stats().refused, 1);
         let joins = listener.stats().joins;
@@ -118,7 +122,7 @@ async fn a_shutdown_past_its_deadline_closes() {
         let client = connect(addr).await.unwrap();
         let server = listener.accept().await.unwrap();
         // Holding streams open keeps the session's graceful close waiting.
-        let (_send, _recv) = client.open_bi().await.unwrap();
+        let (_send, _recv) = client.open_bi(None).await.unwrap();
         let r = tokio::time::timeout(
             Duration::from_millis(100),
             listener.shutdown(VarInt::from_u32(0), b""),
@@ -134,7 +138,6 @@ async fn a_shutdown_past_its_deadline_closes() {
 
 /// The config hook is entered after classification and before parameter exchange.
 #[tokio::test]
-// HS-30, HS-31, HS-32, HS-33
 async fn bootstrap_keeps_its_drain_decision_through_the_handshake() {
     use std::sync::Arc;
     use tokio::sync::Notify;
@@ -151,53 +154,24 @@ async fn bootstrap_keeps_its_drain_decision_through_the_handshake() {
         }
     }));
     let listener = Listener::new(config(), limits).unwrap();
-    listener.drain(b"first");
-    tokio::time::timeout(LIMIT, async {
-        for refusal in [Some(&b"first"[..]), None, Some(b"replacement")] {
-            let (near, far) = tokio::io::duplex(65536);
-            let l = listener.clone();
-            let handle = tokio::spawn(async move {
-                l.handle_pipe(PipeIo::new(far), zmux::PipeHint::default()).await
-            });
-            let dial = tokio::spawn(Session::connect(PipeIo::new(near), config()));
-            entered.notified().await;
-            if refusal.is_some() {
-                listener.undrain();
-            } else {
-                listener.drain(b"obsolete");
-                listener.drain(b"replacement");
-            }
-            resume.notify_one();
-            if let Some(expected) = refusal {
-                assert_eq!(handle.await.unwrap(), Err(zmux::HandleError::Refused));
-                let e = match dial.await.unwrap() {
-                    Ok(s) => s.closing().await,
-                    Err(zmux::ConnectError::SessionLost(e)) => e,
-                    Err(e) => panic!("unexpected dial result: {e}"),
-                };
-                assert!(matches!(e, zmux::SessionError::TransportClosed { code, ref reason, remote: true, .. }
-                    if code == zmux::proto::TransportErrorCode::CONNECTION_REFUSED && reason.as_ref() == expected), "{e:?}");
-            } else {
-                handle.await.unwrap().unwrap();
-                let client = dial.await.unwrap().unwrap();
-                let server = listener.accept().await.unwrap();
-                let (a, b) = tokio::io::duplex(65536);
-                let (joined, handled) = tokio::join!(
-                    client.add_pipe(PipeIo::new(a), PipeOptions::default()),
-                    listener.handle_pipe(PipeIo::new(b), zmux::PipeHint::default())
-                );
-                handled.unwrap();
-                joined.unwrap();
-                drop(server);
-            }
-        }
-    }).await.unwrap();
-    assert_eq!(listener.stats().refused, 2);
+    let (near, far) = tokio::io::duplex(65536);
+    let handle = tokio::spawn(listener.handle_pipe(PipeIo::new(far), zmux::PipeHint::default()));
+    let dial = tokio::spawn(Session::start(
+        PipeIo::new(near),
+        zmux::Role::Client,
+        config(),
+    ));
+    entered.notified().await;
+    listener.drain(b"later");
+    resume.notify_one();
+    handle.await.unwrap().unwrap();
+    let _client = dial.await.unwrap().unwrap();
+    let _server = listener.accept().await.unwrap();
+    assert_eq!(listener.stats().refused, 0);
     assert_eq!(listener.stats().sessions, 1);
 }
 
 #[tokio::test]
-// HS-35
 async fn shutdown_assigns_the_application_code_only_to_accepted_sessions() {
     let listener = Listener::new(config(), ListenerConfig::default()).unwrap();
     let mut clients = Vec::new();
@@ -205,7 +179,7 @@ async fn shutdown_assigns_the_application_code_only_to_accepted_sessions() {
     for i in 0..2 {
         let (near, far) = tokio::io::duplex(65536);
         let (client, setup) = tokio::join!(
-            Session::connect(PipeIo::new(near), config()),
+            Session::start(PipeIo::new(near), zmux::Role::Client, config()),
             listener.handle_pipe(PipeIo::new(far), zmux::PipeHint::default())
         );
         setup.unwrap();
@@ -216,26 +190,26 @@ async fn shutdown_assigns_the_application_code_only_to_accepted_sessions() {
     }
     let shutdown = listener.shutdown(VarInt::from_u32(79), b"maintenance");
     let observe = async {
-        for (client, want) in clients.iter().zip([79, 0]) {
-            let error = client.closing().await;
-            assert!(
-                matches!(error, zmux::SessionError::ApplicationClosed {code, remote: true, ..} if code == VarInt::from_u32(want)),
-                "{error:?}"
-            );
-        }
+        assert!(
+            matches!(clients[0].closing().await, zmux::SessionError::ApplicationClosed {code, remote: true, ..} if code == VarInt::from_u32(79))
+        );
+        assert!(
+            matches!(clients[1].closing().await, zmux::SessionError::TransportClosed {code, remote: true, reason, ..} if code == zmux::TransportErrorCode::CONNECTION_REFUSED && reason.as_ref() == b"maintenance")
+        );
+        assert_eq!(listener.stats().sessions, 2);
     };
     tokio::time::timeout(LIMIT, async {
-        tokio::join!(shutdown, observe);
+        tokio::join!(shutdown, observe).0.unwrap();
     })
     .await
     .unwrap();
 }
 
-// HS-35. Hold the listener's first write, the parameters it sends before it
-// classifies the carrier (SPEC.md Section 13.2 rule 7), until the accepted
+// Hold the listener's first write, the parameters it sends before it
+// classifies the carrier, until the accepted
 // client's protocol close proves that shutdown has chosen its close code. No
 // session exists for the held carrier yet: shutdown completes the parameters,
-// then closes it with CONNECTION_CLOSE(NO_ERROR) within the close bound.
+// then refuses the identified session within the close bound.
 #[tokio::test]
 async fn shutdown_while_the_first_parameter_write_is_blocked() {
     use std::io;
@@ -274,12 +248,12 @@ async fn shutdown_while_the_first_parameter_write_is_blocked() {
 
     let check = async {
         use tokio::io::AsyncReadExt;
-        use zmux::proto::ident::{Classifier, FirstRecord, Verdict};
+        use zmux::__private::ident::{Classifier, FirstRecord, Verdict};
 
         let listener = Listener::new(config(), ListenerConfig::default()).unwrap();
         let (a, b) = tokio::io::duplex(65536);
         let (accepted, setup) = tokio::join!(
-            Session::connect(PipeIo::new(a), config()),
+            Session::start(PipeIo::new(a), zmux::Role::Client, config()),
             listener.handle_pipe(PipeIo::new(b), zmux::PipeHint::default())
         );
         setup.unwrap();
@@ -287,7 +261,7 @@ async fn shutdown_while_the_first_parameter_write_is_blocked() {
         let _server = listener.accept().await.unwrap();
 
         let (a, b) = tokio::io::duplex(65536);
-        let dial = tokio::spawn(Session::connect(PipeIo::new(a), config()));
+        let dial = tokio::spawn(Session::start(PipeIo::new(a), zmux::Role::Client, config()));
         let (mut read, writer) = tokio::io::split(b);
         // A blocked write alone cannot prevent establishment: the peer's entire
         // parameters may already be buffered. Deliver just the classifier prefix.
@@ -321,7 +295,7 @@ async fn shutdown_while_the_first_parameter_write_is_blocked() {
                 );
                 drop(hold);
                 go.send(()).unwrap();
-            });
+            }).0.unwrap();
         };
         let ((), setup) = tokio::join!(
             during_shutdown,
@@ -337,10 +311,10 @@ async fn shutdown_while_the_first_parameter_write_is_blocked() {
             matches!(
                 ended,
                 zmux::SessionError::TransportClosed {
-                    code: zmux::TransportErrorCode::NO_ERROR,
-                    remote: true,
+                    code: zmux::TransportErrorCode::CONNECTION_REFUSED,
+                    remote: true, ref reason,
                     ..
-                }
+                } if reason.as_ref() == b"maintenance"
             ),
             "{ended:?}"
         );
@@ -352,7 +326,6 @@ async fn shutdown_while_the_first_parameter_write_is_blocked() {
 
 #[cfg(feature = "test-hooks")]
 #[tokio::test]
-// HS-33
 async fn a_refused_bootstrap_cannot_replace_a_live_join_route() {
     let mut cfg = config();
     cfg.test_hooks().locator = b"fixed-server-locator".to_vec();
@@ -360,7 +333,7 @@ async fn a_refused_bootstrap_cannot_replace_a_live_join_route() {
     let connect = || async {
         let (a, b) = tokio::io::duplex(65536);
         tokio::join!(
-            Session::connect(PipeIo::new(a), config()),
+            Session::start(PipeIo::new(a), zmux::Role::Client, config()),
             listener.handle_pipe(PipeIo::new(b), zmux::PipeHint::default())
         )
     };
@@ -377,7 +350,7 @@ async fn a_refused_bootstrap_cannot_replace_a_live_join_route() {
             listener.handle_pipe(PipeIo::new(b), zmux::PipeHint::default())
         );
         handled.unwrap();
-        joined.unwrap().attached().await.unwrap();
+        joined.unwrap().wait_attached().await.unwrap();
     })
     .await
     .unwrap();

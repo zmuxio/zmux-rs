@@ -13,9 +13,9 @@
 
 use std::time::Instant;
 
-use zmux::proto::frame::{Dir, Frames, Gates};
-use zmux::proto::session::{Config, TransmitBuf};
-use zmux::proto::varint;
+use zmux::__private::frame::{Dir, Frames, Gates};
+use zmux::__private::session::{Config, TransmitBuf};
+use zmux::__private::varint;
 
 #[path = "common/core_pair.rs"]
 mod core_pair;

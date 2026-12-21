@@ -5,8 +5,9 @@ use std::future::Future;
 use std::io;
 use std::time::Duration;
 
-use zmux::proto::seal::{Framing, RecordMode};
-use zmux::{AdmittedValue, CarrierKind, ClockDomain};
+use zmux::__private::CarrierSetup;
+use zmux::__private::seal::{Framing, RecordMode};
+use zmux::{AdmittedValue, CarrierKind, ClockDomain, HandleError, SecureLayer};
 
 use crate::establish::read_frame;
 use crate::exporter_of;
@@ -22,10 +23,6 @@ pub(crate) trait Carrier: Sized + Send {
     fn overhead(&self) -> u16;
     fn read(&mut self, into: &mut Vec<u8>) -> impl Future<Output = io::Result<usize>> + Send;
     fn write(&mut self, unit: &[u8]) -> impl Future<Output = io::Result<()>> + Send;
-    /// Ends the sending half after a final record.
-    fn shutdown_write(&mut self) -> impl Future<Output = ()> + Send {
-        std::future::ready(())
-    }
     /// The Binding: `None` without the Bound contract or an exporter on a half.
     fn binding(&self) -> Option<Vec<u8>>;
     fn early_data_possible(&self) -> bool;
@@ -46,7 +43,7 @@ pub(crate) trait Carrier: Sized + Send {
     ) -> impl Future<Output = io::Result<Vec<u8>>> + Send {
         async move {
             let deadline = clock.now().checked_add(limit);
-            zmux::adapter::while_open(clock.sleep_until(deadline), read_frame(self, framing, buf))
+            zmux::__private::while_open(clock.sleep_until(deadline), read_frame(self, framing, buf))
                 .await
                 .unwrap_or_else(|| Err(timed_out()))
         }
@@ -67,62 +64,18 @@ pub(crate) trait Carrier: Sized + Send {
             self.replay(first)
         }
     }
-    /// The listener's presenter of the session a carrier would start, for the
-    /// carrier first bytes of message 2.
-    type Presenter: Send;
-    /// The presenter the listener gave the carrier itself (the std driver's), taken out.
+    /// The setup the listener gave the carrier itself (the std driver's), taken out.
     #[cfg(any(feature = "blocking", test))]
-    fn take_presenter(&mut self) -> Option<Self::Presenter> {
+    fn take_setup(&mut self) -> Option<CarrierSetup> {
         None
     }
-    /// The presenter with the PSK identity of the Establish's message 1.
-    fn identify(presenter: Self::Presenter, identity: Vec<u8>) -> Self::Presenter {
-        let _ = identity;
-        presenter
-    }
-    /// The configuration selected for the Establish, retained by the presenter.
-    fn configure_establish(
-        presenter: &mut Self::Presenter,
-        mode: RecordMode,
-    ) -> impl Future<Output = Option<&mut zmux::Config>> + Send {
-        let _ = (presenter, mode);
-        std::future::ready(None)
-    }
-    /// The first flight of the session the listener presents on this carrier, for the
-    /// carrier its Establish in `mode` gives: one unit per carrier write, empty when none is
-    /// presented.
-    fn first_flight<'a>(
+    /// The parameters the listener offers for the carrier this one becomes in `layer`, one
+    /// unit per carrier write; an error refuses the client.
+    fn offer_parameters(
         &self,
-        presenter: &'a mut Self::Presenter,
-        mode: RecordMode,
-    ) -> impl Future<Output = Vec<Vec<u8>>> + Send + 'a {
-        let _ = (presenter, mode);
-        std::future::ready(Vec::new())
-    }
-    /// Drops the first flight without dropping its configuration if it cannot be embedded.
-    fn discard_first_flight(presenter: &mut Self::Presenter) {
-        let _ = presenter;
-    }
-    /// The finished carrier with the PSK identity of its Establish, if any.
-    fn psk_identity(self, identity: Option<Vec<u8>>) -> Self {
-        let _ = identity;
-        self
-    }
-    /// The close of the session `presenter` presented, refused by the gate after its
-    /// parameters went out: written by the session core (Section 4.4), never a record
-    /// Establish assembles; empty when no session was presented.
-    fn refusal(
-        presenter: &mut Self::Presenter,
-        refusal: Option<&crate::RefusalError>,
-    ) -> Vec<Vec<u8>> {
-        let _ = (presenter, refusal);
-        Vec::new()
-    }
-    /// The finished carrier with the session presented on it, if any.
-    fn presented(self, presenter: Option<Self::Presenter>) -> Self {
-        let _ = presenter;
-        self
-    }
+        setup: &CarrierSetup,
+        layer: SecureLayer,
+    ) -> Result<Option<Vec<Vec<u8>>>, HandleError>;
 }
 
 impl Carrier for zmux::PipeIo {
@@ -140,9 +93,6 @@ impl Carrier for zmux::PipeIo {
     }
     async fn write(&mut self, unit: &[u8]) -> io::Result<()> {
         self.write_handshake(unit).await
-    }
-    async fn shutdown_write(&mut self) {
-        let _ = zmux::PipeIo::shutdown_write(self).await;
     }
     fn binding(&self) -> Option<Vec<u8>> {
         self.bound_exporter()
@@ -176,43 +126,12 @@ impl Carrier for zmux::PipeIo {
     fn replay(self, read: Vec<u8>) -> Self {
         self.with_prefix(read)
     }
-    type Presenter = zmux::adapter::Presenter;
-    fn identify(presenter: Self::Presenter, identity: Vec<u8>) -> Self::Presenter {
-        presenter.with_psk_identity(identity)
-    }
-    async fn configure_establish(
-        presenter: &mut Self::Presenter,
-        mode: RecordMode,
-    ) -> Option<&mut zmux::Config> {
-        presenter.configure_establish(mode).await
-    }
-    fn first_flight<'a>(
+    fn offer_parameters(
         &self,
-        presenter: &'a mut Self::Presenter,
-        mode: RecordMode,
-    ) -> impl Future<Output = Vec<Vec<u8>>> + Send + 'a {
-        std::future::ready(presenter.configured_establish_flight(self, mode).to_vec())
-    }
-    fn discard_first_flight(presenter: &mut Self::Presenter) {
-        presenter.discard_establish_flight();
-    }
-    fn psk_identity(self, identity: Option<Vec<u8>>) -> Self {
-        match identity {
-            Some(id) => self.with_psk_identity(id),
-            None => self,
-        }
-    }
-    fn refusal(
-        presenter: &mut Self::Presenter,
-        refusal: Option<&crate::RefusalError>,
-    ) -> Vec<Vec<u8>> {
-        presenter.refusal(refusal.map(|r| (r.code, r.reason.as_bytes())))
-    }
-    fn presented(self, presenter: Option<Self::Presenter>) -> Self {
-        match presenter {
-            Some(p) => self.with_presenter(p),
-            None => self,
-        }
+        setup: &CarrierSetup,
+        layer: SecureLayer,
+    ) -> Result<Option<Vec<Vec<u8>>>, HandleError> {
+        self.offer_parameters(setup, Some(layer))
     }
 }
 
@@ -237,16 +156,13 @@ impl Carrier for zmux::blocking::PipeIo {
     async fn write(&mut self, unit: &[u8]) -> io::Result<()> {
         self.write_handshake(unit)
     }
-    async fn shutdown_write(&mut self) {
-        zmux::blocking::PipeIo::shutdown_write(self);
-    }
     fn binding(&self) -> Option<Vec<u8>> {
         self.bound_exporter()
     }
     fn early_data_possible(&self) -> bool {
         false
     }
-    type Wait = zmux::blocking::HandshakeWait;
+    type Wait = zmux::blocking::adapter::HandshakeWait;
     fn wait(&self, _: &ClockDomain) -> Self::Wait {
         self.handshake_wait()
     }
@@ -287,45 +203,14 @@ impl Carrier for zmux::blocking::PipeIo {
     fn replay(self, read: Vec<u8>) -> Self {
         self.with_prefix(read)
     }
-    type Presenter = zmux::blocking::Presenter;
-    fn take_presenter(&mut self) -> Option<Self::Presenter> {
-        zmux::blocking::PipeIo::take_presenter(self)
+    fn take_setup(&mut self) -> Option<CarrierSetup> {
+        zmux::blocking::PipeIo::take_setup(self)
     }
-    fn identify(presenter: Self::Presenter, identity: Vec<u8>) -> Self::Presenter {
-        presenter.with_psk_identity(identity)
-    }
-    async fn configure_establish(
-        presenter: &mut Self::Presenter,
-        _: RecordMode,
-    ) -> Option<&mut zmux::Config> {
-        presenter.configure_establish()
-    }
-    fn first_flight<'a>(
+    fn offer_parameters(
         &self,
-        presenter: &'a mut Self::Presenter,
-        mode: RecordMode,
-    ) -> impl Future<Output = Vec<Vec<u8>>> + Send + 'a {
-        std::future::ready(presenter.configured_establish_flight(self, mode).to_vec())
-    }
-    fn discard_first_flight(presenter: &mut Self::Presenter) {
-        presenter.discard_establish_flight();
-    }
-    fn psk_identity(self, identity: Option<Vec<u8>>) -> Self {
-        match identity {
-            Some(id) => self.with_psk_identity(id),
-            None => self,
-        }
-    }
-    fn refusal(
-        presenter: &mut Self::Presenter,
-        refusal: Option<&crate::RefusalError>,
-    ) -> Vec<Vec<u8>> {
-        presenter.refusal(refusal.map(|r| (r.code, r.reason.as_bytes())))
-    }
-    fn presented(self, presenter: Option<Self::Presenter>) -> Self {
-        match presenter {
-            Some(p) => self.with_presenter(p),
-            None => self,
-        }
+        setup: &CarrierSetup,
+        layer: SecureLayer,
+    ) -> Result<Option<Vec<Vec<u8>>>, HandleError> {
+        self.offer_parameters(setup, Some(layer))
     }
 }

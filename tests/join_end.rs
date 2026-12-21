@@ -20,7 +20,7 @@ use tokio::io::{
 };
 use tokio::sync::{Notify, oneshot};
 use tokio::time::timeout;
-use zmux::proto::session::AllowRecordMode;
+use zmux::__private::session::AllowRecordMode;
 use zmux::{ClockDomain, MonotonicClock};
 use zmux::{
     Config, HandleError, Listener, ListenerConfig, OnReject, PipeAuth, PipeDirection, PipeIo,
@@ -28,9 +28,12 @@ use zmux::{
 };
 
 fn config() -> Config {
-    let mut c =
-        Config::multipath(PipeAuth::psk(*b"a pre-shared key of 32 bytes....").with_end_to_end());
-    c.allow_record_mode = Some(AllowRecordMode::new(|_, _, _| true));
+    let mut c = Config::multipath(PipeAuth {
+        psk: Some(zmux::JoinSecret::new(*b"a pre-shared key of 32 bytes....")),
+        end_to_end: true,
+        ..Default::default()
+    });
+    c.security.allow_record_mode = Some(AllowRecordMode::new(|_, _, _| true));
     c
 }
 
@@ -47,7 +50,9 @@ async fn sessions(rejects: Arc<AtomicUsize>) -> (Session, Session, Listener) {
         l.handle_pipe(PipeIo::new(b), zmux::PipeHint::default())
             .await
     });
-    let client = Session::connect(PipeIo::new(a), config()).await.unwrap();
+    let client = Session::start(PipeIo::new(a), zmux::Role::Client, config())
+        .await
+        .unwrap();
     let server = listener.accept().await.unwrap();
     client.established().await.unwrap();
     (client, server, listener)
@@ -55,7 +60,6 @@ async fn sessions(rejects: Arc<AtomicUsize>) -> (Session, Session, Listener) {
 
 /// The carrier already belongs to setup before the first poll.
 #[tokio::test]
-// HS-01
 async fn dropping_setup_releases_the_carrier_before_and_during_classification() {
     let listener = Listener::new(config(), ListenerConfig::default()).unwrap();
     for started in [false, true] {
@@ -77,7 +81,7 @@ async fn dropping_setup_releases_the_carrier_before_and_during_classification() 
         drop(setup);
         assert_eq!(closed.load(SeqCst), 1);
         // Once polled, the listener has written the parameters of the
-        // session the carrier would start (SPEC.md Section 13.2 rule 7):
+        // session the carrier would start:
         // nothing before, and the carrier ends after them.
         let mut rest = Vec::new();
         peer.read_to_end(&mut rest).await.unwrap();
@@ -103,7 +107,6 @@ async fn unpolled_setup_keeps_its_entry_until_the_host_worker_exits() {
 }
 
 #[tokio::test(start_paused = true)]
-// HS-58
 async fn admission_credentials_belong_to_the_issuing_listener() {
     let mut limits = ListenerConfig::default();
     limits.limits.max_pending = Some(1);
@@ -140,7 +143,7 @@ async fn a_join_without_a_reply_writer_releases_its_carrier() {
     let (client, server, listener) = sessions(Arc::default()).await;
     let (near, far) = duplex(1 << 16);
     let pipe = client
-        .test_begin_join(PipeIo::new(near), PipeOptions::default())
+        .test_begin_join(PipeIo::new(near), &PipeOptions::default())
         .unwrap();
     let result = timeout(
         Duration::from_secs(3),
@@ -150,12 +153,12 @@ async fn a_join_without_a_reply_writer_releases_its_carrier() {
     .unwrap();
     assert!(result.is_err());
     assert!(
-        timeout(Duration::from_secs(3), pipe.joined())
+        timeout(Duration::from_secs(3), pipe.wait_joined())
             .await
             .unwrap()
             .is_err()
     );
-    assert_eq!(server.pipe_stats().len(), 1);
+    assert_eq!(server.observation().pipe_stats().len(), 1);
 }
 
 /// A relay that passes the Hello and the Reply and keeps the Confirm back: `far` stays
@@ -191,14 +194,14 @@ async fn acceptor_join_deadline_expires_while_confirm_is_held() {
         let mut timers = clock.registrations();
         let deadline = domain.now() + wait;
         let mut accepting = config();
-        accepting.join_timeout = wait;
-        accepting.clock_domain = domain;
+        accepting.timeouts.join_timeout = wait;
+        accepting.runtime.clock_domain = domain;
         let listener = Listener::new(accepting, ListenerConfig::default()).unwrap();
         let mut dialing = config();
-        dialing.join_timeout = Duration::from_secs(60);
+        dialing.timeouts.join_timeout = Duration::from_secs(60);
         let (near, far) = duplex(64 * 1024);
         let (client, established) = tokio::join!(
-            Session::connect(PipeIo::new(near), dialing),
+            Session::start(PipeIo::new(near), zmux::Role::Client, dialing),
             listener.handle_pipe(PipeIo::new(far), zmux::PipeHint::default())
         );
         established.unwrap();
@@ -210,7 +213,7 @@ async fn acceptor_join_deadline_expires_while_confirm_is_held() {
         let replied = Arc::new(Notify::new());
         hold_confirm(up, down, replied.clone());
         let _pipe = client
-            .test_begin_join(PipeIo::new(client_io), PipeOptions::default())
+            .test_begin_join(PipeIo::new(client_io), &PipeOptions::default())
             .unwrap();
         let accepting = listener.clone();
         let handled = tokio::spawn(async move {
@@ -222,7 +225,7 @@ async fn acceptor_join_deadline_expires_while_confirm_is_held() {
         replied.notified().await;
         clock.advance(wait);
         assert_eq!(handled.await.unwrap(), Err(HandleError::TimedOut));
-        assert_eq!(server.pipe_stats().len(), 1);
+        assert_eq!(server.observation().pipe_stats().len(), 1);
         assert_eq!(listener.stats().timed_out, 1);
     })
     .await
@@ -244,13 +247,13 @@ async fn an_unconfirmed_carrier_ends_with_session_and_listener() {
                 .await
         });
         let _pipe = client
-            .test_begin_join(PipeIo::new(near), PipeOptions::new())
+            .test_begin_join(PipeIo::new(near), &PipeOptions::new())
             .unwrap();
         timeout(Duration::from_secs(5), replied.notified())
             .await
             .unwrap();
         if session_ends {
-            server.close().await;
+            server.close(zmux::VarInt::ZERO, b"").await;
         } else {
             listener.close();
         }
@@ -269,19 +272,20 @@ async fn an_unconfirmed_carrier_ends_with_session_and_listener() {
 /// refused (a limit of the session), counted in `refused`, not as rejected,
 /// and it counts no join.
 #[tokio::test]
-// HS-24
 async fn an_evicted_unconfirmed_carrier_counts_as_refused() {
     let (a, b) = duplex(1 << 20);
     let limits = ListenerConfig::default();
     let mut cfg = config();
-    cfg.session_policy.limits.pending_peer_joins = std::num::NonZeroUsize::MIN;
+    cfg.multipath.pending_peer_joins = std::num::NonZeroUsize::MIN;
     let listener = Listener::new(cfg, limits).expect("valid listener configuration");
     let l = listener.clone();
     tokio::spawn(async move {
         l.handle_pipe(PipeIo::new(b), zmux::PipeHint::default())
             .await
     });
-    let client = Session::connect(PipeIo::new(a), config()).await.unwrap();
+    let client = Session::start(PipeIo::new(a), zmux::Role::Client, config())
+        .await
+        .unwrap();
     let _server = listener.accept().await.unwrap();
     client.established().await.unwrap();
     let mut handled = Vec::new();
@@ -298,7 +302,7 @@ async fn an_evicted_unconfirmed_carrier_counts_as_refused() {
         }));
         pipes.push(
             client
-                .test_begin_join(PipeIo::new(near), PipeOptions::new())
+                .test_begin_join(PipeIo::new(near), &PipeOptions::new())
                 .unwrap(),
         );
         timeout(Duration::from_secs(5), replied.notified())
@@ -409,7 +413,7 @@ async fn no_pipe_starts_after_its_end_during_the_confirm() {
             dropped: dropped.clone(),
         };
         let pipe = client
-            .test_begin_join(PipeIo::new(carrier), PipeOptions::new())
+            .test_begin_join(PipeIo::new(carrier), &PipeOptions::new())
             .unwrap();
         timeout(Duration::from_secs(5), at_gate.notified())
             .await
@@ -417,11 +421,11 @@ async fn no_pipe_starts_after_its_end_during_the_confirm() {
         if abort {
             pipe.abort().unwrap();
         } else {
-            client.close().await;
+            client.close(zmux::VarInt::ZERO, b"").await;
         }
         gate.release();
         assert!(
-            timeout(Duration::from_secs(5), pipe.joined())
+            timeout(Duration::from_secs(5), pipe.wait_joined())
                 .await
                 .unwrap()
                 .is_err()
@@ -451,8 +455,8 @@ impl AsyncWrite for ReplyWriter {
     }
 
     fn poll_flush(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
-        // The first flush is the listener's parameters (SPEC.md Section
-        // 13.2 rule 7), written before the carrier is classified.
+        // The first flush is the listener's parameters,
+        // written before the carrier is classified.
         if !self.parameters_flushed {
             std::task::ready!(Pin::new(&mut self.buffered).poll_flush(cx))?;
             self.parameters_flushed = true;
@@ -471,12 +475,11 @@ impl AsyncWrite for ReplyWriter {
 }
 
 #[tokio::test(start_paused = true)]
-// HS-04
 async fn authenticated_refusal_returns_before_reply_flush() {
     let mut acceptor = config();
     let dialer = config();
-    acceptor.session_policy.limits.steady_attachments = 2;
-    acceptor.session_policy.limits.join_headroom = 0;
+    acceptor.multipath.steady_attachments = 2;
+    acceptor.multipath.join_headroom = 0;
     let listener = Listener::new(acceptor, ListenerConfig::default()).unwrap();
     let mut limits = listener.limits();
     limits.max_pending = Some(1);
@@ -490,7 +493,9 @@ async fn authenticated_refusal_returns_before_reply_flush() {
         });
         PipeIo::new(near)
     };
-    let client = Session::connect(carrier(), dialer).await.unwrap();
+    let client = Session::start(carrier(), zmux::Role::Client, dialer)
+        .await
+        .unwrap();
     let _server = listener.accept().await.unwrap();
     client
         .add_pipe(carrier(), PipeOptions::default())
@@ -507,7 +512,7 @@ async fn authenticated_refusal_returns_before_reply_flush() {
         parameters_flushed: false,
     };
     let refused = client
-        .test_begin_join(PipeIo::new(near), PipeOptions::default())
+        .test_begin_join(PipeIo::new(near), &PipeOptions::default())
         .unwrap();
     let observer = listener.clone();
     let setup = tokio::spawn(async move {
@@ -534,7 +539,7 @@ async fn authenticated_refusal_returns_before_reply_flush() {
     assert!(observer.adapter().enter(peer, None).is_some());
     release.send(()).unwrap();
     assert!(matches!(
-        refused.joined().await,
+        refused.wait_joined().await,
         Err(zmux::PipeError::Failed(zmux::PipeFailure::JoinRefused))
     ));
     assert!(observer.adapter().enter(source, None).is_some());
@@ -570,7 +575,6 @@ impl AsyncWrite for StalledShutdown {
 
 /// A stalled shutdown of the unused half is independent of join handoff.
 #[tokio::test(start_paused = true)]
-// HS-51
 async fn one_way_join_returns_with_unused_shutdown_pending() {
     let (client, server, listener) = sessions(Arc::default()).await;
     let (near, far) = duplex(1 << 16);
@@ -593,12 +597,14 @@ async fn one_way_join_returns_with_unused_shutdown_pending() {
     // The client only sends: the acceptor's sending half is unused.
     let mut only_out = PipeOptions::new();
     only_out.direction = PipeDirection::Out;
-    let _pipe = client.test_begin_join(PipeIo::new(near), only_out).unwrap();
+    let _pipe = client
+        .test_begin_join(PipeIo::new(near), &only_out)
+        .unwrap();
     timeout(Duration::from_secs(5), at_shutdown)
         .await
         .expect("the handler reached the end of the unused half")
         .unwrap();
-    let stats = server.pipe_stats();
+    let stats = server.observation().pipe_stats();
     assert_eq!(stats.len(), 2, "the join attached its pipe");
     assert!(stats.iter().all(|p| p.failure.is_none()));
     let before = tokio::time::Instant::now();
@@ -611,15 +617,20 @@ async fn one_way_join_returns_with_unused_shutdown_pending() {
     tokio::time::advance(zmux::adapter::DRAIN_LIMIT).await;
     assert!(released.await.is_err());
     assert_eq!(before.elapsed(), zmux::adapter::DRAIN_LIMIT);
-    assert!(server.pipe_stats().iter().all(|p| p.failure.is_none()));
+    assert!(
+        server
+            .observation()
+            .pipe_stats()
+            .iter()
+            .all(|p| p.failure.is_none())
+    );
     listener.close();
 }
 
 #[tokio::test(start_paused = true)]
-// HS-01
 async fn closing_listener_interrupts_exporter() {
     let mut limits = ListenerConfig::default();
-    limits.handshake_timeout = Duration::MAX;
+    limits.limits.handshake_timeout = None;
     let listener = Listener::new(config(), limits).unwrap();
     let (local, mut peer) = duplex(64);
     let entered = Arc::new(Notify::new());
@@ -659,7 +670,7 @@ fn a_dropped_joiner_fails_its_join_at_once() {
         let pipe = {
             let _on_joiner_rt = joiner_rt.enter();
             client
-                .test_begin_join(PipeIo::new(near), PipeOptions::new())
+                .test_begin_join(PipeIo::new(near), &PipeOptions::new())
                 .unwrap()
         };
         // The joiner's Hello is out, and nobody answers it.
@@ -671,11 +682,13 @@ fn a_dropped_joiner_fails_its_join_at_once() {
     });
     let mut cx = Context::from_waker(std::task::Waker::noop());
     assert!(
-        std::pin::pin!(pipe.joined()).poll(&mut cx).is_pending(),
+        std::pin::pin!(pipe.wait_joined())
+            .poll(&mut cx)
+            .is_pending(),
         "the join waits for its handshake"
     );
     drop(joiner_rt);
-    let joined = std::pin::pin!(pipe.joined()).poll(&mut cx);
+    let joined = std::pin::pin!(pipe.wait_joined()).poll(&mut cx);
     assert!(
         matches!(joined, Poll::Ready(Err(zmux::PipeError::Failed(_)))),
         "{joined:?}"
@@ -720,22 +733,21 @@ async fn confirmed_join_returns_while_unused_reader_drops() {
     let handler = tokio::spawn(async move { l.handle_pipe(io, zmux::PipeHint::default()).await });
     let mut opt = PipeOptions::new();
     opt.direction = PipeDirection::In;
-    let _pipe = client.test_begin_join(PipeIo::new(near), opt).unwrap();
+    let _pipe = client.test_begin_join(PipeIo::new(near), &opt).unwrap();
     dropping.await.unwrap();
     handler.await.unwrap().unwrap();
     release.send(()).unwrap();
 }
 
 #[tokio::test(start_paused = true)]
-// HS-22
 async fn an_expired_join_cannot_be_revived_by_a_late_confirm() {
     {
         let mut cfg = config();
-        cfg.join_timeout = Duration::from_secs(2);
+        cfg.timeouts.join_timeout = Duration::from_secs(2);
         let listener = Listener::new(config(), ListenerConfig::default()).unwrap();
         let (a, b) = duplex(65536);
         let (client, setup) = tokio::join!(
-            Session::connect(PipeIo::new(a), cfg),
+            Session::start(PipeIo::new(a), zmux::Role::Client, cfg),
             listener.handle_pipe(PipeIo::new(b), zmux::PipeHint::default())
         );
         setup.unwrap();
@@ -785,17 +797,16 @@ async fn an_expired_join_cannot_be_revived_by_a_late_confirm() {
                 ..
             })
         ));
-        check_timeout(pipe.attached().await);
+        check_timeout(pipe.wait_attached().await);
         gate.release();
         assert!(handler.await.unwrap().is_err());
-        check_timeout(pipe.attached().await);
-        assert_eq!(server.pipe_stats().len(), 1);
+        check_timeout(pipe.wait_attached().await);
+        assert_eq!(server.observation().pipe_stats().len(), 1);
     }
 }
 
-// HS-02. The only transport is the one whose setup caller withdraws.
+// The only transport is the one whose setup caller withdraws.
 #[tokio::test]
-// HS-02
 async fn cancellation_after_handoff_delivers_the_sessions_close() {
     let listener = Listener::new(config(), ListenerConfig::default()).unwrap();
     let (a, b) = duplex(65536);
@@ -803,7 +814,7 @@ async fn cancellation_after_handoff_delivers_the_sessions_close() {
     let (cancel, setup) = listener
         .adapter()
         .cancellable_setup(PipeIo::new(b), peer, None);
-    // HS-02a. Hold the result after the publication closure has returned.
+    // Hold the result after the publication closure has returned.
     let (published, ready) = oneshot::channel();
     let (release, deliver) = oneshot::channel();
     let caller = tokio::spawn(async move {
@@ -812,15 +823,17 @@ async fn cancellation_after_handoff_delivers_the_sessions_close() {
         deliver.await.unwrap();
         result
     });
-    let client = Session::connect(PipeIo::new(a), config()).await.unwrap();
+    let client = Session::start(PipeIo::new(a), zmux::Role::Client, config())
+        .await
+        .unwrap();
     ready.await.unwrap();
     assert!(!cancel.cancel());
     release.send(()).unwrap();
     caller.await.unwrap().unwrap();
     let server = listener.accept().await.unwrap();
-    client.ping().await.unwrap();
+    client.observation().ping().await.unwrap();
     let code = zmux::VarInt::from_u32(23);
-    server.close_with_error(code, b"handed off").await;
+    server.close(code, b"handed off").await;
     assert!(
         matches!(client.closing().await, zmux::SessionError::ApplicationClosed {remote:true, code:c, reason,..} if c==code && reason.as_ref()==b"handed off")
     );
@@ -832,8 +845,8 @@ struct ReplyReceipt {
     released: oneshot::Receiver<()>,
     dropped: Option<oneshot::Sender<usize>>,
     accepted: usize,
-    /// The listener's parameters, written before the carrier is classified
-    /// (SPEC.md Section 13.2 rule 7), are taken: the Reply comes next.
+    /// The listener's parameters, written before the carrier is classified,
+    /// are taken: the Reply comes next.
     parameters: bool,
 }
 
@@ -926,15 +939,15 @@ async fn g4_cancelled_join_settles_only_a_submitted_adapters_late_prefix() {
             let wait = Duration::from_secs(2);
             let (clock, domain) = ManualClock::domain(Duration::from_secs(120));
             let mut cfg = config();
-            cfg.join_timeout = wait;
-            cfg.clock_domain = domain;
-            cfg.handshake_shaper = Some(HandshakeShaper::new(|v| {
+            cfg.timeouts.join_timeout = wait;
+            cfg.runtime.clock_domain = domain;
+            cfg.shaping.handshake_shaper = Some(HandshakeShaper::new(|v| {
                 (v.message == "reply").then_some(UnitPlan::new(1024, 0, 0))
             }));
             let listener = Listener::new(cfg, ListenerConfig::default()).unwrap();
             let (near, far) = duplex(1 << 16);
             let (client, setup) = tokio::join!(
-                Session::connect(PipeIo::new(near), config()),
+                Session::start(PipeIo::new(near), zmux::Role::Client, config()),
                 listener.handle_pipe(PipeIo::new(far), zmux::PipeHint::default())
             );
             setup.unwrap();
@@ -959,7 +972,7 @@ async fn g4_cancelled_join_settles_only_a_submitted_adapters_late_prefix() {
                 PipeIo::from_halves(reader, writer)
             };
             let _join = client
-                .test_begin_join(PipeIo::new(near), PipeOptions::default())
+                .test_begin_join(PipeIo::new(near), &PipeOptions::default())
                 .unwrap();
             let handle =
                 tokio::spawn(
@@ -967,11 +980,11 @@ async fn g4_cancelled_join_settles_only_a_submitted_adapters_late_prefix() {
                 );
 
             entered.await.unwrap();
-            let reserved = budgets::reading(&server.shaping_stats(), "handshake").reserved_bytes;
+            let reserved = budgets::reading(&server.shaping().stats(), "handshake").reserved_bytes;
             assert!(reserved > 0);
             clock.advance(wait);
             assert_eq!(handle.await.unwrap(), Err(HandleError::TimedOut));
-            let before = server.shaping_stats();
+            let before = server.shaping().stats();
             if late_bytes.is_some() {
                 assert_eq!(
                     budgets::reading(&before, "handshake").reserved_bytes,
@@ -980,7 +993,7 @@ async fn g4_cancelled_join_settles_only_a_submitted_adapters_late_prefix() {
                 release.send(()).unwrap();
             }
             let accepted = u64::try_from(finished.await.unwrap()).unwrap();
-            let stats = server.shaping_stats();
+            let stats = server.shaping().stats();
             assert_eq!(budgets::reading(&stats, "handshake").reserved_bytes, 0);
             assert_eq!(budgets::reading(&stats, "handshake").unresolved_bytes, 0);
             let proved = match late_bytes {
@@ -1000,7 +1013,7 @@ async fn g4_cancelled_join_settles_only_a_submitted_adapters_late_prefix() {
             };
             assert_eq!(budgets::consumed(&stats, "handshake"), proved);
             assert!(stats.baseline_bytes - before.baseline_bytes >= accepted - proved);
-            assert_eq!(server.pipe_stats().len(), 1);
+            assert_eq!(server.observation().pipe_stats().len(), 1);
         }
     })
     .await

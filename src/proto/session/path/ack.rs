@@ -4,7 +4,6 @@
 use crate::util::Reclaim;
 
 use crate::PipeHalf;
-use std::collections::BTreeMap;
 use std::time::{Duration, Instant};
 
 use crate::proto::frame::{Frame, PipeAck, PipeAckEntry};
@@ -31,7 +30,6 @@ pub(in crate::proto::session) const COMPLETE_SNAPSHOT: Duration = Duration::from
     reason = "independent state flags, not a mode that an enum would encode"
 )]
 pub(crate) struct AckState {
-    backlog: BTreeMap<u64, Backlog>,
     /// Our own `zmux_max_ack_delay` and `zmux_ack_threshold`.
     local_mad: Duration,
     threshold: u64,
@@ -57,21 +55,9 @@ pub(crate) struct AckState {
     frames: Vec<SentFrame>,
 }
 
-/// A credited byte already queued at the first observation and still unsent at the second
-/// proves continuous demand. `StreamKey` includes the slot generation.
-#[derive(Debug, Clone, Copy)]
-struct Backlog {
-    stream: StreamKey,
-    at: Instant,
-    end: u64,
-    connection_limit: u64,
-    generation: u64,
-}
-
 impl AckState {
     pub(in crate::proto::session) fn new(local_mad: Duration, threshold: u64) -> Self {
         Self {
-            backlog: BTreeMap::new(),
             local_mad,
             threshold,
             ack_now: false,
@@ -84,14 +70,6 @@ impl AckState {
             scratch: Vec::new(),
             frames: Vec::new(),
         }
-    }
-
-    pub(in crate::proto::session) fn invalidate_backlog_pipe(&mut self, id: u64) {
-        self.backlog.remove(&id);
-    }
-
-    pub(in crate::proto::session) fn invalidate_backlog(&mut self) {
-        self.backlog.clear();
     }
 
     /// Heap bytes held.
@@ -161,10 +139,10 @@ pub(in crate::proto::session) fn snapshot_of(
 
 impl SessionCore {
     /// Reports one of our joins that was not attached before, once it is.
-    fn note_attached(&mut self, id: u64, now: Instant) {
-        if self.expire_join(id, now).is_none()
-            && self.att_mut(id).is_some_and(Attachment::confirm_peer)
-        {
+    fn note_attached(&mut self, id: u64) {
+        // Once installed, the timeout verdict retires an unconfirmed pipe.
+        // Its last input pass can still carry the confirmation.
+        if self.att_mut(id).is_some_and(Attachment::confirm_peer) {
             self.sync_pipe_health(id);
             self.push_event(CoreEvent::PipeAttached { pipe: PipeId(id) });
         }
@@ -189,7 +167,7 @@ impl SessionCore {
             self.push_event(CoreEvent::PipeReceiving { pipe: PipeId(id) });
         }
         if !attached {
-            self.note_attached(id, now);
+            self.note_attached(id);
         }
         self.record_health_proof(id, PipeHalf::Inbound, [None; 2], false);
         // The answer to a PIPE_PING in the first record of a newly attached
@@ -246,7 +224,7 @@ impl SessionCore {
 
     /// When a shaping delay of `pipe`'s next record ends because the record
     /// carries a pending `PIPE_ACK`: our `zmux_max_ack_delay` after the first
-    /// ack-eliciting byte it reports (MULTIPATH.md Section 6.3), on any
+    /// ack-eliciting byte it reports, on any
     /// inbound pipe, not only those the primary `PIPE_ACK` owes. The peer's
     /// `T_suspect` counts on that bound: held longer, its working pipe turns
     /// suspect at every exchange. `None` when the record carries none.
@@ -533,16 +511,21 @@ impl SessionCore {
         })
     }
 
-    /// Adds the forward delay sample to the RTT sample of an acknowledgement
-    /// whose `PIPE_ACK` carried `ack_time`, with its entry's ACK Delay
-    /// `delay`: ACK Time - ACK Delay - the sampled byte's send time, the
-    /// byte's one-way delay plus the offset of the peer's clock from ours.
-    pub(in crate::proto::session) fn forward_sample(
+    /// Adds what the `PIPE_ACK` carried to the samples of its advance, with
+    /// its entry's ACK Delay `delay`: the peer's receipt of the acknowledged
+    /// bytes on its own clock, ACK Time less ACK Delay, which times a
+    /// delivery window without the acknowledgement's return trip; and the
+    /// forward delay sample of the RTT sample, ACK Time - ACK Delay - the
+    /// sampled byte's send time, the byte's one-way delay plus the offset of
+    /// the peer's clock from ours.
+    pub(in crate::proto::session) fn stamp_sample(
         &self,
         sample: &mut AckSample,
         ack_time: Option<u64>,
         delay: Duration,
     ) {
+        let micros = u64::try_from(delay.as_micros()).unwrap_or(u64::MAX);
+        sample.peer = ack_time.and_then(|t| t.checked_sub(micros));
         let (Some(t), Some(rtt)) = (ack_time, &mut sample.rtt) else {
             return;
         };
@@ -626,7 +609,7 @@ impl SessionCore {
             let attached = self.att(e.pipe_id).is_none_or(Attachment::peer_attached);
             self.process_ack(e.pipe_id, e.lane, e.position, delay, f.ack_time(), now);
             if !attached {
-                self.note_attached(e.pipe_id, now);
+                self.note_attached(e.pipe_id);
             }
         }
         Ok(())
@@ -680,8 +663,9 @@ impl SessionCore {
         let heard = |b: &Batch| suspended_at.is_none_or(|s| b.time >= s) && heard(b.time);
         let mut ack = cum.map(|cum| o.mp_acked(cum, delay, peer_mad, quiet, heard, now));
         if let Some(a) = &mut ack {
-            self.forward_sample(&mut a.sample, ack_time, delay);
+            self.stamp_sample(&mut a.sample, ack_time, delay);
         }
+        self.sample_carrier(id, now);
         if lane != 0 {
             self.cancel_lane_open(PipeId(id).lane(lane));
         }
@@ -692,10 +676,6 @@ impl SessionCore {
                 self.advance_pick_generation();
             } else if ack.sample.min_moved {
                 self.views_changed();
-            }
-            if ack.sample.delivery {
-                self.qualify_delivery(id, now);
-                self.publish_capacity(id, now);
             }
             self.pace_ack(id, &ack.sample, now);
             if ack.unpenalized {
@@ -765,37 +745,7 @@ impl SessionCore {
         }
     }
 
-    /// Records one ACK-delivery interval from `start` to now, as an ACK
-    /// advance would, then classifies and publishes it.
-    #[cfg(all(feature = "test-hooks", feature = "tokio", not(loom)))]
-    pub(crate) fn fixture_ack_delivery(
-        &mut self,
-        id: PipeId,
-        start: Instant,
-        delivered: u64,
-        now: Instant,
-    ) {
-        use crate::util::{f64_of, u64_sat};
-        self.tick(now);
-        let interval = now.saturating_duration_since(start);
-        let Some(out) = self.out_mut(id.0).filter(|_| !interval.is_zero()) else {
-            return;
-        };
-        out.capacity_credited = false;
-        out.est_mut().ack_delivery = Some(crate::proto::session::AckDelivery {
-            start,
-            end: now,
-            delivered,
-            bytes_per_second: u64_sat(f64_of(delivered) / interval.as_secs_f64()),
-            load: crate::proto::session::DeliveryLoad::Unknown,
-            valid_for: crate::proto::session::estimator::RATE_WINDOW,
-        });
-        self.qualify_delivery(id.0, now);
-        self.publish_capacity(id.0, now);
-        self.views_changed();
-    }
-
-    fn publish_capacity(&mut self, id: u64, now: Instant) {
+    pub(in crate::proto::session) fn publish_capacity(&mut self, id: u64, now: Instant) {
         let Some(out) = self.out_ref(id) else { return };
         if out.capacity_credited {
             return;
@@ -809,7 +759,7 @@ impl SessionCore {
         };
         let Some(rate) = out
             .est()
-            .ack_delivery
+            .ack_delivery()
             .filter(|rate| rate.load == crate::DeliveryLoad::Backlogged)
         else {
             return;
@@ -820,80 +770,6 @@ impl SessionCore {
         {
             self.out_mut(id).expect("same attachment").capacity_credited = true;
             observer.capacity_sample(rate);
-        }
-    }
-
-    fn qualify_delivery(&mut self, id: u64, now: Instant) {
-        let Some(out) = self.out_ref(id) else { return };
-        let Some(sample) = out.est().ack_delivery.filter(|sample| sample.end == now) else {
-            return;
-        };
-        let share = self.atts.len() == 1
-            || self
-                .class()
-                .is_some_and(|class| self.att(id).is_some_and(|a| class.usable(a)));
-        let available = share
-            && self.shape_instance(id).is_none()
-            && !self.paced(out)
-            && out.est().rate_lo.is_none()
-            && self
-                .pipe_health(PipeId(id))
-                .is_some_and(|health| health.peer_attached)
-            && out.public_state() == crate::OutboundState::Active;
-        let generation = self.mp().picks().generation;
-        let flow = self.streams.send_flow();
-        let prev = self.mp().acks().backlog.get(&id).copied().filter(|w| {
-            available
-                && w.generation == generation
-                && flow.used < w.connection_limit
-                && self.streams.send(w.stream).is_some_and(|s| {
-                    s.cold().reset.is_none()
-                        && s.offset < w.end
-                        && s.offset.saturating_add(s.buf.len()) >= w.end
-                })
-                && self.unrestricted_delivery_stream(id, w.stream)
-        });
-        let proven = prev.is_some_and(|w| w.at <= sample.start)
-            && out.delivery_unrestricted(sample.delivered);
-        // Exhausted peer credit with data still waiting names its limiter.
-        let credit_limited = !proven && flow.used >= flow.max && flow.buffered > 0;
-        let witness = prev.or_else(|| {
-            if !available || flow.used >= flow.max {
-                return None;
-            }
-            self.streams.queue().keys().find_map(|key| {
-                let send = self.streams.send(key)?;
-                let end = send
-                    .offset
-                    .saturating_add(send.buf.len())
-                    .min(send.max_data);
-                (end > send.offset
-                    && send.cold().reset.is_none()
-                    && self.unrestricted_delivery_stream(id, key))
-                .then_some(Backlog {
-                    stream: key,
-                    at: now,
-                    end,
-                    connection_limit: flow.max,
-                    generation,
-                })
-            })
-        });
-        let witnesses = &mut self.mp_mut().acks_mut().backlog;
-        if let Some(witness) = witness {
-            witnesses.insert(id, witness);
-        } else {
-            witnesses.remove(&id);
-        }
-        let load = if proven {
-            Some(crate::DeliveryLoad::Backlogged)
-        } else {
-            credit_limited.then_some(crate::DeliveryLoad::CreditLimited)
-        };
-        if let Some(load) = load
-            && let Some(out) = self.out_mut(id)
-        {
-            out.qualify_delivery_load(load);
         }
     }
 
@@ -920,7 +796,9 @@ impl SessionCore {
     /// A retained frame was acknowledged.
     fn frame_acked(&mut self, f: SentFrame, now: Instant) {
         match f {
-            SentFrame::Stream { key, off, len, fin } => self.stream_acked(key, off, len, fin),
+            SentFrame::Stream {
+                key, off, len, fin, ..
+            } => self.stream_acked(key, off, len, fin),
             SentFrame::Reset { key } => {
                 if let Some(send) = self.streams.send_mut(key)
                     && send.cold().reset.is_some_and(|r| r.written)
@@ -1099,7 +977,9 @@ impl SessionCore {
 
     pub(in crate::proto::session) fn reinject_frame(&mut self, f: SentFrame, now: Instant) {
         match f {
-            SentFrame::Stream { key, off, len, fin } => {
+            SentFrame::Stream {
+                key, off, len, fin, ..
+            } => {
                 let repairs = self.mp.as_deref().expect("multipath").blocked().copies(key);
                 let Some(send) = self.streams.send_mut(key) else {
                     return;
@@ -1276,7 +1156,7 @@ mod capacity_tests {
 
         let out = session.out_mut(pipe.get()).unwrap();
         out.ping_written();
-        out.batch_sent(0, 10, 1, Some(10));
+        out.batch_sent(0, 10, 1, Some(10), 0);
         out.mp_batch_sent(0, true, None, now);
         let end = out.sent_on(0);
         session.rx = 0;
@@ -1292,63 +1172,6 @@ mod capacity_tests {
     }
 
     #[test]
-    fn delivery_proves_fixed_backlog_on_each_unrestricted_path() {
-        let (mut session, first) = two_pipes(Scheduler::Affinity, Some(12_500_000), 4_096);
-        Arc::make_mut(&mut session.config).hooks.unpaced = true;
-        let second = session.open(crate::proto::frame::Dir::Bidi).unwrap();
-        assert_eq!(session.write(second, &[0; 4_096]).unwrap(), 4_096);
-        for (pipe, stream) in [(0, first), (2, second)] {
-            session.streams.send_mut(stream).unwrap().mp_mut().bound =
-                Some(crate::proto::session::policy::Binding {
-                    pipe,
-                    provisional: false,
-                    epoch: 0,
-                    move_to: None,
-                });
-        }
-        let first = session.now + Duration::from_secs(1);
-        let install = |session: &mut crate::proto::session::SessionCore, pipe, start, end| {
-            session.out_mut(pipe).unwrap().est_mut().ack_delivery = Some(AckDelivery {
-                start,
-                end,
-                delivered: 0,
-                bytes_per_second: 10_000,
-                valid_for: Duration::from_secs(10),
-                load: DeliveryLoad::Unknown,
-            });
-            session.qualify_delivery(pipe, end);
-            session
-                .out_ref(pipe)
-                .unwrap()
-                .est()
-                .ack_delivery
-                .unwrap()
-                .load
-        };
-        let before = first.checked_sub(Duration::from_secs(1)).unwrap();
-        for pipe in [0, 2] {
-            assert_eq!(
-                install(&mut session, pipe, before, first),
-                DeliveryLoad::Unknown
-            );
-        }
-        let next = first + Duration::from_secs(1);
-        for pipe in [0, 2] {
-            assert_eq!(
-                install(&mut session, pipe, first, next),
-                DeliveryLoad::Backlogged
-            );
-        }
-        let out = session.out_mut(2).unwrap();
-        out.batch_sent(0, 10, 1, Some(10));
-        out.note_delivery_restriction();
-        assert_eq!(
-            install(&mut session, 2, next, next + Duration::from_secs(1)),
-            DeliveryLoad::Unknown
-        );
-    }
-
-    #[test]
     fn enrollment_credits_the_original_interval_once_even_across_observers() {
         let (mut session, _) = two_pipes(Scheduler::Affinity, None, 0);
         let start = session.now;
@@ -1356,12 +1179,28 @@ mod capacity_tests {
         let sample = AckDelivery {
             start,
             end,
+            interval: end - start,
             delivered: 1500,
             bytes_per_second: 1500,
             valid_for: Duration::from_secs(10),
             load: DeliveryLoad::Backlogged,
         };
-        session.out_mut(0).unwrap().est_mut().ack_delivery = Some(sample);
+        let closed = crate::proto::session::delivery::Closed {
+            start,
+            end,
+            interval: end - start,
+            bytes: 1500,
+            limits: crate::proto::session::delivery::Limits::NONE,
+            carried: true,
+            chained: false,
+        };
+        session
+            .out_mut(0)
+            .unwrap()
+            .delivered(crate::proto::session::delivery::Latest::new(
+                &closed,
+                DeliveryLoad::Backlogged,
+            ));
         let first = Arc::new(Samples::default());
         let second = Arc::new(Samples::default());
         for owner in [&first, &second] {
@@ -1386,7 +1225,7 @@ mod snapshot_tests {
     use crate::proto::session::pipes::{Attachment, InPipe, InState};
     use crate::proto::session::{Scheduler, sched::tests::two_pipes};
 
-    /// MULTIPATH.md Section 6.2: the first snapshot is complete; a later
+    /// The first snapshot is complete; a later
     /// one may list only what changed since the last complete one, until
     /// a second has passed since it.
     #[test]

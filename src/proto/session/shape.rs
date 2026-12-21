@@ -14,7 +14,9 @@ use std::time::{Duration, Instant};
 
 use super::output::Records;
 use super::pipes::Attachment;
-use super::shape_accounts::{Accounts, Ask, At, Payer, Payment, Pays, Shortfall, Storage};
+use super::shape_accounts::{
+    Accounts, Ask, At, CarrierPayment, OfferedRecord, Payer, Payment, Pays, Shortfall, Storage,
+};
 use super::shape_gate::TokenBucket;
 use super::shaping::{
     AccountMeter, Budget, Caps, ChargeId, DatagramPlan, DatagramView, Effects, Event, EventKind,
@@ -117,8 +119,6 @@ pub(crate) struct Shaping {
     reports: Vec<Event>,
     /// Handshake receipts that arrive before their pipe's first instance.
     initial_wire: BTreeMap<u64, u64>,
-    #[cfg(all(any(feature = "tokio", feature = "blocking"), not(loom)))]
-    establish_imported: bool,
 }
 
 impl std::fmt::Debug for Shaping {
@@ -337,8 +337,6 @@ impl Shaping {
             feedback: VecDeque::new(),
             reports: Vec::new(),
             initial_wire: BTreeMap::new(),
-            #[cfg(all(any(feature = "tokio", feature = "blocking"), not(loom)))]
-            establish_imported: false,
         }
     }
 
@@ -1508,6 +1506,16 @@ impl SessionCore {
         Ok(())
     }
 
+    /// Puts `budget` in force without a shaper: joins and the carrier's own handshake pay
+    /// under it.
+    pub(super) fn install_budget(&mut self, budget: Budget) -> Result<(), crate::InvalidConfig> {
+        let local = self.shaping_limits();
+        budget.validate_under(&local)?;
+        self.shape_budget = Some(Storage::Private(Box::new(budget)));
+        self.install_limits(&local);
+        Ok(())
+    }
+
     /// Puts the budget and `local` in force; without a budget shaping is disabled and every
     /// account, local ones included, freezes.
     pub(super) fn install_limits(&mut self, local: &Limits) {
@@ -1521,9 +1529,6 @@ impl SessionCore {
     }
 
     fn install_shaper(&mut self, factory: Option<Arc<dyn Factory>>) {
-        if let Some(mp) = &mut self.mp {
-            mp.acks_mut().invalidate_backlog();
-        }
         let record = self.max_record();
         let now = self.now;
         let s = self.shaping();
@@ -1563,7 +1568,7 @@ impl SessionCore {
         }
         self.shaping();
         self.install_limits(&limits);
-        Arc::make_mut(&mut self.config).shaping_limits = Some(Box::new(limits));
+        Arc::make_mut(&mut self.config).shaping.limits = Some(Box::new(limits));
         self.constrain_native_flows();
         Ok(())
     }
@@ -1586,7 +1591,8 @@ impl SessionCore {
     /// The session's local limits.
     pub fn shaping_limits(&self) -> Limits {
         self.config
-            .shaping_limits
+            .shaping
+            .limits
             .as_deref()
             .cloned()
             .unwrap_or_default()
@@ -1608,7 +1614,7 @@ impl SessionCore {
     pub fn shaping_rules(&self) -> Rules {
         self.shape.as_deref().map_or_else(
             || {
-                let local = self.config.shaping_limits.as_deref();
+                let local = self.config.shaping.limits.as_deref();
                 let none = Limits::default();
                 rules_in_force(self.shape_budget.as_deref(), local.unwrap_or(&none))
             },
@@ -1733,23 +1739,8 @@ impl SessionCore {
             };
         if dispatch.observation.is_some() {
             self.observe_progress(dispatch.pipe, dispatch.observation, wire as u64, true);
-        } else if wire != 0 && !self.is_retired(dispatch.pipe) {
-            if let Some(shaping) = self.shape.as_deref_mut() {
-                if let Some(i) = shaping.index(dispatch.pipe) {
-                    shaping.pipes[i].observation.prove(0, wire as u64);
-                } else {
-                    let total = shaping.initial_wire.entry(dispatch.pipe).or_default();
-                    *total = total.saturating_add(wire as u64);
-                }
-            } else {
-                let entry = self
-                    .mp_mut()
-                    .join_wire
-                    .get_or_insert_default()
-                    .entry(dispatch.pipe)
-                    .or_default();
-                entry.bytes = entry.bytes.saturating_add(wire as u64);
-            }
+        } else {
+            self.observe_handshake(dispatch.pipe, wire as u64);
         }
         #[cfg(all(feature = "tokio", not(loom)))]
         {
@@ -1776,79 +1767,153 @@ impl SessionCore {
         accounts.finish(dispatch.payment, at, unknown);
     }
 
-    /// Validates and transfers completed Establish layouts as one owner operation.
-    #[cfg(all(any(feature = "tokio", feature = "blocking"), not(loom)))]
-    pub(crate) fn complete_establish(
+    /// Counts `wire` proved bytes of the messages and records `pipe` carried before its
+    /// own first record.
+    pub(super) fn observe_handshake(&mut self, pipe: u64, wire: u64) {
+        if wire == 0 || self.mp.is_some() && self.is_retired(pipe) {
+            return;
+        }
+        if self.shape.is_none()
+            && let Some(mp) = self.mp.as_deref_mut()
+        {
+            let wires = mp.join_wire.get_or_insert_default();
+            wires.entry(pipe).or_default();
+        }
+        self.prove_join_wire(pipe, wire);
+    }
+
+    /// Takes over what the carrier of `pipe` wrote before this session attached it: the
+    /// messages of its own handshake and a record written ahead of the classification, all
+    /// at their original dispatch, or none of them. Returns the record's reservation, which
+    /// [`Self::settle_offered`] or the record's own progress settles.
+    ///
+    /// # Errors
+    ///
+    /// The shaping in force does not allow or cannot fund them: the attachment is discarded
+    /// with no readings.
+    pub(crate) fn admit_carrier(
         &mut self,
-        receipts: super::shaping::EstablishReceipts,
-    ) -> Result<(), crate::InvalidConfig> {
-        if receipts[0].is_none() && receipts[1].is_some() {
-            return Err(crate::InvalidConfig::new(
-                "shaping Establish",
-                "missing first structural receipt",
-            ));
+        pipe: u64,
+        carrier: &CarrierPayment,
+    ) -> Result<Payment, crate::InvalidConfig> {
+        let (messages, record) = (&carrier.messages, carrier.record.as_ref());
+        if messages.is_empty() && record.is_none() {
+            return Ok(Payment::default());
         }
-        if receipts[0].is_none() {
-            return Ok(());
-        }
-        let mut last = None;
-        let delay_bound = self.shaping_rules().max_added_delay;
-        for receipt in receipts.iter().flatten() {
-            if receipt.extra > crate::proto::seal::HANDSHAKE_MESSAGE_FLOOR as u64
-                || receipt.delay > delay_bound
-                || last.is_some_and(|at| receipt.at < at)
-                || receipt.at > self.now
-            {
-                return Err(crate::InvalidConfig::new(
-                    "shaping Establish",
-                    "invalid structural receipt",
-                ));
-            }
-            last = Some(receipt.at);
-        }
-        if self.shape.as_ref().is_some_and(|s| s.establish_imported) {
-            return Ok(());
-        }
-        // Admission starts the pipe accounts itself. A refused transfer leaves
-        // no credit, void count, or progress from the proposed attachment.
+        let rules = self.shaping_rules();
+        let allowed = messages
+            .iter()
+            .map(|m| (m.extra(), m.delay))
+            .chain(record.map(|r| (r.extra(), r.delay)))
+            .all(|(extra, delay)| {
+                (extra == 0 || !rules.no_padding)
+                    && (delay.is_zero() || !rules.no_pause && delay <= rules.max_added_delay)
+            });
+        // Admission starts the pipe accounts itself.
         let at = self.shape_at();
-        let messages = receipts.iter().flatten().map(|r| (r.charge, r.extra));
-        let Some(payments) = self.accounts_mut().admit_handshake(0, messages, at) else {
+        let paid = messages
+            .iter()
+            .map(|m| (UnitClass::Handshake, m.paid.as_slice()))
+            .chain(record.map(|r| (UnitClass::Record, &r.paid[..])));
+        let payments = if allowed {
+            self.accounts_mut().redeem_opening(pipe, paid, at)
+        } else {
+            None
+        };
+        let Some(mut payments) = payments else {
             return Err(crate::InvalidConfig::new(
-                "shaping Establish",
-                "structural receipt beyond its charge",
+                "shaping",
+                "does not cover what the carrier's handshake already added",
             ));
         };
-        // A session created after Establish uses the first outbound message as
-        // its observation clock origin, before any records have been dispatched.
-        if let [Some(first), _] = receipts
-            && first.at < self.started
+        let mut reserved = Payment::default();
+        if let Some(record) = record {
+            reserved = payments.pop().expect("the record's payment");
+            reserved.add_clipped(record.clipped);
+        }
+        // Receipts carry the host's time: only what elapsed since crosses into the
+        // session's clock.
+        let now = self.now;
+        let dispatched = |at| {
+            let elapsed = carrier.taken.saturating_duration_since(at);
+            now.checked_sub(elapsed).unwrap_or(now)
+        };
+        // The session's clock starts with the first byte of its first carrier.
+        #[cfg(all(any(feature = "tokio", feature = "blocking"), not(loom)))]
+        if self.state == State::Establishing
+            && let Some(first) = messages
+                .first()
+                .map(|m| dispatched(m.at))
+                .into_iter()
+                .chain(record.map(|r| r.at))
+                .min()
+            && first < self.started
         {
-            self.move_shaping_origin(first.at);
+            self.move_shaping_origin(first);
         }
         let at = self.shape_at();
-        self.shaping().establish_imported = true;
-        for (receipt, mut payment) in receipts.into_iter().flatten().zip(payments) {
-            let second = receipt.at.saturating_duration_since(self.started).as_secs();
-            let shaping = self.shaping();
-            let accounts = &mut shaping.accounts;
+        for (message, mut payment) in messages.iter().zip(payments) {
+            let second = self.dispatch_second(dispatched(message.at));
+            let accounts = self.accounts_mut();
             accounts.commit(&mut payment, second);
-            let payer = payment.payer(0);
-            accounts.prove_ordinary(Some(payer), second, at.second, receipt.baseline, false);
-            accounts.prove(&mut payment, receipt.extra, at);
+            let payer = Some(payment.payer(pipe));
+            accounts.prove_ordinary(payer, second, at.second, message.baseline, false);
+            accounts.prove(&mut payment, message.extra(), at);
             accounts.finish(payment, at, false);
-            let wire = receipt.baseline.saturating_add(receipt.extra);
-            if let Some(i) = shaping.index(0) {
-                shaping.pipes[i].observation.prove(0, wire);
-            } else {
-                let total = shaping.initial_wire.entry(0).or_default();
-                *total = total.saturating_add(wire);
-            }
-            let stats = &mut shaping.stats;
-            stats.stall_spent = stats.stall_spent.saturating_add(receipt.delay);
-            stats.max_added_delay = stats.max_added_delay.max(receipt.delay);
+            self.observe_handshake(pipe, message.baseline.saturating_add(message.extra()));
+            self.note_handshake_delay(message.delay);
+        }
+        if let Some(record) = record {
+            self.note_handshake_delay(record.delay);
+        }
+        Ok(reserved)
+    }
+
+    /// [`Self::admit_carrier`] for a join of `pipe`, whose offered record no session owns.
+    pub(super) fn admit_join_carrier(
+        &mut self,
+        pipe: u64,
+        carrier: &CarrierPayment,
+    ) -> Result<(), crate::InvalidConfig> {
+        let reserved = self.admit_carrier(pipe, carrier)?;
+        if let Some(record) = &carrier.record {
+            self.settle_offered(pipe, record, reserved);
         }
         Ok(())
+    }
+
+    /// Ends the accounts a peer join's Reply started for an attachment that sends nothing.
+    pub(super) fn end_join_accounts(&mut self, pipe: u64) {
+        let at = self.shape_at();
+        self.accounts_mut().retire(pipe, at);
+    }
+
+    /// The dispatch second of `at`; what went out before the session existed counts in its
+    /// first one.
+    pub(super) fn dispatch_second(&self, at: Instant) -> u64 {
+        at.saturating_duration_since(self.started).as_secs()
+    }
+
+    fn note_handshake_delay(&mut self, delay: Duration) {
+        if !delay.is_zero() {
+            let stats = &mut self.shaping().stats;
+            stats.stall_spent = stats.stall_spent.saturating_add(delay);
+            stats.max_added_delay = stats.max_added_delay.max(delay);
+        }
+    }
+
+    /// Settles the parameters record a carrier of `pipe` carried before it turned out a
+    /// join: its bytes count on the attachment, not as a record of the session.
+    fn settle_offered(&mut self, pipe: u64, record: &OfferedRecord, mut payment: Payment) {
+        let second = self.dispatch_second(record.at);
+        let at = self.shape_at();
+        let accounts = self.accounts_mut();
+        accounts.commit(&mut payment, second);
+        let payer = Some(payment.payer(pipe));
+        accounts.prove_ordinary(payer, second, at.second, record.baseline, false);
+        accounts.prove(&mut payment, record.extra(), at);
+        accounts.finish(payment, at, false);
+        self.observe_handshake(pipe, record.baseline.saturating_add(record.extra()));
     }
 
     /// Moves time 0 of the session clock back to `origin`: the shapers' clock and the
@@ -1858,10 +1923,11 @@ impl SessionCore {
         let moved = u64::try_from(self.started.saturating_duration_since(origin).as_micros())
             .unwrap_or(u64::MAX);
         self.started = origin;
-        let shaping = self.shaping();
-        shaping.base = origin;
-        shaping.last_us = shaping.last_us.saturating_add(moved);
-        shaping.accounts.rebase(moved);
+        if let Some(shaping) = self.shape.as_deref_mut() {
+            shaping.base = origin;
+            shaping.last_us = shaping.last_us.saturating_add(moved);
+        }
+        self.accounts_mut().rebase(moved);
     }
 
     /// `n` bytes of the session's own were confirmed on `pipe`.
@@ -1874,7 +1940,7 @@ impl SessionCore {
     /// unless its own dead timeout is set. Set when the pipe is created;
     /// `false` when there is no such pipe.
     pub fn set_pipe_reports_failure(&mut self, pipe: PipeId, on: bool) -> bool {
-        let c = self.config.liveness;
+        let c = self.config.scheduling.liveness;
         let Some(a) = self.att_mut(pipe.0) else {
             return false;
         };
@@ -1971,9 +2037,6 @@ impl SessionCore {
             .is_err()
         {
             return false;
-        }
-        if let Some(mp) = &mut self.mp {
-            mp.acks_mut().invalidate_backlog();
         }
         self.clear_native_plan(pipe.0);
         let (record, now) = (self.max_record(), self.now);
@@ -2342,6 +2405,15 @@ impl SessionCore {
         );
     }
 
+    pub(super) fn reliable_records_held(&self) -> bool {
+        self.shape.as_ref().is_some_and(|shape| {
+            shape
+                .held_records
+                .values()
+                .any(|held| held.deliveries.iter().any(|d| d.out.reliable_end() != 0))
+        })
+    }
+
     pub(super) fn held_records_ready(&self, lane: LaneId) -> Option<bool> {
         let held = self.shape.as_ref()?.held_records.get(&lane.pipe.0)?;
         let due = held.deliveries.front()?.due;
@@ -2409,7 +2481,7 @@ impl SessionCore {
         {
             self.note_acked_activity(end);
         }
-        self.pace_sent(lane.pipe.0, part.len() as u64, self.now);
+        self.pace_sent(lane.pipe.0, &part, self.now);
         *out = part;
         Some(super::Transmit::Data)
     }
@@ -2647,7 +2719,7 @@ impl SessionCore {
 }
 
 impl SessionCore {
-    fn activate_join_wire(&mut self, pipe: u64) -> bool {
+    pub(super) fn activate_join_wire(&mut self, pipe: u64) -> bool {
         let Some(wires) = self.mp.as_mut().and_then(|mp| mp.join_wire.as_mut()) else {
             return false;
         };
@@ -3019,6 +3091,7 @@ impl SessionCore {
             batch.txactivity.dedup();
         }
         self.peer_quality_committed(w.committed_quality.take());
+        self.peer_quality_unwritten(w.offered_quality.take());
         let overhead = self.att(self.tx).map_or(0, Attachment::write_overhead);
         if self.shape.is_none() && w.shape.is_none() {
             if records != 0 {
@@ -3860,9 +3933,12 @@ mod tests {
     fn a_disabled_direction_shapes_no_handshake_and_no_pipe() {
         let now = Instant::now();
         let config = crate::Config {
-            handshake_shaper: Some(super::super::shaping::HandshakeShaper::new(|_| {
-                Some(UnitPlan::default())
-            })),
+            shaping: crate::ShapingConfig {
+                handshake_shaper: Some(super::super::shaping::HandshakeShaper::new(|_| {
+                    Some(UnitPlan::default())
+                })),
+                ..Default::default()
+            },
             ..Default::default()
         };
         let mut core = SessionCore::new(config, crate::Role::Client, None, now).unwrap();
@@ -3884,50 +3960,6 @@ mod tests {
         assert!(core.shaping_budget().is_some());
         assert!(core.join_shaper().is_some());
         assert!(core.set_pipe_shaper(PipeId(0), Some(Box::new(FlushRecords))));
-    }
-
-    /// Establish receipts their charge cannot pay fail the attachment with nothing of it in
-    /// the readings: the pipe instances started for the transfer go with it.
-    #[cfg(all(any(feature = "tokio", feature = "blocking"), not(loom)))]
-    #[test]
-    fn a_refused_establish_transfer_leaves_no_readings() {
-        let now = Instant::now();
-        let mut core =
-            SessionCore::new(crate::Config::default(), crate::Role::Client, None, now).unwrap();
-        let mut budget = Budget::new(Duration::ZERO);
-        let head = budget.add_account(Account::new(
-            "head",
-            Scope::Pipe,
-            AccountKind::Balance(Balance::new(100, 100)),
-        ));
-        let charge = budget.add_charge(Charge::new("handshake", vec![vec![head]]));
-        budget.defaults[UnitClass::Handshake.index()] = Some(charge);
-        core.shape_budget = Some(Storage::Private(Box::new(budget)));
-        core.set_shaping_limits(Limits::default()).unwrap();
-        let receipt = |extra| super::super::shaping::EstablishReceipt {
-            at: now,
-            baseline: 100,
-            charge: None,
-            extra,
-            delay: Duration::ZERO,
-        };
-        let readings = |core: &SessionCore| {
-            let stats = core.shaping_stats();
-            let head = stats.account("head").unwrap();
-            (
-                head.credited_bytes,
-                head.void_bytes,
-                head.reserved_bytes,
-                head.consumed_bytes,
-            )
-        };
-        assert!(
-            core.complete_establish([Some(receipt(60)), Some(receipt(60))])
-                .is_err()
-        );
-        assert_eq!(readings(&core), (0, 0, 0, 0));
-        core.complete_establish([Some(receipt(60)), None]).unwrap();
-        assert_eq!(readings(&core), (100, 0, 0, 60));
     }
 
     #[test]

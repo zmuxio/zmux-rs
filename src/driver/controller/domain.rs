@@ -222,7 +222,7 @@ pub(in crate::driver) struct Owner {
 }
 
 impl Owner {
-    #[cfg(test)]
+    #[cfg(all(test, feature = "tokio"))]
     pub(in crate::driver) fn is_pending(&self) -> bool {
         lock(&self.domain.state)
             .pending
@@ -537,10 +537,11 @@ mod tests {
         cleanup: 2,
     };
 
+    #[cfg(feature = "tokio")]
     #[tokio::test]
     async fn controller_queue_is_bounded_and_coalesces() {
-        let options = crate::ControllerOptions::new("controller-test-queue", Vec::new());
-        let controller = crate::SessionController::new(options).unwrap();
+        let options = crate::control::ControllerOptions::new("controller-test-queue", Vec::new());
+        let controller = crate::control::SessionController::new(options).unwrap();
         let domain = &controller.0.domain;
         let owners = (0..64).map(|_| domain.owner()).collect::<Vec<_>>();
         for owner in &owners {

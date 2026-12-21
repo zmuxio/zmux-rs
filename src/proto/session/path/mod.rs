@@ -190,7 +190,10 @@ impl SessionCore {
             .filter_map(|a| {
                 let x = a.out()?;
                 let t = x.ping_wanted()?;
-                (x.is_live() && x.writable() && !x.shutdown_pending() && (t, a.id()) < (since, id))
+                (x.is_live()
+                    && x.is_writable()
+                    && !x.shutdown_pending()
+                    && (t, a.id()) < (since, id))
                     .then_some(())
             })
             .count();
@@ -264,7 +267,7 @@ impl SessionCore {
         {
             return r;
         }
-        self.srtt.unwrap_or(Duration::from_millis(333))
+        self.srtt.unwrap_or(INITIAL_RTT)
     }
 }
 
@@ -315,7 +318,8 @@ impl SessionCore {
     /// Only independent RTT samples can establish the base. A multipath
     /// scope remembers the last four intervals of active inbound classes.
     pub(super) fn autotune_rtt(&self, key: Option<StreamKey>) -> Option<Duration> {
-        if let Some(r) = self.config.hooks.rtt {
+        #[cfg(feature = "test-hooks")]
+        if let Some(r) = self.config.test_hooks.rtt {
             return Some(r);
         }
         if self.mp.is_none() {
@@ -388,7 +392,7 @@ impl SessionCore {
         if o.leading_frames_owed() {
             return true;
         }
-        if self.state == State::Establishing {
+        if !self.peer_ready() {
             // Carrier early data under remembered QMux parameters.
             return self.early_open() && id == 0 && (self.opening_ready() || self.data_pending());
         }
@@ -450,7 +454,7 @@ impl SessionCore {
                 .keys()
                 .any(|key| (!stalled || self.fin_only(key)) && self.writes_on_lane(o, key, lane));
         }
-        if !o.takes_new_data() || !o.writable() {
+        if !o.takes_new_data() || !o.is_writable() {
             return false;
         }
         let budget_left = self.mp().retained() < self.retransmit_budget();
@@ -476,6 +480,19 @@ impl SessionCore {
         }
     }
 
+    /// Whether the stream data of the batch just written to pipe `id` fails
+    /// to prove the pipe's share: some direction it carries is not held to
+    /// the pipe unrestricted. Redundant copies neither prove nor disprove a
+    /// backlog: they count as no stream data and restrict nothing.
+    pub(super) fn batch_restricted(&self, id: u64) -> bool {
+        self.mp.as_deref().is_some_and(|mp| {
+            mp.batch().txlog.iter().any(|(_, frame)| {
+                matches!(frame, pipes::SentFrame::Stream { key, copy: false, .. }
+                    if !self.unrestricted_delivery_stream(id, *key))
+            })
+        })
+    }
+
     /// Accounts a batch handed to pipe `id`: its position, the retained
     /// frames and the batch log; `eliciting` is where its last
     /// ack-eliciting byte ends, if any.
@@ -487,6 +504,7 @@ impl SessionCore {
         now: Instant,
     ) {
         let (lane, tx_lanes) = (self.tx_lane, self.tx_lanes);
+        let stream = std::mem::take(&mut self.batch_stream_bytes) > 0;
         let total = out.stream_len();
         let mp = self.mp.is_some();
         let peer_mad = self
@@ -504,12 +522,8 @@ impl SessionCore {
                     return_flight: o.est().confirmation_return(peer_mad),
                 })
             });
-        let restricted = self.mp.as_deref().is_some_and(|mp| {
-            mp.batch().txlog.iter().any(|(_, frame)| {
-                matches!(frame, pipes::SentFrame::Stream { key, .. } if !self.unrestricted_delivery_stream(id, *key))
-            })
-        }) || self.shape_instance(id).is_some()
-            || self.out_ref(id).is_some_and(|out| self.paced(out) || out.est().rate_lo.is_some());
+        let restricted = self.batch_restricted(id);
+        let marks = delivery::Marks { stream, restricted };
         let domain = self.mp.as_ref().and_then(|_| self.write_domain()).cloned();
         let Some(o) = self.atts.get_mut(id).and_then(Attachment::out_mut) else {
             return;
@@ -553,10 +567,13 @@ impl SessionCore {
         if total == 0 {
             return;
         }
-        o.batch_sent(lane, total, out.records().len() as u64, eliciting);
-        if restricted {
-            o.note_delivery_restriction();
-        }
+        o.batch_sent(
+            lane,
+            total,
+            out.records().len() as u64,
+            eliciting,
+            out.reliable_end(),
+        );
         if let Some(l) = o.lanes_mut() {
             if tx_lanes {
                 l.bind_batch(lane, base + total);
@@ -573,10 +590,11 @@ impl SessionCore {
             // Pipe acknowledgement keeps the sample state of each batch
             // even without multipath; so does the first batch, sent
             // before the peer's parameters tell whether it is in use.
-            self.single_batch_sent(eliciting, out.records(), now);
+            self.single_batch_sent(eliciting, out.records(), marks, now);
             return;
         }
         if let Some(o) = self.out_mut(id) {
+            o.mark_batch(marks);
             o.mp_batch_sent(lane, eliciting, confirmation, now);
             if eliciting {
                 o.record_prefixes(out.records(), domain.as_ref());
@@ -693,6 +711,7 @@ impl SessionCore {
             .encode(&mut header[n..])
             .expect("sized datagram prefix");
         w.record_cover_candidate = true;
+        w.note_paced(n + data.len());
         if original {
             w.note_own(data.len(), true, false);
         }
@@ -737,7 +756,8 @@ impl SessionCore {
     /// Queues a stream in the scheduler when it has something to send.
     pub(super) fn schedule(&mut self, key: StreamKey) {
         self.pick_input();
-        if !self.is_established() && !self.early_open() {
+        self.sync_credit(key);
+        if !self.peer_ready() && !self.early_open() {
             return;
         }
         let Some(s) = self.streams.get_mut(key) else {
@@ -811,9 +831,8 @@ impl SessionCore {
         );
     }
 
-    /// Settles the finished stream's part of a shutdown drain. Discards the
-    /// stream once the application released it or the stack rejected it.
-    /// A discarded peer stream returns its stream-count credit.
+    /// Retire protocol state once, independently of the application's handles.
+    /// Keep unaccepted streams in the accept queue and replayable data in the slab.
     pub(super) fn try_discard(&mut self, key: StreamKey) {
         if self.early_retains() {
             // Carrier early data may still be rejected and sent again.
@@ -831,21 +850,38 @@ impl SessionCore {
             .goaway
             .as_mut()
             .is_some_and(|g| g.draining.remove(&key));
-        if !discard {
+        if !discard && matches!(s.offer, Offer::Queued | Offer::Pending) {
             if settled {
                 self.check_shutdown_done(None);
             }
             return;
         }
-        // A handle that outlives the stream keeps its final statistics and
-        // settings.
-        if let Some(slot) = s.final_snapshot.as_ref().and_then(std::sync::Weak::upgrade)
-            && let Some(stats) = self.stream_stats(key)
-            && let Some(settings) = self.stream_settings(key)
-        {
-            let _ = slot.last.set(Box::new(StreamFinal { stats, settings }));
+        let view = s.final_snapshot.as_ref().and_then(std::sync::Weak::upgrade);
+        if !discard || view.is_some() {
+            let last = StreamFinal {
+                stats: self.stream_stats(key).expect("terminal stream"),
+                settings: self.stream_settings(key).expect("terminal stream"),
+            };
+            if discard {
+                if let Some(slot) = view {
+                    let _ = slot.last.set(Box::new(last));
+                }
+            } else if !self.streams.save_ended(
+                key,
+                last,
+                self.sent_before_stop(key),
+                self.receive_credit.as_ref(),
+            ) {
+                if settled {
+                    self.check_shutdown_done(None);
+                }
+                return;
+            }
         }
-        self.clear_stream_datagrams(key);
+        if discard {
+            self.clear_stream_datagrams(key);
+        }
+        self.release_credit(key);
         let Some(mut s) = self.streams.remove(key) else {
             return;
         };
@@ -900,6 +936,8 @@ impl SessionCore {
         let cover = self.injection_counts();
         let (record_splits, record_split_rejected_overhead_limit) = self.record_split_counts(None);
         let mut s = SessionStats {
+            local_carrier_limit: self.local_carrier_limit(),
+            drain_outcome: self.drain_outcome,
             record_splits,
             record_split_rejected_overhead_limit,
             injection_accepted_requests: cover.accepted,
@@ -1162,7 +1200,7 @@ impl SessionCore {
     pub fn memory_usage(&self) -> usize {
         // The configuration counts in equal parts for the sessions that
         // share it.
-        let crypto = &self.config.session_crypto;
+        let crypto = &self.config.security.session_crypto;
         let config = (size_of::<Config>()
             + 2 * size_of::<usize>()
             + (crypto.suites.capacity() + crypto.groups.capacity()) * size_of::<u64>())
@@ -1176,7 +1214,7 @@ impl SessionCore {
         n += self
             .write_domain()
             .map_or(0, |ledger| ledger.state_heap_bytes());
-        n += self.memory_writers.capacity() * size_of::<StreamKey>();
+        n += self.memory_writers.capacity() * size_of::<(StreamKey, u64)>();
         n += self
             .lane_open_timers
             .as_ref()
@@ -1302,7 +1340,7 @@ impl SessionCore {
             return;
         };
         // The session buffer stays as it is while writers are woken.
-        let buffer = self.config.send_buffer;
+        let buffer = self.config.windows.send_buffer;
         if self.mp.is_some() && few_stale {
             self.wake_some(buffer);
         } else {
@@ -1357,7 +1395,7 @@ impl SessionCore {
         let rate = self.pipe_send_rate(pipe);
         let mut limit = batch as u64;
         if self.latency_work(pipe.0, input_pending, now) {
-            let budget = self.config.latency_budget.as_secs_f64();
+            let budget = self.config.windows.latency_budget.as_secs_f64();
             let bound =
                 u64_sat(f64_of(rate) * budget / 2.0).clamp(WRITE_CALL_MIN as u64, WRITE_CALL_MAX);
             limit = limit.min(bound);
@@ -1444,11 +1482,12 @@ impl SessionCore {
         if self.mp.is_some()
             && self
                 .out_ref(id)
-                .is_some_and(|o| o.writable() && o.is_live())
+                .is_some_and(|o| o.is_writable() && o.is_live())
         {
             let waiting = self.data_for_pipe_unpaced(id);
+            let credit = !waiting && self.credit_holds(id);
             if let Some(o) = self.out_mut(id) {
-                o.opportunity_ended(waiting);
+                o.opportunity_ended(waiting, credit);
             }
         }
     }

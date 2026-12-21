@@ -17,17 +17,17 @@ use super::OpenError;
 ///
 #[cfg_attr(
     feature = "tokio",
-    doc = " Given when the stream is opened ([`Session::open_bi_with`](crate::Session#method.open_bi_with),"
+    doc = " Given when the stream is opened ([`Session::open_bi`](crate::Session#method.open_bi),"
 )]
 #[cfg_attr(
     not(feature = "tokio"),
-    doc = " Given when the stream is opened (`Session::open_bi_with`,"
+    doc = " Given when the stream is opened (`Session::open_bi`,"
 )]
 #[cfg_attr(
     feature = "tokio",
-    doc = " [`Session::open_uni_with`](crate::Session#method.open_uni_with),"
+    doc = " [`Session::open_uni`](crate::Session#method.open_uni),"
 )]
-#[cfg_attr(not(feature = "tokio"), doc = " `Session::open_uni_with`,")]
+#[cfg_attr(not(feature = "tokio"), doc = " `Session::open_uni`,")]
 #[cfg_attr(
     feature = "tokio",
     doc = " [`Session::open_pipe_stream`](crate::Session#method.open_pipe_stream)), so that it cannot come"

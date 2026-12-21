@@ -11,6 +11,8 @@
 #![cfg(any(feature = "rustls-ring", feature = "rustls-aws-lc-rs"))]
 
 mod common;
+#[path = "../../test-support/memory.rs"]
+mod memory;
 
 use std::time::Duration;
 
@@ -210,11 +212,15 @@ async fn stopping_admission_reaps_setup_and_keeps_existing_lanes() {
             .unwrap()
             .unwrap();
         let carrier = Carrier::new(connection.clone(), &rig.opts).unwrap();
-        let client = Session::connect(carrier.open_pipe().await.unwrap(), Config::default())
-            .await
-            .unwrap();
+        let client = Session::start(
+            carrier.open_pipe(&[]).await.unwrap(),
+            zmux::Role::Client,
+            Config::default(),
+        )
+        .await
+        .unwrap();
         let accepted = rig.listener.accept().await.unwrap();
-        assert_eq!(accepted.pipe_stats()[0].lanes_in, 1);
+        assert_eq!(accepted.observation().pipe_stats()[0].lanes_in, 1);
 
         let (mut send, mut recv) = connection.open_bi().await.unwrap();
         send.write_all(b"blocked setup").await.unwrap();
@@ -234,7 +240,7 @@ async fn stopping_admission_reaps_setup_and_keeps_existing_lanes() {
         let transfer = async {
             let mut streams = tokio::task::JoinSet::new();
             for _ in 0..8 {
-                let mut send = client.open_uni().await.unwrap();
+                let mut send = client.open_uni(None).await.unwrap();
                 let data = data.clone();
                 streams.spawn(async move {
                     send.write_chunk(data).await.unwrap();
@@ -256,7 +262,7 @@ async fn stopping_admission_reaps_setup_and_keeps_existing_lanes() {
             }
         };
         tokio::join!(transfer, receive);
-        assert!(accepted.pipe_stats()[0].lanes_in > 1);
+        assert!(accepted.observation().pipe_stats()[0].lanes_in > 1);
 
         // A later bidirectional stream can reach QUIC's bounded queue. It
         // never reaches the listener, and closing the final pipe reaps it.
@@ -271,7 +277,7 @@ async fn stopping_admission_reaps_setup_and_keeps_existing_lanes() {
             .is_pending()
         );
         assert_eq!(rig.listener.stats().sessions, 1);
-        client.close().await;
+        client.close(zmux::VarInt::ZERO, b"").await;
         let _ = accepted.closed().await;
         service.wait().await.unwrap();
         let _ = connection.closed().await;
@@ -291,11 +297,15 @@ async fn an_adopted_connection_stays_open_after_its_last_pipe() {
             .unwrap()
             .unwrap();
         let carrier = Carrier::borrow(&connection, &rig.opts).await.unwrap();
-        let client = Session::connect(carrier.open_pipe().await.unwrap(), Config::default())
-            .await
-            .unwrap();
+        let client = Session::start(
+            carrier.open_pipe(&[]).await.unwrap(),
+            zmux::Role::Client,
+            Config::default(),
+        )
+        .await
+        .unwrap();
         let accepted = rig.listener.accept().await.unwrap();
-        client.close().await;
+        client.close(zmux::VarInt::ZERO, b"").await;
         let _ = accepted.closed().await;
         drop((client, accepted, carrier, service));
         tokio::time::sleep(Duration::from_millis(300)).await;
@@ -305,4 +315,31 @@ async fn an_adopted_connection_stays_open_after_its_last_pipe() {
     })
     .await
     .unwrap();
+}
+
+/// A connection the listener has no memory for is refused at a limit,
+/// accepted by [`zmux_quinn::serve`] or by the host, with an admission or
+/// without.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_connection_without_memory_is_refused() {
+    for listener in memory::exhausted() {
+        let mut rig = Rig::new(None, 8);
+        rig.listener = listener.clone();
+        let (c, s) = rig.connect().await;
+        let served = serve_connection(&listener, s, &rig.opts).await;
+        served.expect("refused at a limit is not an error");
+        tokio::time::timeout(LIMIT, c.closed()).await.unwrap();
+        memory::refused(&listener, 1).await;
+
+        let serving = tokio::spawn(zmux_quinn::serve(
+            listener.clone(),
+            rig.server.clone(),
+            rig.opts.clone(),
+        ));
+        let connecting = rig.client.connect(rig.addr, "localhost").unwrap();
+        assert!(connecting.await.is_err());
+        memory::refused(&listener, 2).await;
+        listener.close();
+        serving.await.unwrap();
+    }
 }

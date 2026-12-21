@@ -411,18 +411,17 @@ impl Limiter {
         (tokens + credit).min(BUCKET_QUANTA * quantum)
     }
 
-    /// Settles the bucket at `now`, at the gain that applied so far, and
-    /// spends `bytes` from it.
-    fn settle(&mut self, now: Instant, bytes: u64, est: &Estimator, p: &Params) {
-        self.tokens = Some(self.tokens(now, est, p) - f64_of(bytes));
+    fn refill(&mut self, now: Instant, est: &Estimator, p: &Params) -> &mut f64 {
+        let available = self.tokens(now, est, p);
         self.refilled = now;
+        self.tokens.insert(available)
     }
 
     /// Brings the bucket and the gain cycle to `now`, as they ran with the
     /// bytes in flight of the last event; then takes `in_flight` as the
     /// bytes in flight from now on, which may end the 0.75 phase.
     fn advance(&mut self, now: Instant, in_flight: u64, est: &Estimator, p: &Params) {
-        self.settle(now, 0, est, p);
+        self.refill(now, est, p);
         if let Mode::Cruise(c) = self.mode {
             let (c, _) = c.walk(now, self.unit(est), self.down_done(est, p));
             self.mode = Mode::Cruise(c);
@@ -512,11 +511,24 @@ impl Limiter {
         None
     }
 
-    /// A batch of `bytes` was handed to the carrier. The bucket pays for
-    /// all of it, as `R_p` counts it, though only stream data, reinjection
-    /// and copies wait for the bucket: control frames are never held back.
-    pub(crate) fn on_sent(&mut self, now: Instant, bytes: u64, est: &Estimator, p: &Params) {
-        self.settle(now, bytes, est, p);
+    /// Only data admitted by the pacer may borrow future credit. ACKs and
+    /// window updates spend surplus, but cannot take the last byte needed
+    /// for admission or keep a previous overrun from being repaid.
+    pub(crate) fn on_sent(
+        &mut self,
+        now: Instant,
+        bytes: u64,
+        paced: impl FnOnce() -> u64,
+        est: &Estimator,
+        p: &Params,
+    ) {
+        let balance = self.refill(now, est, p);
+        let left = *balance - f64_of(bytes);
+        *balance = if left >= 1.0 || bytes == 0 {
+            left
+        } else {
+            (*balance - f64_of(paced())).min(1.0)
+        };
     }
 
     /// `S_p`: the standing queue.
@@ -926,7 +938,7 @@ mod tests {
                 self.est.rate_sample(rate, false, now);
                 self.last_ack = (now, pos);
                 self.acked = pos;
-                let round_end = pos >= self.round_end;
+                let round_end = pos > self.round_end;
                 if round_end {
                     self.est.round += 1;
                     self.round_end = self.sent;
@@ -935,7 +947,6 @@ mod tests {
                     self.flight.pop_front();
                 }
                 let sample = AckSample {
-                    delivery: false,
                     rtt: Some(RttSample {
                         first: false,
                         latest: rtt,
@@ -953,6 +964,7 @@ mod tests {
                     rate: Some((rate, false)),
                     round_end,
                     min_moved: false,
+                    ..AckSample::default()
                 };
                 let ev = AckEvent {
                     sample: &sample,
@@ -976,7 +988,7 @@ mod tests {
                 let done = start + Params::at(n, self.rate);
                 self.busy_until = done;
                 self.arrivals.push_back((done + self.rtt / 2, self.sent));
-                self.lim.on_sent(now, n, &self.est, &p);
+                self.lim.on_sent(now, n, || n, &self.est, &p);
                 self.release = self.lim.refresh(now, self.sent - self.acked, &self.est, &p);
             }
         }
@@ -1219,6 +1231,26 @@ mod tests {
     }
 
     #[test]
+    fn control_does_not_borrow_or_cancel_pacing_credit() {
+        let t = Instant::now();
+        let p = params();
+        let est = Estimator::new(10 * MS, t);
+        let mut lim = Limiter::new(t);
+        let quantum = 2 * p.chunk;
+        // Control spends available credit, but leaves data admissible.
+        lim.on_sent(t, quantum - 100, || 0, &est, &p);
+        assert_eq!(lim.tokens(t, &est, &p), 100.0);
+        lim.on_sent(t, 200, || 80, &est, &p);
+        assert_eq!(lim.room(t, 0, &est, &p), p.chunk);
+        // A whole data frame may overrun. Control neither extends this
+        // debt nor forgives it, whether in that write or a later one.
+        lim.on_sent(t, 200, || 101, &est, &p);
+        assert_eq!(lim.tokens(t, &est, &p), -100.0);
+        lim.on_sent(t, 1000, || 0, &est, &p);
+        assert_eq!(lim.tokens(t, &est, &p), -100.0);
+    }
+
+    #[test]
     fn pacing_releases_quanta_at_most_once_per_granularity() {
         let p = params();
         let now = Instant::now();
@@ -1232,7 +1264,7 @@ mod tests {
         let t = now + 3 * 10 * MS;
         let room = lim.room(t, 0, &est, &p);
         assert!((1_200_000..=1_300_000).contains(&room), "{room}");
-        lim.on_sent(t, room, &est, &p);
+        lim.on_sent(t, room, || room, &est, &p);
         let release = lim.refresh(t, 0, &est, &p).unwrap();
         assert!(lim.held());
         assert_eq!(release, t + GRANULARITY, "{:?}", release - t);
@@ -1319,7 +1351,7 @@ mod tests {
             since: t0,
         });
         let quantum = f64_of(2 * p.chunk);
-        lim.on_sent(t0, 2 * p.chunk, &est, &p);
+        lim.on_sent(t0, 2 * p.chunk, || 2 * p.chunk, &est, &p);
         let release = lim.refresh(t0, 0, &est, &p).unwrap();
         assert!(lim.held());
         // Woken 3 ms late: what accrued since is sent, not cut at the

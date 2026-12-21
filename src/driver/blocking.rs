@@ -9,7 +9,7 @@ use std::io::{self, IoSlice, Read, Write};
 use std::net::{Shutdown, TcpStream};
 use std::pin::pin;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::task::{Context, Poll, Waker};
 use std::thread;
 use std::time::{Duration, Instant};
@@ -80,8 +80,8 @@ impl SessionController {
     pub fn open(
         &self,
         config: Config,
-        target: crate::SessionTarget,
-    ) -> Result<(Session, Option<SessionControl>), WaitError<crate::ControllerError>> {
+        target: crate::control::SessionTarget,
+    ) -> Result<(Session, Option<SessionControl>), WaitError<crate::control::ControllerError>> {
         call(self.open_async(config, target))
     }
 }
@@ -108,35 +108,8 @@ impl SessionControl {
     }
 }
 
-impl Session {
-    handle::session_api!(Blocking, PipeIo);
-}
-
-handle::session_adapter!(Blocking);
-
-impl Pipe {
-    handle::pipe_api!(Blocking, PipeIo);
-}
-
-impl SendStream {
-    handle::sendstream_api!(Blocking, PipeIo);
-    /// Waits for physical funding within the write timeout.
-    pub fn send_datagram(
-        &self,
-        context: u64,
-        data: Bytes,
-    ) -> Result<(), WaitError<crate::PacketError>> {
-        call_timeout(self.timeout, async {
-            self.reserve_datagram_op(context, data.len())
-                .await?
-                .commit_bytes(data)
-        })
-    }
-}
-
-impl RecvStream {
-    handle::recvstream_api!(Blocking, PipeIo);
-}
+/// Carrier operations borrowing a session.
+pub type SessionAdapter<'a> = handle::SessionAdapter<'a, Blocking>;
 
 impl super::capacity_change::CarrierOpenerFor<PipeIo> {
     /// Wraps a synchronous host opener.
@@ -310,6 +283,13 @@ impl HandshakeWait {
         }
     }
 
+    pub(super) fn limit_at(&self, clock: &ClockDomain, at: Option<Instant>) {
+        self.limit(BlockingDeadline {
+            clock: clock.clone(),
+            at,
+        });
+    }
+
     fn limit(&self, deadline: BlockingDeadline) {
         self.0.send_modify(|state| state.deadline = deadline);
     }
@@ -342,10 +322,10 @@ pub struct PipeIo {
     /// The carrier's unsent count ([`PipeIo::with_unsent`]).
     unsent: Option<Unsent>,
     carrier_stats: Option<Box<super::carrier_stats::Source>>,
-    pub(super) accounting_sources: Option<Box<crate::CarrierHalfSources>>,
+    pub(super) accounting_sources: Option<Box<crate::adapter::CarrierHalfSources>>,
     /// The padding of a handshake run on the carrier before this pipe
     /// ([`PipeIo::with_establish_receipts`]).
-    establish_receipts: crate::shaping::EstablishReceipts,
+    pub(super) establish_receipts: crate::shaping::EstablishReceipts,
     /// The carrier's write overhead ([`PipeIo::with_write_overhead`]).
     write_overhead: u16,
     /// The carrier has a low-water mark.
@@ -363,19 +343,15 @@ pub struct PipeIo {
     /// The value of the peer a transform authenticated.
     admitted: Option<crate::AdmittedValue>,
     pub(crate) attachment: Option<Arc<super::attachment::Attachment>>,
-    /// The PSK identity of the Establish the carrier ran
-    /// ([`PipeIo::with_psk_identity`]).
-    pub(crate) psk_identity: Option<Vec<u8>>,
-    /// The session a listener presents on the carrier through its inbound
-    /// transform ([`PipeIo::take_presenter`]).
-    pub(crate) presenter: Option<Box<super::blocking_listen::Presenter>>,
+    /// The carrier's setup, for the listener's inbound transform.
+    pub(crate) setup: Option<super::bootstrap::CarrierSetup>,
 }
 
 impl PipeIo {
     /// One carrier of two one-way ones, the local endpoint's uplink and downlink.
     #[must_use]
     pub fn paired_join(mut uplink: PipeIo, mut downlink: PipeIo) -> PipeIo {
-        let sources = crate::CarrierHalfSources {
+        let sources = crate::adapter::CarrierHalfSources {
             send: if uplink.writer.is_some() {
                 uplink.record_sources().send
             } else {
@@ -421,7 +397,7 @@ impl PipeIo {
     /// Declares whether the carrier reports its own failure: when the path
     /// under it fails, its reads or writes fail (an error, a reset, an
     /// unexpected end), as a stream of an outer session does when that
-    /// session's liveness ends it (the tokio `PipeIo::from_stream` sets it). The
+    /// session's liveness ends it (the tokio `crate::stream_pipe` sets it). The
     /// pipe's stall then never fails it: a carrier queued behind a rate
     /// limit stalls without being dead, and its own end is the failure
     /// signal. The stalled pipe still turns suspect, is avoided and probed.
@@ -580,7 +556,7 @@ impl PipeIo {
     pub fn watchdog(&mut self, timeout: Duration) -> io::Result<Option<Watchdog>> {
         let deadline = BlockingDeadline::after(&self.wait.clock_domain(), timeout);
         self.shared_closer()
-            .map(|c| Watchdog::start(c, deadline))
+            .map(|c| Watchdog::start(c, deadline, || false))
             .transpose()
     }
 
@@ -595,13 +571,6 @@ impl PipeIo {
     pub fn limit_handshake_wait(&mut self, timeout: Duration) {
         self.wait
             .limit(BlockingDeadline::after(&self.wait.clock_domain(), timeout));
-    }
-
-    pub(super) fn set_handshake_deadline(&mut self, clock: &ClockDomain, at: Option<Instant>) {
-        self.wait.limit(BlockingDeadline {
-            clock: clock.clone(),
-            at,
-        });
     }
 
     pub(crate) fn has_reader(&self) -> bool {
@@ -628,43 +597,46 @@ impl PipeIo {
         self.admitted.as_ref()
     }
 
-    /// For secure-carrier transforms: the PSK identity (the Handle) of the
-    /// Establish the carrier ran, which a listener's session configuration
-    /// sees (`SessionCarrier::psk_identity`).
-    #[must_use]
-    pub fn with_psk_identity(mut self, identity: Vec<u8>) -> Self {
-        self.psk_identity = Some(identity);
-        self
+    /// The carrier's setup, for an inbound transform whose handshake carries
+    /// the parameters or authenticates the client; taken out.
+    #[doc(hidden)]
+    pub fn take_setup(&mut self) -> Option<super::bootstrap::CarrierSetup> {
+        self.setup.take()
     }
 
-    /// For inbound transforms whose handshake carries the server's first
-    /// bytes (the secure carrier's message 2): the presenter of the session
-    /// the carrier would start, which the listener gives the carrier before
-    /// the transform runs, when it would start one; taken out. Hand it back
-    /// with the transformed carrier ([`PipeIo::with_presenter`]) once its
-    /// first flight was written, or drop it to have the parameters written
-    /// after the handshake.
-    pub fn take_presenter(&mut self) -> Option<super::blocking_listen::Presenter> {
-        self.presenter.take().map(|p| *p)
-    }
-
-    /// The carrier with the session presented on it ([`PipeIo::take_presenter`]).
-    #[must_use]
-    pub fn with_presenter(mut self, presenter: super::blocking_listen::Presenter) -> Self {
-        self.presenter = Some(Box::new(presenter));
-        self
+    /// Plans the parameters of the session this carrier would start, for a
+    /// handshake that takes them along: the units to write, in order, which
+    /// `CarrierSetup` is told of. With a
+    /// `layer`, the secure handshake that runs on the carrier takes them in
+    /// its answer. `None` when the listener offers none.
+    ///
+    /// # Errors
+    ///
+    /// `ListenerConfig::offer_config`
+    /// failed, which refuses the carrier.
+    #[doc(hidden)]
+    pub fn offer_parameters(
+        &self,
+        setup: &super::bootstrap::CarrierSetup,
+        layer: Option<crate::SecureLayer>,
+    ) -> Result<Option<Vec<Vec<u8>>>, crate::HandleError> {
+        let mut pipe = self.bootstrap_pipe();
+        if let Some(layer) = &layer {
+            pipe = pipe.established(layer.record_mode, 0);
+        }
+        setup.offer(pipe, layer)
     }
 
     /// What of this carrier the core of a session on it takes
-    /// ([`super::present::bootstrap_core`]).
-    pub(crate) fn bootstrap_pipe(&self) -> super::present::BootstrapPipe {
-        super::present::BootstrapPipe {
+    /// ([`super::bootstrap::bootstrap_core`]).
+    pub(crate) fn bootstrap_pipe(&self) -> super::bootstrap::BootstrapPipe {
+        super::bootstrap::BootstrapPipe {
             shape: handle::BootstrapShape {
                 exporter: self.exporter.is_some(),
                 max_record: self.max_record,
                 memory: Some(0),
                 first_mode: self.first_mode,
-                establish_receipts: self.establish_receipts,
+                messages: self.establish_receipts.clone(),
                 inbound: self.reader.is_some().then_some(self.framing),
                 outbound: self.writer.is_some().then_some(self.framing),
             },
@@ -791,8 +763,7 @@ impl PipeIo {
             wait: HandshakeWait::default(),
             attachment: None,
             admitted: None,
-            psk_identity: None,
-            presenter: None,
+            setup: None,
             reader: Some(Reader::Io(Box::new(SharedTcp(stream.clone())))),
             writer: Some(Box::new(SharedTcp(stream))),
             closer: Some(Box::new(move |how| shut_down(&control, how))),
@@ -806,7 +777,7 @@ impl PipeIo {
             carrier_stats: None,
             accounting_sources: None,
             write_overhead: 0,
-            establish_receipts: [None; 2],
+            establish_receipts: crate::shaping::EstablishReceipts::default(),
             socket,
             low_water,
         }
@@ -851,7 +822,7 @@ impl PipeIo {
             carrier_stats: None,
             accounting_sources: None,
             write_overhead: 0,
-            establish_receipts: [None; 2],
+            establish_receipts: crate::shaping::EstablishReceipts::default(),
             secure: false,
             split: false,
             reports_failure: false,
@@ -860,8 +831,7 @@ impl PipeIo {
             wait: HandshakeWait::default(),
             attachment: None,
             admitted: None,
-            psk_identity: None,
-            presenter: None,
+            setup: None,
             low_water: false,
         }
     }
@@ -972,7 +942,9 @@ impl PipeIo {
             .register_sample(source, Instant::now);
     }
 
-    /// Carries the outbound Establish receipts into the session's initial accounting.
+    /// The payments of a handshake this end wrote on the carrier: the session attaching it
+    /// takes them over.
+    #[doc(hidden)]
     #[must_use]
     pub fn with_establish_receipts(mut self, receipts: crate::shaping::EstablishReceipts) -> Self {
         self.establish_receipts = receipts;
@@ -999,7 +971,7 @@ impl PipeIo {
     /// floor; there is no upper bound, the peer's `max_record_size` and the record limit of
     /// the implementation reduce it); it is never clamped. A pipe whose limit, less a Sealed
     /// transform's overhead, is below 8192 is refused when it is added or joined
-    /// ([`PipeError::InvalidOptions`](PipeError::InvalidOptions); a listener's join
+    /// ([`PipeError::InvalidOptions`]; a listener's join
     /// is refused).
     pub fn with_max_record(mut self, max: usize) -> Result<Self, crate::InvalidConfig> {
         self.max_record = handle::checked_max_record(self.max_record, max)?;
@@ -1029,8 +1001,8 @@ impl PipeIo {
 
     /// The exporter of the innermost end-to-end handshake of the carrier (RFC
     /// 5705, RFC 8446 Section 7.5): the one source of
-    /// [`crate::PipeAuth::exporter`], of the Binding of Bound joins and of
-    /// `Session::export_keying_material`. `export` fills its buffer for a label
+    /// [`crate::PipeAuth#structfield.exporter`], of the Binding of Bound joins and of
+    /// `Security::export_keying_material`. `export` fills its buffer for a label
     /// and a context, returning `false` while the handshake is incomplete: it is
     /// read when a value is needed, for the session secret when the carrier's
     /// first bytes arrive (they carry the peer's parameters), never earlier, from
@@ -1055,7 +1027,7 @@ impl PipeIo {
     #[must_use]
     pub fn with_exporter_async<F>(
         mut self,
-        export: impl Fn(crate::ExportRequest) -> F + Send + Sync + 'static,
+        export: impl Fn(crate::adapter::ExportRequest) -> F + Send + Sync + 'static,
     ) -> Self
     where
         F: Future<Output = io::Result<Vec<u8>>> + Send + 'static,
@@ -1073,7 +1045,7 @@ impl PipeIo {
     }
 
     /// The application protocol the carrier negotiated (for example the
-    /// ALPN identifier), reported by `Session::protocol`.
+    /// ALPN identifier), reported by `SessionInfo::protocol`.
     #[must_use]
     pub fn with_protocol(mut self, protocol: impl Into<String>) -> Self {
         self.protocol = Some(protocol.into());
@@ -1083,7 +1055,7 @@ impl PipeIo {
     /// The host's short label of the transform the carrier runs (the
     #[cfg_attr(
         feature = "tokio",
-        doc = " label a [`crate::Candidate`] or an admission gives; about 32 bytes at"
+        doc = " label a [`crate::control::Candidate`] or an admission gives; about 32 bytes at"
     )]
     #[cfg_attr(
         not(feature = "tokio"),
@@ -1092,7 +1064,7 @@ impl PipeIo {
     /// most). zmux only reports it: in pipe statistics and events, to the
     #[cfg_attr(
         feature = "tokio",
-        doc = " shaper factory and in the [`crate::CarrierCache`] keys."
+        doc = " shaper factory and in the [`crate::control::CarrierCache`] keys."
     )]
     #[cfg_attr(
         not(feature = "tokio"),
@@ -1112,16 +1084,16 @@ impl PipeIo {
 
     /// Supplies source attribution for ownership of each local half.
     #[must_use]
-    pub fn with_accounting_sources(mut self, sources: crate::CarrierHalfSources) -> Self {
+    pub fn with_accounting_sources(mut self, sources: crate::adapter::CarrierHalfSources) -> Self {
         self.accounting_sources = Some(Box::new(sources));
         self
     }
 
-    pub(super) fn record_sources(&self) -> crate::CarrierHalfSources {
+    pub(super) fn record_sources(&self) -> crate::adapter::CarrierHalfSources {
         self.accounting_sources
             .as_deref()
             .cloned()
-            .unwrap_or_else(|| crate::CarrierHalfSources::from_carrier(self.carrier, None))
+            .unwrap_or_else(|| crate::adapter::CarrierHalfSources::from_carrier(self.carrier, None))
     }
 
     /// The carrier's kind: the [`ShapedPipe::carrier`] a shaper factory
@@ -1163,7 +1135,7 @@ impl std::fmt::Debug for PipeIo {
 // outright: no side is shared with the application.
 
 /// The std driver: threads per pipe and session (feature `blocking`).
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Copy)]
 pub enum Blocking {}
 
 /// The std driver's part of the session state.
@@ -1209,18 +1181,19 @@ impl Io {
     }
 }
 
-/// A reader thread's input already read but not yet applied, so that the
-/// timer applies no timeout verdict (ACK stall, suspect, liveness) before
-/// the input that arrived ahead of it: the order the tokio driver keeps by
-/// polling the pipes before [`engine::fire_timers`] in one round. A reader
-/// sets `arrived` between its read and the lock; the timer, finding a timer
-/// due, holds for each gate set then (`held`) and runs once their readers
-/// applied their input, without waiting for input read after it looked.
+/// A reader announces input before taking the core lock. At a peer
+/// deadline the timer also snapshots the raw TCP receive queue. Only
+/// the original reader consumes the bytes, in framing order.
 #[derive(Default)]
 struct InputGate {
+    // Only a socket read may promise progress from queued wire bytes.
+    reading: AtomicBool,
     arrived: AtomicBool,
     /// Under the lock: the timer waits for this gate.
     held: AtomicBool,
+    socket: Option<TcpSocket>,
+    queued: AtomicUsize,
+    reconcile: AtomicBool,
     /// Test hook run between a read and the lock.
     #[cfg(test)]
     after_read: std::sync::Mutex<Option<Arc<dyn Fn() + Send + Sync>>>,
@@ -1229,30 +1202,33 @@ struct InputGate {
 /// A reader's registered [`InputGate`]: unregistered, its hold released,
 /// on every exit of the reader, a panic included, so that the timer never
 /// waits for a reader that is gone.
-struct GateGuard<'a> {
-    shared: &'a Arc<Shared<Blocking>>,
+struct GateGuard {
+    shared: Arc<Shared<Blocking>>,
     gate: Arc<InputGate>,
 }
 
-impl<'a> GateGuard<'a> {
-    fn register(shared: &'a Arc<Shared<Blocking>>) -> Self {
-        let gate = Arc::new(InputGate::default());
+impl GateGuard {
+    fn register(shared: Arc<Shared<Blocking>>, socket: Option<TcpSocket>) -> Self {
+        let gate = Arc::new(InputGate {
+            socket,
+            ..InputGate::default()
+        });
         shared.lock().io.inputs.push(gate.clone());
         Self { shared, gate }
     }
 }
 
-impl std::ops::Deref for GateGuard<'_> {
+impl std::ops::Deref for GateGuard {
     type Target = InputGate;
     fn deref(&self) -> &InputGate {
         &self.gate
     }
 }
 
-impl Drop for GateGuard<'_> {
+impl Drop for GateGuard {
     fn drop(&mut self) {
         let mut st = self.shared.lock();
-        st.input_applied(&self.gate);
+        st.input_applied(&self.gate, None);
         st.io.inputs.retain(|g| !Arc::ptr_eq(g, &self.gate));
     }
 }
@@ -1268,14 +1244,28 @@ impl InputGate {
 }
 
 impl Io {
-    /// Under the lock, with a timer or a host deadline verdict due: holds
-    /// it for the input readers already read and not yet held for; whether
-    /// anything is held.
-    fn hold_for_input(&mut self) -> bool {
+    /// Take one snapshot per verdict. A later host wait joins the existing
+    /// hold and cannot renew it while the peer keeps sending.
+    fn hold_for_input(&mut self, check_sockets: bool) -> bool {
+        if self.input_holds != 0 {
+            return true;
+        }
         for gate in &self.inputs {
-            if gate.arrived.load(Ordering::Acquire) && !gate.held.load(Ordering::Relaxed) {
+            let queued = if check_sockets && gate.reading.load(Ordering::Acquire) {
+                // A decoder requesting more bytes must see the hold
+                // or the sample sees the remaining queue.
+                gate.held.store(true, Ordering::SeqCst);
+                gate.socket.as_ref().map_or(0, TcpSocket::queued)
+            } else {
+                0
+            };
+            if queued != 0 || gate.arrived.load(Ordering::Acquire) {
+                gate.queued.store(queued, Ordering::Relaxed);
+                gate.reconcile.store(queued != 0, Ordering::Relaxed);
                 gate.held.store(true, Ordering::Relaxed);
                 self.input_holds += 1;
+            } else {
+                gate.held.store(false, Ordering::Relaxed);
             }
         }
         self.input_holds > 0
@@ -1283,11 +1273,27 @@ impl Io {
 }
 
 impl State<Blocking> {
-    /// Under the lock, after the reader of `gate` applied what it read:
-    /// releases the timer once no gate holds it.
-    fn input_applied(&mut self, gate: &InputGate) {
-        gate.arrived.store(false, Ordering::Relaxed);
+    /// A partial record may need several wire reads. Reconcile the first
+    /// against the socket, then spend only the remaining wire budget.
+    fn input_applied(&mut self, gate: &InputGate, read: Option<usize>) {
+        if read.is_none() {
+            gate.reading.store(false, Ordering::Relaxed);
+            gate.arrived.store(false, Ordering::Relaxed);
+        }
         if gate.held.load(Ordering::Relaxed) {
+            if let Some(n) = read {
+                let queued = gate.queued.load(Ordering::Relaxed);
+                let left = if gate.reconcile.load(Ordering::Relaxed) {
+                    gate.reconcile.store(false, Ordering::Relaxed);
+                    queued.min(gate.socket.as_ref().map_or(0, TcpSocket::queued))
+                } else {
+                    queued.saturating_sub(n)
+                };
+                if left != 0 {
+                    gate.queued.store(left, Ordering::Relaxed);
+                    return;
+                }
+            }
             gate.held.store(false, Ordering::Relaxed);
             self.io.input_holds -= 1;
             if self.io.input_holds == 0 {
@@ -1400,7 +1406,6 @@ impl Driver for Blocking {
             (Role::Client, Some(Role::Client)),
             None,
             None,
-            None,
             |_| {},
         )
     }
@@ -1501,7 +1506,7 @@ impl Driver for Blocking {
     }
 
     fn hold_verdict(state: &mut State<Self>) -> bool {
-        state.io.hold_for_input()
+        state.io.hold_for_input(true)
     }
 
     fn kick(state: &mut State<Self>) {
@@ -1583,8 +1588,9 @@ impl Driver for Blocking {
         let Some(session) = session.upgrade() else {
             return false;
         };
-        session.launch_recovery(CarrierOpener::blocking(move |_| {
-            dial.dial(super::DialRequest::bidi()).map(|pipe| vec![pipe])
+        session.launch_recovery(CarrierOpener::blocking(move |request| {
+            dial.dial(super::DialRequest::from(&request))
+                .map(|pipe| vec![pipe])
         }))
     }
 
@@ -1625,7 +1631,7 @@ fn change_error(error: crate::ChangeError) -> PipeError {
     }
 }
 
-/// The redial hook of a blocking session ([`Config::redial`]): one member,
+/// The redial hook of a blocking session ([`MultipathConfig::redial`]): one member,
 /// replaced when it fails, and make before break when its
 /// [`replace_by`](crate::PipeStats::replace_by) passes, on a thread that holds no handle of the session between its
 /// looks and ends with it. The tokio driver's pool of one member does the same.
@@ -1646,7 +1652,7 @@ struct Redialer {
 
 impl Redialer {
     fn spawn(session: &Session, hook: crate::Redial, backoff: crate::Backoff, pipe0: Pipe) {
-        let now = session.clock_domain().now_with(Instant::now);
+        let now = session.info().clock_domain.now_with(Instant::now);
         let birth = pipe0
             .health()
             .and_then(|health| health.joined_at)
@@ -1679,8 +1685,8 @@ impl Redialer {
             }
             let seen = session.pipe_changes();
             self.observe(&session);
-            let now = session.clock_domain().now_with(Instant::now);
-            let capacity = session.capacity();
+            let now = session.info().clock_domain.now_with(Instant::now);
+            let capacity = session.membership().capacity();
             let missing = capacity.required.difference(capacity.covered) != crate::Directions::NONE;
             let due = self.retry.deadline(now, missing);
             if self.member.is_none()
@@ -1708,7 +1714,7 @@ impl Redialer {
                 next = next.min(t);
             }
             let shared = session.shared().clone();
-            let clock = session.clock_domain();
+            let clock = session.info().clock_domain;
             drop(session);
             wait_in_domain(&clock, Some(next), async {
                 tokio::select! {
@@ -1729,10 +1735,10 @@ impl Redialer {
         if let Some(pending) = &self.pending
             && let Some(result) = pending.attempt.snapshot().result
         {
-            let capacity = session.capacity();
+            let capacity = session.membership().capacity();
             self.retry.attempt_ended(
                 &result,
-                session.clock_domain().now_with(Instant::now),
+                session.info().clock_domain.now_with(Instant::now),
                 capacity.required.difference(capacity.covered) != crate::Directions::NONE,
             );
             let committed = if result.reason == crate::AttemptReason::Confirmed {
@@ -1752,7 +1758,7 @@ impl Redialer {
                 && let Some(reason) = super::retry::CooldownReason::from_pipe_error(error)
             {
                 self.retry
-                    .failure(session.clock_domain().now_with(Instant::now), reason);
+                    .failure(session.info().clock_domain.now_with(Instant::now), reason);
             }
             pending.report.complete(committed);
         }
@@ -1768,7 +1774,7 @@ impl Redialer {
         };
         let info = p.pipe_signals();
         let dead = handle::dead(info.as_ref());
-        let now = session.clock_domain().now_with(Instant::now);
+        let now = session.info().clock_domain.now_with(Instant::now);
         if dead
             && let Some(next) = p.replacement_id()
             && let Some(pipe) = session.pipe(next)
@@ -1799,10 +1805,13 @@ impl Redialer {
                 if i.health.settled() {
                     let member = session.shared().lock().core.member_for_pipe(old.id());
                     if let Some(member) = member {
-                        let mut request =
-                            crate::ChangeRequest::new(session.capacity(), Duration::ZERO);
+                        let mut request = crate::ChangeRequest::new(
+                            &session.membership().capacity(),
+                            Duration::ZERO,
+                        );
                         request.drain.push(member);
                         if session
+                            .membership()
                             .begin_change(request)
                             .and_then(|change| change.commit())
                             .is_ok()
@@ -1995,7 +2004,10 @@ fn join_thread(shared: &Arc<Shared<Blocking>>, id: PipeId, mut pipe: PipeIo, clo
         };
     };
     input.drain(..consumed);
-    let Some((inbound, outbound)) = dial.limits(pipe.max_record, pipe.write_overhead) else {
+    let Some((inbound, outbound)) = dial.take_over(
+        (pipe.max_record, pipe.write_overhead),
+        std::mem::take(&mut pipe.establish_receipts),
+    ) else {
         return done(shared);
     };
     pipe.reader = Some(r);
@@ -2049,7 +2061,7 @@ fn join_wait(shared: &Arc<Shared<Blocking>>, id: PipeId, delay: Duration) -> boo
     if delay.is_zero() {
         return false;
     }
-    let clock = shared.lock().core.config().clock_domain.clone();
+    let clock = shared.lock().core.config().runtime.clock_domain.clone();
     let deadline = clock.now_with(Blocking::now).checked_add(delay);
     wait_in_domain(&clock, deadline, handle::join_failed_wait(shared, id)).is_some()
 }
@@ -2066,10 +2078,13 @@ enum WatchState {
 }
 
 impl Watchdog {
+    /// `resumes` is asked at every deadline, before the carrier is shut
+    /// down: `true` when the deadline was moved instead.
     pub(super) fn new(
         closer: Arc<Closer>,
         clock: &ClockDomain,
         deadline: Option<Instant>,
+        resumes: impl Fn() -> bool + Send + 'static,
     ) -> io::Result<Self> {
         Self::start(
             closer,
@@ -2077,10 +2092,15 @@ impl Watchdog {
                 clock: clock.clone(),
                 at: deadline,
             },
+            resumes,
         )
     }
 
-    fn start(closer: Arc<Closer>, deadline: BlockingDeadline) -> io::Result<Self> {
+    fn start(
+        closer: Arc<Closer>,
+        deadline: BlockingDeadline,
+        resumes: impl Fn() -> bool + Send + 'static,
+    ) -> io::Result<Self> {
         let (state, mut changes) = watch::channel(WatchState::Armed(deadline));
         let worker = state.clone();
         thread::Builder::new()
@@ -2092,6 +2112,9 @@ impl Watchdog {
                         WatchState::Disarmed | WatchState::Fired => return,
                     };
                     if wait_in_domain(&deadline.clock, deadline.at, changes.changed()).is_some() {
+                        continue;
+                    }
+                    if resumes() {
                         continue;
                     }
                     if worker.send_if_modified(|state| {
@@ -2122,16 +2145,7 @@ impl Watchdog {
     }
 
     pub(super) fn reset_at(&self, clock: &ClockDomain, at: Option<Instant>) {
-        self.0.send_if_modified(|state| {
-            let WatchState::Armed(bound) = state else {
-                return false;
-            };
-            *bound = BlockingDeadline {
-                clock: clock.clone(),
-                at,
-            };
-            true
-        });
+        self.bound().reset_at(clock, at);
     }
 
     /// Ends the watch: once this returns, it cannot claim the carrier for shutdown.
@@ -2182,13 +2196,22 @@ impl Watchdog {
 }
 
 /// Moves a [`Watchdog`]'s deadline from another thread: [`Watchdog::bound`].
-#[derive(Debug)]
+#[derive(Debug, Clone)]
 pub(super) struct WatchdogBound(watch::Sender<WatchState>);
 
 impl WatchdogBound {
-    /// [`Watchdog::reset`].
-    pub(super) fn reset(&self, timeout: Duration) {
-        reset_watch(&self.0, timeout);
+    /// [`Watchdog::reset_at`].
+    pub(super) fn reset_at(&self, clock: &ClockDomain, at: Option<Instant>) {
+        self.0.send_if_modified(|state| {
+            let WatchState::Armed(bound) = state else {
+                return false;
+            };
+            *bound = BlockingDeadline {
+                clock: clock.clone(),
+                at,
+            };
+            true
+        });
     }
 }
 
@@ -2310,7 +2333,15 @@ struct SealedRead {
 
 impl SealedRead {
     fn read_record(&mut self) -> io::Result<Option<crate::proto::ReceivedRecord>> {
+        self.read_for_gate(None)
+    }
+
+    fn read_for_gate(
+        &mut self,
+        gate: Option<&GateGuard>,
+    ) -> io::Result<Option<crate::proto::ReceivedRecord>> {
         use crate::proto::seal::SealedRead as R;
+        let mut previous = None;
         if let Some(record) = self.remainder.take() {
             return Ok(Some(record));
         }
@@ -2319,7 +2350,7 @@ impl SealedRead {
                 R::End => return Ok(None),
                 R::Record(record) => return Ok(Some(record)),
                 R::More if self.records.message_input() => {
-                    if let Some(record) = read_message(&mut self.lower)? {
+                    if let Some(record) = read_message(&mut self.lower, gate)? {
                         self.records
                             .supply_message(record)
                             .map_err(super::sealed_failure)?;
@@ -2327,14 +2358,24 @@ impl SealedRead {
                         self.records.eof();
                     }
                 }
-                R::More => match self.lower.read(self.records.space()) {
-                    Ok(0) => self.records.eof(),
-                    Ok(n) => self.records.filled(n).map_err(super::sealed_failure)?,
-                    Err(e) if super::is_empty_message(&e) => {
-                        self.records.filled(0).map_err(super::sealed_failure)?;
+                R::More => {
+                    if let (Some(gate), Some(n)) = (gate, previous)
+                        && gate.held.load(Ordering::SeqCst)
+                    {
+                        gate.shared.lock().input_applied(gate, Some(n));
                     }
-                    Err(e) => return Err(e),
-                },
+                    match self.lower.read(self.records.space()) {
+                        Ok(0) => self.records.eof(),
+                        Ok(n) => {
+                            previous = Some(n);
+                            self.records.filled(n).map_err(super::sealed_failure)?;
+                        }
+                        Err(e) if super::is_empty_message(&e) => {
+                            self.records.filled(0).map_err(super::sealed_failure)?;
+                        }
+                        Err(e) => return Err(e),
+                    }
+                }
             }
         }
     }
@@ -2482,11 +2523,16 @@ fn spawn_registered(
 ) -> io::Result<()> {
     if let Some(attachment) = &pipe.attachment {
         let mut st = shared.lock();
-        if st.core.config().accounting.enabled {
+        if st.core.config().runtime.accounting.enabled {
             st.enable_pipe_accounting(attachment, PipeId(id), pipe.record_sources())
                 .map_err(|err| io::Error::new(io::ErrorKind::InvalidInput, err))?;
         }
     }
+    let read_socket = if pipe.split {
+        None
+    } else {
+        pipe.socket.clone()
+    };
     let PipeIo {
         exporter,
         reader,
@@ -2535,14 +2581,14 @@ fn spawn_registered(
         {
             reader.records.set_accounting(ledger.clone());
         }
-        let s = shared.clone();
+        let gate = GateGuard::register(shared.clone(), read_socket);
         let lease = attachment.clone();
         let late_exporter = exporter.filter(|_| id == 0);
         let spawned = thread::Builder::new()
             .name("zmux-read".into())
             .spawn(move || {
                 let _lease = lease;
-                reader_thread(&s, PipeId(id), r, framing, late_exporter);
+                reader_thread(&gate, PipeId(id), r, framing, late_exporter);
             });
         spawned?;
         install.reader = false;
@@ -2600,7 +2646,7 @@ const ON_DRIVER_THREAD: &str = "blocking call on a thread that drives sessions";
 /// its caller and never blocks a thread.
 ///
 /// `E` is [`SessionError`] for the session-wide waits (`accept_bi`,
-/// `read_datagram`, `ping`, `shutdown`, `established`, `closing`,
+/// `receive_datagram`, `ping`, `shutdown`, `established`, `closing`,
 /// `closed`, `next_event`), the operation's error type for the others.
 /// It converts into an [`io::Error`]: `Failed` as `E` does,
 /// [`TimedOut`](WaitError::TimedOut) as [`io::ErrorKind::TimedOut`] and
@@ -2689,7 +2735,7 @@ fn call<T, E>(fut: impl Future<Output = Result<T, E>>) -> Result<T, WaitError<E>
 
 /// A call that may wait up to `timeout` (`None`: forever). A zero timeout
 /// never blocks and works on any thread.
-fn call_timeout<T, E>(
+pub(super) fn call_timeout<T, E>(
     timeout: Option<Duration>,
     fut: impl Future<Output = Result<T, E>>,
 ) -> Result<T, WaitError<E>> {
@@ -2722,13 +2768,16 @@ pub(super) fn wait_for<T>(
     call_timeout(timeout, async { Ok(fut.await) })
 }
 
-fn read_message(reader: &mut Reader) -> io::Result<Option<crate::proto::ReceivedRecord>> {
+fn read_message(
+    reader: &mut Reader,
+    gate: Option<&GateGuard>,
+) -> io::Result<Option<crate::proto::ReceivedRecord>> {
     use crate::proto::receive::ReceiveBuffer;
     match reader {
-        Reader::Sealed(reader) => reader.read_record(),
+        Reader::Sealed(reader) => reader.read_for_gate(gate),
         Reader::Prefix(prefix, lower) => match prefix.take() {
             Some(bytes) => Ok(Some(crate::proto::ReceivedRecord::from_vec(bytes))),
-            None => read_message(lower),
+            None => read_message(lower, gate),
         },
         Reader::Messages(source) => {
             let Some(len) = source.next_len(&mut [0; 16])? else {
@@ -2816,21 +2865,24 @@ impl BlockingInput {
 }
 
 fn reader_thread(
-    shared: &Arc<Shared<Blocking>>,
+    gate: &GateGuard,
     id: PipeId,
     mut reader: Reader,
     framing: Framing,
     mut late_exporter: Option<crate::proto::exporter::CarrierExporter>,
 ) {
     let _driver = DriverThread::enter();
-    let gate = GateGuard::register(shared);
-    let clock = shared.lock().core.config().clock_domain.clone();
+    let shared = &gate.shared;
+    let clock = shared.lock().core.config().runtime.clock_domain.clone();
     let clock_now = || clock.now_with(Instant::now);
     let owner = shared.lock().core.write_domain().cloned();
     let mut input = BlockingInput::default();
     loop {
+        // A late exporter calls host code before publishing the first input.
+        gate.reading
+            .store(late_exporter.is_none(), Ordering::Release);
         let (result, record) = if framing == Framing::Records {
-            match read_message(&mut reader) {
+            match read_message(&mut reader, Some(gate)) {
                 Ok(Some(record)) => (Ok(record.as_ref().len()), Some(record)),
                 Ok(None) => (Ok(0), None),
                 Err(e) => (Err(e), None),
@@ -2838,10 +2890,6 @@ fn reader_thread(
         } else {
             (input.read(&mut reader), None)
         };
-        // Ahead of the timer from here (`InputGate`).
-        gate.arrived.store(true, Ordering::Release);
-        #[cfg(test)]
-        gate.run_after_read();
         // Pipe 0's exporter, with its first bytes: without the lock (it is
         // the host's code), for the core to have before the peer's
         // parameters.
@@ -2849,6 +2897,10 @@ fn reader_thread(
             Ok(1..) => late_exporter.take().and_then(|e| e.session_value()),
             _ => None,
         };
+        // Ahead of the timer from here (`InputGate`).
+        gate.arrived.store(true, Ordering::Release);
+        #[cfg(test)]
+        gate.run_after_read();
         let mut st = shared.lock();
         let now = clock_now();
         if let Some(v) = exporter_value {
@@ -2884,7 +2936,7 @@ fn reader_thread(
                 true
             }
         };
-        st.input_applied(&gate);
+        st.input_applied(gate, None);
         st.after_command();
         if done {
             st.thread_done(id);
@@ -2936,7 +2988,7 @@ fn writer_thread(
     mut queries: Queries,
 ) {
     let _driver = DriverThread::enter();
-    let clock = shared.lock().core.config().clock_domain.clone();
+    let clock = shared.lock().core.config().runtime.clock_domain.clone();
     let clock_now = || clock.now_with(Instant::now);
     let me = thread_waker();
     let mut ticket = None;
@@ -3112,9 +3164,10 @@ fn fire_timers(
         // in, the timers run without looking again, so that new input does
         // not hold them back.
         if st.io.input_holds > 0
-            || (!std::mem::take(held)
-                && st.core.poll_timeout().is_some_and(|t| t <= now)
-                && st.io.hold_for_input())
+            || (!std::mem::take(held) && st.core.poll_timeout().is_some_and(|t| t <= now) && {
+                let check = st.core.input_timeout_due(now);
+                st.io.hold_for_input(check)
+            })
         {
             *held = true;
             st.io.timer = Some((me.clone(), None));
@@ -3168,7 +3221,7 @@ fn fire_timers(
         }
         let until = engine::timer_deadline(st.core.poll_timeout(), now);
         st.io.timer = Some((me.clone(), until));
-        let clock = st.core.config().clock_domain.clone();
+        let clock = st.core.config().runtime.clock_domain.clone();
         drop(st);
         let Some(at) = until else {
             *injected = None;
@@ -3210,73 +3263,39 @@ fn arm_timer(
 // ---- the application's calls ------------------------------------------------------------
 
 impl Session {
-    /// Establishes a session as the dialling side of `pipe`.
-    pub fn connect(
+    /// Establishes a session over an owned carrier. Auto negotiates the role.
+    /// Use a listener to accept sessions offering multipath.
+    ///
+    /// # Errors
+    /// Returns an error on invalid configuration or failed establishment.
+    pub fn start(
         pipe: PipeIo,
-        config: impl Into<Arc<Config>>,
-    ) -> Result<Session, WaitError<ConnectError>> {
-        Self::start(
-            &mut Some(pipe),
-            config,
-            Role::Client,
-            Some(Role::Client),
-            None,
-            None,
-            |_| {},
-        )
-        .map(Self::redialing)
-    }
-
-    /// Establishes a session as the accepting side of `pipe`. Such a
-    /// session cannot accept joins: a configuration that offers multipath
-    /// is refused ([`ConnectError::InvalidConfig`]).
-    pub fn accept(
-        pipe: PipeIo,
+        role: Role,
         config: impl Into<Arc<Config>>,
     ) -> Result<Session, WaitError<ConnectError>> {
         let config = config.into();
-        super::check_accept(&config).map_err(WaitError::Failed)?;
-        Self::start(
-            &mut Some(pipe),
-            config,
-            Role::Server,
-            Some(Role::Server),
-            None,
-            None,
-            |_| {},
-        )
-    }
-
-    /// Establishes a session over a symmetric carrier (`zmux_role` auto).
-    pub fn peer(
-        pipe: PipeIo,
-        config: impl Into<Arc<Config>>,
-    ) -> Result<Session, WaitError<ConnectError>> {
-        let config = config.into();
-        super::check_peer(&config)?;
-        Self::start(
-            &mut Some(pipe),
-            config,
-            Role::Auto,
-            None,
-            None,
-            None,
-            |_| {},
-        )
-        .map(Self::redialing)
+        let transport = super::start_role(&config, role)?;
+        let session =
+            Self::establish(&mut Some(pipe), config, role, transport, None, None, |_| {})?;
+        Ok(if role == Role::Server {
+            session
+        } else {
+            session.redialing()
+        })
     }
 
     /// Starts the redial hook of a dialling session's configuration.
     fn redialing(self) -> Self {
         let config = self.shared().lock().core.config().clone();
         if let Some(hook) = config
+            .multipath
             .redial
             .as_ref()
             .filter(|hook| hook.as_blocking().is_some())
-            && self.multipath() == crate::Multipath::InUse
+            && self.info().multipath == crate::Multipath::InUse
             && let Some(pipe0) = self.pipe(PipeId(0))
         {
-            Redialer::spawn(&self, hook.clone(), config.redial_backoff, pipe0);
+            Redialer::spawn(&self, hook.clone(), config.multipath.redial_backoff, pipe0);
         }
         self
     }
@@ -3284,28 +3303,17 @@ impl Session {
     /// A session a listener accepts: `register` publishes it before its first byte.
     pub(crate) fn listened(
         pipe: &mut Option<PipeIo>,
-        config: Arc<Config>,
-        locator: Option<&[u8]>,
-        listener_budget: Option<Arc<crate::proto::memory::Ledger>>,
-        presented: Option<crate::proto::session::SessionCore>,
+        core: crate::proto::session::SessionCore,
         register: impl FnOnce(&Arc<Shared<Blocking>>),
     ) -> Result<Session, WaitError<ConnectError>> {
         if on_driver_thread() {
             return Err(WaitError::OnDriverThread);
         }
-        let shared = Self::prepare(
-            pipe,
-            config,
-            (Role::Server, Some(Role::Server)),
-            locator,
-            listener_budget,
-            presented,
-            register,
-        )?;
+        let shared = Self::run(pipe, core, Some(Role::Server), register)?;
         call(shared.established())
     }
 
-    fn start(
+    fn establish(
         pending: &mut Option<PipeIo>,
         config: impl Into<Arc<Config>>,
         role: Role,
@@ -3324,41 +3332,51 @@ impl Session {
             (role, transport),
             locator,
             listener_budget,
-            None,
             register,
-        )?;
+        )
+        .map_err(WaitError::Failed)?;
         call(shared.established())
     }
 
-    /// Starts the session on the core a listener presented on the carrier
-    /// (`presented`, [`super::present::bootstrap_core`]) or on a new one.
+    /// The session on `pending`, its threads started.
     fn prepare(
         pending: &mut Option<PipeIo>,
         config: Arc<Config>,
         (role, transport): (Role, Option<Role>),
         locator: Option<&[u8]>,
         listener_budget: Option<Arc<crate::proto::memory::Ledger>>,
-        presented: Option<crate::proto::session::SessionCore>,
         register: impl FnOnce(&Arc<Shared<Blocking>>),
     ) -> Result<Arc<Shared<Blocking>>, ConnectError> {
         let pipe = pending.as_mut().expect("bootstrap carrier owned by setup");
-        let clock = &config.clock_domain;
+        let clock = &config.runtime.clock_domain;
         pipe.resolve_exporter(
             clock,
             clock
                 .now_with(Blocking::now)
                 .checked_add(config.handshake_wait()),
         );
-        let core = match presented {
-            Some(core) => core,
-            None => super::present::bootstrap_core::<Blocking>(
-                &pipe.bootstrap_pipe(),
-                config,
-                (role, transport),
-                locator,
-                listener_budget,
-            )?,
-        };
+        let now = clock.now_with(Blocking::now);
+        let core = super::bootstrap::bootstrap_core(
+            &pipe.bootstrap_pipe(),
+            config,
+            (role, transport),
+            locator,
+            listener_budget,
+            None,
+            now,
+        )?;
+        Self::run(pending, core, transport, register)
+    }
+
+    /// Starts the threads of `core`, made for the carrier
+    /// ([`super::bootstrap::bootstrap_core`]).
+    fn run(
+        pending: &mut Option<PipeIo>,
+        core: crate::proto::session::SessionCore,
+        transport: Option<Role>,
+        register: impl FnOnce(&Arc<Shared<Blocking>>),
+    ) -> Result<Arc<Shared<Blocking>>, ConnectError> {
+        let pipe = pending.as_mut().expect("bootstrap carrier owned by setup");
         pipe.register_carrier_stats();
         let carrier = Blocking::carrier_info(pipe);
         let io = Io::default();
@@ -3374,73 +3392,42 @@ impl Session {
         Ok(shared)
     }
 
-    /// Opens a bidirectional stream, waiting for stream credit; waiting
-    /// openers get credit first come, first served.
-    ///
-    /// The peer can accept this stream only after its first frame is sent:
-    /// data, FIN, or an explicit flush (`io::Write::flush` on the send part
-    /// sends the opening frame even with nothing written, as does
-    /// `SendStream::pin_id`). A stream that is opened but never written
-    /// stays invisible to the peer.
-    pub fn open_bi(&self) -> Result<(SendStream, RecvStream), WaitError<OpenError>> {
-        call(self.open_bi_wait(None))
+    /// Opens a bidirectional stream with `preamble`, waiting for stream
+    /// credit (see `zmux::Session::open_bi`).
+    pub fn open_bi(
+        &self,
+        preamble: Option<&Preamble>,
+    ) -> Result<(SendStream, RecvStream), WaitError<OpenError>> {
+        call(self.open_bi_wait(preamble))
     }
 
-    /// [`open_bi`](blocking::Session#method.open_bi), waiting at most
-    /// `timeout` for credit ([`WaitError::TimedOut`]).
+    /// [`open_bi`](blocking::Session#method.open_bi), waiting at
+    /// most `timeout` for credit.
     pub fn open_bi_timeout(
         &self,
+        preamble: Option<&Preamble>,
         timeout: Duration,
     ) -> Result<(SendStream, RecvStream), WaitError<OpenError>> {
-        call_timeout(Some(timeout), self.open_bi_wait(None))
-    }
-
-    /// Opens a bidirectional stream with `preamble`, waiting for stream
-    /// credit (see `zmux::Session::open_bi_with`).
-    pub fn open_bi_with(
-        &self,
-        preamble: &Preamble,
-    ) -> Result<(SendStream, RecvStream), WaitError<OpenError>> {
-        call(self.open_bi_wait(Some(preamble)))
-    }
-
-    /// [`open_bi_with`](blocking::Session#method.open_bi_with), waiting at
-    /// most `timeout` for credit.
-    pub fn open_bi_with_timeout(
-        &self,
-        preamble: &Preamble,
-        timeout: Duration,
-    ) -> Result<(SendStream, RecvStream), WaitError<OpenError>> {
-        call_timeout(Some(timeout), self.open_bi_wait(Some(preamble)))
-    }
-
-    /// Opens a unidirectional stream, waiting for stream credit; the peer
-    /// can accept it only after its first frame is sent (see
-    /// [`open_bi`](blocking::Session#method.open_bi)).
-    pub fn open_uni(&self) -> Result<SendStream, WaitError<OpenError>> {
-        call(self.open_uni_wait(None))
-    }
-
-    /// [`open_uni`](blocking::Session#method.open_uni), waiting at most
-    /// `timeout` for credit.
-    pub fn open_uni_timeout(&self, timeout: Duration) -> Result<SendStream, WaitError<OpenError>> {
-        call_timeout(Some(timeout), self.open_uni_wait(None))
+        call_timeout(Some(timeout), self.open_bi_wait(preamble))
     }
 
     /// Opens a unidirectional stream with `preamble`, waiting for stream
     /// credit.
-    pub fn open_uni_with(&self, preamble: &Preamble) -> Result<SendStream, WaitError<OpenError>> {
-        call(self.open_uni_wait(Some(preamble)))
+    pub fn open_uni(
+        &self,
+        preamble: Option<&Preamble>,
+    ) -> Result<SendStream, WaitError<OpenError>> {
+        call(self.open_uni_wait(preamble))
     }
 
-    /// [`open_uni_with`](blocking::Session#method.open_uni_with), waiting
+    /// [`open_uni`](blocking::Session#method.open_uni), waiting
     /// at most `timeout` for credit.
-    pub fn open_uni_with_timeout(
+    pub fn open_uni_timeout(
         &self,
-        preamble: &Preamble,
+        preamble: Option<&Preamble>,
         timeout: Duration,
     ) -> Result<SendStream, WaitError<OpenError>> {
-        call_timeout(Some(timeout), self.open_uni_wait(Some(preamble)))
+        call_timeout(Some(timeout), self.open_uni_wait(preamble))
     }
 
     /// Accepts the next bidirectional stream the peer opened.
@@ -3468,52 +3455,30 @@ impl Session {
         call_timeout(Some(timeout), self.accept_uni_wait())
     }
 
-    /// Queues a session datagram, waiting while the queue is full.
-    pub fn send_datagram_wait(&self, data: Bytes) -> Result<(), WaitError<DatagramError>> {
-        call(self.send_datagram_wait_op(data))
-    }
-
-    /// [`send_datagram_wait`](blocking::Session#method.send_datagram_wait),
-    /// waiting at most `timeout` for room.
-    pub fn send_datagram_wait_timeout(
-        &self,
-        data: Bytes,
-        timeout: Duration,
-    ) -> Result<(), WaitError<DatagramError>> {
-        call_timeout(Some(timeout), self.send_datagram_wait_op(data))
-    }
-
     /// Receives the next session datagram.
-    pub fn read_datagram(&self) -> Result<Bytes, WaitError> {
-        call(self.read_datagram_op())
+    pub fn receive_datagram(&self) -> Result<Bytes, WaitError> {
+        call(self.receive_datagram_op())
     }
 
-    /// [`read_datagram`](blocking::Session#method.read_datagram), waiting
+    /// [`receive_datagram`](blocking::Session#method.receive_datagram), waiting
     /// at most `timeout`.
-    pub fn read_datagram_timeout(&self, timeout: Duration) -> Result<Bytes, WaitError> {
-        call_timeout(Some(timeout), self.read_datagram_op())
+    pub fn receive_datagram_timeout(&self, timeout: Duration) -> Result<Bytes, WaitError> {
+        call_timeout(Some(timeout), self.receive_datagram_op())
     }
 
     /// Closes the session gracefully with an application close of `code`
     /// and `reason` and blocks until `CONNECTION_CLOSE` has been handed to
     /// the carriers, flushing the streams' written data first, 1 s at the
-    /// latest for the whole call (see `zmux::Session::close_with_error`);
+    /// latest for the whole call (see `zmux::Session::close`);
     /// the half-close and the linger go on on the session's threads. The
     /// first close or abort decides the code and the reason. A process may
     /// exit once it returned. On a thread that drives sessions it starts
     /// the close without waiting.
-    pub fn close_with_error(&self, code: VarInt, reason: &[u8]) {
+    pub fn close(&self, code: VarInt, reason: &[u8]) {
         self.begin_close(code, reason);
         if !on_driver_thread() {
             run(self.close_handoff_op(), None);
         }
-    }
-
-    /// [`Session::close_with_error`](blocking::Session#method.close_with_error)
-    /// with code 0 and an empty reason. Dropping the last handle starts the
-    /// same close without waiting.
-    pub fn close(&self) {
-        self.close_with_error(VarInt::ZERO, b"");
     }
 
     /// Ends the session at once with an application close of `code` and
@@ -3523,23 +3488,9 @@ impl Session {
         self.abort_op(code, reason);
     }
 
-    /// Waits for the capacity watermark to change.
-    ///
-    /// # Errors
-    ///
-    /// Returns an error if called from a driver thread.
-    pub fn capacity_changed(
-        &self,
-        observed: u64,
-    ) -> Result<crate::CapacitySnapshot, WaitError<std::convert::Infallible>> {
-        if on_driver_thread() {
-            return Err(WaitError::OnDriverThread);
-        }
-        run(self.capacity_changed_op(observed), None).ok_or(WaitError::TimedOut)
-    }
-
     /// Adds a carrier to the session and returns its attachment once the peer confirms it.
-    /// The attachment can be used to wait for its first protocol RTT.
+    /// Set [`PipeOptions::return_on_reply`] to return after verified Reply and
+    /// use `wait_attached` on the handle to observe confirmation or failure.
     ///
     /// # Errors
     ///
@@ -3555,49 +3506,18 @@ impl Session {
         call(self.add_prepared(pipe, opts))
     }
 
-    /// [`replace_pipes_timeout`](blocking::Session#method.replace_pipes_timeout)
-    /// without a bound.
-    pub fn replace_pipes(&self) -> Result<(), WaitError<PipeError>> {
-        self.replace_pipes_until(None)
-    }
-
-    /// Replaces every pipe after a suspected leak of a session-level secret, within
-    /// `timeout`: advances the epoch as
-    /// [`advance_epoch`](blocking::Session#method.advance_epoch) does, waits until new
-    /// joins use the new epoch, and then replaces each pipe that existed when it was
-    /// called, one after another: it dials a carrier of the same direction through the
-    /// [`redial`](Config#structfield.redial) hook, adds it with the old
-    /// pipe's options, and closes the old pipe gracefully once the new one is attached
-    /// (make before break).
-    ///
-    /// Without a [`Redial::blocking`](crate::Redial::blocking) hook it fails at once with
-    /// [`PipeError::InvalidOptions`]; outside a multipath session with
-    /// [`PipeError::NotNegotiated`]; on a thread that drives sessions with
-    /// [`WaitError::OnDriverThread`]. When `timeout` passes the call fails with
-    /// [`WaitError::TimedOut`]: the pipes already replaced stay replaced and the others are
-    /// kept as they are. Any opener that is still executing releases its carrier when it returns.
-    /// A dial or Join failure ends the call with its error. While the previous epoch is still kept, the next exchange waits until it is
-    /// deleted, so a short timeout may end the call before any pipe is replaced. An epoch
-    /// is kept for [`EPOCH_RETENTION`](crate::proto::session::EPOCH_RETENTION) (3 min)
-    /// after this end switched away from it: called within that time after an exchange
-    /// that completed, for example one [`advance_epoch`](Session::advance_epoch) started
-    /// under [`EpochPolicy::MANUAL`](crate::EpochPolicy::MANUAL), it waits that long
-    /// before its own exchange, by design. One called while an exchange is in progress
-    /// takes that exchange's epoch as the new one.
-    pub fn replace_pipes_timeout(&self, timeout: Duration) -> Result<(), WaitError<PipeError>> {
-        let clock = self.clock_domain();
-        self.replace_pipes_until(clock.now_with(Instant::now).checked_add(timeout))
-    }
-
     fn replace_pipes_until(&self, deadline: Option<Instant>) -> Result<(), WaitError<PipeError>> {
         if on_driver_thread() {
             return Err(WaitError::OnDriverThread);
         }
-        let clock = self.clock_domain();
-        let redial = self.shared().lock().core.config().redial.clone();
+        let clock = self.info().clock_domain;
+        let redial = self.shared().lock().core.config().multipath.redial.clone();
         let Some((hook, dial)) = redial.as_ref().and_then(|h| Some((h, h.as_blocking()?))) else {
             return Err(WaitError::Failed(PipeError::InvalidOptions(
-                crate::InvalidConfig::new("redial", "replace_pipes needs a blocking redial hook"),
+                crate::InvalidConfig::new(
+                    "multipath.redial",
+                    "replace_pipes needs a blocking redial hook",
+                ),
             )));
         };
         let (old, before) = self.begin_replace_pipes()?;
@@ -3651,7 +3571,7 @@ impl Session {
                 pipe.record_replacement(&joined);
             }
             loop {
-                let observed = self.capacity().observed;
+                let observed = self.membership().capacity().observed;
                 match change.commit() {
                     Ok(_) => break,
                     Err(crate::ChangeError::Unstable) => {
@@ -3666,9 +3586,12 @@ impl Session {
         Ok(())
     }
 
-    /// Closes gracefully and waits for the close to be handed to the usable
-    /// carriers or for the hand-off deadline. Returns `Ok` for the requested
-    /// close, otherwise the error that ended it first. On a
+    /// Closes gracefully and waits for session termination. Returns `Ok` only after stream drain
+    /// and confirmed local handoff. An incomplete or unconfirmed local drain
+    /// reports [`SessionError::DrainIncomplete`]. A normal peer close
+    /// also succeeds when all local sends finished. A terminal failure is
+    /// preserved, wrapped in [`SessionError::WithDrainIncomplete`] only if
+    /// local output was lost or remains unconfirmed. On a
     /// thread that drives sessions it fails at once and does nothing.
     pub fn shutdown(&self, code: VarInt, reason: &[u8]) -> Result<(), WaitError> {
         call(self.shutdown_op(code, reason))
@@ -3685,26 +3608,9 @@ impl Session {
         call_timeout(Some(timeout), self.shutdown_op(code, reason))
     }
 
-    /// Sends a `QX_PING` request, or joins the one outstanding, and waits
-    /// for the round-trip time it measured; the sample
-    /// also updates [`Session::rtt`](blocking::Session#method.rtt) and the statistics. Works with every
-    /// peer, plain QMux peers included. On a thread that drives sessions
-    /// it fails at once.
-    pub fn ping(&self) -> Result<Duration, WaitError> {
-        call(self.ping_op())
-    }
-
-    /// [`ping`](blocking::Session#method.ping), waiting at most `timeout`.
-    pub fn ping_timeout(&self, timeout: Duration) -> Result<Duration, WaitError> {
-        call_timeout(Some(timeout), self.ping_op())
-    }
-
-    /// Waits until the peer's parameters arrived (the session is
-    /// established: with early data it is usable before), or fails with the
-    /// error that ended the session first. The handshake timeout runs on
-    /// until the local parameters were written: the session may still end
-    /// with [`SessionError::HandshakeTimeout`](SessionError::HandshakeTimeout)
-    /// after this returned.
+    /// Waits until the session is established: the carrier took the local
+    /// parameters and the peer's arrived (with early data the session is
+    /// usable before). Fails with the error that ended the session first.
     pub fn established(&self) -> Result<(), WaitError> {
         call(self.established_op())
     }
@@ -3745,14 +3651,6 @@ impl Session {
         wait_for(Some(timeout), self.wait_op())
     }
 
-    /// Starts buffering health transitions for the session's event reader.
-    ///
-    /// Reading the first event starts this subscription as well. Read
-    /// current pipe health when starting or after a sequence gap.
-    pub fn subscribe_pipe_health(&self) {
-        self.observe_pipe_health_events();
-    }
-
     /// The next session event; `None` once the session ended and every
     /// event was read.
     pub fn next_event(&self) -> Result<Option<Event>, WaitError> {
@@ -3779,25 +3677,25 @@ impl Pipe {
     }
 
     /// Waits until the pipe's join is confirmed or failed (see
-    /// `zmux::Pipe::joined`).
-    pub fn joined(&self) -> Result<(), WaitError<PipeError>> {
+    /// `zmux::Pipe::wait_joined`).
+    pub fn wait_joined(&self) -> Result<(), WaitError<PipeError>> {
         call(self.joined_op())
     }
 
-    /// [`joined`](blocking::Pipe#method.joined), waiting at most `timeout`.
-    pub fn joined_timeout(&self, timeout: Duration) -> Result<(), WaitError<PipeError>> {
+    /// [`wait_joined`](blocking::Pipe#method.wait_joined), waiting at most `timeout`.
+    pub fn wait_joined_timeout(&self, timeout: Duration) -> Result<(), WaitError<PipeError>> {
         call_timeout(Some(timeout), self.joined_op())
     }
 
-    /// Waits until the peer attached the pipe (see `zmux::Pipe::attached`).
-    pub fn attached(&self) -> Result<(), WaitError<PipeError>> {
-        call(self.attached_op())
+    /// Waits until the peer attached the pipe (see `zmux::Pipe::wait_attached`).
+    pub fn wait_attached(&self) -> Result<(), WaitError<PipeError>> {
+        call(self.wait_attached_op())
     }
 
-    /// [`attached`](blocking::Pipe#method.attached), waiting at most
+    /// [`attached`](blocking::Pipe#method.wait_attached), waiting at most
     /// `timeout`.
-    pub fn attached_timeout(&self, timeout: Duration) -> Result<(), WaitError<PipeError>> {
-        call_timeout(Some(timeout), self.attached_op())
+    pub fn wait_attached_timeout(&self, timeout: Duration) -> Result<(), WaitError<PipeError>> {
+        call_timeout(Some(timeout), self.wait_attached_op())
     }
 
     /// Waits until this end's hold of the pipe settled (see
@@ -3831,18 +3729,11 @@ impl SendStream {
     }
 
     /// Accepts a funded prefix and waits only for temporary shortage.
-    pub fn write_prefix(&self, data: &[u8]) -> Result<usize, WaitError<StreamError>> {
-        call_timeout(self.timeout, self.write_op(data))
-    }
-    /// Accepts a funded prefix and waits only for temporary shortage.
-    pub fn write_vectored_prefix(
-        &self,
-        data: &[IoSlice<'_>],
-    ) -> Result<usize, WaitError<StreamError>> {
+    pub fn write_vectored(&self, data: &[IoSlice<'_>]) -> Result<usize, WaitError<StreamError>> {
         call_timeout(self.timeout, self.vectored_prefix_op(data))
     }
     /// Writes some of `buf`, waiting for room.
-    pub fn write(&mut self, buf: &[u8]) -> Result<usize, WaitError<StreamError>> {
+    pub fn write(&self, buf: &[u8]) -> Result<usize, WaitError<StreamError>> {
         call_timeout(self.timeout, self.write_op(buf))
     }
 
@@ -3974,8 +3865,8 @@ impl RecvStream {
     }
 
     /// Receives the next datagram of this stream.
-    pub fn read_datagram(&self) -> Result<crate::StreamDatagram, WaitError<StreamError>> {
-        call_timeout(self.timeout, self.read_datagram_op())
+    pub fn receive_datagram(&self) -> Result<crate::StreamDatagram, WaitError<StreamError>> {
+        call_timeout(self.timeout, self.receive_datagram_op())
     }
 }
 
@@ -4077,7 +3968,7 @@ mod tests {
                 let mut input = BlockingInput::default();
                 for _ in 0..2 {
                     if messages {
-                        let msg = read_message(&mut reader).unwrap().unwrap();
+                        let msg = read_message(&mut reader, None).unwrap().unwrap();
                         assert_eq!(msg.as_ref(), &[7; 1024]);
                     } else {
                         loop {
@@ -4114,16 +4005,21 @@ mod tests {
         let (clock, domain) = crate::test_clock::ManualClock::domain(Duration::from_hours(1));
         let mut timers = clock.registrations();
         let config = crate::Config {
-            clock_domain: domain.clone(),
+            runtime: crate::RuntimeConfig {
+                clock_domain: domain.clone(),
+                ..Default::default()
+            },
             ..crate::Config::default()
         };
         let mut pipe = PipeIo::from_halves(std::io::empty(), std::io::sink());
-        let core = super::super::present::bootstrap_core::<Blocking>(
+        let core = super::super::bootstrap::bootstrap_core(
             &pipe.bootstrap_pipe(),
             Arc::new(config),
             (Role::Client, Some(Role::Client)),
             None,
             None,
+            None,
+            domain.now(),
         )
         .unwrap();
         let io = Io {
@@ -4242,17 +4138,65 @@ mod tests {
     /// and the suspect verdict close the session).
     #[test]
     fn timer_applies_input_already_read_before_its_verdicts() {
-        held_reply(false);
+        held_reply(PausedInput::Published);
     }
 
     /// A reader that dies with the input the timer holds for releases the
     /// hold: the timer then judges, and the idle timeout closes the session.
     #[test]
     fn timer_hold_ends_with_a_reader_that_panics() {
-        held_reply(true);
+        held_reply(PausedInput::Panic);
     }
 
-    fn held_reply(reader_panics: bool) {
+    #[test]
+    fn timer_skips_reader_inside_local_callback() {
+        use super::{InputGate, Io, TcpSocket};
+        use std::io::Write;
+        use std::net::{TcpListener, TcpStream};
+        use std::sync::Arc;
+
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let mut peer = TcpStream::connect(listener.local_addr().unwrap()).unwrap();
+        let socket = Arc::new(listener.accept().unwrap().0);
+        peer.write_all(&[1]).unwrap();
+        assert_eq!(socket.peek(&mut [0]).unwrap(), 1);
+        // The reader has applied its previous input. Its local work
+        // (for example, policing a datagram) has not returned yet.
+        let mut io = Io::default();
+        io.inputs.push(Arc::new(InputGate {
+            socket: Some(TcpSocket::shared(socket)),
+            ..InputGate::default()
+        }));
+        assert!(!io.hold_for_input(true));
+    }
+
+    #[test]
+    fn timer_reads_reply_after_pause() {
+        held_reply(PausedInput::Tcp);
+    }
+
+    #[test]
+    fn timer_reads_sealed_reply_after_pause() {
+        held_reply(PausedInput::Sealed);
+    }
+
+    #[test]
+    fn timer_reads_only_the_available_sealed_fragment() {
+        held_reply(PausedInput::Fragment);
+    }
+
+    #[derive(Clone, Copy)]
+    enum PausedInput {
+        Published,
+        Panic,
+        Tcp,
+        Sealed,
+        Fragment,
+    }
+
+    fn held_reply(input: PausedInput) {
+        use PausedInput::{Fragment, Panic, Sealed, Tcp};
+        use std::io::Write;
         use std::net::{TcpListener, TcpStream};
         use std::sync::atomic::{AtomicBool, Ordering};
         use std::sync::{Arc, Mutex, mpsc};
@@ -4288,23 +4232,50 @@ mod tests {
             }
         }
 
+        struct Paused(TcpStream, Arc<dyn Fn() + Send + Sync>);
+        impl std::io::Read for Paused {
+            fn read(&mut self, dst: &mut [u8]) -> std::io::Result<usize> {
+                self.0.peek(&mut [0])?;
+                self.1();
+                self.0.read(dst)
+            }
+        }
+        let reader_panics = matches!(input, Panic);
+        let fragment = matches!(input, Fragment);
+        let sealed = matches!(input, Sealed | Fragment);
+        let in_socket = matches!(input, Tcp) || sealed;
         let time = watch::Sender::new(Instant::now());
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
         let addr = listener.local_addr().unwrap();
+        let carrier = move |pipe: PipeIo| {
+            use crate::proto::seal::{Opener, Sealer, aes_256_gcm};
+            if sealed {
+                pipe.seal_records(
+                    Sealer::new(aes_256_gcm(), vec![7; 32]),
+                    Opener::new(aes_256_gcm(), vec![7; 32]),
+                )
+            } else {
+                pipe
+            }
+        };
         let server = std::thread::spawn(move || {
             let (b, _) = listener.accept().unwrap();
-            Session::accept(PipeIo::from_tcp(b), Config::default()).unwrap()
+            let wire = b.try_clone().unwrap();
+            let session = Session::start(
+                carrier(PipeIo::from_tcp(b)),
+                crate::Role::Server,
+                Config::default(),
+            )
+            .unwrap();
+            (session, wire)
         });
         let config = Config {
-            clock_domain: ClockDomain::with_source(Manual(time.clone())),
+            runtime: crate::RuntimeConfig {
+                clock_domain: ClockDomain::with_source(Manual(time.clone())),
+                ..Default::default()
+            },
             ..Config::default()
         };
-        let client =
-            Session::connect(PipeIo::from_tcp(TcpStream::connect(addr).unwrap()), config).unwrap();
-        let server = server.join().unwrap();
-        client.ping_timeout(Duration::from_secs(10)).unwrap();
-
-        // The next input stops between the read and the lock.
         let armed = Arc::new(AtomicBool::new(true));
         let (read, was_read) = mpsc::channel();
         let (release, released) = mpsc::channel::<()>();
@@ -4319,11 +4290,34 @@ mod tests {
                 }
             }
         };
+        let hook = Arc::new(hook);
+        let socket = TcpStream::connect(addr).unwrap();
+        let mut pipe = PipeIo::from_tcp(socket.try_clone().unwrap());
+        armed.store(false, Ordering::SeqCst);
+        if in_socket {
+            pipe.reader = Some(super::Reader::Io(Box::new(Paused(socket, hook.clone()))));
+        }
+        let client = Session::start(carrier(pipe), crate::Role::Client, config).unwrap();
+        let (server, mut wire) = server.join().unwrap();
+        client
+            .observation()
+            .ping_timeout(Duration::from_secs(10))
+            .unwrap();
         let shared = client.shared().clone();
-        *shared.lock().io.inputs[0].after_read.lock().unwrap() = Some(Arc::new(hook));
-        let ping = {
+        if !in_socket {
+            *shared.lock().io.inputs[0].after_read.lock().unwrap() = Some(hook);
+        }
+        armed.store(true, Ordering::SeqCst);
+        let ping = if fragment {
+            // Only the first byte of the length. No other send will
+            // satisfy the decoder or wake the timer.
+            wire.write_all(&[0]).unwrap();
+            None
+        } else {
             let client = client.clone();
-            std::thread::spawn(move || client.ping_timeout(Duration::from_secs(20)))
+            Some(std::thread::spawn(move || {
+                client.observation().ping_timeout(Duration::from_secs(20))
+            }))
         };
         was_read
             .recv_timeout(Duration::from_secs(20))
@@ -4341,24 +4335,31 @@ mod tests {
         );
 
         release.send(()).unwrap();
-        if reader_panics {
+        if reader_panics || fragment {
             until("the timer judged without the reader", || {
                 shared.lock().core.state() >= CoreState::Closing
             });
             assert_eq!(shared.lock().io.input_holds, 0);
-            assert!(ping.join().unwrap().is_err());
-            server.close();
+            if let Some(ping) = ping {
+                assert!(ping.join().unwrap().is_err());
+            }
+            server.close(crate::VarInt::ZERO, b"");
             return;
         }
-        ping.join().unwrap().unwrap();
+        ping.unwrap().join().unwrap().unwrap();
         until("the timer ran its timers again", || {
             let st = shared.lock();
             st.io.input_holds == 0 && st.io.timer.as_ref().is_some_and(|(_, at)| at.is_some())
         });
         assert!(shared.lock().core.state() < CoreState::Closing);
-        assert!(client.ping_timeout(Duration::from_secs(10)).is_ok());
-        client.close();
-        server.close();
+        assert!(
+            client
+                .observation()
+                .ping_timeout(Duration::from_secs(10))
+                .is_ok()
+        );
+        client.close(crate::VarInt::ZERO, b"");
+        server.close(crate::VarInt::ZERO, b"");
     }
 
     /// An opener whose refusal was handed over before the deadline verdict
@@ -4409,11 +4410,25 @@ mod tests {
         }
 
         let config = |clock: ClockDomain| Config {
-            clock_domain: clock,
-            session_policy: crate::SessionPolicy::with_steady_attachments(6),
-            resume_timeout: Some(Duration::from_secs(120)),
-            pipe_auth: crate::PipeAuth::psk([42; 32]).with_end_to_end(),
-            max_idle_timeout: None,
+            runtime: crate::RuntimeConfig {
+                clock_domain: clock,
+                ..Default::default()
+            },
+            multipath: crate::MultipathConfig {
+                steady_attachments: 6,
+                resume_timeout: Some(Duration::from_secs(120)),
+                pipe_auth: crate::PipeAuth {
+                    psk: Some(crate::JoinSecret::new([42; 32])),
+                    end_to_end: true,
+                    ..Default::default()
+                },
+                ..Default::default()
+            },
+            timeouts: crate::TimeoutsConfig {
+                max_idle_timeout: None,
+                ..Default::default()
+            },
+
             ..Config::default()
         };
         let joins = super::super::blocking_listen::Listener::new(
@@ -4438,8 +4453,9 @@ mod tests {
         });
         let time = Arc::new(Mutex::new(Instant::now()));
         let timers = Arc::new(Mutex::new(Vec::<std::task::Waker>::new()));
-        let client = Session::connect(
+        let client = Session::start(
             PipeIo::from_tcp(TcpStream::connect(addr).unwrap()),
+            crate::Role::Client,
             config(ClockDomain::with_source(Stepped(
                 time.clone(),
                 timers.clone(),
@@ -4448,7 +4464,8 @@ mod tests {
         .unwrap();
         server.join().unwrap();
         let server = joins.accept().unwrap();
-        let mut request = crate::ChangeRequest::new(client.capacity(), Duration::from_secs(10));
+        let mut request =
+            crate::ChangeRequest::new(&client.membership().capacity(), Duration::from_secs(10));
         request.add.push(crate::MemberSpec {
             candidate: None,
             attachments: vec![crate::AttachmentSpec::new(
@@ -4456,7 +4473,7 @@ mod tests {
                 crate::PipeOptions::default(),
             )],
         });
-        let change = client.begin_change(request).unwrap();
+        let change = client.membership().begin_change(request).unwrap();
         // The attempt waits before it applies its opener's result, so the
         // batch's deadline verdict, woken past the deadline, settles first.
         let (applied, hold) = mpsc::channel::<()>();
@@ -4475,9 +4492,9 @@ mod tests {
                     EXIT.with(|slot| *slot.borrow_mut() = Some(Exit(exit.clone())));
                     let _ = opening.send(());
                     let _ = gate.lock().unwrap().recv();
-                    Err::<Vec<PipeIo>, _>(std::io::Error::from(crate::CarrierRetryAfter::new(
-                        Duration::from_secs(30),
-                    )))
+                    Err::<Vec<PipeIo>, _>(std::io::Error::from(
+                        crate::control::CarrierRetryAfter::new(Duration::from_secs(30)),
+                    ))
                 }),
             )
             .unwrap();
@@ -4499,8 +4516,8 @@ mod tests {
         assert!(result.open_error.is_some(), "{result:?}");
         drop(applied);
         drop(change);
-        client.close();
-        server.close();
+        client.close(crate::VarInt::ZERO, b"");
+        server.close(crate::VarInt::ZERO, b"");
     }
 
     /// A split carrier reports its own failure only if both halves do: a
@@ -4515,5 +4532,330 @@ mod tests {
                 up && down
             );
         }
+    }
+}
+
+impl SendStream {
+    /// Reserves space for a payload without evicting any queued packet.
+    pub fn reserve_datagram(
+        &self,
+        context: u64,
+        len: usize,
+        options: crate::DatagramSendOptions,
+        mode: crate::DatagramWait,
+    ) -> Result<crate::DatagramReservation, WaitError<crate::PacketError>> {
+        call_timeout(self.timeout, async {
+            self.packet_grant(context, len, options, mode, None)
+                .await
+                .map_err(Into::into)
+        })
+    }
+    /// Reserves storage for an immutable payload.
+    pub fn reserve_datagram_chunk(
+        &self,
+        context: u64,
+        input: &crate::Chunk,
+        options: crate::DatagramSendOptions,
+        mode: crate::DatagramWait,
+    ) -> Result<crate::DatagramReservation, WaitError<crate::PacketError>> {
+        call_timeout(self.timeout, async {
+            self.packet_grant(context, input.len(), options, mode, Some(input))
+                .await
+                .map_err(Into::into)
+        })
+    }
+    /// Waits for both queue room and physical funding without eviction.
+    pub fn send_datagram_wait(
+        &self,
+        context: u64,
+        data: Bytes,
+        options: crate::DatagramSendOptions,
+    ) -> Result<(), WaitError<DatagramError>> {
+        call_timeout(
+            self.timeout,
+            self.send_wait_op(context, data, options, crate::DatagramWait::QueueAndMemory),
+        )
+    }
+    /// Waits only for physical funding. May replace older packets at commit.
+    pub fn send_datagram_wait_memory(
+        &self,
+        context: u64,
+        data: Bytes,
+        options: crate::DatagramSendOptions,
+    ) -> Result<(), WaitError<DatagramError>> {
+        call_timeout(
+            self.timeout,
+            self.send_wait_op(context, data, options, crate::DatagramWait::MemoryOnly),
+        )
+    }
+}
+
+impl Session {
+    /// Reserves space for a payload without evicting any queued packet.
+    pub fn reserve_datagram(
+        &self,
+        len: usize,
+        options: crate::DatagramSendOptions,
+        mode: crate::DatagramWait,
+    ) -> Result<crate::DatagramReservation, WaitError<crate::PacketError>> {
+        call_timeout(None, async {
+            self.packet_grant(len, options, mode, None)
+                .await
+                .map_err(Into::into)
+        })
+    }
+    /// Reserves space for a payload without evicting any queued packet.
+    pub fn reserve_datagram_timeout(
+        &self,
+        len: usize,
+        options: crate::DatagramSendOptions,
+        mode: crate::DatagramWait,
+        timeout: Duration,
+    ) -> Result<crate::DatagramReservation, WaitError<crate::PacketError>> {
+        call_timeout(Some(timeout), async {
+            self.packet_grant(len, options, mode, None)
+                .await
+                .map_err(Into::into)
+        })
+    }
+    /// Reserves storage for an immutable payload.
+    pub fn reserve_datagram_chunk(
+        &self,
+        input: &crate::Chunk,
+        options: crate::DatagramSendOptions,
+        mode: crate::DatagramWait,
+    ) -> Result<crate::DatagramReservation, WaitError<crate::PacketError>> {
+        call_timeout(None, async {
+            self.packet_grant(input.len(), options, mode, Some(input))
+                .await
+                .map_err(Into::into)
+        })
+    }
+    /// Reserves storage for an immutable payload.
+    pub fn reserve_datagram_chunk_timeout(
+        &self,
+        input: &crate::Chunk,
+        options: crate::DatagramSendOptions,
+        mode: crate::DatagramWait,
+        timeout: Duration,
+    ) -> Result<crate::DatagramReservation, WaitError<crate::PacketError>> {
+        call_timeout(Some(timeout), async {
+            self.packet_grant(input.len(), options, mode, Some(input))
+                .await
+                .map_err(Into::into)
+        })
+    }
+    /// Waits for both queue room and physical funding without eviction.
+    pub fn send_datagram_wait(
+        &self,
+        data: Bytes,
+        options: crate::DatagramSendOptions,
+    ) -> Result<(), WaitError<DatagramError>> {
+        call_timeout(
+            None,
+            self.send_wait_op(data, options, crate::DatagramWait::QueueAndMemory),
+        )
+    }
+    /// Waits for both queue room and physical funding without eviction.
+    pub fn send_datagram_wait_timeout(
+        &self,
+        data: Bytes,
+        options: crate::DatagramSendOptions,
+        timeout: Duration,
+    ) -> Result<(), WaitError<DatagramError>> {
+        call_timeout(
+            Some(timeout),
+            self.send_wait_op(data, options, crate::DatagramWait::QueueAndMemory),
+        )
+    }
+    /// Waits only for physical funding. May replace older packets at commit.
+    pub fn send_datagram_wait_memory(
+        &self,
+        data: Bytes,
+        options: crate::DatagramSendOptions,
+    ) -> Result<(), WaitError<DatagramError>> {
+        call_timeout(
+            None,
+            self.send_wait_op(data, options, crate::DatagramWait::MemoryOnly),
+        )
+    }
+    /// Waits only for physical funding. May replace older packets at commit.
+    pub fn send_datagram_wait_memory_timeout(
+        &self,
+        data: Bytes,
+        options: crate::DatagramSendOptions,
+        timeout: Duration,
+    ) -> Result<(), WaitError<DatagramError>> {
+        call_timeout(
+            Some(timeout),
+            self.send_wait_op(data, options, crate::DatagramWait::MemoryOnly),
+        )
+    }
+}
+
+/// Presents a credential on an existing raw carrier before transfer.
+/// On failure the caller still owns the carrier and should close it.
+///
+/// # Errors
+/// Rejects missing writers, credential failures and transport errors.
+pub fn present_pipe(
+    pipe: &mut PipeIo,
+    credential: &dyn crate::CarrierCredential,
+) -> io::Result<()> {
+    if pipe.writer.is_none() {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "credential requires a sending half",
+        ));
+    }
+    pipe.resolve_exporter(&ClockDomain::default(), None);
+    let mut info = crate::CarrierInfo::new()
+        .with_framing(pipe.framing)
+        .with_alpn(pipe.protocol.as_deref().map(str::as_bytes));
+    if pipe.secure {
+        info = info.with_encrypted();
+    }
+    if let Some(exporter) = &pipe.exporter {
+        info = if pipe.secure {
+            info.with_prefix_binding(exporter.clone())
+        } else {
+            info.with_exporter(exporter.clone())
+        };
+    }
+    let prefix = credential.prefix(&info)?;
+    pipe.write_handshake(&prefix)
+}
+
+/// TCP carrier establishment.
+pub mod tcp {
+    /// Opens a TCP carrier, presenting any configured prefix before delivery.
+    ///
+    /// # Errors
+    /// Address resolution, transport or credential failure.
+    pub fn dial(
+        addr: impl std::net::ToSocketAddrs,
+        options: crate::DialOptions,
+    ) -> std::io::Result<super::PipeIo> {
+        let stream = crate::dial::connect_blocking(addr)?;
+        let mut pipe = super::PipeIo::from_tcp(stream);
+        if let Some(credential) = options.credential {
+            super::present_pipe(&mut pipe, credential.as_ref())?;
+        }
+        Ok(pipe)
+    }
+}
+
+impl SendStream {
+    /// Reserves an exact payload and its metadata.
+    #[expect(
+        clippy::trivially_copy_pass_by_ref,
+        reason = "same extensible options as the asynchronous driver"
+    )]
+    pub fn reserve(
+        &self,
+        len: usize,
+        overhead: usize,
+        attribution: crate::Attribution,
+        options: &crate::WriteOptions,
+    ) -> Result<crate::WriteReservation, WaitError<crate::ReserveError>> {
+        call_timeout(
+            self.timeout,
+            self.reserve_op(len, overhead, attribution, options),
+        )
+    }
+
+    /// Reserves a known immutable payload and its metadata.
+    #[expect(
+        clippy::trivially_copy_pass_by_ref,
+        reason = "same extensible options as the asynchronous driver"
+    )]
+    pub fn reserve_chunk(
+        &self,
+        input: &crate::Chunk,
+        overhead: usize,
+        attribution: crate::Attribution,
+        options: &crate::WriteOptions,
+    ) -> Result<crate::WriteReservation, WaitError<crate::ReserveError>> {
+        call_timeout(
+            self.timeout,
+            self.reserve_chunk_op(input, overhead, attribution, options),
+        )
+    }
+
+    /// Opens the stream and waits for the carrier handoff.
+    pub fn flush(&self) -> Result<(), WaitError<StreamError>> {
+        call_timeout(self.timeout, self.flush_op())
+    }
+}
+
+impl handle::Membership<'_, Blocking> {
+    /// Waits for the capacity watermark to change.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if called from a driver thread.
+    pub fn capacity_changed(
+        self,
+        observed: u64,
+    ) -> Result<crate::CapacitySnapshot, WaitError<std::convert::Infallible>> {
+        if on_driver_thread() {
+            return Err(WaitError::OnDriverThread);
+        }
+        run(self.0.capacity_changed_op(observed), None).ok_or(WaitError::TimedOut)
+    }
+    /// `replace_pipes_timeout`
+    /// without a bound.
+    pub fn replace_pipes(self) -> Result<(), WaitError<PipeError>> {
+        self.0.replace_pipes_until(None)
+    }
+    /// Replaces every pipe after a suspected leak of a session-level secret, within
+    /// `timeout`: advances the epoch as
+    /// `advance_epoch` does, waits until new
+    /// joins use the new epoch, and then replaces each pipe that existed when it was
+    /// called, one after another: it dials a carrier of the same direction through the
+    /// `redial` hook, adds it with the old
+    /// pipe's options, and closes the old pipe gracefully once the new one is attached
+    /// (make before break).
+    ///
+    /// Without a [`Redial::blocking`](crate::Redial::blocking) hook it fails at once with
+    /// [`PipeError::InvalidOptions`]; outside a multipath session with
+    /// [`PipeError::NotNegotiated`]; on a thread that drives sessions with
+    /// [`WaitError::OnDriverThread`]. When `timeout` passes the call fails with
+    /// [`WaitError::TimedOut`]: the pipes already replaced stay replaced and the others are
+    /// kept as they are. Any opener that is still executing releases its carrier when it returns.
+    /// A dial or Join failure ends the call with its error. While the previous epoch is still kept, the next exchange waits until it is
+    /// deleted, so a short timeout may end the call before any pipe is replaced. An epoch
+    /// is kept for [`EPOCH_RETENTION`](crate::proto::session::EPOCH_RETENTION) (3 min)
+    /// after this end switched away from it: called within that time after an exchange
+    /// that completed, for example one `advance_epoch` started
+    /// under [`EpochPolicy::MANUAL`](crate::EpochPolicy::MANUAL), it waits that long
+    /// before its own exchange, by design. One called while an exchange is in progress
+    /// takes that exchange's epoch as the new one.
+    pub fn replace_pipes_timeout(self, timeout: Duration) -> Result<(), WaitError<PipeError>> {
+        let clock = self.0.info().clock_domain;
+        self.0
+            .replace_pipes_until(clock.now_with(Instant::now).checked_add(timeout))
+    }
+}
+
+impl handle::Observation<'_, Blocking> {
+    /// Sends a `QX_PING` request, or joins the one outstanding, and waits
+    /// for the round-trip time it measured; the sample
+    /// also updates `SessionInfo::rtt` and the statistics. Works with every
+    /// peer, plain QMux peers included. On a thread that drives sessions
+    /// it fails at once.
+    pub fn ping(self) -> Result<Duration, WaitError> {
+        call(self.0.ping_op())
+    }
+    /// `ping`, waiting at most `timeout`.
+    pub fn ping_timeout(self, timeout: Duration) -> Result<Duration, WaitError> {
+        call_timeout(Some(timeout), self.0.ping_op())
+    }
+    /// Starts buffering health transitions for the session's event reader.
+    ///
+    /// Reading the first event starts this subscription as well. Read
+    /// current pipe health when starting or after a sequence gap.
+    pub fn subscribe_pipe_health(self) {
+        self.0.observe_pipe_health_events();
     }
 }

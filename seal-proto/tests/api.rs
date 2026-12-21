@@ -1,6 +1,6 @@
 //! The production entrance with random ephemerals.
 
-use zmux::proto::seal::cut_frame;
+use zmux::__private::seal::cut_frame;
 use zmux_seal_proto::*;
 
 #[test]

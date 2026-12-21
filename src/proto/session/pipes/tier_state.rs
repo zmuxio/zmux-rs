@@ -8,8 +8,7 @@ use std::time::Duration;
 use super::PrioritySource;
 
 /// The Status of a request for the peer's outbound direction: the values of
-/// `PIPE_STATUS` and of the join pipe item, held included (MULTIPATH
-/// Section 9.1).
+/// `PIPE_STATUS` and of the join pipe item, held included.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum RequestStatus {
     Available,
@@ -55,7 +54,7 @@ pub(crate) struct TierState {
     /// frame is sent again only if it is the latest.
     seq: u64,
     owed: VecDeque<(u64, RequestStatus, u64)>,
-    /// The local host holds the attachment (MULTIPATH Section 9.1).
+    /// The local host holds the attachment.
     hold_local: bool,
     /// The peer's latest request holds it.
     hold_peer: bool,

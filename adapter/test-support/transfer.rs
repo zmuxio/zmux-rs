@@ -32,7 +32,7 @@ pub(crate) async fn transfer(from: &Session, to: &Session, n: usize, len: usize)
         );
         let mut writers = Vec::new();
         for _ in 0..n {
-            let mut send = from.open_uni().await.unwrap();
+            let mut send = from.open_uni(None).await.unwrap();
             let data = data.clone();
             writers.push(tokio::spawn(async move {
                 send.write_chunk(data).await.unwrap();
@@ -53,7 +53,7 @@ pub(crate) async fn transfer(from: &Session, to: &Session, n: usize, len: usize)
             eprintln!(
                 "{side}: {:?}, pipes {:?}",
                 session.stats(),
-                session.pipe_stats()
+                session.observation().pipe_stats()
             );
         }
         panic!("transfer of {n} x {len} bytes did not finish");

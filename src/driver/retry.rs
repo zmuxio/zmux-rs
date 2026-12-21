@@ -139,7 +139,7 @@ impl<P: Clone> Cooling<P> {
         self.nominal_ms = millis(nominal);
         self.last_nominal = Some(nominal);
         self.point = point;
-        self.until = now.checked_add(sampled_wait);
+        self.until = Some(crate::util::saturating_deadline(now, sampled_wait));
         sampled_wait
     }
 }
@@ -193,9 +193,10 @@ impl PrivateRetry {
     }
 
     pub(crate) fn success(&mut self, attempt: Instant) {
-        self.pace = self
-            .pace
-            .max(attempt.checked_add(self.settings.wait(self.settings.min)));
+        self.pace = self.pace.max(Some(crate::util::saturating_deadline(
+            attempt,
+            self.settings.wait(self.settings.min),
+        )));
     }
 
     pub(crate) fn failure(&mut self, now: Instant, reason: CooldownReason) {
@@ -267,7 +268,7 @@ impl MemberHealth {
                 if info.as_ref().is_some_and(|info| {
                     info.health.peer_attached && !info.health.ending() && !info.health.settled()
                 }) {
-                    pipe.request_stability();
+                    pipe.observe_stability();
                 }
             }
         }

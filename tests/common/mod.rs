@@ -17,7 +17,7 @@ use tokio::io::{AsyncRead, AsyncWrite, DuplexStream, ReadBuf};
 use tokio::net::{TcpListener, TcpStream};
 use tokio::sync::oneshot;
 use tokio::time::Instant;
-use zmux::test_hooks::{Resources, resources};
+use zmux::__private::test_hooks::{Resources, resources};
 use zmux::{Config, PipeIo, Session};
 
 mod basics;
@@ -303,16 +303,18 @@ pub(crate) async fn connect(
     server: Config,
 ) -> (Session, Session) {
     let server = tokio::spawn(accept(b, server));
-    let client = Session::connect(a, client).await.expect("connect");
+    let client = Session::start(a, zmux::Role::Client, client)
+        .await
+        .expect("connect");
     (client, server.await.unwrap().expect("accept"))
 }
 
-/// The accepting side of a session on `pipe`: `Session::accept`, or a
+/// The accepting side of a session on `pipe`: `Session::start`, or a
 /// listener of its own when `config` offers multipath (which
-/// `Session::accept` refuses: it cannot accept joins).
+/// `Session::start` refuses: it cannot accept joins).
 pub(crate) async fn accept(pipe: PipeIo, config: Config) -> Result<Session, zmux::ConnectError> {
-    if config.session_policy.limits.steady_attachments == 1 && config.resume_timeout.is_none() {
-        return Session::accept(pipe, config).await;
+    if config.multipath.steady_attachments == 1 && config.multipath.resume_timeout.is_none() {
+        return Session::start(pipe, zmux::Role::Server, config).await;
     }
     let listener = zmux::Listener::new(config, zmux::ListenerConfig::default())
         .expect("valid listener configuration");

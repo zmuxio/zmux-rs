@@ -3,16 +3,18 @@
 //! decoded frames back to JSON for comparison.
 
 use serde_json::{Value, json};
-use zmux::proto::frame::{
+use zmux::__private::frame::Gates;
+use zmux::__private::frame::{
     ConnectionClose, DataBlocked, Datagram, Dir, Frame, FrameType, GoAwayFrame, MaxData,
     MaxStreamData, MaxStreams, Padding, PipeAbandon, PipeLane, PipeStatus, PipeStatusValue,
     Priority, PriorityUpdate, QxPing, QxTransportParameters, ResetStream, ResetStreamAt,
     StopSending, Stream, StreamDataBlocked, StreamsBlocked,
 };
-use zmux::proto::params::{
+use zmux::__private::params::{
     Locator, MultipathParameter, RawParameters, RoleParameter, TransportParameters,
 };
-use zmux::proto::{Gates, record, varint};
+use zmux::__private::record;
+use zmux::__private::varint;
 
 use crate::model::{
     AckEntrySpec, FrameSpec, Int, ParamId, ParamSpec, ParamValue, PipeStatusName, RoleName,
@@ -172,6 +174,7 @@ fn encode_pipe_ack(
 fn encode_pipe_quality(
     batch_sequence: u64,
     entries: &[crate::model::QualityEntrySpec],
+    losses: &[crate::model::QualityLossSpec],
     out: &mut Vec<u8>,
 ) {
     let mut field = |value| {
@@ -189,15 +192,21 @@ fn encode_pipe_quality(
             entry.report_delay_us,
             entry.delivered,
             entry.load,
-            entry.flags,
         ] {
             field(value);
         }
-        entry
-            .sent
-            .into_iter()
-            .chain(entry.lost)
-            .for_each(&mut field);
+    }
+    field(losses.len() as u64);
+    for loss in losses {
+        for value in [
+            loss.pipe,
+            loss.interval_us,
+            loss.delay_us,
+            loss.sent,
+            loss.lost,
+        ] {
+            field(value);
+        }
     }
 }
 
@@ -205,7 +214,7 @@ fn encode_pipe_quality(
 fn pipe_status(pipe: u64, seq: u64, status: PipeStatusName, priority: u64) -> Frame<'static> {
     match status {
         PipeStatusName::Held => {
-            Frame::PipeHold(zmux::proto::frame::PipeHold::new(pipe, seq, priority))
+            Frame::PipeHold(zmux::__private::frame::PipeHold::new(pipe, seq, priority))
         }
         PipeStatusName::Available | PipeStatusName::Standby => Frame::PipeStatus(PipeStatus {
             pipe_id: pipe,
@@ -342,7 +351,7 @@ pub fn encode_frame(spec: &FrameSpec, out: &mut Vec<u8>, sent: Sent<'_>) {
             first_range,
             ranges,
         } => {
-            use zmux::proto::frame::{DatagramAck, DatagramChannelKind};
+            use zmux::__private::frame::{DatagramAck, DatagramChannelKind};
             let channel = match channel {
                 0 => DatagramChannelKind::Record,
                 1 => DatagramChannelKind::Native,
@@ -403,8 +412,9 @@ pub fn encode_frame(spec: &FrameSpec, out: &mut Vec<u8>, sent: Sent<'_>) {
         FrameSpec::PipeQuality {
             batch_sequence,
             entries,
+            losses,
         } => {
-            encode_pipe_quality(*batch_sequence, entries, out);
+            encode_pipe_quality(*batch_sequence, entries, losses, out);
         }
         FrameSpec::PipeLane {
             lane_key,
@@ -439,7 +449,7 @@ pub fn encode_frame(spec: &FrameSpec, out: &mut Vec<u8>, sent: Sent<'_>) {
             locator,
         } => push(
             out,
-            &Frame::SessionEpoch(zmux::proto::frame::SessionEpoch {
+            &Frame::SessionEpoch(zmux::__private::frame::SessionEpoch {
                 phase: epoch_phase(phase),
                 epoch: *epoch,
                 share: share.as_ref().map_or(&[], |h| &h.0),
@@ -451,8 +461,8 @@ pub fn encode_frame(spec: &FrameSpec, out: &mut Vec<u8>, sent: Sent<'_>) {
 }
 
 /// The Phase of a `SESSION_EPOCH` by its trace name.
-pub fn epoch_phase(name: &str) -> zmux::proto::frame::EpochPhase {
-    use zmux::proto::frame::EpochPhase as P;
+pub fn epoch_phase(name: &str) -> zmux::__private::frame::EpochPhase {
+    use zmux::__private::frame::EpochPhase as P;
     match name {
         "offer" => P::Offer,
         "answer" => P::Answer,
@@ -624,22 +634,28 @@ pub fn frame_json(frame: &Frame<'_>) -> Value {
             let entries: Vec<_> = f
                 .entries()
                 .map(|entry| {
-                    let mut value = json!({
+                    json!({
                         "pipe": entry.pipe_id,
                         "interval_us": entry.interval,
                         "report_delay_us": integer(entry.report_delay),
                         "delivered": entry.delivered,
-                        "load": entry.load,
-                        "flags": u64::from(entry.loss.is_some())
-                    });
-                    if let Some((sent, lost)) = entry.loss {
-                        value["sent"] = json!(sent);
-                        value["lost"] = json!(lost);
-                    }
-                    value
+                        "load": entry.load
+                    })
                 })
                 .collect();
-            json!({"type": "PIPE_QUALITY", "batch_sequence": integer(f.sequence()), "entries": entries})
+            let losses: Vec<_> = f
+                .losses()
+                .map(|loss| {
+                    json!({
+                        "pipe": loss.pipe_id,
+                        "interval_us": loss.interval,
+                        "delay_us": integer(loss.delay),
+                        "sent": integer(loss.sent),
+                        "lost": integer(loss.lost)
+                    })
+                })
+                .collect();
+            json!({"type": "PIPE_QUALITY", "batch_sequence": integer(f.sequence()), "entries": entries, "losses": losses})
         }
         Frame::PipeLane(f) => json!({
             "type": "PIPE_LANE", "lane_key": to_hex(&f.lane_key), "pipe": f.pipe_id,
@@ -662,7 +678,7 @@ pub fn frame_json(frame: &Frame<'_>) -> Value {
             "status": "held", "priority": f.priority,
         }),
         Frame::SessionEpoch(f) => {
-            use zmux::proto::frame::EpochPhase as P;
+            use zmux::__private::frame::EpochPhase as P;
             let phase = match f.phase {
                 P::Offer => "offer",
                 P::Answer => "answer",
@@ -728,8 +744,8 @@ pub fn normalise(frames: &[Value]) -> Vec<Value> {
 }
 
 /// Decodes a record body into JSON frame objects.
-pub fn decode_body(body: &[u8], gates: Gates) -> Result<Vec<Value>, zmux::proto::Error> {
-    zmux::proto::Frames::new(body, gates)
+pub fn decode_body(body: &[u8], gates: Gates) -> Result<Vec<Value>, zmux::__private::error::Error> {
+    zmux::__private::frame::Frames::new(body, gates)
         .map(|f| f.map(|f| frame_json(&f)))
         .collect()
 }

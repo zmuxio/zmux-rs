@@ -46,12 +46,12 @@ pub(crate) struct TraceQueue {
 impl TraceQueue {
     /// The queues of a session of `config`; `None` when nothing observes it.
     pub(crate) fn new(config: &Config, session: SessionId) -> Option<Self> {
-        if config.tracer.is_none() && config.subscriptions.is_empty() {
+        if config.hooks.tracer.is_none() && config.subscriptions.is_empty() {
             return None;
         }
         Some(Self {
             session,
-            callback: config.tracer.clone().map(|t| {
+            callback: config.hooks.tracer.clone().map(|t| {
                 let (reader, tx) = HostEvents::channel(1);
                 (t, tx, reader)
             }),
@@ -166,7 +166,7 @@ pub(crate) struct WindowHook {
 impl WindowHook {
     pub(crate) fn new(config: &Config) -> Self {
         Self {
-            predicate: config.allow_connection_window_increase.clone(),
+            predicate: config.hooks.allow_connection_window_increase.clone(),
             proposal: None,
             started: false,
         }
@@ -307,7 +307,10 @@ mod tests {
     #[test]
     fn the_tracer_callback_reads_the_one_bounded_queue() {
         let mut config = Config {
-            tracer: Some(Arc::new(Nobody)),
+            hooks: crate::HooksConfig {
+                tracer: Some(Arc::new(Nobody)),
+                ..Default::default()
+            },
             ..Config::default()
         };
         let events = config.events();

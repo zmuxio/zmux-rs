@@ -5,8 +5,9 @@ use std::time::Duration;
 use serde::Deserialize;
 
 use super::*;
+use crate::adapter::CarrierExporter;
 use crate::adapter::Framing;
-use crate::{AdmissionStage, CarrierExporter, ClockDomain};
+use crate::{AdmissionStage, ClockDomain};
 
 fn bytes(hex: &str) -> Vec<u8> {
     hex.as_bytes()
@@ -473,9 +474,9 @@ async fn missing_first_carrier_stalls_with_or_without_a_fallback_target() {
 #[tokio::test(start_paused = true)]
 async fn split_bootstrap_refuses_different_bound_ticket_principals() {
     use crate::adapter::Admit;
+    use crate::adapter::CarrierExporter;
     use crate::{
-        Admission, CarrierExporter, Config, HandleError, Listener, ListenerConfig, PipeHint,
-        PipeIo, PrefixRejection,
+        Admission, Config, HandleError, Listener, ListenerConfig, PipeHint, PipeIo, PrefixRejection,
     };
 
     let store = Arc::new(

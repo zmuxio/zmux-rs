@@ -30,10 +30,10 @@ impl SessionCore {
             ),
         };
         Params {
-            budget: self.config.latency_budget,
+            budget: self.config.windows.latency_budget,
             threshold,
             max_ack_delay,
-            chunk: self.config.spread_chunk as u64,
+            chunk: self.config.scheduling.spread_chunk as u64,
         }
     }
 
@@ -41,7 +41,9 @@ impl SessionCore {
     /// single pipe with pipe acknowledgement,
     /// when its carrier has neither a low-water mark nor an unsent count.
     pub(super) fn paced(&self, o: &OutPipe) -> bool {
-        self.acknowledged() && !o.carrier_signals_queue() && !self.config.hooks.unpaced
+        self.acknowledged()
+            && !o.carrier_signals_queue()
+            && !configured!(false, self.config.test_hooks.unpaced)
     }
 
     /// The bytes of stream data, reinjection and copies the limiter lets
@@ -106,9 +108,7 @@ impl SessionCore {
     /// a multipath session's `PIPE_ACK` and from the single pipe's; then the
     /// quality reports judge the new estimates.
     pub(super) fn pace_ack(&mut self, id: u64, sample: &AckSample, now: Instant) {
-        if sample.delivery {
-            self.observe_delivery(id);
-        }
+        self.delivery_advance(id, sample, now);
         if sample.rtt.is_some_and(|rtt| rtt.first) {
             self.push_event(super::CoreEvent::PipeFirstRtt(PipeId(id)));
         }
@@ -136,9 +136,8 @@ impl SessionCore {
         self.quality_sample(id, now);
     }
 
-    /// `bytes` were handed to pipe `id`'s carrier: the bucket pays for
-    /// them, and whether the pipe is held back now is decided.
-    pub(super) fn pace_sent(&mut self, id: u64, bytes: u64, now: Instant) {
+    /// Charge the records actually handed to the carrier, after shaping.
+    pub(super) fn pace_sent(&mut self, id: u64, batch: &super::TransmitBuf, now: Instant) {
         let p = self.pacing_params();
         let Some(i) = self.att_index(id) else {
             return;
@@ -149,7 +148,7 @@ impl SessionCore {
             out.set_paced(true, now);
             let in_flight = out.limiter_in_flight(now);
             let deadline = out.limiter_parts().and_then(|(limiter, est)| {
-                limiter.on_sent(now, bytes, est, &p);
+                limiter.on_sent(now, batch.len() as u64, || batch.paced_bytes(), est, &p);
                 limiter.refresh(now, in_flight, est, &p)
             });
             self.set_pacing_deadline(id, deadline);

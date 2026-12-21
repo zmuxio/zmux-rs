@@ -25,12 +25,14 @@
 use std::alloc::{GlobalAlloc, Layout, System};
 use std::cell::Cell;
 
-use zmux::proto::frame::{
+use zmux::__private::frame::Frames;
+use zmux::__private::frame::Gates;
+use zmux::__private::frame::{
     Frame, MaxStreamData, PipeAck, PipeAckEntry, PipeLane, Priority, PriorityUpdate, Stream,
     StreamHeader,
 };
-use zmux::proto::record::{Event, RecordBuilder, RecordReader};
-use zmux::proto::{Frames, Gates, keys};
+use zmux::__private::keys;
+use zmux::__private::record::{Event, RecordBuilder, RecordReader};
 
 struct Counting;
 
@@ -311,7 +313,7 @@ fn record_parsing_does_not_allocate() {
         );
     }
     // Iterating over a complete record body.
-    let (size, width) = zmux::proto::varint::decode(&bytes).unwrap();
+    let (size, width) = zmux::__private::varint::decode(&bytes).unwrap();
     let body = &bytes[width..width + size as usize];
     let (frames, n) = allocations(|| Frames::new(body, Gates::ALL).map(Result::unwrap).count());
     assert_eq!(frames, 2);
@@ -356,10 +358,10 @@ mod join;
 mod core_bulk {
     use std::time::{Duration, Instant};
 
+    use zmux::__private::frame::Dir;
+    use zmux::__private::record::Framing;
+    use zmux::__private::session::{Config, PipeId, Role, SessionCore, StreamKey};
     use zmux::Chunk;
-    use zmux::proto::frame::Dir;
-    use zmux::proto::record::Framing;
-    use zmux::proto::session::{Config, PipeId, Role, SessionCore, StreamKey};
 
     const P0: PipeId = PipeId::new(0);
 
@@ -624,10 +626,10 @@ mod core_multipath {
     use std::time::{Duration, Instant};
 
     use super::join::{Joined, join_at_once};
-    use zmux::proto::frame::Dir;
-    use zmux::proto::listener::{ListenerConfig, ListenerCore};
-    use zmux::proto::record::Framing;
-    use zmux::proto::session::{
+    use zmux::__private::frame::Dir;
+    use zmux::__private::listener::{ListenerConfig, ListenerCore};
+    use zmux::__private::record::Framing;
+    use zmux::__private::session::{
         Config, PipeAuth, PipeId, PipeOptions, Role, Scheduler, SessionCore, StreamKey, TransmitBuf,
     };
 
@@ -654,7 +656,7 @@ mod core_multipath {
     }
 
     fn check_idle_receive_pool() {
-        let idle = zmux::test_hooks::read_pool_idle_bytes();
+        let idle = zmux::__private::test_hooks::read_pool_idle_bytes();
         assert!(idle <= IDLE_RECEIVE_LIMIT, "{idle} idle receive bytes");
     }
 
@@ -669,10 +671,14 @@ mod core_multipath {
 
     fn config(policy: &Scheduler) -> Config {
         let mut c = Config::default();
-        c.session_policy.limits.steady_attachments = 4;
-        c.pipe_auth = PipeAuth::psk(*b"0123456789abcdef0123456789abcdef").with_end_to_end();
-        c.scheduler = policy.clone();
-        c.max_idle_timeout = Some(Duration::from_secs(600));
+        c.multipath.steady_attachments = 4;
+        c.multipath.pipe_auth = PipeAuth {
+            psk: Some(zmux::JoinSecret::new(*b"0123456789abcdef0123456789abcdef")),
+            end_to_end: true,
+            ..Default::default()
+        };
+        c.scheduling.scheduler = policy.clone();
+        c.timeouts.max_idle_timeout = Some(Duration::from_secs(600));
         c.max_incoming_uni_streams = zmux::UniCredit::Limit(4);
         c
     }
@@ -703,7 +709,7 @@ mod core_multipath {
                     Some(BS),
                     Some(BS),
                     &PipeOptions::default(),
-                    zmux::proto::seal::RecordMode::Trusted,
+                    zmux::__private::seal::RecordMode::Trusted,
                     None,
                     now,
                 )
@@ -876,7 +882,10 @@ mod core_multipath {
     )]
     fn saturated_multipath_releases_receive_backing_within_the_idle_limit() {
         let _serial = crate::serial();
-        assert_eq!(zmux::test_hooks::receive_allocator().0, IDLE_RECEIVE_LIMIT);
+        assert_eq!(
+            zmux::__private::test_hooks::receive_allocator().0,
+            IDLE_RECEIVE_LIMIT
+        );
         for policy in [
             Scheduler::SpreadRoundRobin,
             Scheduler::SpreadRateWeighted,
@@ -932,8 +941,12 @@ mod driver {
             // left behind.
             tokio::time::advance(Duration::from_secs(1)).await;
             let (a, b) = tokio::io::duplex(64 * 1024);
-            let server = tokio::spawn(Session::accept(PipeIo::new(b), Config::default()));
-            let client = Session::connect(PipeIo::new(a), Config::default())
+            let server = tokio::spawn(Session::start(
+                PipeIo::new(b),
+                zmux::Role::Server,
+                Config::default(),
+            ));
+            let client = Session::start(PipeIo::new(a), zmux::Role::Client, Config::default())
                 .await
                 .unwrap();
             let server = server.await.unwrap().unwrap();
@@ -946,7 +959,7 @@ mod driver {
                 }
             });
             for i in 0..20u8 {
-                let (mut send, mut recv) = client.open_bi().await.unwrap();
+                let (mut send, mut recv) = client.open_bi(None).await.unwrap();
                 send.write_all(&vec![i; 10_000]).await.unwrap();
                 match i % 3 {
                     0 => {
@@ -963,9 +976,8 @@ mod driver {
                     }
                 }
             }
-            client.close().await;
-            client.closing().await;
-            server.closing().await;
+            client.close(VarInt::ZERO, b"").await;
+            let _ = tokio::join!(client.closed(), server.closed());
             echo.await.unwrap();
         });
         drop(rt);
@@ -990,8 +1002,12 @@ mod driver {
         rt.block_on(async {
             async fn pair() -> (Session, Session) {
                 let (a, b) = tokio::io::duplex(256 * 1024);
-                let server = tokio::spawn(Session::accept(PipeIo::new(b), Config::default()));
-                let client = Session::connect(PipeIo::new(a), Config::default())
+                let server = tokio::spawn(Session::start(
+                    PipeIo::new(b),
+                    zmux::Role::Server,
+                    Config::default(),
+                ));
+                let client = Session::start(PipeIo::new(a), zmux::Role::Client, Config::default())
                     .await
                     .unwrap();
                 (client, server.await.unwrap().unwrap())
@@ -1005,7 +1021,7 @@ mod driver {
             let splice = relay.then(|| {
                 tokio::spawn(async move {
                     let (s_in, r_in) = ra.accept_bi().await.unwrap();
-                    let (s_out, r_out) = rb.open_bi_with(&r_in.preamble()).await.unwrap();
+                    let (s_out, r_out) = rb.open_bi(Some(&r_in.preamble())).await.unwrap();
                     zmux::helpers::splice(
                         (s_in, r_in),
                         (s_out, r_out),
@@ -1018,17 +1034,23 @@ mod driver {
             let (src, dst) = if nested {
                 let accept = tokio::spawn(async move {
                     let (s, r) = b.accept_bi().await.unwrap();
-                    Session::accept(PipeIo::from_stream(s, r), Config::default())
-                        .await
-                        .unwrap()
+                    Session::start(
+                        zmux::stream_pipe(s, r),
+                        zmux::Role::Server,
+                        Config::default(),
+                    )
+                    .await
+                    .unwrap()
                 });
                 let pipe = a.open_pipe_stream(&zmux::Preamble::new()).await.unwrap();
-                let x = Session::connect(pipe, Config::default()).await.unwrap();
+                let x = Session::start(pipe, zmux::Role::Client, Config::default())
+                    .await
+                    .unwrap();
                 (x, accept.await.unwrap())
             } else {
                 (a, b)
             };
-            let (mut send, _r) = src.open_bi().await.unwrap();
+            let (mut send, _r) = src.open_bi(None).await.unwrap();
             let chunk = vec![5u8; 64 * 1024];
             send.write_all(&chunk).await.unwrap();
             let (_s, mut recv) = dst.accept_bi().await.unwrap();
@@ -1090,7 +1112,15 @@ mod driver {
         // Warm up: the runtime's and the process's lazily created state.
         lifecycle();
         lifecycle();
-        let ((), grew) = super::live_bytes(lifecycle);
+        // The last stream view may outlive its reader. In that order
+        // return_streaming cannot reclaim the shared tail. In the opposite
+        // order it caches the whole root and the BytesMut shared header.
+        // Take both samples with the same empty receive cache.
+        let _trim = zmux::__private::test_hooks::manual_receive_trim();
+        let ((), grew) = super::live_bytes(|| {
+            lifecycle();
+            zmux::__private::test_hooks::reclaim_read_buffers();
+        });
         assert_eq!(grew, 0, "{grew} live bytes left after a driver lifecycle");
     }
 }
@@ -1098,21 +1128,18 @@ mod driver {
 // ---- Sealed records -----------------------------------------------------------
 
 mod sealed_records {
-    use std::collections::VecDeque;
-    use std::io::{Read, Write};
     use std::pin::Pin;
-    use std::sync::{Arc, Mutex};
     use std::task::{Context, Poll, Waker};
 
     use tokio::io::AsyncWrite;
-    use zmux::proto::seal::{Opener, Sealer, aes_256_gcm, chacha20_poly1305};
+    use zmux::__private::seal::{Opener, Sealer, aes_256_gcm, chacha20_poly1305};
 
     use super::{allocations, serial};
 
     const KEY: [u8; 32] = [0x33; 32];
     const RECORD: usize = 16 * 1024;
 
-    fn pair(c: &'static zmux::proto::seal::Cipher) -> (Sealer, Opener) {
+    fn pair(c: &'static zmux::__private::seal::Cipher) -> (Sealer, Opener) {
         (Sealer::new(c, KEY.to_vec()), Opener::new(c, KEY.to_vec()))
     }
 
@@ -1143,7 +1170,7 @@ mod sealed_records {
     /// One record written and read back through the tokio driver's Sealed
     /// halves, polled on this thread.
     fn tokio_round(
-        r: &mut zmux::test_hooks::SealedReadHalf,
+        r: &mut zmux::__private::test_hooks::SealedReadHalf,
         w: &mut Pin<Box<dyn AsyncWrite + Send>>,
         data: &[u8],
     ) {
@@ -1165,8 +1192,10 @@ mod sealed_records {
         let _serial = serial();
         let (s, o) = pair(aes_256_gcm());
         let (near, far) = tokio::io::duplex(4 * RECORD);
-        let (mut r, _) = zmux::test_hooks::tokio_sealed_halves(far, pair(aes_256_gcm()).0, o);
-        let (_, mut w) = zmux::test_hooks::tokio_sealed_halves(near, s, pair(aes_256_gcm()).1);
+        let (mut r, _) =
+            zmux::__private::test_hooks::tokio_sealed_halves(far, pair(aes_256_gcm()).0, o);
+        let (_, mut w) =
+            zmux::__private::test_hooks::tokio_sealed_halves(near, s, pair(aes_256_gcm()).1);
         let data = vec![9; RECORD];
         // Warm-up: the first unit's buffer and the pipe's.
         for _ in 0..4 {
@@ -1180,59 +1209,68 @@ mod sealed_records {
         assert_eq!(n, 0);
     }
 
-    /// An in-memory byte pipe of fixed capacity.
-    #[derive(Clone)]
-    struct Ring(Arc<Mutex<VecDeque<u8>>>);
+    #[cfg(feature = "blocking")]
+    mod blocking {
+        use super::{RECORD, allocations, chacha20_poly1305, pair, serial};
+        use std::collections::VecDeque;
+        use std::io::{Read, Write};
+        use std::sync::{Arc, Mutex};
+        /// An in-memory byte pipe of fixed capacity.
+        #[derive(Clone)]
+        struct Ring(Arc<Mutex<VecDeque<u8>>>);
 
-    impl Read for Ring {
-        fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
-            self.0.lock().unwrap().read(buf)
+        impl Read for Ring {
+            fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+                self.0.lock().unwrap().read(buf)
+            }
         }
-    }
 
-    impl Write for Ring {
-        fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
-            let mut q = self.0.lock().unwrap();
-            assert!(q.len() + buf.len() <= q.capacity(), "the ring is full");
-            q.extend(buf);
-            Ok(buf.len())
+        impl Write for Ring {
+            fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+                let mut q = self.0.lock().unwrap();
+                assert!(q.len() + buf.len() <= q.capacity(), "the ring is full");
+                q.extend(buf);
+                Ok(buf.len())
+            }
+            fn flush(&mut self) -> std::io::Result<()> {
+                Ok(())
+            }
         }
-        fn flush(&mut self) -> std::io::Result<()> {
-            Ok(())
-        }
-    }
 
-    /// In the steady state the std driver's Sealed records allocate
-    /// nothing, on either side.
-    #[test]
-    fn blocking_sealed_records_do_not_allocate() {
-        let _serial = serial();
-        let (s, o) = pair(chacha20_poly1305());
-        let ring = Ring(Arc::new(Mutex::new(VecDeque::with_capacity(4 * RECORD))));
-        let (mut r, mut w) = zmux::test_hooks::blocking_sealed_halves(ring.clone(), ring, s, o);
-        let data = vec![9; RECORD];
-        for _ in 0..4 {
-            w.write_all(&data).unwrap();
-            assert_eq!(r.read_record().unwrap().unwrap().as_ref(), data);
-        }
-        let ((), n) = allocations(|| {
-            for _ in 0..64 {
+        /// In the steady state the std driver's Sealed records allocate
+        /// nothing, on either side.
+        #[test]
+        fn blocking_sealed_records_do_not_allocate() {
+            let _serial = serial();
+            let (s, o) = pair(chacha20_poly1305());
+            let ring = Ring(Arc::new(Mutex::new(VecDeque::with_capacity(4 * RECORD))));
+            let (mut r, mut w) =
+                zmux::__private::test_hooks::blocking_sealed_halves(ring.clone(), ring, s, o);
+            let data = vec![9; RECORD];
+            for _ in 0..4 {
                 w.write_all(&data).unwrap();
                 assert_eq!(r.read_record().unwrap().unwrap().as_ref(), data);
             }
-        });
-        assert_eq!(n, 0);
+            let ((), n) = allocations(|| {
+                for _ in 0..64 {
+                    w.write_all(&data).unwrap();
+                    assert_eq!(r.read_record().unwrap().unwrap().as_ref(), data);
+                }
+            });
+            assert_eq!(n, 0);
+        }
     }
 }
-
 // ---- non-blocking writes, readiness and channel routing -----------------------
 
 mod steady_state {
     use std::task::{Context, Poll, Waker};
 
     use bytes::Bytes;
-    use zmux::proto::record::Framing;
-    use zmux::proto::seal::{Opener, SealedRead, SealedReader, SealedWriter, Sealer, aes_256_gcm};
+    use zmux::__private::record::Framing;
+    use zmux::__private::seal::{
+        Opener, SealedRead, SealedReader, SealedWriter, Sealer, aes_256_gcm,
+    };
     use zmux::{Config, PipeIo, Session};
 
     use super::{allocations, serial};
@@ -1248,12 +1286,16 @@ mod steady_state {
             .unwrap();
         rt.block_on(async {
             let (a, b) = tokio::io::duplex(256 * 1024);
-            let server = tokio::spawn(Session::accept(PipeIo::new(b), Config::default()));
-            let client = Session::connect(PipeIo::new(a), Config::default())
+            let server = tokio::spawn(Session::start(
+                PipeIo::new(b),
+                zmux::Role::Server,
+                Config::default(),
+            ));
+            let client = Session::start(PipeIo::new(a), zmux::Role::Client, Config::default())
                 .await
                 .unwrap();
             let server = server.await.unwrap().unwrap();
-            let (mut send, _r) = client.open_bi().await.unwrap();
+            let (mut send, _r) = client.open_bi(None).await.unwrap();
             send.write_all(b"x").await.unwrap();
             let (_s, mut recv) = server.accept_bi().await.unwrap();
             let mut one = [0u8; 1];

@@ -12,8 +12,8 @@
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
-use zmux::proto::frame::Dir;
-use zmux::proto::session::{Config, Preamble};
+use zmux::__private::frame::Dir;
+use zmux::__private::session::{Config, Preamble};
 use zmux::shaping::{
     AccountKind, Balance, Budget, Caps, Effects, Event, EventKind, Factory, Gate, Injection,
     InjectionAmount, Limits, Placement, RecordPlan, RecordView, RuntimeReason, Shaper, Window,
@@ -246,13 +246,13 @@ fn injection_toward_a_zmux_peer() {
             && st.injection_rejected_requests == 0,
         "{st:?}, {pad}"
     );
-    assert_eq!(p.b.state(), zmux::proto::session::State::Active);
+    assert_eq!(p.b.state(), zmux::__private::session::State::Active);
 }
 
 #[test]
 fn injection_toward_a_plain_qmux_peer() {
     let mut qmux = Config::default();
-    qmux.test_hooks().transport_parameters = Some(zmux::proto::params::TransportParameters {
+    qmux.test_hooks().transport_parameters = Some(zmux::__private::params::TransportParameters {
         initial_max_data: Some(1 << 20),
         initial_max_stream_data_bidi_local: Some(1 << 18),
         initial_max_stream_data_bidi_remote: Some(1 << 18),
@@ -271,7 +271,7 @@ fn injection_toward_a_plain_qmux_peer() {
         "{st:?}, {pad}"
     );
     assert!(pad > 0 && st.injection_rejected_requests > 0, "{st:?}");
-    assert_eq!(p.b.state(), zmux::proto::session::State::Active);
+    assert_eq!(p.b.state(), zmux::__private::session::State::Active);
 }
 
 #[test]
@@ -281,7 +281,7 @@ fn injection_bounds() {
     // The account covers five records of 21 bytes on the wire.
     let funds = 5 * wire(20) as u64;
     budgets::local_cover(&mut limits, Balance::new(funds, funds));
-    cfg.shaping_limits = Some(Box::new(limits));
+    cfg.shaping.limits = Some(Box::new(limits));
     let mut p = Pair::new(cfg, Config::default());
     let (pad, st) = inject_for_a_second(&mut p);
     assert_eq!((pad, st.injection_accepted_requests), (5, 5));
@@ -516,7 +516,7 @@ impl Shaper for FirstDelay {
 }
 
 /// A shaping delay of the first record of the bootstrap pipe, installed
-/// from the session's creation on both ends (`Config::shaper`), holds
+/// from the session's creation on both ends (`ShapingConfig::shaper`), holds
 /// `QX_TRANSPORT_PARAMETERS`, which still lead the pipe once it ends (design
 /// 18.9: the delay is the whole record's earliest send time, the first
 /// record included): both sessions establish and carry a stream, and
@@ -531,8 +531,8 @@ fn a_delayed_first_record_keeps_the_parameters_first() {
             })
         };
         let (mut ca, mut cb) = (Config::default(), Config::default());
-        ca.shaper = Some(factory());
-        cb.shaper = Some(factory());
+        ca.shaping.shaper = Some(factory());
+        cb.shaping.shaper = Some(factory());
         let mut p = Pair::attached(ca, cb);
         let start = p.now;
         let mut first = None;
@@ -582,7 +582,7 @@ fn an_account_refuses_injections_and_never_padding() {
     let mut cfg = Config::default();
     let mut limits = Limits::default();
     budgets::local_cover(&mut limits, Balance::new(1, 1));
-    cfg.shaping_limits = Some(Box::new(limits));
+    cfg.shaping.limits = Some(Box::new(limits));
     let mut p = Pair::new(cfg, Config::default());
     let dropped = Arc::new(Mutex::new(0));
     let d = dropped.clone();
@@ -650,8 +650,8 @@ fn padding_earns_nothing() {
 fn a_budget_of_zeros_allows_no_injection() {
     use zmux::shaping::ShapingBudget;
     let mut cfg = Config::default();
-    cfg.shaping_budget = Some(ShapingBudget::new(|| budgets::with_cover(0, 0, 0, 0)));
-    cfg.shaper = Some(event_factory(|e, r| request_cover(e, r, 20, false)));
+    cfg.shaping.budget = Some(ShapingBudget::new(|| budgets::with_cover(0, 0, 0, 0)));
+    cfg.shaping.shaper = Some(event_factory(|e, r| request_cover(e, r, 20, false)));
     let mut p = Pair::new(cfg, Config::default());
     for _ in 0..50 {
         p.now += Duration::from_millis(1);
@@ -685,13 +685,13 @@ fn a_shaper_without_a_budget_unsets_the_account() {
 
 #[test]
 fn shaping_limits_are_validated() {
-    use zmux::proto::session::{Role, SessionCore};
+    use zmux::__private::session::{Role, SessionCore};
     let now = std::time::Instant::now();
     for (initial, ok) in [(0, true), (1 << 53, true), ((1 << 53) + 1, false)] {
         let mut cfg = Config::default();
         let mut limits = Limits::default();
         budgets::local_cover(&mut limits, Balance::new(initial, initial));
-        cfg.shaping_limits = Some(Box::new(limits.clone()));
+        cfg.shaping.limits = Some(Box::new(limits.clone()));
         assert_eq!(limits.validate().is_ok(), ok, "{initial}");
         let r = SessionCore::new(cfg, Role::Client, None, now);
         assert_eq!(r.is_ok(), ok, "{initial}");
@@ -777,7 +777,7 @@ fn deterministic_pair() -> Pair {
 
 #[test]
 fn merged_cover_charges_the_size_growth_and_confirms_only_the_accepted_prefix() {
-    use zmux::proto::session::{CoreEvent, Transmit};
+    use zmux::__private::session::{CoreEvent, Transmit};
     use zmux::shaping::RuntimeReason;
 
     let mut p = deterministic_pair();
@@ -797,7 +797,7 @@ fn merged_cover_charges_the_size_growth_and_confirms_only_the_accepted_prefix() 
 
     let mut wire = Vec::new();
     p.out.copy_to_vec(&mut wire);
-    let (len, size_field) = zmux::proto::varint::decode(&wire).unwrap();
+    let (len, size_field) = zmux::__private::varint::decode(&wire).unwrap();
     assert_eq!((len, size_field), (73, 2));
     assert_eq!(&wire[wire.len() - 10..], &[0; 10]);
     let stats = p.a.shaping_stats();
@@ -852,7 +852,7 @@ fn merged_cover_charges_the_size_growth_and_confirms_only_the_accepted_prefix() 
 
 #[test]
 fn hard_limits_preserve_baseline_layout_and_bound_record_delay() {
-    use zmux::proto::session::Transmit;
+    use zmux::__private::session::Transmit;
 
     let run = |shaped: bool| {
         let mut p = deterministic_pair();
@@ -967,7 +967,13 @@ fn a_cover_reserved_before_a_lengthless_datagram_reduces_later_padding_room() {
     let mut payload = [7; 60];
     payload[59] = 0;
     let payload = Bytes::copy_from_slice(&payload);
-    p.a.send_datagram(payload.clone(), true, p.now).unwrap();
+    p.a.try_send_datagram(
+        payload.clone(),
+        zmux::DatagramSendOptions::default(),
+        true,
+        p.now,
+    )
+    .unwrap();
     let stream = p.a.open(Dir::Bidi).unwrap();
     assert_eq!(p.a.write(stream, &[7; 500]).unwrap(), 500);
     p.now += Duration::from_millis(1);
@@ -1088,7 +1094,7 @@ fn timer_cover_reuses_the_idle_floor_only_after_its_window_scrolls() {
 
 #[test]
 fn g4_unwritable_carrier_does_not_spend_the_gate_delay() {
-    use zmux::proto::session::PipeWrite;
+    use zmux::__private::session::PipeWrite;
     let mut p = deterministic_pair();
     p.a.pipe_write(P0, PipeWrite::returned(p.now, p.now, 0, 1, true), p.now);
     install(
@@ -1112,8 +1118,8 @@ fn g4_unwritable_carrier_does_not_spend_the_gate_delay() {
 
 #[test]
 fn g4_a_pure_pipe_ack_proves_baseline_without_earning_cover() {
-    use zmux::proto::frame::{Frame, Gates};
-    use zmux::proto::record::{Event as RecordEvent, RecordReader};
+    use zmux::__private::frame::{Frame, Gates};
+    use zmux::__private::record::{Event as RecordEvent, RecordReader};
 
     let mut p = deterministic_pair();
     let mut limits = p.b.shaping_limits();
@@ -1188,7 +1194,7 @@ fn stream_open_cover(len: usize) -> Arc<dyn Factory> {
 /// zero charge when the account cannot pay.
 #[test]
 fn stream_open_injects_without_a_timer() {
-    use zmux::proto::session::Transmit;
+    use zmux::__private::session::Transmit;
 
     let mut p = deterministic_pair();
     fund_cover(&mut p);
@@ -1241,7 +1247,7 @@ fn stream_open_injects_without_a_timer() {
 /// charge, and no cover record follows.
 #[test]
 fn stream_open_cover_that_does_not_fit_is_rejected() {
-    use zmux::proto::session::Transmit;
+    use zmux::__private::session::Transmit;
 
     let mut p = deterministic_pair();
     let mut limits = p.a.shaping_limits();
@@ -1360,8 +1366,8 @@ fn stream_open_of_a_peer_uni_stream_creates_no_intent() {
 
 #[test]
 fn stream_open_cover_rejects_peer_bidi_closed_before_write() {
-    use zmux::proto::frame::{Frame, Gates};
-    use zmux::proto::record::{Event as RecordEvent, RecordReader};
+    use zmux::__private::frame::{Frame, Gates};
+    use zmux::__private::record::{Event as RecordEvent, RecordReader};
 
     let mut p = deterministic_pair().keep_events();
     fund_cover(&mut p);
@@ -1396,7 +1402,7 @@ fn stream_open_cover_rejects_peer_bidi_closed_before_write() {
         .events_a
         .iter()
         .filter_map(|e| match e {
-            zmux::proto::session::CoreEvent::Shaping(e)
+            zmux::__private::session::CoreEvent::Shaping(e)
                 if e.kind == EventKind::InjectionRejected =>
             {
                 Some((e.reason, e.wire_cost))
@@ -1409,7 +1415,7 @@ fn stream_open_cover_rejects_peer_bidi_closed_before_write() {
 
 #[test]
 fn stream_open_cover_replacement_rejects_first() {
-    use zmux::proto::session::CoreEvent;
+    use zmux::__private::session::CoreEvent;
 
     let mut p = deterministic_pair().keep_events();
     fund_cover(&mut p);
@@ -1572,7 +1578,7 @@ fn merge_next_survives_stream_end() {
 
 #[test]
 fn a_waiting_target_uses_only_proved_output_and_feedback_waits_for_next_turn() {
-    use zmux::proto::session::Transmit;
+    use zmux::__private::session::Transmit;
     use zmux::shaping::ObservationWindow;
 
     let mut p = deterministic_pair();
@@ -1741,7 +1747,7 @@ fn control_progress_counts_wire_out_independently_of_subscription() {
 
 #[test]
 fn a_laid_out_cover_reservation_survives_baseline_expiry() {
-    use zmux::proto::session::Transmit;
+    use zmux::__private::session::Transmit;
 
     let mut p = deterministic_pair();
     fund_cover(&mut p);
@@ -1792,7 +1798,7 @@ fn a_laid_out_cover_reservation_survives_baseline_expiry() {
 
 #[test]
 fn ordinary_record_group_is_reserved_before_any_optional_boundary() {
-    use zmux::proto::session::Transmit;
+    use zmux::__private::session::Transmit;
     use zmux::shaping::{AccountId, Transfer};
 
     struct Cuts {
@@ -1919,7 +1925,7 @@ fn ordinary_record_group_is_reserved_before_any_optional_boundary() {
 
 #[test]
 fn flush_between_protocol_records_needs_a_continuation_in_the_same_write() {
-    use zmux::proto::session::Transmit;
+    use zmux::__private::session::Transmit;
 
     struct EndFirst(bool);
     impl Shaper for EndFirst {
@@ -1942,7 +1948,7 @@ fn flush_between_protocol_records_needs_a_continuation_in_the_same_write() {
         (true, 6, 0, 0),
     ] {
         let mut cfg = Config::default();
-        cfg.max_send_record = 8192;
+        cfg.windows.max_send_record = 8192;
         let mut pair = Pair::new(cfg.clone(), cfg);
         pair.a.set_pipe_write_overhead(P0, 7);
         let mut limits = pair.a.shaping_limits();
@@ -1990,7 +1996,7 @@ fn flush_between_protocol_records_needs_a_continuation_in_the_same_write() {
 
 #[test]
 fn selected_stream_suffix_waits_with_its_original_plan_and_header_receipt() {
-    use zmux::proto::session::Transmit;
+    use zmux::__private::session::Transmit;
     struct Cut(Arc<Mutex<Vec<(u64, bool)>>>);
     impl Shaper for Cut {
         fn capabilities(&self) -> Caps {
@@ -2073,7 +2079,7 @@ fn selected_stream_suffix_waits_with_its_original_plan_and_header_receipt() {
 
 #[test]
 fn frozen_cover_commits_at_delivery() {
-    use zmux::proto::session::Transmit;
+    use zmux::__private::session::Transmit;
 
     #[derive(Clone, Copy, Debug, PartialEq, Eq)]
     enum Finish {
@@ -2386,8 +2392,8 @@ fn a_pipe_balance_initializes_a_live_attachment_once() {
 #[test]
 fn rejected_early_data_does_not_restore_a_pipe_balance() {
     let mut a_cfg = Config::default();
-    a_cfg.early_data = zmux::EarlyData::default().with_carrier_early_data(true);
-    let remembered = zmux::proto::params::TransportParameters {
+    a_cfg.security.early_data = zmux::EarlyData::default().with_carrier_early_data(true);
+    let remembered = zmux::__private::params::TransportParameters {
         initial_max_data: Some(1 << 20),
         initial_max_streams_bidi: Some(8),
         initial_max_stream_data_bidi_remote: Some(1 << 16),

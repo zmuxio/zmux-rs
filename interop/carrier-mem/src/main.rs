@@ -218,14 +218,16 @@ impl Env {
     }
 
     async fn zmux_pair(&self, a: PipeIo, b: PipeIo) -> (Session, Session) {
-        let server = tokio::spawn(Session::accept(b, self.zmux.clone()));
-        let client = Session::connect(a, self.zmux.clone()).await.unwrap();
+        let server = tokio::spawn(Session::start(b, zmux::Role::Server, self.zmux.clone()));
+        let client = Session::start(a, zmux::Role::Client, self.zmux.clone())
+            .await
+            .unwrap();
         let server = server.await.unwrap().unwrap();
         if std::env::var("ZMUX_CARRIER_NO_STREAM").is_ok() {
             return (client, server);
         }
         // A request-response, as the carrier rows' exchange.
-        let (mut cli_tx, mut cli_rx) = client.open_bi().await.unwrap();
+        let (mut cli_tx, mut cli_rx) = client.open_bi(None).await.unwrap();
         cli_tx.write_all(&[1; 300]).await.unwrap();
         cli_tx.finish().unwrap();
         let (mut srv_tx, mut srv_rx) = server.accept_bi().await.unwrap();

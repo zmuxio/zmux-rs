@@ -107,7 +107,7 @@ fn max_app_data(v: &Value) -> Option<usize> {
 }
 
 fn cut(framing: Framing, wire: &[u8]) -> Result<&[u8], Error> {
-    Ok(zmux::proto::seal::cut_unit(framing, wire)?.0)
+    Ok(zmux::__private::seal::cut_unit(framing, wire)?.0)
 }
 
 fn check_step(name: &str, m: &Value, wire: &[u8], framing: Framing, t: (&[u8], &[u8])) {

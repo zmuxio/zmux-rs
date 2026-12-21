@@ -27,8 +27,8 @@ use crate::proto::session::shaping::{
 };
 use crate::proto::session::stream::SendState;
 use crate::proto::session::{
-    CoreEvent, InvalidConfig, JoinFirstBatch, PipeDirection, PipeError, PipeFailure, PipeId,
-    PipeOptions, SessionCore, State, check_record_limit,
+    CarrierPayment, CoreEvent, InvalidConfig, JoinFirstBatch, PipeDirection, PipeError,
+    PipeFailure, PipeId, PipeOptions, SessionCore, State, check_record_limit,
 };
 use crate::proto::{Error, TransportErrorCode as T, keys};
 
@@ -533,6 +533,11 @@ impl PeerJoin {
         }
     }
 
+    /// Whether the session claimed the Hello and wrote its Reply.
+    const fn claimed(&self) -> bool {
+        !matches!(self.state, PeerJoinState::Opened(_))
+    }
+
     /// Whether this attachment needs an inbound half and an outbound half.
     pub(crate) fn halves(&self) -> (bool, bool) {
         let direction = self.direction();
@@ -637,6 +642,8 @@ pub enum ConfirmedJoin {
     },
     /// The cap no longer allows it: close the carrier. `PIPE_ABANDON` goes on another pipe.
     Refused,
+    /// The shaping in force does not cover what the carrier wrote before: as [`Self::Refused`].
+    Unfunded(InvalidConfig),
     /// The session changed the authorization generation after the Reply.
     AuthorizationChanged,
     /// A newer authenticated Join evicted this pending confirmation.
@@ -652,6 +659,7 @@ impl std::fmt::Debug for ConfirmedJoin {
         match self {
             Self::Attached { pipe, .. } => f.debug_tuple("Attached").field(pipe).finish(),
             Self::Refused => f.write_str("Refused"),
+            Self::Unfunded(e) => f.debug_tuple("Unfunded").field(e).finish(),
             Self::AuthorizationChanged => f.write_str("AuthorizationChanged"),
             Self::Evicted => f.write_str("Evicted"),
             Self::UnknownSource => f.write_str("UnknownSource"),
@@ -760,7 +768,7 @@ impl SessionCore {
             .find(|j| j.id == pipe.0)
             .and_then(|j| j.group);
         keys.join_group(wanted).ok_or(PipeError::InvalidArgument)?;
-        let early = self.config.join_early_hello.unwrap_or(0);
+        let early = self.config.multipath.join_early_hello.unwrap_or(0);
         Ok(Some(if early > 0 && !self.other_usable(pipe.0) {
             "hello_early"
         } else {
@@ -860,7 +868,7 @@ impl SessionCore {
                 usize::from(overhead),
             )
         };
-        let early = self.config.join_early_hello.unwrap_or(0);
+        let early = self.config.multipath.join_early_hello.unwrap_or(0);
         let limit = first_batch_limit(early, plan.pad_to, unit(item_len));
         // The Hello stays within the handshake message floor.
         let limit =
@@ -958,6 +966,7 @@ impl SessionCore {
     #[cfg(all(any(feature = "tokio", feature = "blocking"), not(loom)))]
     pub(crate) fn join_shaper(&self) -> Option<crate::shaping::HandshakeShaper> {
         self.config
+            .shaping
             .handshake_shaper
             .as_ref()
             .filter(|_| self.shaping_enabled())
@@ -1415,7 +1424,7 @@ impl SessionCore {
         join: &mut PeerJoin,
         setup: Option<crate::proto::listener::CarrierId>,
     ) -> Vec<crate::proto::listener::CarrierId> {
-        let limit = self.session_policy().limits.pending_peer_joins.get();
+        let limit = self.config.multipath.pending_peer_joins.get();
         let pending = &mut self.mp_mut().join_control.get_or_insert_default().pending.0;
         pending.retain(|p| p.token.strong_count() != 0);
         let evict = (pending.len() + 1).saturating_sub(limit);
@@ -1456,6 +1465,9 @@ impl SessionCore {
     /// has exited before confirmation.
     pub fn cancel_peer_join(&mut self, join: &PeerJoin) {
         self.release_peer_join(join);
+        if join.claimed() {
+            self.end_join_accounts(join.pipe.id);
+        }
     }
 
     /// Number of peer Joins holding a protocol confirmation slot.
@@ -1475,10 +1487,29 @@ impl SessionCore {
     }
 
     /// Step 8: the only place where a peer join moves a pipe, the cap or a suspension.
+    /// The attachment takes over what the carrier's `payment` records.
     pub fn confirm_join(
         &mut self,
         join: PeerJoin,
         carrier: &PeerCarrier,
+        payment: &CarrierPayment,
+        now: Instant,
+    ) -> ConfirmedJoin {
+        let (id, claimed) = (join.pipe.id, join.claimed());
+        let sends = join.halves().1;
+        let confirmed = self.attach_peer_join(join, carrier, payment, now);
+        // The accounts its Reply started end unless an outbound attachment has them.
+        if claimed && !(sends && matches!(confirmed, ConfirmedJoin::Attached { .. })) {
+            self.end_join_accounts(id);
+        }
+        confirmed
+    }
+
+    fn attach_peer_join(
+        &mut self,
+        join: PeerJoin,
+        carrier: &PeerCarrier,
+        payment: &CarrierPayment,
         now: Instant,
     ) -> ConfirmedJoin {
         self.tick(now);
@@ -1517,11 +1548,16 @@ impl SessionCore {
             || (want_in && carrier.inbound.is_none())
             || (want_out && carrier.outbound.is_none())
             || carrier.looped
-            || !self.room_for_join(false, want_in, want_out, now)
+            || !self.room_predicted(false, want_in, want_out)
         {
-            self.add_unattached(id, T::ZMUX_PIPE_RESOURCE_LIMIT.0, None);
-            self.after_pipe_change(now);
-            return ConfirmedJoin::Refused;
+            return self.refuse_confirmed(id, ConfirmedJoin::Refused, now);
+        }
+        // Before it displaces another attachment.
+        if let Err(e) = self.admit_join_carrier(id, payment) {
+            return self.refuse_confirmed(id, ConfirmedJoin::Unfunded(e), now);
+        }
+        if !self.room_for_join(false, want_in, want_out, now) {
+            return self.refuse_confirmed(id, ConfirmedJoin::Refused, now);
         }
         let seq = self.next_att_seq();
         let mut att = Attachment::accepted(id, j.fate_group, seq);
@@ -1565,7 +1601,7 @@ impl SessionCore {
         // active, at the activation release when the host holds it for
         // activation (a Join refused there reports none).
         #[cfg(all(any(feature = "tokio", feature = "blocking"), not(loom)))]
-        let report_hold = self.config.before_active.is_none();
+        let report_hold = self.config.hooks.before_active.is_none();
         #[cfg(any(not(any(feature = "tokio", feature = "blocking")), loom))]
         let report_hold = true;
         if report_hold {
@@ -1586,6 +1622,40 @@ impl SessionCore {
             pipe: PipeId(id),
             records: finished.take_records(),
         }
+    }
+
+    /// A confirmed join this endpoint does not attach: `PIPE_ABANDON` goes on another pipe.
+    fn refuse_confirmed(&mut self, id: u64, why: ConfirmedJoin, now: Instant) -> ConfirmedJoin {
+        self.add_unattached(id, T::ZMUX_PIPE_RESOURCE_LIMIT.0, None);
+        self.after_pipe_change(now);
+        why
+    }
+
+    /// The carrier of our confirmed join of `pipe` is ready: the attachment takes over what
+    /// its `payment` records.
+    ///
+    /// # Errors
+    ///
+    /// The shaping in force does not cover it: the pipe alone is abandoned.
+    #[cfg(all(any(feature = "tokio", feature = "blocking"), not(loom)))]
+    pub(crate) fn fund_join(
+        &mut self,
+        pipe: PipeId,
+        payment: &CarrierPayment,
+        now: Instant,
+    ) -> Result<(), InvalidConfig> {
+        self.tick(now);
+        if self.att(pipe.0).is_none_or(Attachment::failed) {
+            return Ok(());
+        }
+        self.admit_join_carrier(pipe.0, payment).inspect_err(|_| {
+            if let Some(a) = self.att_mut(pipe.0) {
+                a.abandon(T::ZMUX_PIPE_RESOURCE_LIMIT.0);
+            }
+            let cause = PipeFailure::Carrier(std::io::ErrorKind::InvalidInput);
+            self.fail_attachment(pipe.0, cause, now);
+            self.after_pipe_change(now);
+        })
     }
 
     /// Applies frames of a verified Hello or Reply: STREAM without FIN only. A frame in
@@ -1734,6 +1804,7 @@ impl SessionCore {
                     off: frame.off,
                     len: frame.data.len() as u64,
                     fin: false,
+                    copy: false,
                 },
                 now,
             );

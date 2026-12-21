@@ -27,7 +27,7 @@ use crate::proto::session::{
 )]
 pub(crate) struct JoinCarrier {
     pub(crate) attachment: Arc<super::attachment::Attachment>,
-    pub(crate) sources: crate::CarrierHalfSources,
+    pub(crate) sources: crate::adapter::CarrierHalfSources,
     pub(crate) framing: Framing,
     /// Its Binding when it declares the Bound contract, is not split and
     /// has an exporter.
@@ -42,6 +42,8 @@ pub(crate) struct JoinCarrier {
     pub(crate) max_record: Option<usize>,
     pub(crate) kind: Option<crate::CarrierKind>,
     pub(crate) reports_failure: bool,
+    /// What it wrote before the Hello was read.
+    pub(crate) payment: crate::proto::session::CarrierPayment,
 }
 
 /// What the listener does next.
@@ -156,31 +158,15 @@ pub(crate) struct JoinAccept<D: Driver> {
 
 impl<D: Driver> JoinAccept<D> {
     /// The join of `hello` to `session` (none: an unknown Locator), bounded
-    /// by the session's join timeout from now, or the listener's
-    /// for an unknown Locator.
+    /// by `deadline` on the listener's `clock`.
     pub(crate) fn new(
         session: Option<Arc<Shared<D>>>,
-        listener_config: &crate::Config,
+        clock: crate::ClockDomain,
+        deadline: Option<Instant>,
         hello: &[u8],
         carrier: JoinCarrier,
         setup: crate::proto::listener::CarrierId,
     ) -> Self {
-        let (clock, deadline) = session.as_ref().map_or_else(
-            || {
-                let clock = &listener_config.clock_domain;
-                let now = clock.now_with(D::now);
-                (clock.clone(), now.checked_add(listener_config.join_timeout))
-            },
-            |session| {
-                let mut st = session.lock();
-                let now = st.now();
-                let deadline = st
-                    .core
-                    .join_clock(now)
-                    .checked_add(st.core.config().join_wait());
-                (st.core.config().clock_domain.clone(), deadline)
-            },
-        );
         Self {
             session,
             hello: hello.to_vec(),
@@ -198,6 +184,7 @@ impl<D: Driver> JoinAccept<D> {
     }
 
     /// The one deadline of every step.
+    #[cfg(feature = "tokio")]
     pub(crate) fn deadline(&self) -> Option<Instant> {
         self.deadline
     }
@@ -288,7 +275,13 @@ impl<D: Driver> JoinAccept<D> {
         if handle::check_pipe_record_limit(limit).is_err() {
             return AcceptStep::End(HandleError::Refused);
         }
-        let policy = session.lock().core.config().allow_record_mode.clone();
+        let policy = session
+            .lock()
+            .core
+            .config()
+            .security
+            .allow_record_mode
+            .clone();
         let info = RecordPolicyInput {
             has_exporter: carrier.has_exporter,
             secure: carrier.secure,
@@ -502,7 +495,7 @@ impl<D: Driver> JoinAccept<D> {
         let (Some(session), Some(join)) = (&self.session, &self.join) else {
             return;
         };
-        let hook = session.lock().core.config().inbound_join.clone();
+        let hook = session.lock().core.config().hooks.inbound_join.clone();
         self.report = hook.map(|hook| {
             super::activation::InboundReport::new(
                 hook,
@@ -547,7 +540,7 @@ impl<D: Driver> JoinAccept<D> {
         let meta = (c.kind, c.overhead, c.admitted.clone(), c.reports_failure);
         let session = session.clone();
         let confirmed = session
-            .confirm_join(*join, &peer, &outcome, self.deadline, meta)
+            .confirm_join(*join, (&peer, &c.payment), &outcome, self.deadline, meta)
             .map_err(|e| self.failed(e))?;
         match confirmed {
             ConfirmedJoin::Attached { pipe, records } => Ok(Attached {
@@ -568,7 +561,9 @@ impl<D: Driver> JoinAccept<D> {
             }
             ConfirmedJoin::Evicted => Err(self.failed(crate::JoinError::Evicted)),
             ConfirmedJoin::UnknownSource => Err(self.failed(crate::JoinError::UnknownSource)),
-            ConfirmedJoin::Refused | ConfirmedJoin::Close => Err(HandleError::Refused),
+            ConfirmedJoin::Refused | ConfirmedJoin::Unfunded(_) | ConfirmedJoin::Close => {
+                Err(HandleError::Refused)
+            }
         }
     }
 }
@@ -661,7 +656,7 @@ pub(crate) enum DialStep {
     /// The join is done with: nothing to report.
     End,
     /// Confirmed: the records follow `consumed` bytes of the input, in
-    /// Sealed with these directions. Then [`JoinDial::limits`], and
+    /// Sealed with these directions. Then [`JoinDial::take_over`], and
     /// [`JoinDial::attached`] once the pipe's carrier runs.
     Attach {
         consumed: usize,
@@ -835,24 +830,37 @@ impl<D: Driver> JoinDial<D> {
     }
 
     /// After [`DialStep::Attach`]: the carrier's record limit and write
-    /// overhead applied to the pipe, and the directions it uses; `None`
-    /// when the limit does not fit (checked when the pipe was added, so
-    /// only a carrier that changed): the join failed (`InvalidInput`).
-    pub(crate) fn limits(
+    /// overhead applied to the pipe, the `messages` of the carrier's own
+    /// handshake paid by it, and the directions it uses. `None` once the join
+    /// failed: the limit does not fit (checked when the pipe was added, so
+    /// only a carrier that changed; `InvalidInput`), or the session's shaping
+    /// does not cover the messages.
+    pub(crate) fn take_over(
         &mut self,
-        max_record: Option<usize>,
-        overhead: u16,
+        (max_record, overhead): (Option<usize>, u16),
+        messages: crate::shaping::EstablishReceipts,
     ) -> Option<(bool, bool)> {
-        let directions = {
-            let mut st = self.shared.lock();
-            let fit = max_record.is_none_or(|m| st.core.set_pipe_max_record(self.id, m).is_ok());
-            st.core.set_pipe_write_overhead(self.id, overhead);
-            fit.then(|| st.core.pipe_directions(self.id))
-        };
-        if directions.is_none() {
+        let payment = crate::proto::session::CarrierPayment::new(messages, None);
+        let mut st = self.shared.lock();
+        let now = st.now();
+        let fit = max_record.is_none_or(|m| st.core.set_pipe_max_record(self.id, m).is_ok());
+        st.core.set_pipe_write_overhead(self.id, overhead);
+        if !fit {
+            drop(st);
             self.failed(std::io::ErrorKind::InvalidInput);
+            return None;
         }
-        directions
+        if let Err(e) = st.core.fund_join(self.id, &payment, now) {
+            st.log(
+                crate::LogLevel::Warn,
+                format!("zmux: a pipe was abandoned ({e})"),
+            );
+            st.after_command();
+            drop(st);
+            self.state = Dialing::Done;
+            return None;
+        }
+        Some(st.core.pipe_directions(self.id))
     }
 
     /// The pipe's carrier runs: the join is the pipe's now.
@@ -964,18 +972,28 @@ mod tests {
     async fn acceptor_reports_timeout_when_only_the_core_clock_advanced() {
         let (a, b) = tokio::io::duplex(65536);
         let (client, server) = tokio::join!(
-            Session::connect(PipeIo::new(a), Config::default()),
-            Session::accept(PipeIo::new(b), Config::default()),
+            Session::start(PipeIo::new(a), crate::Role::Client, Config::default()),
+            Session::start(PipeIo::new(b), crate::Role::Server, Config::default()),
         );
         let _client = client.unwrap();
         let server = server.unwrap();
+        let clock = server
+            .shared()
+            .lock()
+            .core
+            .config()
+            .runtime
+            .clock_domain
+            .clone();
+        let deadline = clock.now() + Duration::from_secs(10);
         let mut accept = JoinAccept::new(
             Some(server.shared().clone()),
-            &Config::default(),
+            clock.clone(),
+            Some(deadline),
             &[],
             JoinCarrier {
                 attachment: Arc::default(),
-                sources: crate::CarrierHalfSources::default(),
+                sources: crate::adapter::CarrierHalfSources::default(),
                 framing: Framing::ByteStream,
                 binding: None,
                 has_exporter: false,
@@ -988,10 +1006,10 @@ mod tests {
                 max_record: None,
                 kind: None,
                 reports_failure: false,
+                payment: crate::proto::session::CarrierPayment::default(),
             },
             crate::proto::listener::CarrierId(0),
         );
-        let deadline = accept.deadline().unwrap();
         let io_error = std::io::ErrorKind::UnexpectedEof;
         assert_eq!(accept.carrier_failed(io_error), HandleError::Rejected);
         assert!(matches!(accept.failure, Some(crate::JoinError::PipeGone)));

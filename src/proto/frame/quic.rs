@@ -614,7 +614,9 @@ pub enum DatagramPrefix {
     Opaque,
     /// The current zmux family uses a sequence and Flow on every datagram.
     Sequenced {
+        /// Datagram sequence number.
         sequence: u64,
+        /// Destination flow.
         flow: crate::proto::payload::Flow,
     },
 }

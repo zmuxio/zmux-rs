@@ -10,36 +10,60 @@ use zmux::{CapacityFloor, Config, PipeIo, Priority, QualityBand, Session};
 async fn session_and_stream_settings_read_back() {
     let (a, b) = tokio::io::duplex(64 * 1024);
     let mut c = Config::default();
-    c.scheduler = Scheduler::SpreadEta;
+    c.scheduling.scheduler = Scheduler::SpreadEta;
     let (client, server) = tokio::join!(
-        async { Session::connect(PipeIo::new(a), c).await.unwrap() },
         async {
-            Session::accept(PipeIo::new(b), Config::default())
+            Session::start(PipeIo::new(a), zmux::Role::Client, c)
+                .await
+                .unwrap()
+        },
+        async {
+            Session::start(PipeIo::new(b), zmux::Role::Server, Config::default())
                 .await
                 .unwrap()
         }
     );
-    assert!(matches!(client.scheduler(), Scheduler::SpreadEta));
-    assert!(matches!(server.scheduler(), Scheduler::Affinity));
-    client.set_scheduler(Scheduler::SpreadRoundRobin);
-    assert!(matches!(client.scheduler(), Scheduler::SpreadRoundRobin));
+    assert!(matches!(
+        client.tuning().scheduler(zmux::Direction::Send),
+        Scheduler::SpreadEta
+    ));
+    assert!(matches!(
+        server.tuning().scheduler(zmux::Direction::Send),
+        Scheduler::Affinity
+    ));
+    client
+        .tuning()
+        .set_scheduler(zmux::Direction::Send, Scheduler::SpreadRoundRobin);
+    assert!(matches!(
+        client.tuning().scheduler(zmux::Direction::Send),
+        Scheduler::SpreadRoundRobin
+    ));
 
-    assert!(client.quality_band().is_none() && client.capacity_floor().is_none());
+    assert!(
+        client.observation().quality_band().is_none()
+            && client.observation().capacity_floor().is_none()
+    );
     let band = QualityBand {
         rtt: Some(std::time::Duration::from_millis(5)),
         ..QualityBand::default()
     };
-    client.set_quality_band(Some(band)).unwrap();
-    assert_eq!(client.quality_band(), Some(band));
+    client.observation().set_quality_band(Some(band)).unwrap();
+    assert_eq!(client.observation().quality_band(), Some(band));
     let floor = CapacityFloor::new(1000);
-    client.set_capacity_floor(Some(floor)).unwrap();
-    assert_eq!(client.capacity_floor(), Some(floor));
-    client.set_quality_band(None).unwrap();
-    client.set_capacity_floor(None).unwrap();
-    assert!(client.quality_band().is_none() && client.capacity_floor().is_none());
-    assert!(client.shaper().is_none());
+    client
+        .observation()
+        .set_capacity_floor(Some(floor))
+        .unwrap();
+    assert_eq!(client.observation().capacity_floor(), Some(floor));
+    client.observation().set_quality_band(None).unwrap();
+    client.observation().set_capacity_floor(None).unwrap();
+    assert!(
+        client.observation().quality_band().is_none()
+            && client.observation().capacity_floor().is_none()
+    );
+    assert!(client.shaping().shaper().is_none());
 
-    let (send, recv) = client.open_bi().await.unwrap();
+    let (send, recv) = client.open_bi(None).await.unwrap();
     assert!(send.scheduler().is_none());
     assert_eq!(send.redundant(), None);
     // A new sending part has the local default, not the wire default.
@@ -95,20 +119,30 @@ fn blocking_settings_read_back() {
     let addr = l.local_addr().unwrap();
     let server = std::thread::spawn(move || {
         let (c, _) = l.accept().unwrap();
-        zmux::blocking::Session::accept(PipeIo::from_tcp(c), Config::default()).unwrap()
+        zmux::blocking::Session::start(PipeIo::from_tcp(c), zmux::Role::Server, Config::default())
+            .unwrap()
     });
-    let client = zmux::blocking::Session::connect(
+    let client = zmux::blocking::Session::start(
         PipeIo::from_tcp(TcpStream::connect(addr).unwrap()),
+        zmux::Role::Client,
         Config::default(),
     )
     .unwrap();
     let _server = server.join().unwrap();
-    client.set_scheduler(Scheduler::SpreadEta);
-    assert!(matches!(client.scheduler(), Scheduler::SpreadEta));
+    client
+        .tuning()
+        .set_scheduler(zmux::Direction::Send, Scheduler::SpreadEta);
+    assert!(matches!(
+        client.tuning().scheduler(zmux::Direction::Send),
+        Scheduler::SpreadEta
+    ));
     let floor = CapacityFloor::new(500);
-    client.set_capacity_floor(Some(floor)).unwrap();
-    assert_eq!(client.capacity_floor(), Some(floor));
-    let (send, recv) = client.open_bi().unwrap();
+    client
+        .observation()
+        .set_capacity_floor(Some(floor))
+        .unwrap();
+    assert_eq!(client.observation().capacity_floor(), Some(floor));
+    let (send, recv) = client.open_bi(None).unwrap();
     send.set_send_buffer(1 << 20).unwrap();
     assert_eq!(send.send_buffer(), 1 << 20);
     send.set_redundant(Some(false)).unwrap();
@@ -128,17 +162,17 @@ async fn stream_getters_after_the_session_closed_return_the_last_value() {
     let (a, b) = tokio::io::duplex(64 * 1024);
     let (client, server) = tokio::join!(
         async {
-            Session::connect(PipeIo::new(a), Config::default())
+            Session::start(PipeIo::new(a), zmux::Role::Client, Config::default())
                 .await
                 .unwrap()
         },
         async {
-            Session::accept(PipeIo::new(b), Config::default())
+            Session::start(PipeIo::new(b), zmux::Role::Server, Config::default())
                 .await
                 .unwrap()
         }
     );
-    let (send, recv) = client.open_bi().await.unwrap();
+    let (send, recv) = client.open_bi(None).await.unwrap();
     let want = Priority::new(1, false).unwrap();
     send.set_priority(want).unwrap();
     send.set_send_buffer(1 << 20).unwrap();
@@ -152,7 +186,7 @@ async fn stream_getters_after_the_session_closed_return_the_last_value() {
     let asked_ok = recv.set_peer_priority(asked).is_ok();
     let peer = recv.peer_priority();
 
-    client.close().await;
+    client.close(zmux::VarInt::ZERO, b"").await;
     client.closed().await;
     drop(server);
 
@@ -177,15 +211,17 @@ fn blocking_stream_getters_after_the_session_closed_return_the_last_value() {
     let addr = l.local_addr().unwrap();
     let server = std::thread::spawn(move || {
         let (c, _) = l.accept().unwrap();
-        zmux::blocking::Session::accept(PipeIo::from_tcp(c), Config::default()).unwrap()
+        zmux::blocking::Session::start(PipeIo::from_tcp(c), zmux::Role::Server, Config::default())
+            .unwrap()
     });
-    let client = zmux::blocking::Session::connect(
+    let client = zmux::blocking::Session::start(
         PipeIo::from_tcp(TcpStream::connect(addr).unwrap()),
+        zmux::Role::Client,
         Config::default(),
     )
     .unwrap();
     let _server = server.join().unwrap();
-    let (send, recv) = client.open_bi().unwrap();
+    let (send, recv) = client.open_bi(None).unwrap();
     let want = Priority::new(0, false).unwrap();
     send.set_priority(want).unwrap();
     send.set_send_buffer(1 << 19).unwrap();
@@ -194,7 +230,7 @@ fn blocking_stream_getters_after_the_session_closed_return_the_last_value() {
     let (initial, _) = recv.receive_window();
     recv.set_receive_window(initial + 1024, initial + 2048)
         .unwrap();
-    client.close();
+    client.close(zmux::VarInt::ZERO, b"");
     let _ = client.closed();
     assert_eq!(send.priority(), want);
     assert_eq!(send.send_buffer(), 1 << 19);
@@ -211,17 +247,17 @@ async fn stream_handle_getters_read_without_a_part() {
     let (a, b) = tokio::io::duplex(64 * 1024);
     let (client, server) = tokio::join!(
         async {
-            Session::connect(PipeIo::new(a), Config::default())
+            Session::start(PipeIo::new(a), zmux::Role::Client, Config::default())
                 .await
                 .unwrap()
         },
         async {
-            Session::accept(PipeIo::new(b), Config::default())
+            Session::start(PipeIo::new(b), zmux::Role::Server, Config::default())
                 .await
                 .unwrap()
         }
     );
-    let (send, recv) = client.open_bi().await.unwrap();
+    let (send, recv) = client.open_bi(None).await.unwrap();
     let handle = send.handle();
     let other = recv.handle();
     // The defaults, before anything is set.
@@ -263,7 +299,7 @@ async fn stream_handle_getters_read_without_a_part() {
     drop((send, recv));
     check(&handle);
     assert_eq!(handle.peer_priority(), peer);
-    client.close().await;
+    client.close(zmux::VarInt::ZERO, b"").await;
     client.closed().await;
     drop(server);
     check(&handle);

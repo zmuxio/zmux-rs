@@ -8,7 +8,7 @@ TLS over TCP and adds the socket's capabilities. The carrier has:
 
 - once the handshake completed over TLS 1.3, the secure-carrier declaration
   and the TLS exporter for both labels zmux uses: the session secret of a
-  bootstrap carrier with `PipeAuth::exporter()`, and the binding of Bound
+  bootstrap carrier with `PipeAuth { exporter: true, ..Default::default() }`, and the binding of Bound
   joins, so that a Hello copied to another connection does not verify.
   TLS 1.2 connections and connections still in their handshake (early data)
   have none, and their joins are not Bound;
@@ -35,8 +35,8 @@ its metadata (source and peer, ALPN identifier, server name, TLS exporter)
 decide whether it reaches the listener, the listener's fallback
 (`ListenerConfig::fallback`, a `zmux::Takeover` of the TLS stream) with the
 bytes read replayed, or neither. Nothing is written above TLS before acceptance, and
-TLS early data is refused. `zmux_rustls::dial` and `zmux_rustls::connect`
-take a `zmux_rustls::Options`: with `Options::with_carrier_credential` (a
+TLS early data is refused. `zmux_rustls::dial`
+takes a `zmux_rustls::Options`: with `Options::with_credential` (a
 `zmux::CarrierCredential` such as `zmux::PrefixAuth`), its prefix goes as the
 client's first bytes.
 
@@ -45,8 +45,8 @@ client's first bytes.
 #     tls: tokio_rustls::client::TlsStream<tokio::net::TcpStream>,
 # ) -> Result<(), Box<dyn std::error::Error>> {
 let mut config = zmux::Config::default();
-config.pipe_auth = zmux::PipeAuth::exporter();
-let session = zmux::Session::connect(zmux_rustls::over_tcp(tls), config).await?;
+config.multipath.pipe_auth = zmux::PipeAuth { exporter: true, ..Default::default() };
+let session = zmux::Session::start(zmux_rustls::over_tcp(tls), zmux::Role::Client, config).await?;
 # Ok(())
 # }
 ```

@@ -1,7 +1,14 @@
 //! Resident bound, LRU eviction and import limits (design Z1, E1–E15).
 
 use super::*;
-use crate::Candidate;
+#[cfg(feature = "tokio")]
+use crate::CarrierOpener;
+#[cfg(not(feature = "tokio"))]
+use crate::blocking::CarrierOpener;
+#[cfg(not(feature = "tokio"))]
+use crate::blocking::control::Candidate;
+#[cfg(feature = "tokio")]
+use crate::control::Candidate;
 use crate::driver::capacity_change::OpenerLifetime;
 
 use super::vectors::cache_vectors;
@@ -26,9 +33,11 @@ fn new_cache(max: usize) -> (CarrierCache, cache_vectors::VectorClock) {
 }
 
 fn candidate() -> Candidate {
-    Candidate::new(KIND, || async {
-        panic!("cache tests do not invoke the opener")
-    })
+    Candidate::new(
+        "test",
+        KIND,
+        CarrierOpener::single(|_| async { panic!("cache tests do not invoke the opener") }),
+    )
 }
 
 fn key(name: &str) -> Key {

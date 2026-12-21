@@ -7,7 +7,7 @@
 //! record never spans messages, so intermediaries that re-chunk the byte
 //! stream (proxies, CDNs) cannot break the framing.
 //!
-//! - [`connect`] and [`dial`] open a WebSocket to a URL and make a session
+//! - [`dial`] opens a WebSocket to a URL and returns a carrier
 //!   or a carrier of it; [`serve`] accepts WebSocket upgrades on a TCP
 //!   listener for a [`Listener`], and [`accept`] upgrades one
 //!   connection inside the application's own server ([`Upgrade`]). With
@@ -34,7 +34,7 @@
 //!   fallback ([`zmux::ListenerConfig::fallback`]), with the bytes read replayed, or answers
 //!   it with `404 Not Found` ([`not_found`]).
 //! - An admission decides on the request head, so a client's credential
-//!   travels in a request header field ([`Options::with_carrier_credential`],
+//!   travels in a request header field ([`Options::with_credential`],
 //!   [`CarrierCredential::header`]): a prefix authentication token in
 //!   `Zmux-Prefix-Auth`, bound to the TLS connection under it where the
 //!   adapter holds that ([`dial_tls`], and [`accept`] with the
@@ -45,9 +45,9 @@
 //!   connection that ends without a Close frame is a carrier error, never a
 //!   clean end. Text messages are a protocol error of the carrier.
 //!
-//! - `wss://`: [`dial_tls`] and [`connect_tls`] with the application's
+//! - `wss://`: [`dial_tls`] with the application's
 //!   `tokio_rustls::TlsConnector`, or [`dial_over`] on a TLS stream the
-//!   application established. [`dial`] and [`connect`] take `ws://`, and
+//!   application established. [`dial`] take `ws://`, and
 //!   with the `wss` feature also `wss://`, through [`dial_tls`] with
 #![cfg_attr(
     feature = "wss",
@@ -65,7 +65,8 @@
 //!
 //! ```no_run
 //! # async fn example() -> Result<(), Box<dyn std::error::Error>> {
-//! let session = zmux_websocket::connect("ws://example.com/zmux", &Default::default(), zmux::Config::default()).await?;
+//! let pipe = zmux_websocket::dial("ws://example.com/zmux", &Default::default()).await?;
+//! let session = zmux::Session::start(pipe, zmux::Role::Client, zmux::Config::default()).await?;
 //! # drop(session);
 //! # Ok(())
 //! # }
@@ -106,6 +107,8 @@ use futures_util::stream::{SplitSink, SplitStream};
 use futures_util::{Sink, Stream, StreamExt};
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, ReadBuf};
 use tokio::net::{TcpListener, TcpStream};
+#[cfg(feature = "wss")]
+use tokio_rustls::rustls;
 use tokio_rustls::rustls::pki_types::ServerName;
 use tokio_tungstenite::WebSocketStream;
 use tokio_tungstenite::tungstenite::Message;
@@ -116,11 +119,11 @@ use tokio_tungstenite::tungstenite::handshake::client::{
 use tokio_tungstenite::tungstenite::handshake::derive_accept_key;
 use tokio_tungstenite::tungstenite::http::{self, HeaderValue};
 use tokio_tungstenite::tungstenite::protocol::{Role, WebSocketConfig};
-use zmux::Prefixed;
 use zmux::adapter::ChunkWrite;
+use zmux::adapter::Prefixed;
 use zmux::adapter::{Admit, Entry, MemoryCharge};
-use zmux::{CarrierCredential, CarrierInfo, ConnectError, Listener, PipeHint, PipeIo, Session};
-use zmux_rustls::{TlsBinding, TlsConnection};
+use zmux::{CarrierCredential, CarrierInfo, Listener, PipeHint, PipeIo};
+use zmux_rustls::{Input, TlsBinding, TlsConnection};
 
 pub(crate) const PROTOCOL_HEADER: &str = "Sec-WebSocket-Protocol";
 
@@ -132,13 +135,14 @@ pub fn pipe<S>(ws: WebSocketStream<S>, protocol: Option<String>) -> PipeIo
 where
     S: AsyncRead + AsyncWrite + Unpin + Send + 'static,
 {
-    pipe_with_reservation(ws, protocol, None)
+    pipe_with_reservation(ws, protocol, None, None)
 }
 
 fn pipe_with_reservation<S>(
     ws: WebSocketStream<S>,
     protocol: Option<String>,
     memory: Option<MemoryCharge>,
+    input: Option<zmux_http_head::InputCheck>,
 ) -> PipeIo
 where
     S: AsyncRead + AsyncWrite + Unpin + Send + 'static,
@@ -147,6 +151,7 @@ where
     let memory = memory.map(Arc::new);
     let io = PipeIo::from_chunk_halves(
         Reader {
+            input,
             stream,
             _memory: memory.clone(),
         },
@@ -167,7 +172,7 @@ where
 /// A carrier over a new WebSocket to `request` (a `ws://` URL, or a request
 /// with headers of the host's): the subprotocols default to
 /// [`zmux::alpn_protocols`], and the header field of
-/// [`Options::with_carrier_credential`] is added (given no exporter: there is no TLS).
+/// [`Options::with_credential`] is added (given no exporter: there is no TLS).
 /// Over plain TCP, a pipe that zmux fails is aborted without a Close
 /// frame. A `wss://` request goes over TLS as with [`dial_tls`], with the
 #[cfg_attr(
@@ -339,7 +344,7 @@ async fn dial_once(
         .to_owned();
     let port = uri.port_u16().unwrap_or(if secure { 443 } else { 80 });
     if !secure {
-        let tcp = TcpStream::connect((host.as_str(), port)).await?;
+        let tcp = zmux::__private::connect_tcp((host.as_str(), port)).await?;
         let _ = tcp.set_nodelay(true);
         let socket = tcp_dup(&tcp);
         let request = offer(request, options, &CarrierInfo::new())?;
@@ -356,7 +361,7 @@ async fn dial_once(
     };
     let name = ServerName::try_from(host.clone())
         .map_err(|e| io::Error::new(io::ErrorKind::InvalidInput, e))?;
-    let tcp = TcpStream::connect((host.as_str(), port)).await?;
+    let tcp = zmux::__private::connect_tcp((host.as_str(), port)).await?;
     let _ = tcp.set_nodelay(true);
     let socket = tcp_dup(&tcp);
     let peer = tcp.peer_addr().ok();
@@ -419,7 +424,7 @@ where
     S: AsyncRead + AsyncWrite + Unpin + Send + 'static,
 {
     let (ws, response) =
-        tokio_tungstenite::client_async_with_config(request, io, Some(ws_config()))
+        tokio_tungstenite::client_async_with_config(request, Input(io), Some(ws_config()))
             .await
             .map_err(|e| match e {
                 // The server or an intermediary answered without upgrading.
@@ -488,8 +493,7 @@ pub async fn dial_tls(
     deprecated,
     reason = "ring is the crate's TLS backend (no C toolchain); its provider lacks post-quantum groups, which rustls flags"
 )]
-pub fn tls_connector(roots: tokio_rustls::rustls::RootCertStore) -> tokio_rustls::TlsConnector {
-    use tokio_rustls::rustls;
+pub fn tls_connector(roots: rustls::RootCertStore) -> tokio_rustls::TlsConnector {
     let mut config = rustls::ClientConfig::builder_with_provider(Arc::new(
         rustls::crypto::ring::default_provider(),
     ))
@@ -506,33 +510,14 @@ pub fn tls_connector(roots: tokio_rustls::rustls::RootCertStore) -> tokio_rustls
 fn default_tls_connector() -> &'static tokio_rustls::TlsConnector {
     static CONNECTOR: std::sync::OnceLock<tokio_rustls::TlsConnector> = std::sync::OnceLock::new();
     CONNECTOR.get_or_init(|| {
-        tls_connector(tokio_rustls::rustls::RootCertStore {
+        tls_connector(rustls::RootCertStore {
             roots: webpki_roots::TLS_SERVER_ROOTS.to_vec(),
         })
     })
 }
 
-/// Establishes a session over a new WebSocket over TLS ([`dial_tls`], then
-/// [`Session::connect`]).
-///
-/// # Errors
-///
-/// [`ConnectError::Io`] with an error of [`dial_tls`], and the errors of
-/// [`Session::connect`].
-pub async fn connect_tls(
-    request: impl IntoClientRequest + Unpin,
-    tls: &tokio_rustls::TlsConnector,
-    options: &Options,
-    config: impl Into<Arc<zmux::Config>>,
-) -> Result<Session, ConnectError> {
-    let io = dial_tls(request, tls, options)
-        .await
-        .map_err(|e| ConnectError::Io(Arc::new(e)))?;
-    Session::connect(io, config).await
-}
-
 /// The request with the offered subprotocols unless it names its own, and
-/// the header field of [`Options::with_carrier_credential`] for a carrier with metadata
+/// the header field of [`Options::with_credential`] for a carrier with metadata
 /// `info`.
 fn offer(
     request: impl IntoClientRequest + Unpin,
@@ -546,7 +531,7 @@ fn offer(
         let value = HeaderValue::from_str(&offer).map_err(io::Error::other)?;
         request.headers_mut().insert(PROTOCOL_HEADER, value);
     }
-    if let Some(c) = &options.carrier_credential {
+    if let Some(c) = &options.credential {
         let (name, value) = c.header(info)?;
         let name = http::HeaderName::from_bytes(name.as_bytes())
             .map_err(|e| io::Error::new(io::ErrorKind::InvalidInput, e))?;
@@ -575,24 +560,6 @@ fn with_socket(io: PipeIo, socket: Option<SocketDup>) -> PipeIo {
     #[cfg(not(any(unix, windows)))]
     let _ = socket;
     io
-}
-
-/// Establishes a session over a new WebSocket ([`dial`], then
-/// [`Session::connect`]).
-///
-/// # Errors
-///
-/// [`ConnectError::Io`] with an error of [`dial`], and the errors of
-/// [`Session::connect`].
-pub async fn connect(
-    request: impl IntoClientRequest + Unpin,
-    options: &Options,
-    config: impl Into<Arc<zmux::Config>>,
-) -> Result<Session, ConnectError> {
-    let io = dial(request, options)
-        .await
-        .map_err(|e| ConnectError::Io(Arc::new(e)))?;
-    Session::connect(io, config).await
 }
 
 /// What became of an upgrade request ([`accept`]).
@@ -751,7 +718,7 @@ async fn accept_routed<S, I>(
     info: I,
     listener: &Listener,
     options: &Options,
-) -> io::Result<(Upgrade<S>, Option<zmux::adapter::RequestFallback>)>
+) -> io::Result<(Upgrade<S>, Option<zmux::__private::RequestFallback>)>
 where
     S: AsyncRead + AsyncWrite + Unpin + Send + 'static,
     I: FnOnce(&S) -> CarrierInfo,
@@ -815,7 +782,7 @@ where
         }
         _ => return Ok((Upgrade::Ended, None)),
     }
-    let memory = listener.adapter().reserve_memory(WS_WORKSPACE)?;
+    let memory = entry.reserve_memory(WS_WORKSPACE)?;
     let selected = upgrade
         .protocol
         .as_ref()
@@ -837,10 +804,11 @@ where
     };
     flushed?;
     let rest = buf[head_len..].to_vec();
-    let ws = WebSocketStream::from_partially_read(io, rest, Role::Server, Some(ws_config())).await;
+    let ws = WebSocketStream::from_partially_read(Input(io), rest, Role::Server, Some(ws_config()))
+        .await;
     Ok((
         Upgrade::Upgraded(Upgraded {
-            pipe: pipe_with_reservation(ws, upgrade.protocol, Some(memory)),
+            pipe: pipe_with_reservation(ws, upgrade.protocol, Some(memory), None),
             entry,
         }),
         None,
@@ -952,7 +920,7 @@ fn parse_upgrade(head: &[u8], options: &Options) -> Option<UpgradeRequest> {
 
 /// Serves WebSocket upgrades on a TCP listener until `listener` is
 /// closed: each connection, in a task of its own and as a setup of
-/// [`Listener::serve_connections`] (within the listener's
+/// [`zmux::adapter::ListenerAdapter::serve_connections`] (within the listener's
 /// `handshake_timeout`), has the PROXY protocol header
 /// of an intermediary the listener trusts to send it read first
 /// ([`zmux::adapter::proxied_source`]: the client it reports is the source, a
@@ -1025,25 +993,23 @@ async fn serve_over<C, S, SF>(
     let shared = Arc::new((options, trusted, setup));
     let upgrade = {
         let listener = listener.clone();
-        move |(mut conn, peer): (TcpStream, SocketAddr)| {
+        move |(mut conn, peer): (TcpStream, SocketAddr), guard: zmux::adapter::SetupGuard| {
             let (shared, listener) = (shared.clone(), listener.clone());
             async move {
                 let (options, trusted, setup) = &*shared;
                 let _ = conn.set_nodelay(true);
                 let socket = tcp_dup(&conn);
-                let Ok(source) = zmux::adapter::proxied_source(&mut conn, peer, trusted).await
-                else {
-                    listener.adapter().count_setup_failure();
-                    return Err(());
-                };
-                let entry = listener.adapter().enter(peer, Some(source)).ok_or(())?;
+                let source = zmux::adapter::proxied_source(&mut conn, peer, trusted)
+                    .await
+                    .map_err(drop)?;
+                let entry = guard.enter(peer, Some(source)).ok_or(())?;
                 // A failed handshake or upgrade counts with the entry.
                 let conn = setup(conn).await.map_err(drop)?;
                 let binding = binding(&conn);
                 let (upgraded, outcome) = accept_routed(conn, entry, info, &listener, options)
                     .await
                     .map_err(drop)?;
-                Ok((upgraded, socket, source, binding, outcome))
+                Ok::<_, ()>((upgraded, socket, source, binding, outcome))
             }
         }
     };
@@ -1053,7 +1019,7 @@ async fn serve_over<C, S, SF>(
         _,
         _,
         Option<TlsBinding>,
-        Option<zmux::adapter::RequestFallback>,
+        Option<zmux::__private::RequestFallback>,
     )| async move {
         match upgraded {
             Upgrade::Upgraded(carrier) => {
@@ -1095,6 +1061,7 @@ async fn serve_over<C, S, SF>(
         }
     };
     listener
+        .adapter()
         .serve_connections(|| async { Some(tcp.accept().await) }, upgrade, served)
         .await;
 }
@@ -1116,7 +1083,7 @@ async fn serve_over<C, S, SF>(
 pub struct Options {
     protocols: Vec<String>,
     no_subprotocol: bool,
-    carrier_credential: Option<Arc<dyn CarrierCredential>>,
+    credential: Option<Arc<dyn CarrierCredential>>,
     max_request_head: usize,
     max_redirects: usize,
     timeout: std::time::Duration,
@@ -1128,7 +1095,9 @@ pub const DEFAULT_MAX_REQUEST_HEAD: usize = 16 << 10;
 impl Default for Options {
     /// `qmux-02`, with its alias `qmux-01`; no admission.
     fn default() -> Self {
-        Self::for_protocol(String::from_utf8_lossy(zmux::proto::ident::DEFAULT_ALPN).into_owned())
+        Self::for_protocol(
+            String::from_utf8_lossy(zmux::__private::ident::DEFAULT_ALPN).into_owned(),
+        )
     }
 }
 
@@ -1144,7 +1113,7 @@ impl Options {
     pub fn for_application(application: &str) -> Self {
         Self::for_protocol(format!(
             "{}.{application}",
-            String::from_utf8_lossy(zmux::proto::ident::DEFAULT_ALPN)
+            String::from_utf8_lossy(zmux::__private::ident::DEFAULT_ALPN)
         ))
     }
 
@@ -1154,7 +1123,7 @@ impl Options {
         Self {
             protocols: vec![id.into()],
             no_subprotocol: false,
-            carrier_credential: None,
+            credential: None,
             max_request_head: DEFAULT_MAX_REQUEST_HEAD,
             max_redirects: DEFAULT_MAX_REDIRECTS,
             timeout: zmux::adapter::DIAL_TIMEOUT,
@@ -1180,8 +1149,8 @@ impl Options {
     /// With the credential a client presents in a request header field
     /// ([`CarrierCredential::header`]), such as a prefix authentication token.
     #[must_use]
-    pub fn with_carrier_credential(mut self, credential: Arc<dyn CarrierCredential>) -> Self {
-        self.carrier_credential = Some(credential);
+    pub fn with_credential(mut self, credential: Arc<dyn CarrierCredential>) -> Self {
+        self.credential = Some(credential);
         self
     }
 
@@ -1245,7 +1214,7 @@ impl Options {
         let aliases = self
             .protocols
             .iter()
-            .filter_map(|p| zmux::proto::ident::alpn_alias(p.as_bytes()))
+            .filter_map(|p| zmux::__private::ident::alpn_alias(p.as_bytes()))
             .map(|a| String::from_utf8_lossy(&a).into_owned());
         self.protocols.iter().cloned().chain(aliases).collect()
     }
@@ -1268,7 +1237,7 @@ impl Options {
     /// these, in order, that the client offered as it is or as its alias;
     /// the identifier as it is when both were offered.
     pub(crate) fn select(&self, offered: &[String]) -> Option<String> {
-        zmux::proto::ident::select_alpn(
+        zmux::__private::ident::select_alpn(
             self.protocols.iter().map(String::as_bytes),
             offered.iter().map(String::as_bytes),
         )
@@ -1298,7 +1267,7 @@ pub(crate) fn ws_config() -> WebSocketConfig {
 }
 
 const WS_MESSAGE: usize = {
-    let size = zmux::proto::params::ZMUX_MAX_RECORD_SIZE + 1;
+    let size = zmux::__private::params::ZMUX_MAX_RECORD_SIZE + 1;
     assert!(size <= usize::MAX as u64);
     #[expect(
         clippy::cast_possible_truncation,
@@ -1337,6 +1306,7 @@ type SocketDup = ();
 
 /// The receiving half: one binary message per read.
 struct Reader<S> {
+    input: Option<zmux_http_head::InputCheck>,
     stream: SplitStream<WebSocketStream<S>>,
     _memory: Option<Arc<MemoryCharge>>,
 }
@@ -1348,7 +1318,11 @@ impl<S: AsyncRead + AsyncWrite + Unpin> AsyncRead for Reader<S> {
         buf: &mut ReadBuf<'_>,
     ) -> Poll<io::Result<()>> {
         loop {
-            let msg = match ready!(Pin::new(&mut self.stream).poll_next(cx)) {
+            let reader = &mut *self;
+            let next = zmux_http_head::InputCheck::poll(reader.input.as_ref(), || {
+                Pin::new(&mut reader.stream).poll_next(cx)
+            });
+            let msg = match ready!(next) {
                 // The end of the stream without a Close frame is reported
                 // as an error by tungstenite; a Close frame is the end.
                 None | Some(Ok(Message::Close(_))) => return Poll::Ready(Ok(())),
@@ -1471,13 +1445,13 @@ impl<S: AsyncRead + AsyncWrite + Unpin + Send> ChunkWrite for Writer<S> {
     }
 }
 
-/// A [`zmux::Candidate`] of [`zmux::CarrierKind::WebSocket`] for carrier
+/// A [`zmux::control::Candidate`] of [`zmux::CarrierKind::WebSocket`] for carrier
 /// modes: a WebSocket to `url` (`ws://` or `wss://`, its target the
 /// endpoint's) over a connection that `connect` makes, plain TCP or TLS
 /// ([`dial_over`]). A redirect is followed when it keeps the scheme, host
 /// and port (the connection is `connect`'s), and later carriers start at
 /// the URL it led to; one that fails starts at `url` again.
-pub fn candidate<C, F, S>(connect: C, url: &str, options: &Options) -> zmux::Candidate
+pub fn candidate<C, F, S>(connect: C, url: &str, options: &Options) -> zmux::control::Candidate
 where
     C: Fn() -> F + Send + Sync + 'static,
     F: Future<Output = io::Result<S>> + Send + 'static,
@@ -1487,43 +1461,52 @@ where
     let target = Arc::new(zmux::HttpTarget::new(url));
     let options = Arc::new(options.clone());
     let named = target.clone();
-    zmux::Candidate::new(zmux::CarrierKind::WebSocket, move || {
-        let (connect, target, options) = (connect.clone(), target.clone(), options.clone());
-        async move {
-            let request = target
-                .url()
-                .into_client_request()
-                .map_err(io::Error::other)?;
-            let scheme = request.uri().scheme().cloned();
-            let dialed = follow(request, &options, |r| {
-                let (connect, options, scheme) = (connect.clone(), options.clone(), scheme.clone());
-                async move {
-                    if r.uri().scheme() != scheme.as_ref() {
-                        return Err(Hop::Failed(
-                            RedirectError::new(
-                                0,
-                                r.uri().to_string(),
-                                "another scheme over the same connection",
-                            )
-                            .into(),
-                        ));
-                    }
-                    let request = offer(r, &options, &CarrierInfo::new())?;
-                    upgrade_over(connect().await?, request).await
-                }
-            })
-            .await;
-            match &dialed {
-                Ok((_, last)) => target.redirected(&last.to_string()),
-                Err(_) => target.reset(),
+    zmux::control::Candidate::new(
+        zmux::CarrierKind::WebSocket.name(),
+        zmux::CarrierKind::WebSocket,
+        zmux::CarrierOpener::single(move |request| {
+            let mut options = options.clone();
+            if options.credential.is_none() {
+                Arc::make_mut(&mut options).credential = request.credential;
             }
-            dialed.map(|(io, _)| io)
-        }
-    })
+            let (connect, target, options) = (connect.clone(), target.clone(), options.clone());
+            async move {
+                let request = target
+                    .url()
+                    .into_client_request()
+                    .map_err(io::Error::other)?;
+                let scheme = request.uri().scheme().cloned();
+                let dialed = follow(request, &options, |r| {
+                    let (connect, options, scheme) =
+                        (connect.clone(), options.clone(), scheme.clone());
+                    async move {
+                        if r.uri().scheme() != scheme.as_ref() {
+                            return Err(Hop::Failed(
+                                RedirectError::new(
+                                    0,
+                                    r.uri().to_string(),
+                                    "another scheme over the same connection",
+                                )
+                                .into(),
+                            ));
+                        }
+                        let request = offer(r, &options, &CarrierInfo::new())?;
+                        upgrade_over(connect().await?, request).await
+                    }
+                })
+                .await;
+                match &dialed {
+                    Ok((_, last)) => target.redirected(&last.to_string()),
+                    Err(_) => target.reset(),
+                }
+                dialed.map(|(io, _)| io)
+            }
+        }),
+    )
     .with_target(named)
 }
 
-/// A [`zmux::Candidate`] of [`zmux::CarrierKind::WebSocket`] over TLS to a
+/// A [`zmux::control::Candidate`] of [`zmux::CarrierKind::WebSocket`] over TLS to a
 /// `wss://` `url` ([`dial_tls`]): later carriers start at the URL
 /// redirects led the last one to, and one that fails starts at `url`
 /// again.
@@ -1532,25 +1515,33 @@ pub fn candidate_tls(
     url: &str,
     tls: tokio_rustls::TlsConnector,
     options: &Options,
-) -> zmux::Candidate {
+) -> zmux::control::Candidate {
     let target = Arc::new(zmux::HttpTarget::new(url));
     let options = Arc::new(options.clone());
     let named = target.clone();
-    zmux::Candidate::new(zmux::CarrierKind::WebSocket, move || {
-        let (target, tls, options) = (target.clone(), tls.clone(), options.clone());
-        async move {
-            let request = target
-                .url()
-                .into_client_request()
-                .map_err(io::Error::other)?;
-            let dialed = dial_following(request, Some(&tls), &options).await;
-            match &dialed {
-                Ok((_, last)) => target.redirected(&last.to_string()),
-                Err(_) => target.reset(),
+    zmux::control::Candidate::new(
+        zmux::CarrierKind::WebSocket.name(),
+        zmux::CarrierKind::WebSocket,
+        zmux::CarrierOpener::single(move |request| {
+            let mut options = options.clone();
+            if options.credential.is_none() {
+                Arc::make_mut(&mut options).credential = request.credential;
             }
-            dialed.map(|(io, _)| io)
-        }
-    })
+            let (target, tls, options) = (target.clone(), tls.clone(), options.clone());
+            async move {
+                let request = target
+                    .url()
+                    .into_client_request()
+                    .map_err(io::Error::other)?;
+                let dialed = dial_following(request, Some(&tls), &options).await;
+                match &dialed {
+                    Ok((_, last)) => target.redirected(&last.to_string()),
+                    Err(_) => target.reset(),
+                }
+                dialed.map(|(io, _)| io)
+            }
+        }),
+    )
     .with_target(named)
 }
 

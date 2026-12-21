@@ -14,8 +14,7 @@ use super::error::Error;
 use super::params::ZMUX_MAX_RECORD_SIZE;
 use super::record::Framing;
 
-/// The encoded `QX_TRANSPORT_PARAMETERS` type that starts a session
-/// ([`crate::proto::draft`]).
+/// The encoded `QX_TRANSPORT_PARAMETERS` type that starts a session.
 pub const SESSION_PREFIX: [u8; 8] = CURRENT.session_prefix();
 /// The first byte of a Join Hello.
 pub const JOIN_FIRST_BYTE: u8 = 0x02;
@@ -209,7 +208,7 @@ impl Classifier {
     }
 }
 
-/// The default ALPN identifier ([`crate::proto::draft`]).
+/// The default ALPN identifier.
 pub const DEFAULT_ALPN: &[u8] = CURRENT.alpn.as_bytes();
 
 /// The draft's identifier and its alias, each with its `-NN` suffix:
@@ -251,7 +250,7 @@ impl AliasRule {
 }
 
 /// The alias of a configured ALPN identifier, for a draft whose codepoints an earlier draft
-/// shares ([`crate::proto::draft::Draft::alpn_alias`]): for QMux-02, `qmux-01` for `qmux-02`,
+/// shares. For QMux-02, `qmux-01` for `qmux-02`,
 /// `qmux-01.<application>` for `qmux-02.<application>`, `<name>-01` for any other `<name>-02`,
 /// and no alias otherwise. A client may offer the aliases after its configured identifiers.
 #[must_use]

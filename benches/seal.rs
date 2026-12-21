@@ -7,7 +7,7 @@ use std::hint::black_box;
 use std::time::Duration;
 
 use criterion::{BenchmarkId, Criterion, Throughput, criterion_group, criterion_main};
-use zmux::proto::seal::{Opener, Sealer, aes_256_gcm, chacha20_poly1305};
+use zmux::__private::seal::{Opener, Sealer, aes_256_gcm, chacha20_poly1305};
 
 fn records(c: &mut Criterion) {
     let mut g = c.benchmark_group("sealed_record");
@@ -43,7 +43,7 @@ fn records(c: &mut Criterion) {
     // The drivers' framing: a record sealed, written and read back through
     // the sans-IO Sealed halves, 16 KiB at a time.
     for size in [1024usize, 16 * 1024] {
-        use zmux::proto::seal::{Framing, SealedRead, SealedReader, SealedWriter};
+        use zmux::__private::seal::{Framing, SealedRead, SealedReader, SealedWriter};
         let plain = vec![0x42u8; size];
         g.throughput(Throughput::Bytes(size as u64));
         g.bench_with_input(BenchmarkId::new("framed", size), &size, |b, _| {

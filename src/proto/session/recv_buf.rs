@@ -140,16 +140,6 @@ mod loans {
                 .peak
         }
 
-        #[cfg(all(any(feature = "tokio", feature = "blocking"), not(loom)))]
-        pub(in crate::proto::session) fn lend(
-            self: &Arc<Self>,
-            backing: Backing,
-            bytes: impl FnOnce() -> Bytes,
-        ) -> Option<Bytes> {
-            let loan = self.acquire(backing)?;
-            Some(loan.attach(bytes()))
-        }
-
         pub(in crate::proto::session) fn acquire(
             self: &Arc<Self>,
             backing: Backing,

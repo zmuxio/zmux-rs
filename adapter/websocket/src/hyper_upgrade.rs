@@ -16,7 +16,7 @@ use tokio_tungstenite::tungstenite::protocol::Role;
 use zmux::adapter::{Admit, AdmitIo};
 use zmux::{CarrierInfo, Listener, PipeHint, PipeIo};
 
-use crate::{Options, PROTOCOL_HEADER, pipe, ws_config};
+use crate::{Options, PROTOCOL_HEADER, pipe_with_reservation, ws_config};
 
 /// The carrier of an upgrade, once hyper has upgraded the connection (or
 /// HTTP/2 stream) and the carrier passed the rest of its admission
@@ -194,6 +194,10 @@ where
     if let Some(Ok(p)) = protocol.as_deref().map(HeaderValue::from_str) {
         h.insert(PROTOCOL_HEADER, p);
     }
+    let input = parts
+        .extensions
+        .get::<zmux_http_head::InputCheck>()
+        .cloned();
     let binding = parts.extensions.get::<zmux_rustls::TlsBinding>().cloned();
     let flush = (parts.method == Method::CONNECT
         && matches!(admit, Admit::TakeOver(_) | Admit::Defer))
@@ -220,7 +224,7 @@ where
                 Some(ws_config()),
             )
             .await;
-            let io = pipe(ws, protocol);
+            let io = pipe_with_reservation(ws, protocol, None, input);
             let io = match &binding {
                 Some(b) => b.apply(io),
                 None => io,

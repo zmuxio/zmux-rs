@@ -35,8 +35,8 @@
 //! taken on the first bytes of the connection's first bidirectional
 //! stream, and the connection's streams reach the listener only once it
 //! accepted. A client presents its [`CarrierCredential`] there
-//! ([`Options::with_carrier_credential`], used by [`dial`] and [`connect`]), or
-//! sends those bytes itself with [`Carrier::open_pipe_with_prefix`].
+//! ([`Options::with_credential`], used by [`dial`] and [`connect`]), or
+//! sends those bytes itself with [`Carrier::open_pipe`].
 //!
 //! A [`Carrier`] takes a whole established connection: a pipe is one
 //! bidirectional stream of it ([`Carrier::open_pipe`],
@@ -62,7 +62,7 @@
 //!   [`Options::transport_config`] enables QUIC datagrams; the datagrams of
 //!   a connection that carries pipes belong to zmux;
 //! - its TLS 1.3 exporter (RFC 9001 Section 4), shared by its streams: the
-//!   session secret of a bootstrap pipe with [`zmux::PipeAuth::exporter`], and
+//!   session secret of a bootstrap pipe with [`zmux::PipeAuth#structfield.exporter`], and
 //!   the binding of Bound joins. A
 //!   connection whose handshake had not completed when the carrier was made
 //!   (0-RTT) has none. The exporter does not keep the connection: once it
@@ -95,9 +95,9 @@
 //! let mut endpoint = quinn::Endpoint::client("0.0.0.0:0".parse()?)?;
 //! endpoint.set_default_client_config(zmux_quinn::client_config(tls, &opts)?);
 //! let mut config = Config::default();
-//! config.pipe_auth = PipeAuth::exporter();
-//! let addr = "192.0.2.1:443".parse()?;
-//! let session = zmux_quinn::connect(&endpoint, addr, "example.com", &opts, config).await?;
+//! config.multipath.pipe_auth = PipeAuth { exporter: true, ..Default::default() };
+//! let addr = ("example.com", 443);
+//! let (session, _) = zmux_quinn::connect(&endpoint, addr, "example.com", &opts, config).await?;
 //! # drop(session);
 //! # Ok(())
 //! # }
@@ -129,9 +129,10 @@ use bytes::Bytes;
 use quinn::rustls;
 use quinn::{Connection, Endpoint, VarInt};
 use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
+use zmux::ApplicationErrorCode;
+use zmux::CarrierConnId;
 use zmux::adapter::Entry;
-use zmux::adapter::{CarrierConnId, ChannelDemux, MemoryCharge};
-use zmux::proto::ApplicationErrorCode;
+use zmux::adapter::{ChannelDemux, MemoryCharge};
 use zmux::{
     CarrierCredential, CarrierInfo, ConnectError, Listener, PipeHint, PipeIo, Session, Takeover,
 };
@@ -258,8 +259,8 @@ pub struct Options {
     /// QUIC 0-RTT (off by default; [`Options::with_zero_rtt`]).
     pub zero_rtt: Option<ParameterMemory>,
     /// Client: the credential presented to a server's admission
-    /// (none by default; [`Options::with_carrier_credential`]).
-    pub carrier_credential: Option<Arc<dyn CarrierCredential>>,
+    /// (none by default; [`Options::with_credential`]).
+    pub credential: Option<Arc<dyn CarrierCredential>>,
     /// Client: the bound on a dial, from the QUIC connect to the first
     /// stream opened and its prefix written (default
     /// [`zmux::adapter::DIAL_TIMEOUT`], 10 s); one not done within it fails
@@ -276,7 +277,7 @@ impl Default for Options {
         Self {
             windows: LaneWindows::default(),
             zero_rtt: None,
-            carrier_credential: None,
+            credential: None,
             timeout: zmux::adapter::DIAL_TIMEOUT,
             plain_qmux_resumption: false,
         }
@@ -312,7 +313,7 @@ pub struct ParameterMemory {
 #[derive(Debug, Default)]
 struct Memory {
     /// The parameters by name, with the sequence number of their setting.
-    by_name: HashMap<String, (u64, zmux::proto::params::TransportParameters)>,
+    by_name: HashMap<String, (u64, zmux::__private::params::TransportParameters)>,
     next: u64,
     /// The most names kept (`None`: no bound).
     capacity: Option<usize>,
@@ -336,7 +337,7 @@ impl ParameterMemory {
 
     /// The parameters kept for `server_name`.
     #[must_use]
-    pub fn get(&self, server_name: &str) -> Option<zmux::proto::params::TransportParameters> {
+    pub fn get(&self, server_name: &str) -> Option<zmux::__private::params::TransportParameters> {
         self.lock()
             .by_name
             .get(server_name)
@@ -344,7 +345,7 @@ impl ParameterMemory {
     }
 
     /// Keeps `tp` for `server_name`.
-    pub fn set(&self, server_name: &str, tp: zmux::proto::params::TransportParameters) {
+    pub fn set(&self, server_name: &str, tp: zmux::__private::params::TransportParameters) {
         let mut m = self.lock();
         let seq = m.next;
         m.next += 1;
@@ -390,7 +391,7 @@ impl ParameterMemory {
     }
 }
 
-/// What became of the 0-RTT data of a session [`connect_with_report`]
+/// What became of the 0-RTT data of a session [`connect`]
 /// established, for diagnostics and metrics. Cheap to clone; read it at any
 /// time: the outcome is known once the server answered the handshake.
 #[derive(Clone, Default)]
@@ -493,7 +494,7 @@ impl Options {
     /// issues, and so all the 0-RTT data it accepts, belongs to a plain
     /// QMux resumption context: the endpoint serves plain QMux clients
     /// alone under its ticket keys. This is the carrier's evidence that lets
-    /// a plain QMux client open streams in 0-RTT (SPEC.md Section 6.1);
+    /// a plain QMux client open streams in 0-RTT;
     /// without it the context is unknown and 0-RTT data carries no
     /// application frame, closing the session with `PROTOCOL_VIOLATION`.
     #[must_use]
@@ -509,8 +510,8 @@ impl Options {
     /// admits connections ([`serve`]). Such a connection sends no
     /// 0-RTT data.
     #[must_use]
-    pub fn with_carrier_credential(mut self, credential: Arc<dyn CarrierCredential>) -> Self {
-        self.carrier_credential = Some(credential);
+    pub fn with_credential(mut self, credential: Arc<dyn CarrierCredential>) -> Self {
+        self.credential = Some(credential);
         self
     }
 
@@ -596,8 +597,8 @@ pub fn server_config(
 /// A carrier over a new connection of `endpoint` (its default client
 /// configuration) to `addr`, verified for `server_name`: a stream of the
 /// connection, which carries the pipe's lanes and stays open while the
-/// pipe is used, starting with the prefix of [`Options::carrier_credential`]. For
-/// [`zmux::SessionController`] and [`Session::begin_change`]; to reach the
+/// pipe is used, starting with the prefix of [`Options::credential`]. For
+/// [`zmux::control::SessionController`] and `session.membership().begin_change(...)`; to reach the
 /// connection itself, make it and its carrier ([`Carrier::new`])
 /// instead.
 ///
@@ -609,84 +610,26 @@ pub fn server_config(
 /// [`Options::timeout`].
 pub async fn dial(
     endpoint: &Endpoint,
-    addr: std::net::SocketAddr,
+    addr: impl tokio::net::ToSocketAddrs,
     server_name: &str,
     options: &Options,
 ) -> io::Result<PipeIo> {
-    let connecting = endpoint
-        .connect(addr, server_name)
-        .map_err(|e| io::Error::new(io::ErrorKind::InvalidInput, e))?;
-    zmux::adapter::within(options.timeout, async {
-        let conn = connecting.await.map_err(io::Error::other)?;
-        first_pipe(conn, options).await
-    })
-    .await
+    acquire(endpoint, addr, server_name, options, None)
+        .await
+        .map(|(pipe, _)| pipe)
 }
 
 /// The first pipe of an established connection, the credential's prefix
 /// first.
 async fn first_pipe(conn: Connection, options: &Options) -> io::Result<PipeIo> {
-    let prefix = match &options.carrier_credential {
+    let prefix = match &options.credential {
         Some(c) => Some(c.prefix(&Handshake::of(&conn).carrier_info(&conn))?),
         None => None,
     };
     let carrier = Carrier::start(conn, None, options, None, options.windows.receive_window());
-    match prefix {
-        Some(p) => carrier.open_pipe_with_prefix(&p).await,
-        None => carrier.open_pipe().await,
-    }
-}
-
-/// Establishes a session over a new connection ([`dial`], then
-/// [`Session::connect`]). With [`Options::with_zero_rtt`], no
-/// [`Options::carrier_credential`] and carrier early data allowed in
-/// `config`, a connection that resumes a plain QMux TLS session whose
-/// parameters the memory holds sends the session's
-/// first records as 0-RTT data and returns at once; if the server rejects
-/// 0-RTT, the session writes everything again on a new stream once the
-/// handshake completed. A session with a plain QMux peer stores the
-/// server's parameters in the memory. [`connect_with_report`]
-/// also tells whether 0-RTT was used.
-///
-/// The whole 0-RTT flow (a client that both sends and allows replay):
-///
-/// ```no_run
-/// # async fn f(endpoint: quinn::Endpoint, addr: std::net::SocketAddr) -> Result<(), Box<dyn std::error::Error>> {
-/// use zmux::{Config, EarlyData};
-/// use zmux_quinn::{Options, ParameterMemory};
-///
-/// // Use an endpoint and TLS resumption store dedicated to plain QMux peers.
-/// let options = Options::new().with_zero_rtt(ParameterMemory::with_capacity(1024));
-/// let mut config = Config::default();
-/// // Only for requests whose effect may happen twice: 0-RTT can be replayed.
-/// config.early_data = EarlyData::default().with_carrier_early_data(true);
-///
-/// // The first connection learns the server's parameters (1-RTT); later
-/// // ones resume TLS and send their first records in 0-RTT.
-/// let (session, zero_rtt) =
-///     zmux_quinn::connect_with_report(&endpoint, addr, "example.com", &options, config.clone())
-///         .await?;
-/// let (send, recv) = session.open_bi().await?;
-/// // ... write the request, read the response ...
-/// # drop((send, recv));
-/// println!("0-RTT sent {}, rewritten {}", zero_rtt.sent(), zero_rtt.rewritten());
-/// # Ok(()) }
-/// ```
-///
-/// # Errors
-///
-/// [`ConnectError::Io`] when the connection or its first stream fails (as
-/// [`dial`]), and the errors of [`Session::connect`].
-pub async fn connect(
-    endpoint: &Endpoint,
-    addr: std::net::SocketAddr,
-    server_name: &str,
-    options: &Options,
-    config: impl Into<Arc<zmux::Config>>,
-) -> Result<Session, ConnectError> {
-    connect_with_report(endpoint, addr, server_name, options, config)
+    carrier
+        .open_pipe(prefix.as_deref().unwrap_or_default())
         .await
-        .map(|(session, _)| session)
 }
 
 /// [`connect`], also returning what became of its 0-RTT data.
@@ -694,10 +637,10 @@ pub async fn connect(
 /// # Errors
 ///
 /// [`ConnectError::Io`] when the connection or its first stream fails (as
-/// [`dial`]), and the errors of [`Session::connect`].
-pub async fn connect_with_report(
+/// [`dial`]), and the errors of [`Session::start`].
+pub async fn connect(
     endpoint: &Endpoint,
-    addr: std::net::SocketAddr,
+    addr: impl tokio::net::ToSocketAddrs,
     server_name: &str,
     options: &Options,
     config: impl Into<Arc<zmux::Config>>,
@@ -708,89 +651,126 @@ pub async fn connect_with_report(
     let memory = options
         .zero_rtt
         .clone()
-        .filter(|_| config.early_data.carrier_early_data && options.carrier_credential.is_none());
-    let mut connecting = endpoint
-        .connect(addr, server_name)
-        .map_err(|e| io_err(io::Error::new(io::ErrorKind::InvalidInput, e)))?;
-    if let Some(remembered) = memory
-        .as_ref()
-        .and_then(|m| m.get(server_name))
-        .filter(zmux::proto::params::TransportParameters::is_plain_qmux)
-    {
-        match connecting.into_0rtt() {
-            Ok((conn, accepted)) => {
-                let carrier =
-                    Carrier::start(conn, None, options, None, options.windows.receive_window());
-                let (send, recv) = zmux::adapter::within(options.timeout, async {
-                    carrier.inner.conn.open_bi().await.map_err(io::Error::other)
-                })
-                .await
-                .map_err(io_err)?;
-                if !recv.is_0rtt() {
-                    // The handshake completed before the stream was opened: the stream
-                    // is a 1-RTT one and nothing goes as 0-RTT data. Rewriting after a
-                    // rejection would start the session a second time on another stream.
-                    let pipe = carrier.inner.pipe(
-                        Send::new(QuinnSend::new(send)),
-                        Recv::new(QuinnRecv::new(recv)),
-                    );
-                    let session = establish(pipe, config, memory, server_name).await?;
-                    return Ok((session, ZeroRtt::default()));
+        .filter(|_| config.security.early_data.carrier_early_data && options.credential.is_none());
+    let (pipe, report) = acquire(endpoint, addr, server_name, options, memory.as_ref())
+        .await
+        .map_err(io_err)?;
+    let session = establish(pipe, config, memory, server_name).await?;
+    Ok((session, report))
+}
+
+// Resolution, connection attempts and opening the first stream share a
+// deadline. Once a connection can carry application data it owns the
+// attempt, including credential errors and early data rejection.
+async fn acquire(
+    endpoint: &Endpoint,
+    addr: impl tokio::net::ToSocketAddrs,
+    server_name: &str,
+    options: &Options,
+    memory: Option<&ParameterMemory>,
+) -> io::Result<(PipeIo, ZeroRtt)> {
+    zmux::adapter::within(options.timeout, async {
+        let mut last = None;
+        for address in tokio::net::lookup_host(addr)
+            .await
+            .map_err(zmux::__private::lookup_error)?
+        {
+            let mut connecting = match endpoint.connect(address, server_name) {
+                Ok(c) => c,
+                Err(e) => {
+                    last = Some((address, io::Error::new(io::ErrorKind::InvalidInput, e)));
+                    continue;
                 }
-                let retry = Arc::new(Retry::default());
-                let (mut send, mut recv) = (
-                    Send::new(QuinnSend::new(send)),
-                    Recv::new(QuinnRecv::new(recv)),
-                );
-                send.get_mut().retry = Some(retry.clone());
-                recv.get_mut().retry = Some(retry.clone());
-                let report = ZeroRtt {
-                    retry: Some(retry.clone()),
-                };
-                let decided = retry.clone();
-                let channel = carrier
-                    .inner
-                    .datagrams
-                    .channel(send.get_ref().stream.id().into());
-                let rekeyed = channel.clone();
-                let conn = carrier.inner.conn.clone();
-                let settled = async move {
-                    let ok = accepted.await;
-                    // After a rejection the pipe goes on on a 1-RTT stream,
-                    // from the session's first record written again.
-                    // Publish the rejection before opening a stream that can reuse
-                    // the old ID. The old sender must never finish that stream.
-                    decided.decide(ok, None);
-                    if !ok && let Ok(streams) = conn.open_bi().await {
-                        decided.decide(false, Some(streams));
-                    }
-                    ok
-                };
-                let pipe = carrier
-                    .inner
-                    .pipe_with(send, recv, channel)
-                    .with_early_data(remembered, settled)
-                    .with_early_restart(move || {
-                        // The 1-RTT stream's datagrams start with its ID.
-                        if let Some(id) = retry.switch()? {
-                            rekeyed.rekey(id);
+            };
+            if let Some(remembered) = memory
+                .and_then(|m| m.get(server_name))
+                .filter(zmux::TransportParameters::is_plain_qmux)
+            {
+                match connecting.into_0rtt() {
+                    Ok((conn, accepted)) => {
+                        let carrier = Carrier::start(
+                            conn,
+                            None,
+                            options,
+                            None,
+                            options.windows.receive_window(),
+                        );
+                        let (send, recv) = carrier
+                            .inner
+                            .conn
+                            .open_bi()
+                            .await
+                            .map_err(io::Error::other)?;
+                        if !recv.is_0rtt() {
+                            // The handshake completed before the stream was opened: the stream
+                            // is a 1-RTT one and nothing goes as 0-RTT data. Rewriting after a
+                            // rejection would start the session a second time on another stream.
+                            let pipe = carrier.inner.pipe(
+                                Send::new(QuinnSend::new(send)),
+                                Recv::new(QuinnRecv::new(recv)),
+                            );
+
+                            return Ok((pipe, ZeroRtt::default()));
                         }
-                        Ok(None)
-                    });
-                let session = establish(pipe, config, memory, server_name).await?;
-                return Ok((session, report));
+                        let retry = Arc::new(Retry::default());
+                        let (mut send, mut recv) = (
+                            Send::new(QuinnSend::new(send)),
+                            Recv::new(QuinnRecv::new(recv)),
+                        );
+                        send.get_mut().retry = Some(retry.clone());
+                        recv.get_mut().retry = Some(retry.clone());
+                        let report = ZeroRtt {
+                            retry: Some(retry.clone()),
+                        };
+                        let decided = retry.clone();
+                        let channel = carrier
+                            .inner
+                            .datagrams
+                            .channel(send.get_ref().stream.id().into());
+                        let rekeyed = channel.clone();
+                        let conn = carrier.inner.conn.clone();
+                        let settled = async move {
+                            let ok = accepted.await;
+                            // After a rejection the pipe goes on on a 1-RTT stream,
+                            // from the session's first record written again.
+                            // Publish the rejection before opening a stream that can reuse
+                            // the old ID. The old sender must never finish that stream.
+                            decided.decide(ok, None);
+                            if !ok && let Ok(streams) = conn.open_bi().await {
+                                decided.decide(false, Some(streams));
+                            }
+                            ok
+                        };
+                        let pipe = carrier
+                            .inner
+                            .pipe_with(send, recv, channel)
+                            .with_early_data(remembered, settled)
+                            .with_early_restart(move || {
+                                // The 1-RTT stream's datagrams start with its ID.
+                                if let Some(id) = retry.switch()? {
+                                    rekeyed.rekey(id);
+                                }
+                                Ok(None)
+                            });
+
+                        return Ok((pipe, report));
+                    }
+                    Err(c) => connecting = c,
+                }
             }
-            Err(c) => connecting = c,
+
+            match connecting.await {
+                Ok(conn) => return Ok((first_pipe(conn, options).await?, ZeroRtt::default())),
+                Err(e) => last = Some((address, io::Error::other(e))),
+            }
         }
-    }
-    let pipe = zmux::adapter::within(options.timeout, async {
-        let conn = connecting.await.map_err(io::Error::other)?;
-        first_pipe(conn, options).await
+        Err(
+            last.map_or_else(zmux::__private::no_address, |(address, error)| {
+                zmux::__private::connect_error(address, error)
+            }),
+        )
     })
     .await
-    .map_err(io_err)?;
-    let session = establish(pipe, config, memory, server_name).await?;
-    Ok((session, ZeroRtt::default()))
 }
 
 /// The session over `pipe`, its server's parameters kept in `memory` once
@@ -802,10 +782,11 @@ async fn establish(
     server_name: &str,
 ) -> Result<Session, ConnectError> {
     let deadline = config
+        .runtime
         .clock_domain
         .now()
         .checked_add(config.handshake_wait());
-    let session = Session::connect(pipe, config).await?;
+    let session = Session::start(pipe, zmux::Role::Client, config).await?;
     remember(&session, memory, server_name, deadline);
     Ok(session)
 }
@@ -826,12 +807,12 @@ fn remember(
         memory.set(server_name, tp);
         return;
     }
-    let clock = session.clock_domain();
+    let clock = session.info().clock_domain;
     let (session, name) = (session.clone(), server_name.to_owned());
     tokio::spawn(async move {
         // Bounded by the handshake timeout; ends with the session.
         if let Some(Ok(())) =
-            zmux::adapter::while_open(clock.sleep_until(deadline), session.established()).await
+            zmux::__private::while_open(clock.sleep_until(deadline), session.established()).await
             && let Some(tp) = session.adapter().parameters_to_remember()
         {
             memory.set(&name, tp);
@@ -842,7 +823,7 @@ fn remember(
 /// Serves the connections `endpoint` accepts until `listener` is closed or
 /// the endpoint is: each takes its source slot ([`ListenerAdapter::enter`](zmux::adapter::ListenerAdapter::enter), the
 /// peer's address) before its handshake, which runs as a setup of
-/// [`Listener::serve_connections`]. Without an admission
+/// [`zmux::adapter::ListenerAdapter::serve_connections`]. Without an admission
 /// ([`zmux::ListenerConfig::admission`]), each connection is then a
 /// [`Carrier`] of `listener` ([`Carrier::with_listener`]) for as
 /// long as it is open, so that its streams start sessions
@@ -890,28 +871,26 @@ pub async fn serve(listener: Listener, endpoint: Endpoint, options: Options) {
     // 0-RTT data is taken before the handshake completes only when the
     // sessions allow carrier early data; otherwise it is processed once
     // the handshake completed.
-    let zero_rtt =
-        !admitted && options.zero_rtt.is_some() && listener.config().early_data.carrier_early_data;
+    let zero_rtt = !admitted
+        && options.zero_rtt.is_some()
+        && listener.config().security.early_data.carrier_early_data;
     let l = listener.clone();
     let endpoint = &endpoint;
     let options = Arc::new(options);
     let window = options.windows.receive_window();
-    l.serve_connections(
+    l.adapter().serve_connections(
         move || async move { endpoint.accept().await.map(Ok) },
-        move |incoming: quinn::Incoming| {
-            let entry = listener.adapter().enter(incoming.remote_address(), None);
+        move |incoming: quinn::Incoming, guard| {
+            let mut entry = guard.enter(incoming.remote_address(), None);
             let clock = listener.adapter().clock_domain().clone();
             let charge = entry
-                .as_ref()
-                .and_then(|_| listener.adapter().reserve_memory(window).ok());
+                .as_mut()
+                .and_then(|entry| entry.reserve_memory(window).ok());
             async move {
-                // Refused at its source's limit: dropped, the incoming
-                // connection is refused.
+                // Refused at its source's limit or without memory: dropped,
+                // the incoming connection is refused.
                 let mut entry = entry.ok_or(())?;
-                let Some(charge) = charge else {
-                    entry.release();
-                    return Err(());
-                };
+                let charge = charge.ok_or(())?;
                 let connecting = incoming.accept().map_err(drop)?;
                 let conn = if zero_rtt {
                     match connecting.into_0rtt() {
@@ -931,7 +910,7 @@ pub async fn serve(listener: Listener, endpoint: Endpoint, options: Options) {
                                     let watched = conn.clone();
                                     let deadline = entry.setup_deadline();
                                     tokio::spawn(async move {
-                                        if let Some(accepted) = zmux::adapter::while_open(clock.sleep_until(deadline), done).await
+                                        if let Some(accepted) = zmux::__private::while_open(clock.sleep_until(deadline), done).await
                                             && (accepted || watched.close_reason().is_none())
                                         {
                                             tx.send_replace(Some(clock.now()));
@@ -1029,8 +1008,8 @@ pub fn adopt_connection(
         };
     };
     entry.handshake_complete();
-    let Ok(charge) = listener.adapter().reserve_memory(window) else {
-        entry.release();
+    let Ok(charge) = entry.reserve_memory(window) else {
+        drop(entry);
         conn.close(VarInt::from_u32(0), b"");
         return Ok(None);
     };
@@ -1145,10 +1124,10 @@ mod delivery_tests {
         let (clock, domain) = test_clock::ManualClock::domain(Duration::ZERO);
         let mut timers = clock.registrations();
         let mut config = zmux::Config::default();
-        config.clock_domain = domain.clone();
+        config.runtime.clock_domain = domain.clone();
         let limits = zmux::ListenerConfig::default();
         let record = limits.limits.first_record_timeout;
-        let handshake = limits.handshake_timeout;
+        let handshake = limits.limits.handshake_timeout.unwrap();
         let listener = Listener::new(config, limits).unwrap();
         let (send, recv) = tokio::sync::watch::channel(None);
         let (_peer, lane) = tokio::io::duplex(64);
@@ -1330,7 +1309,7 @@ impl Carrier {
     }
 
     /// Binds zmux to an established client-side connection managed by the host.
-    /// Open zmux pipes with [`Self::open_pipe`] or [`Self::open_pipe_with_prefix`].
+    /// Open zmux pipes with [`Self::open_pipe`] or [`Self::open_pipe`].
     /// Reserve incoming unidirectional streams and QUIC datagrams for this
     /// binding. Use the same entry point for all bindings of the connection.
     /// Incoming bidirectional streams and connection shutdown remain with
@@ -1496,19 +1475,6 @@ impl Carrier {
         &self.inner.datagrams
     }
 
-    /// A new pipe on a bidirectional stream of the connection: the
-    /// bootstrap carrier of a session this endpoint starts, or a pipe it
-    /// joins. Waits for the peer's stream credit, without a bound of its own
-    /// (the dials bound it with [`Options::timeout`]; bound a direct call
-    /// with [`zmux::adapter::within`]).
-    ///
-    /// # Errors
-    ///
-    /// `Other` when the stream cannot be opened.
-    pub async fn open_pipe(&self) -> io::Result<PipeIo> {
-        self.open_pipe_with_prefix(&[]).await
-    }
-
     /// [`Carrier::open_pipe`] with `prefix` written first on the
     /// stream, before any zmux record: the bytes a server's admission reads
     /// ([`serve`]), such as a [`CarrierCredential::prefix`] for the
@@ -1518,7 +1484,7 @@ impl Carrier {
     /// # Errors
     ///
     /// `Other` when the stream cannot be opened or the prefix written.
-    pub async fn open_pipe_with_prefix(&self, prefix: &[u8]) -> io::Result<PipeIo> {
+    pub async fn open_pipe(&self, prefix: &[u8]) -> io::Result<PipeIo> {
         let (send, recv) = self.inner.conn.open_bi().await.map_err(io::Error::other)?;
         let mut send = Send::new(QuinnSend::new(send));
         if !prefix.is_empty() {
@@ -1532,7 +1498,7 @@ impl Carrier {
     }
 
     /// The next pipe the peer opened, on a carrier without a listener (for
-    /// [`Session::accept`]); `None` once the connection is closed.
+    /// [`Session::start`]); `None` once the connection is closed.
     /// With a listener, the listener takes them. Pipes nobody takes wait,
     /// as many as the connection lets the peer open bidirectional streams
     /// (QUIC `MAX_STREAMS)`: an endpoint that never accepts pipes sets that
@@ -1582,8 +1548,7 @@ impl Inner {
             self.server_name.clone(),
         );
         // Known from the ClientHello on, before a 0-RTT handshake completes:
-        // a session configuration selects by them (SPEC.md Section 6.1,
-        // carrier handshake completion, rule 4).
+        // a session configuration selects by them.
         let io = io.with_terminated_tls(move || Some(state.clone()));
         let io = match &self.alpn {
             Some(a) => io.with_protocol(a.clone()),
@@ -1671,6 +1636,15 @@ impl Handshake {
         }
     }
 
+    /// What the handshake negotiated, for the carriers of a connection that
+    /// runs `protocol`, the ALPN identifier reported where the crypto layer
+    /// does not tell.
+    #[must_use]
+    pub fn tls_state(&self, protocol: &[u8]) -> zmux::TlsState {
+        let alpn = self.alpn.clone().unwrap_or_else(|| protocol.to_vec());
+        zmux::TlsState::new(Some(alpn), self.server_name.clone())
+    }
+
     /// Validates a server connection's metadata for this listener.
     ///
     /// # Errors
@@ -1729,10 +1703,12 @@ impl Handshake {
             .with_peer(remote)
             .with_alpn(self.alpn.as_deref())
             .with_server_name(self.server_name.as_deref())
-            .with_prefix_binding(zmux::CarrierExporter::new(move |label, context, out| {
-                conn.export_keying_material(out, label.as_bytes(), context)
-                    .is_ok()
-            }))
+            .with_prefix_binding(zmux::adapter::CarrierExporter::new(
+                move |label, context, out| {
+                    conn.export_keying_material(out, label.as_bytes(), context)
+                        .is_ok()
+                },
+            ))
     }
 }
 
@@ -2238,7 +2214,7 @@ enum After {
     Fail,
 }
 
-/// A [`zmux::Candidate`] of [`zmux::CarrierKind::Quic`] for carrier modes,
+/// A [`zmux::control::Candidate`] of [`zmux::CarrierKind::Quic`] for carrier modes,
 /// where the client reaches the server directly: a new connection of
 /// `endpoint` to `addr` ([`dial`]).
 #[must_use]
@@ -2247,11 +2223,19 @@ pub fn candidate(
     addr: std::net::SocketAddr,
     server_name: &str,
     options: &Options,
-) -> zmux::Candidate {
+) -> zmux::control::Candidate {
     let name: Arc<str> = server_name.into();
     let options = Arc::new(options.clone());
-    zmux::Candidate::new(zmux::CarrierKind::Quic, move || {
-        let (endpoint, name, options) = (endpoint.clone(), name.clone(), options.clone());
-        async move { dial(&endpoint, addr, &name, &options).await }
-    })
+    zmux::control::Candidate::new(
+        zmux::CarrierKind::Quic.name(),
+        zmux::CarrierKind::Quic,
+        zmux::CarrierOpener::single(move |request| {
+            let mut options = options.clone();
+            if options.credential.is_none() {
+                Arc::make_mut(&mut options).credential = request.credential;
+            }
+            let (endpoint, name, options) = (endpoint.clone(), name.clone(), options.clone());
+            async move { dial(&endpoint, addr, &name, &options).await }
+        }),
+    )
 }

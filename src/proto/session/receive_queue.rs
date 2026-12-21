@@ -116,26 +116,28 @@ impl SessionCore {
         + size_of::<super::ReceivedDatagram>();
 
     pub(super) fn descriptor_capacity(config: &super::Config) -> u64 {
-        (config.datagram_receive_bytes as u64)
-            .max((config.datagram_receive_queue as u64).saturating_mul(Self::RECV_METADATA as u64))
+        (config.datagram.receive_bytes as u64)
+            .max((config.datagram.receive_queue as u64).saturating_mul(Self::RECV_METADATA as u64))
     }
 
     pub(super) fn received_packet(&mut self, payload: &[u8]) -> Option<Chunk> {
-        if payload.len() <= self.config.datagram_receive_bytes
+        if payload.len() <= self.config.datagram.receive_bytes
             && self.dgram().index.entries
                 < Self::descriptor_capacity(&self.config) / Self::RECV_METADATA as u64
         {
             let backing = super::Backing::new(payload.len());
-            if let Some(write) = self
-                .write_domain()
-                .and_then(|domain| domain.fund_root(backing, Self::RECV_METADATA))
-            {
+            if let Some(write) = self.write_domain().and_then(|domain| {
+                domain
+                    .write_funding()
+                    .fund_root(backing, Self::RECV_METADATA)
+                    .ok()
+            }) {
                 let mut data = Chunk::backed(bytes::Bytes::copy_from_slice(payload), backing);
                 data.write = Some(write);
                 return Some(data);
             }
         }
-        if payload.len() > self.config.datagram_receive_bytes {
+        if payload.len() > self.config.datagram.receive_bytes {
             self.dgram_mut().stats.receive_drops.queue_overflow += 1;
         } else {
             self.dgram_mut().counters.dropped_resource += 1;
@@ -164,7 +166,7 @@ impl SessionCore {
 
     pub(super) fn bound_receive(&mut self, arrival: Queue, order: u64) -> bool {
         let (limit, bytes) = match arrival {
-            Queue::Session => (Some(self.config.datagram_receive_queue), None),
+            Queue::Session => (Some(self.config.datagram.receive_queue), None),
             _ => (
                 self.config.stream_queue_bound(),
                 self.config.stream_bytes_bound(),
@@ -179,7 +181,7 @@ impl SessionCore {
             });
             let (queue, tag) = if local {
                 (arrival, index.head(arrival).unwrap())
-            } else if index.total > self.config.datagram_receive_bytes {
+            } else if index.total > self.config.datagram.receive_bytes {
                 index.victim(arrival)
             } else {
                 break;
@@ -209,7 +211,7 @@ impl SessionCore {
                     self.count_dropped(1);
                 }
                 Queue::Stream(key) => {
-                    let q = self.streams.get_mut(key).unwrap().datagrams_mut();
+                    let q = self.streams.datagram_slot(key).unwrap().as_mut().unwrap();
                     let packet = q.queue.pop_front().unwrap();
                     q.queue.reclaim();
 

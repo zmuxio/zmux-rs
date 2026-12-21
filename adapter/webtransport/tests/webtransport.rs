@@ -15,6 +15,8 @@ use zmux::{Config, Listener, ListenerConfig, PipeAuth, PipeFailure, Session, Ses
 use zmux_webtransport::{Carrier, Options, Url};
 
 mod common;
+#[path = "../../test-support/memory.rs"]
+mod memory;
 use zmux_webtransport as wt;
 #[path = "../../test-support/resources.rs"]
 mod resource_wait;
@@ -37,14 +39,19 @@ async fn connect_and_serve() {
         wt.server.take().unwrap(),
         opts.clone(),
     ));
-    let client = zmux_webtransport::connect(&wt.client, wt.url.clone(), &opts, Config::default())
-        .await
-        .unwrap();
+    let client = async {
+        let pipe = zmux_webtransport::dial(&wt.client, wt.url.clone(), &opts)
+            .await
+            .map_err(|e| zmux::ConnectError::Io(Arc::new(e)))?;
+        Session::start(pipe, zmux::Role::Client, Config::default()).await
+    }
+    .await
+    .unwrap();
     let server = listener.accept().await.unwrap();
     assert_kind([&client, &server], zmux::CarrierKind::WebTransport);
     transfer(&client, &server, 2, 256 << 10).await;
     transfer(&server, &client, 2, 256 << 10).await;
-    client.close().await;
+    client.close(zmux::VarInt::ZERO, b"").await;
     let e = tokio::time::timeout(Duration::from_secs(10), server.closing())
         .await
         .expect("closed");
@@ -69,20 +76,34 @@ async fn lanes_without_a_listener() {
     let accept = {
         let server = server.clone();
         tokio::spawn(async move {
-            Session::accept(server.accept_pipe().await.unwrap(), Config::default())
-                .await
-                .unwrap()
+            Session::start(
+                server.accept_pipe().await.unwrap(),
+                zmux::Role::Server,
+                Config::default(),
+            )
+            .await
+            .unwrap()
         })
     };
-    let cs = Session::connect(client.open_pipe().await.unwrap(), Config::default())
-        .await
-        .unwrap();
+    let cs = Session::start(
+        client.open_pipe(&zmux::DialRequest::bidi()).await.unwrap(),
+        zmux::Role::Client,
+        Config::default(),
+    )
+    .await
+    .unwrap();
     let ss = accept.await.unwrap();
     drop((client, server));
     transfer(&cs, &ss, 8, 1 << 20).await;
-    assert!(cs.pipe_stats()[0].lanes_out > 1, "no lane was opened");
-    assert!(ss.pipe_stats()[0].lanes_in > 1, "no lane was accepted");
-    cs.close().await;
+    assert!(
+        cs.observation().pipe_stats()[0].lanes_out > 1,
+        "no lane was opened"
+    );
+    assert!(
+        ss.observation().pipe_stats()[0].lanes_in > 1,
+        "no lane was accepted"
+    );
+    cs.close(zmux::VarInt::ZERO, b"").await;
 }
 
 /// The exporter gives the connection's value while it lives, the same at
@@ -91,7 +112,11 @@ async fn lanes_without_a_listener() {
 async fn the_exporter_does_not_keep_the_connection() {
     let opts = common::adopted_options(Options::default());
     let mut wt = Wt::new(&opts);
-    let config = Config::multipath(PipeAuth::exporter().with_end_to_end());
+    let config = Config::multipath(PipeAuth {
+        exporter: true,
+        end_to_end: true,
+        ..Default::default()
+    });
     let listener = Listener::new(config.clone(), ListenerConfig::default())
         .expect("valid listener configuration");
     let serving = tokio::spawn(zmux_webtransport::serve(
@@ -99,19 +124,30 @@ async fn the_exporter_does_not_keep_the_connection() {
         wt.server.take().unwrap(),
         opts.clone(),
     ));
-    let client = zmux_webtransport::connect(&wt.client, wt.url.clone(), &opts, config)
-        .await
-        .unwrap();
+    let client = async {
+        let pipe = zmux_webtransport::dial(&wt.client, wt.url.clone(), &opts)
+            .await
+            .map_err(|e| zmux::ConnectError::Io(Arc::new(e)))?;
+        Session::start(pipe, zmux::Role::Client, config).await
+    }
+    .await
+    .unwrap();
     let server = listener.accept().await.unwrap();
     assert_eq!(
-        client.export_keying_material("app", b"", 16).unwrap(),
-        server.export_keying_material("app", b"", 16).unwrap()
+        client
+            .security()
+            .export_keying_material("app", b"", 16)
+            .unwrap(),
+        server
+            .security()
+            .export_keying_material("app", b"", 16)
+            .unwrap()
     );
-    client.close().await;
+    client.close(zmux::VarInt::ZERO, b"").await;
     for s in [&client, &server] {
         resource_wait::wait_for_resources(
             "the exporter kept the connection",
-            || s.export_keying_material("app", b"", 16),
+            || s.security().export_keying_material("app", b"", 16),
             |value| *value == Err(zmux::ExportError::Unavailable),
         )
         .await;
@@ -126,22 +162,35 @@ async fn the_exporter_does_not_keep_the_connection() {
 async fn lanes_through_a_listener() {
     let opts = common::adopted_options(Options::default());
     let mut wt = Wt::new(&opts);
-    let config =
-        Config::multipath(PipeAuth::psk(*b"zmux-webtransport-test-psk-01234").with_end_to_end());
+    let config = Config::multipath(PipeAuth {
+        psk: Some(zmux::JoinSecret::new(*b"zmux-webtransport-test-psk-01234")),
+        end_to_end: true,
+        ..Default::default()
+    });
     let listener = Listener::new(config.clone(), ListenerConfig::default())
         .expect("valid listener configuration");
     let (cw, sw) = wt.pair().await;
     let _server = Carrier::with_listener(sw, &listener, &opts).unwrap();
     let client = Carrier::new(cw, &opts).unwrap();
-    let cs = Session::connect(client.open_pipe().await.unwrap(), config)
-        .await
-        .unwrap();
+    let cs = Session::start(
+        client.open_pipe(&zmux::DialRequest::bidi()).await.unwrap(),
+        zmux::Role::Client,
+        config,
+    )
+    .await
+    .unwrap();
     let ss = listener.accept().await.unwrap();
-    assert_eq!(cs.multipath(), zmux::Multipath::InUse);
+    assert_eq!(cs.info().multipath, zmux::Multipath::InUse);
     transfer(&cs, &ss, 8, 1 << 20).await;
-    assert!(cs.pipe_stats()[0].lanes_out > 1, "no lane was opened");
-    assert!(ss.pipe_stats()[0].lanes_in > 1, "no lane was accepted");
-    cs.close().await;
+    assert!(
+        cs.observation().pipe_stats()[0].lanes_out > 1,
+        "no lane was opened"
+    );
+    assert!(
+        ss.observation().pipe_stats()[0].lanes_in > 1,
+        "no lane was accepted"
+    );
+    cs.close(zmux::VarInt::ZERO, b"").await;
 }
 
 /// A Bound join on a further stream of the WebTransport session: the carrier declares the
@@ -150,9 +199,13 @@ async fn lanes_through_a_listener() {
 async fn a_bound_join_on_a_further_stream() {
     let opts = common::adopted_options(Options::default());
     let mut wt = Wt::new(&opts);
-    let mut config = Config::multipath(PipeAuth::exporter().with_end_to_end());
+    let mut config = Config::multipath(PipeAuth {
+        exporter: true,
+        end_to_end: true,
+        ..Default::default()
+    });
     // Bound joins only when the carrier says it is secure.
-    config.allow_record_mode = Some(zmux::AllowRecordMode::new(|c, mode, _| {
+    config.security.allow_record_mode = Some(zmux::AllowRecordMode::new(|c, mode, _| {
         mode != zmux::RecordMode::Bound || c.secure
     }));
     let listener = Listener::new(config.clone(), ListenerConfig::default())
@@ -160,22 +213,26 @@ async fn a_bound_join_on_a_further_stream() {
     let (cw, sw) = wt.pair().await;
     let _server = Carrier::with_listener(sw, &listener, &opts).unwrap();
     let client = Carrier::new(cw, &opts).unwrap();
-    let cs = Session::connect(client.open_pipe().await.unwrap(), config)
-        .await
-        .unwrap();
+    let cs = Session::start(
+        client.open_pipe(&zmux::DialRequest::bidi()).await.unwrap(),
+        zmux::Role::Client,
+        config,
+    )
+    .await
+    .unwrap();
     let ss = listener.accept().await.unwrap();
     let pipe = cs
         .test_begin_join(
-            client.open_pipe().await.unwrap(),
-            zmux::PipeOptions::new().with_record_mode(zmux::RecordMode::Bound),
+            client.open_pipe(&zmux::DialRequest::bidi()).await.unwrap(),
+            &zmux::PipeOptions::new().with_record_mode(zmux::RecordMode::Bound),
         )
         .unwrap();
-    tokio::time::timeout(Duration::from_secs(10), pipe.joined())
+    tokio::time::timeout(Duration::from_secs(10), pipe.wait_joined())
         .await
         .expect("joined in time")
         .unwrap();
     transfer(&ss, &cs, 4, 256 << 10).await;
-    cs.close().await;
+    cs.close(zmux::VarInt::ZERO, b"").await;
 }
 
 /// A WebTransport session that ends under the zmux session is a failure of
@@ -190,14 +247,22 @@ async fn a_lost_session_is_a_failure_not_a_clean_end() {
     let accept = {
         let server = server.clone();
         tokio::spawn(async move {
-            Session::accept(server.accept_pipe().await.unwrap(), Config::default())
-                .await
-                .unwrap()
+            Session::start(
+                server.accept_pipe().await.unwrap(),
+                zmux::Role::Server,
+                Config::default(),
+            )
+            .await
+            .unwrap()
         })
     };
-    let cs = Session::connect(client.open_pipe().await.unwrap(), Config::default())
-        .await
-        .unwrap();
+    let cs = Session::start(
+        client.open_pipe(&zmux::DialRequest::bidi()).await.unwrap(),
+        zmux::Role::Client,
+        Config::default(),
+    )
+    .await
+    .unwrap();
     let ss = accept.await.unwrap();
     transfer(&cs, &ss, 2, 64 << 10).await;
     client.session().close(7, b"gone");
@@ -246,9 +311,14 @@ async fn an_admission_decides_on_the_session_request() {
         wt.server.take().unwrap(),
         opts.clone(),
     ));
-    let client = zmux_webtransport::connect(&wt.client, wt.url.clone(), &opts, Config::default())
-        .await
-        .unwrap();
+    let client = async {
+        let pipe = zmux_webtransport::dial(&wt.client, wt.url.clone(), &opts)
+            .await
+            .map_err(|e| zmux::ConnectError::Io(Arc::new(e)))?;
+        Session::start(pipe, zmux::Role::Client, Config::default()).await
+    }
+    .await
+    .unwrap();
     let server = listener.accept().await.unwrap();
     transfer(&client, &server, 1, 64 << 10).await;
     let mut other = wt.url.clone();
@@ -256,7 +326,7 @@ async fn an_admission_decides_on_the_session_request() {
     assert!(wt.client.connect(other).await.is_err());
     let a = listener.stats().admission;
     assert_eq!((a.accepted, a.fallback, a.stalled), (1, 0, 1));
-    client.close().await;
+    client.close(zmux::VarInt::ZERO, b"").await;
     listener.close();
     serving.await.unwrap();
 }
@@ -324,13 +394,17 @@ async fn deferred_first_stream(explicit_takeover: bool) {
         opts.clone(),
     ));
     let body = async {
-        let client =
-            zmux_webtransport::connect(&wt.client, wt.url.clone(), &opts, Config::default())
+        let client = async {
+            let pipe = zmux_webtransport::dial(&wt.client, wt.url.clone(), &opts)
                 .await
-                .unwrap();
+                .map_err(|e| zmux::ConnectError::Io(Arc::new(e)))?;
+            Session::start(pipe, zmux::Role::Client, Config::default()).await
+        }
+        .await
+        .unwrap();
         let server = listener.accept().await.unwrap();
         transfer(&client, &server, 2, 64 << 10).await;
-        client.close().await;
+        client.close(zmux::VarInt::ZERO, b"").await;
 
         let session = wt.client.connect(wt.url.clone()).await.unwrap();
         let (mut send, mut recv) = session.open_bi().await.unwrap();
@@ -376,7 +450,6 @@ async fn deferred_first_stream(explicit_takeover: bool) {
 /// A session whose head deferred the decision and that opens no stream in
 /// time is closed, counted as timed out.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-// HS-57
 async fn a_deferred_session_without_a_stream_times_out() {
     let admission = zmux::Admission::new(1, |info, _| {
         assert!(info.is_head(), "no stream to decide on");
@@ -428,7 +501,7 @@ async fn a_bound_token_in_the_session_request() {
     let limit = Duration::from_secs(10);
     let body = async {
         assert!(wt.client.connect(wt.url.clone()).await.is_err(), "no token");
-        let client_opts = opts.clone().with_carrier_credential(Arc::new(auth));
+        let client_opts = opts.clone().with_credential(Arc::new(auth));
         let e = zmux_webtransport::dial(&wt.client, wt.url.clone(), &client_opts)
             .await
             .unwrap_err();
@@ -447,10 +520,12 @@ async fn a_bound_token_in_the_session_request() {
         let pipe = zmux_webtransport::dial_over(conn, wt.url.clone(), &client_opts)
             .await
             .unwrap();
-        let client = Session::connect(pipe, Config::default()).await.unwrap();
+        let client = Session::start(pipe, zmux::Role::Client, Config::default())
+            .await
+            .unwrap();
         let server = listener.accept().await.unwrap();
         transfer(&client, &server, 1, 64 << 10).await;
-        client.close().await;
+        client.close(zmux::VarInt::ZERO, b"").await;
     };
     tokio::time::timeout(limit, body).await.unwrap();
     listener.close();
@@ -477,14 +552,16 @@ async fn dial_presents_an_encrypted_bearer_ticket() {
             opts.clone(),
         ));
         assert!(wt.client.connect(wt.url.clone()).await.is_err());
-        let options = opts.with_carrier_credential(Arc::new(auth));
+        let options = opts.with_credential(Arc::new(auth));
         let pipe = zmux_webtransport::dial(&wt.client, wt.url.clone(), &options)
             .await
             .unwrap();
-        let client = Session::connect(pipe, Config::default()).await.unwrap();
+        let client = Session::start(pipe, zmux::Role::Client, Config::default())
+            .await
+            .unwrap();
         let server = listener.accept().await.unwrap();
         transfer(&client, &server, 1, 1 << 10).await;
-        client.close().await;
+        client.close(zmux::VarInt::ZERO, b"").await;
         listener.close();
         serving.await.unwrap();
     })
@@ -549,19 +626,30 @@ async fn datagrams_ride_webtransport_datagrams() {
             wt.server.take().unwrap(),
             opts.clone(),
         ));
-        let client = zmux_webtransport::connect(&wt.client, wt.url.clone(), &opts, config)
-            .await
-            .unwrap();
+        let client = async {
+            let pipe = zmux_webtransport::dial(&wt.client, wt.url.clone(), &opts)
+                .await
+                .map_err(|e| zmux::ConnectError::Io(Arc::new(e)))?;
+            Session::start(pipe, zmux::Role::Client, config).await
+        }
+        .await
+        .unwrap();
         let server = listener.accept().await.unwrap();
         for i in 0..20u8 {
             client
-                .send_datagram(bytes::Bytes::from(vec![i; 300]))
+                .try_send_datagram(
+                    bytes::Bytes::from(vec![i; 300]),
+                    zmux::DatagramSendOptions::default(),
+                )
                 .unwrap();
-            assert_eq!(server.read_datagram().await.unwrap()[..], [i; 300]);
+            assert_eq!(server.receive_datagram().await.unwrap()[..], [i; 300]);
             server
-                .send_datagram(bytes::Bytes::from(vec![i; 30]))
+                .try_send_datagram(
+                    bytes::Bytes::from(vec![i; 30]),
+                    zmux::DatagramSendOptions::default(),
+                )
                 .unwrap();
-            assert_eq!(client.read_datagram().await.unwrap()[..], [i; 30]);
+            assert_eq!(client.receive_datagram().await.unwrap()[..], [i; 30]);
         }
         let (c, s) = (client.stats(), server.stats());
         assert_eq!(
@@ -572,7 +660,7 @@ async fn datagrams_ride_webtransport_datagrams() {
             (c.datagrams_received_channel, s.datagrams_received_channel),
             (20, 20)
         );
-        client.close().await;
+        client.close(zmux::VarInt::ZERO, b"").await;
         let _ = server.closing().await;
         listener.close();
         serving.await.unwrap();
@@ -595,9 +683,8 @@ fn assert_kind(sessions: [&Session; 2], kind: zmux::CarrierKind) {
     }
 }
 
-// HS-57. No session request exists yet, including after peer SETTINGS.
+// No session request exists yet, including after peer SETTINGS.
 #[tokio::test]
-// HS-57
 async fn settings_and_connect_share_the_listener_setup_deadline() {
     use std::net::{Ipv4Addr, SocketAddr};
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
@@ -606,11 +693,11 @@ async fn settings_and_connect_share_the_listener_setup_deadline() {
             let options = Options::default();
             let mut wt = Wt::new(&options);
             let mut limits = ListenerConfig::default();
-            limits.handshake_timeout = if stop {
+            limits.limits.handshake_timeout = Some(if stop {
                 Duration::from_secs(60)
             } else {
                 Duration::from_secs(1)
-            };
+            });
             let listener = Listener::new(Config::default(), limits).unwrap();
             let addr = SocketAddr::from((Ipv4Addr::LOCALHOST, wt.url.port().unwrap()));
             let serving = tokio::spawn(zmux_webtransport::serve(
@@ -636,7 +723,7 @@ async fn settings_and_connect_share_the_listener_setup_deadline() {
             AsyncReadExt::read_exact(&mut recv, &mut length[1..width])
                 .await
                 .unwrap();
-            let (len, _) = zmux::proto::varint::decode(&length).unwrap();
+            let (len, _) = zmux::__private::varint::decode(&length).unwrap();
             let mut advertised = vec![0; usize::try_from(len).unwrap()];
             AsyncReadExt::read_exact(&mut recv, &mut advertised)
                 .await
@@ -658,7 +745,9 @@ async fn settings_and_connect_share_the_listener_setup_deadline() {
                 .await
                 .unwrap();
             assert_eq!(listener.stats().sessions, 0);
-            assert_eq!(listener.stats().setup_failures, 1);
+            let stats = listener.stats();
+            let counted = if stop { (0, 1) } else { (1, 0) };
+            assert_eq!((stats.timed_out, stats.setup_failures), counted);
             listener.close();
             serving.await.unwrap();
         }
@@ -792,25 +881,158 @@ async fn detached_takeover_retains_the_native_datagram_channel() {
         let pipe = zmux_webtransport::dial(&wt.client, wt.url.clone(), &opts)
             .await
             .unwrap();
-        let client = tokio::spawn(Session::connect(pipe, config.clone()));
+        let client = tokio::spawn(Session::start(pipe, zmux::Role::Client, config.clone()));
         let (native, pipe) = rx.recv().await.unwrap();
         assert_eq!(native.id(), 0);
-        let server = Session::accept(pipe, config).await.unwrap();
+        let server = Session::start(pipe, zmux::Role::Server, config)
+            .await
+            .unwrap();
         let client = client.await.unwrap().unwrap();
         listener.close();
         serving.await.unwrap();
         client
-            .send_datagram(bytes::Bytes::from_static(b"to host"))
+            .try_send_datagram(
+                bytes::Bytes::from_static(b"to host"),
+                zmux::DatagramSendOptions::default(),
+            )
             .unwrap();
-        assert_eq!(server.read_datagram().await.unwrap().as_ref(), b"to host");
+        assert_eq!(
+            server.receive_datagram().await.unwrap().as_ref(),
+            b"to host"
+        );
         server
-            .send_datagram(bytes::Bytes::from_static(b"to client"))
+            .try_send_datagram(
+                bytes::Bytes::from_static(b"to client"),
+                zmux::DatagramSendOptions::default(),
+            )
             .unwrap();
-        assert_eq!(client.read_datagram().await.unwrap().as_ref(), b"to client");
+        assert_eq!(
+            client.receive_datagram().await.unwrap().as_ref(),
+            b"to client"
+        );
         assert_eq!(client.stats().datagrams_received_channel, 1);
         assert_eq!(server.stats().datagrams_received_channel, 1);
-        client.close().await;
+        client.close(zmux::VarInt::ZERO, b"").await;
     })
     .await
     .unwrap();
+}
+
+/// The server name of the connection's handshake is what the selection of a
+/// session sees, with an admission or without.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn selection_sees_the_server_name() {
+    use std::net::{Ipv4Addr, SocketAddr};
+    for admission in [
+        None,
+        Some(zmux::Admission::new(0, |_, _| {
+            zmux::AdmissionVerdict::accept(0)
+        })),
+    ] {
+        let options = common::adopted_options(Options::default());
+        let mut wt = Wt::named(&options, "localhost", vec![wt::ALPN.as_bytes().to_vec()]);
+        let mut limits = admitted(admission);
+        let seen = Arc::new(std::sync::Mutex::new(None));
+        let s = seen.clone();
+        limits.session_config = Some(zmux::SessionConfigFn::new(move |request| {
+            let info = request.carrier.info.clone();
+            *s.lock().unwrap() = Some((info.alpn, info.server_name));
+            Ok(None)
+        }));
+        let listener = Listener::new(Config::default(), limits).unwrap();
+        let serving = tokio::spawn(zmux_webtransport::serve(
+            listener.clone(),
+            wt.server.take().unwrap(),
+            options.clone(),
+        ));
+        let port = wt.url.port().unwrap();
+        let conn = wt
+            .client_ep
+            .connect_with(
+                wt.client_config.clone(),
+                SocketAddr::from((Ipv4Addr::LOCALHOST, port)),
+                "localhost",
+            )
+            .unwrap()
+            .await
+            .unwrap();
+        let url: Url = format!("https://localhost:{port}/zmux").parse().unwrap();
+        let pipe = zmux_webtransport::dial_over(conn, url, &options)
+            .await
+            .unwrap();
+        let session = Session::start(pipe, zmux::Role::Client, Config::default())
+            .await
+            .unwrap();
+        listener.accept().await.unwrap();
+        assert_eq!(
+            *seen.lock().unwrap(),
+            Some((
+                Some(Arc::from(wt::ALPN.as_bytes())),
+                Some(Arc::from("localhost"))
+            ))
+        );
+        session.close(zmux::VarInt::ZERO, b"").await;
+        listener.close();
+        serving.await.unwrap();
+    }
+}
+
+/// A session the listener has no memory for is refused at a limit, accepted
+/// by [`zmux_webtransport::serve`] or by the host, with an admission or
+/// without.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_session_without_memory_is_refused() {
+    for listener in memory::exhausted() {
+        let options = common::adopted_options(Options::default());
+        let mut wt = Wt::new(&options);
+        let server = wt.server.take().unwrap();
+        let (dialed, admitted) = tokio::join!(wt.client.connect(wt.url.clone()), async {
+            let conn = server.accept().await.unwrap().await.unwrap();
+            let entry = listener.adapter().enter(conn.remote_address(), None);
+            let request = wt::Request::accept(conn).await.unwrap();
+            wt::admit(request, entry.unwrap(), &listener, &options).await
+        });
+        assert!(dialed.is_err());
+        drop(admitted);
+        memory::refused(&listener, 1).await;
+
+        let serving = tokio::spawn(wt::serve(listener.clone(), server, options));
+        assert!(wt.client.connect(wt.url.clone()).await.is_err());
+        memory::refused(&listener, 2).await;
+        listener.close();
+        serving.await.unwrap();
+    }
+}
+
+#[path = "../../test-support/request_credential.rs"]
+mod request_credential;
+
+#[tokio::test]
+async fn leased_request_credentials() {
+    for configured in [false, true] {
+        let mut opts = common::adopted_options(Options::default());
+        let mut wt = Wt::new(&opts);
+        let (cw, sw) = wt.pair().await;
+        let server = Carrier::new(sw, &opts).unwrap();
+        opts.credential = configured.then(request_credential::configured);
+        let carrier = Carrier::new(cw, &opts).unwrap();
+        let pipe = request_credential::exercise(configured, async |request| {
+            carrier.open_pipe(&request).await
+        })
+        .await;
+        let (client, peer) = tokio::join!(
+            Session::start(pipe, zmux::Role::Client, Config::default()),
+            async {
+                Session::start(
+                    server.accept_pipe().await.unwrap(),
+                    zmux::Role::Server,
+                    Config::default(),
+                )
+                .await
+            }
+        );
+        let (client, peer) = (client.unwrap(), peer.unwrap());
+        transfer(&client, &peer, 1, 1024).await;
+        client.close(zmux::VarInt::ZERO, b"").await;
+    }
 }

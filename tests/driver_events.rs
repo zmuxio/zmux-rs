@@ -19,8 +19,12 @@ use zmux::{
 
 fn config() -> Config {
     let mut c = Config::default();
-    c.session_policy.limits.steady_attachments = 4;
-    c.pipe_auth = PipeAuth::psk(*b"events-test-psk-0123456789abcdef").with_end_to_end();
+    c.multipath.steady_attachments = 4;
+    c.multipath.pipe_auth = PipeAuth {
+        psk: Some(zmux::JoinSecret::new(*b"events-test-psk-0123456789abcdef")),
+        end_to_end: true,
+        ..Default::default()
+    };
     c
 }
 
@@ -54,11 +58,11 @@ async fn until(what: &str, mut f: impl FnMut() -> bool) {
 async fn join_and_drop_churn_keeps_the_queue_bounded() {
     let listener =
         Listener::new(config(), ListenerConfig::default()).expect("valid listener configuration");
-    let client = Session::connect(carrier(&listener), config())
+    let client = Session::start(carrier(&listener), zmux::Role::Client, config())
         .await
         .unwrap();
     let server = listener.accept().await.unwrap();
-    assert_eq!(client.multipath(), zmux::Multipath::InUse);
+    assert_eq!(client.info().multipath, zmux::Multipath::InUse);
     // The keys of the pipes the session holds, at most nine each, plus the
     // summary and the session's own few: the unretired attachments are
     // bounded by what admits them.
@@ -67,16 +71,16 @@ async fn join_and_drop_churn_keeps_the_queue_bounded() {
     let mut refused = 0;
     for round in 0..60u32 {
         let pipe = client
-            .test_begin_join(carrier(&listener), PipeOptions::default())
+            .test_begin_join(carrier(&listener), &PipeOptions::default())
             .unwrap();
-        let joined = tokio::time::timeout(Duration::from_secs(10), pipe.joined())
+        let joined = tokio::time::timeout(Duration::from_secs(10), pipe.wait_joined())
             .await
             .expect("timed out: pipe joined");
         match joined {
             Ok(()) => {}
             // The joiner may retire a dropped attachment before the acceptor
-            // does (MULTIPATH.md Section 8.4); a join it releases then can
-            // meet the acceptor's cap and be refused (Section 5.4 step 9),
+            // does; a join it releases then can
+            // meet the acceptor's cap and be refused,
             // and the refused attachment is retired at once.
             Err(PipeError::Failed(zmux::PipeFailure::JoinRefused)) => {
                 assert!(server.pipes().iter().all(|p| p.id() != pipe.id()));
@@ -86,7 +90,7 @@ async fn join_and_drop_churn_keeps_the_queue_bounded() {
             Err(e) => panic!("join failed: {e:?}"),
         }
         // The joiner is ACTIVE at the verified Reply, before the acceptor has
-        // the confirmation and attachment state (MULTIPATH.md Section 5.4):
+        // the confirmation and attachment state:
         // a pipe dropped before then never existed at the server, which
         // would report nothing of it.
         until("pipe attached at the server", || {
@@ -109,7 +113,7 @@ async fn join_and_drop_churn_keeps_the_queue_bounded() {
     assert!(most.0 <= bound && most.1 <= bound, "{most:?}");
     assert!(refused < 60, "every join was refused");
     // The session still works.
-    let (mut send, mut recv) = client.open_bi().await.unwrap();
+    let (mut send, mut recv) = client.open_bi(None).await.unwrap();
     send.write_all(b"ping").await.unwrap();
     send.finish().unwrap();
     let (mut s2, mut r2) = server.accept_bi().await.unwrap();
@@ -118,7 +122,7 @@ async fn join_and_drop_churn_keeps_the_queue_bounded() {
     assert_eq!(recv.read_to_end(16).await.unwrap(), b"");
 
     // Every pipe is accounted for: reported live, or counted as retired.
-    client.close().await;
+    client.close(zmux::VarInt::ZERO, b"").await;
     let mut retired = 0;
     let mut seen = std::collections::HashSet::new();
     while let Some(e) = server.next_event().await {
@@ -147,12 +151,12 @@ async fn join_and_drop_churn_keeps_the_queue_bounded() {
 async fn quality_events_reach_the_application() {
     let listener =
         Listener::new(config(), ListenerConfig::default()).expect("valid listener configuration");
-    let client = Session::connect(carrier(&listener), config())
+    let client = Session::start(carrier(&listener), zmux::Role::Client, config())
         .await
         .unwrap();
     let _server = listener.accept().await.unwrap();
     let pipe = client
-        .test_begin_join(carrier(&listener), PipeOptions::default())
+        .test_begin_join(carrier(&listener), &PipeOptions::default())
         .unwrap();
     pipe.update(&zmux::PipeUpdate {
         quality_band: zmux::Change::Set(Some(QualityBand::new(
@@ -162,12 +166,12 @@ async fn quality_events_reach_the_application() {
         ..Default::default()
     })
     .unwrap();
-    client.set_quality_band(None).unwrap();
+    client.observation().set_quality_band(None).unwrap();
     // A rate ratio other than finite and at least 1 is rejected, 0 included.
     for bad in [0.0, f64::NAN, -1.0, 0.5, f64::INFINITY] {
         let band = Some(QualityBand::new(Some(Duration::from_millis(5)), Some(bad)));
         assert!(matches!(
-            client.set_quality_band(band),
+            client.observation().set_quality_band(band),
             Err(PipeError::InvalidOptions(_))
         ));
         assert!(matches!(
@@ -182,18 +186,24 @@ async fn quality_events_reach_the_application() {
         let mut floor = CapacityFloor::new(1);
         floor.recovery_ratio = bad;
         assert!(matches!(
-            client.set_capacity_floor(Some(floor)),
+            client.observation().set_capacity_floor(Some(floor)),
             Err(PipeError::InvalidOptions(_))
         ));
     }
     assert!(matches!(
-        client.set_capacity_floor(Some(CapacityFloor::new(0))),
+        client
+            .observation()
+            .set_capacity_floor(Some(CapacityFloor::new(0))),
         Err(PipeError::InvalidOptions(_))
     ));
     let mut floor = CapacityFloor::new(1);
     floor.recovery_ratio = 1.0;
-    client.set_capacity_floor(Some(floor)).unwrap();
     client
+        .observation()
+        .set_capacity_floor(Some(floor))
+        .unwrap();
+    client
+        .observation()
         .set_capacity_floor(Some(CapacityFloor::new(u64::MAX)))
         .unwrap();
     let event = tokio::time::timeout(Duration::from_secs(10), async {
@@ -211,7 +221,7 @@ async fn quality_events_reach_the_application() {
         matches!(event, Some(SessionEvent::CapacityBelow { rate }) if rate < u64::MAX),
         "{event:?}"
     );
-    client.set_capacity_floor(None).unwrap();
+    client.observation().set_capacity_floor(None).unwrap();
 }
 
 /// A local join is reported by the six pipe state events: `PipeAdded`, then `PipeJoined`, then its terminal event, which
@@ -220,12 +230,12 @@ async fn quality_events_reach_the_application() {
 async fn a_join_reports_added_joined_and_closed() {
     let listener =
         Listener::new(config(), ListenerConfig::default()).expect("valid listener configuration");
-    let client = Session::connect(carrier(&listener), config())
+    let client = Session::start(carrier(&listener), zmux::Role::Client, config())
         .await
         .unwrap();
     let _server = listener.accept().await.unwrap();
     let pipe = client
-        .test_begin_join(carrier(&listener), PipeOptions::default())
+        .test_begin_join(carrier(&listener), &PipeOptions::default())
         .unwrap();
     let id = pipe.id();
     let mut seen = Vec::new();
@@ -284,26 +294,28 @@ async fn a_join_reports_added_joined_and_closed() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_join_held_by_the_cap_is_pending_and_goes_once_there_is_room() {
     let mut c = config();
-    c.session_policy.limits.steady_attachments = 2;
-    c.session_policy.limits.join_headroom = 0;
+    c.multipath.steady_attachments = 2;
+    c.multipath.join_headroom = 0;
     // The acceptor has room for both: only the joiner holds its join.
     let listener =
         Listener::new(config(), ListenerConfig::default()).expect("valid listener configuration");
-    let client = Session::connect(carrier(&listener), c).await.unwrap();
+    let client = Session::start(carrier(&listener), zmux::Role::Client, c)
+        .await
+        .unwrap();
     let server = listener.accept().await.unwrap();
     let first = client
-        .test_begin_join(carrier(&listener), PipeOptions::default())
+        .test_begin_join(carrier(&listener), &PipeOptions::default())
         .unwrap();
-    first.joined().await.unwrap();
+    first.wait_joined().await.unwrap();
     until("first pipe attached at the server", || {
         server.pipes().iter().any(|p| p.id() == first.id())
     })
     .await;
     // The bootstrap pipe and `first` fill the cap: this join is held.
     let held = client
-        .test_begin_join(carrier(&listener), PipeOptions::default())
+        .test_begin_join(carrier(&listener), &PipeOptions::default())
         .unwrap();
-    let mut joined = std::pin::pin!(held.joined());
+    let mut joined = std::pin::pin!(held.wait_joined());
     let waker = std::task::Waker::noop();
     assert!(
         joined
@@ -320,16 +332,16 @@ async fn a_join_held_by_the_cap_is_pending_and_goes_once_there_is_room() {
 }
 
 /// A join the acceptor refuses for its cap reports the refusal, though the
-/// joiner retires the attachment at once: to `joined`, to every handle of
+/// joiner retires the attachment at once: to `wait_joined`, to every handle of
 /// the pipe, and to `add_pipe`.
 #[tokio::test(start_paused = true)]
 async fn a_refused_join_reports_the_refusal_after_its_retirement() {
     let mut acceptor = config();
-    acceptor.session_policy.limits.steady_attachments = 2;
-    acceptor.session_policy.limits.join_headroom = 0;
+    acceptor.multipath.steady_attachments = 2;
+    acceptor.multipath.join_headroom = 0;
     let listener =
         Listener::new(acceptor, ListenerConfig::default()).expect("valid listener configuration");
-    let client = Session::connect(carrier(&listener), config())
+    let client = Session::start(carrier(&listener), zmux::Role::Client, config())
         .await
         .unwrap();
     let _server = listener.accept().await.unwrap();
@@ -342,7 +354,7 @@ async fn a_refused_join_reports_the_refusal_after_its_retirement() {
     // a refusal that came first would retire the pipe before the lookup.
     let (a, b) = tokio::io::duplex(256 * 1024);
     let refused = client
-        .test_begin_join(PipeIo::new(a), PipeOptions::default())
+        .test_begin_join(PipeIo::new(a), &PipeOptions::default())
         .unwrap();
     let other = client.pipe(refused.id()).expect("known while joining");
     let l = listener.clone();
@@ -355,19 +367,23 @@ async fn a_refused_join_reports_the_refusal_after_its_retirement() {
             .await;
     });
     assert!(matches!(
-        refused.joined().await,
+        refused.wait_joined().await,
         Err(PipeError::Failed(zmux::PipeFailure::JoinRefused))
     ));
     assert!(refused.stats().is_none(), "retired at once");
     assert!(matches!(
-        other.joined().await,
+        other.wait_joined().await,
         Err(PipeError::Failed(zmux::PipeFailure::JoinRefused))
     ));
     assert!(matches!(
-        refused.attached().await,
+        refused.wait_attached().await,
         Err(PipeError::Failed(zmux::PipeFailure::JoinRefused))
     ));
-    let retry = client.capacity().peer_retry_at.expect("refusal backoff");
+    let retry = client
+        .membership()
+        .capacity()
+        .peer_retry_at
+        .expect("refusal backoff");
     let error = client
         .add_pipe(carrier(&listener), PipeOptions::default())
         .await
@@ -414,16 +430,21 @@ fn exporting_carrier(listener: &Listener, ends: (u8, u8)) -> PipeIo {
 /// displaced or lost, and the queue holds a constant number of slots.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn failed_joins_never_displace_other_events() {
-    let mut c = Config::multipath(PipeAuth::exporter().with_end_to_end());
-    c.session_policy.limits.steady_attachments = 4;
+    let mut c = Config::multipath(PipeAuth {
+        exporter: true,
+        end_to_end: true,
+        ..Default::default()
+    });
+    c.multipath.steady_attachments = 4;
     let listener =
         Listener::new(c.clone(), ListenerConfig::default()).expect("valid listener configuration");
-    let client = Session::connect(exporting_carrier(&listener, (0, 1)), c)
+    let client = Session::start(exporting_carrier(&listener, (0, 1)), zmux::Role::Client, c)
         .await
         .unwrap();
     let server = listener.accept().await.unwrap();
     // An event the server queued before the failures.
     server
+        .observation()
         .set_capacity_floor(Some(CapacityFloor::new(u64::MAX)))
         .unwrap();
     until("the capacity event", || server.event_backlog() > 0).await;
@@ -432,9 +453,12 @@ async fn failed_joins_never_displace_other_events() {
     let mut most = 0;
     for _ in 0..hostile {
         let pipe = client
-            .test_begin_join(exporting_carrier(&listener, (0, 0)), PipeOptions::default())
+            .test_begin_join(
+                exporting_carrier(&listener, (0, 0)),
+                &PipeOptions::default(),
+            )
             .unwrap();
-        let joined = tokio::time::timeout(Duration::from_secs(10), pipe.joined())
+        let joined = tokio::time::timeout(Duration::from_secs(10), pipe.wait_joined())
             .await
             .expect("timed out: hostile join");
         assert!(joined.is_err(), "a hostile join verified");
@@ -540,18 +564,20 @@ async fn a_blocked_tracer_is_told_what_it_lost_in_place() {
     });
     let mut traced = config();
     let (alive, gone) = std::sync::mpsc::channel::<()>();
-    traced.tracer = Some(Arc::new(Watched {
+    traced.hooks.tracer = Some(Arc::new(Watched {
         inner: gated.clone(),
         _alive: alive,
     }));
     let listener =
         Listener::new(config(), ListenerConfig::default()).expect("valid listener configuration");
-    let client = Session::connect(carrier(&listener), traced).await.unwrap();
+    let client = Session::start(carrier(&listener), zmux::Role::Client, traced)
+        .await
+        .unwrap();
     let _server = listener.accept().await.unwrap();
     let pipe = client
-        .test_begin_join(carrier(&listener), PipeOptions::default())
+        .test_begin_join(carrier(&listener), &PipeOptions::default())
         .unwrap();
-    tokio::time::timeout(Duration::from_secs(10), pipe.joined())
+    tokio::time::timeout(Duration::from_secs(10), pipe.wait_joined())
         .await
         .expect("timed out: pipe joined")
         .unwrap();
@@ -610,7 +636,7 @@ async fn a_blocked_tracer_is_told_what_it_lost_in_place() {
         .sum();
     assert!(missed >= MARKER - FIRST_PRIORITY - retained, "{missed}");
 
-    client.close().await;
+    client.close(zmux::VarInt::ZERO, b"").await;
     // Once the session and its hook context are gone (the tracer's last
     // reference with them), nothing can be told any more.
     drop(pipe);
@@ -657,17 +683,19 @@ async fn the_tracer_is_told_one_retirement_per_pipe() {
         changed: tokio::sync::Notify::new(),
     });
     let mut traced = config();
-    traced.tracer = Some(gated.clone());
+    traced.hooks.tracer = Some(gated.clone());
     let listener =
         Listener::new(config(), ListenerConfig::default()).expect("valid listener configuration");
-    let client = Session::connect(carrier(&listener), traced).await.unwrap();
+    let client = Session::start(carrier(&listener), zmux::Role::Client, traced)
+        .await
+        .unwrap();
     let server = listener.accept().await.unwrap();
     let mut ids = Vec::new();
     for round in 0..4 {
         let pipe = client
-            .test_begin_join(carrier(&listener), PipeOptions::default())
+            .test_begin_join(carrier(&listener), &PipeOptions::default())
             .unwrap();
-        tokio::time::timeout(Duration::from_secs(10), pipe.joined())
+        tokio::time::timeout(Duration::from_secs(10), pipe.wait_joined())
             .await
             .expect("timed out: pipe joined")
             .unwrap();
@@ -736,17 +764,19 @@ async fn a_full_log_queue_counts_the_lines_it_drops() {
     use zmux::{Change, HostEvent, PipeUpdate, TraceRecord};
     let mut traced = config();
     let traced_all = Arc::new(std::sync::atomic::AtomicBool::new(false));
-    traced.tracer = Some(Arc::new(Panics(traced_all.clone())));
-    traced.logger = Some(zmux::Logger::new(|_, _| {}));
+    traced.hooks.tracer = Some(Arc::new(Panics(traced_all.clone())));
+    traced.hooks.logger = Some(zmux::Logger::new(|_, _| {}));
     let events = traced.events();
     let listener =
         Listener::new(config(), ListenerConfig::default()).expect("valid listener configuration");
-    let client = Session::connect(carrier(&listener), traced).await.unwrap();
+    let client = Session::start(carrier(&listener), zmux::Role::Client, traced)
+        .await
+        .unwrap();
     let _server = listener.accept().await.unwrap();
     let pipe = client
-        .test_begin_join(carrier(&listener), PipeOptions::default())
+        .test_begin_join(carrier(&listener), &PipeOptions::default())
         .unwrap();
-    tokio::time::timeout(Duration::from_secs(10), pipe.joined())
+    tokio::time::timeout(Duration::from_secs(10), pipe.wait_joined())
         .await
         .expect("timed out: pipe joined")
         .unwrap();
@@ -763,7 +793,7 @@ async fn a_full_log_queue_counts_the_lines_it_drops() {
     })
     .await;
     let id = client.id();
-    client.close().await;
+    client.close(zmux::VarInt::ZERO, b"").await;
     // The tracer runs apart from the close: once it has had the last
     // record no panic adds a line while the queue is read (a read frees a
     // place in the backlog).

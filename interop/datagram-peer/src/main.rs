@@ -150,8 +150,8 @@ async fn run() {
                     }
                 });
             }
-            while let Ok(d) = s.read_datagram().await {
-                let _ = s.send_datagram(d);
+            while let Ok(d) = s.receive_datagram().await {
+                let _ = s.try_send_datagram(d, zmux::DatagramSendOptions::default());
             }
             stats(&s);
         }
@@ -167,25 +167,30 @@ async fn run() {
             ep.set_default_client_config(zmux_quinn::client_config(tls, &opts).unwrap());
             let addr: SocketAddr = args[2].parse().unwrap();
             let n: u32 = args[3].parse().unwrap();
-            let s = zmux_quinn::connect(&ep, addr, "localhost", &opts, cfg())
+            let (s, _) = zmux_quinn::connect(&ep, addr, "localhost", &opts, cfg())
                 .await
                 .unwrap();
             // The listener can send its parameters before processing ours.
             // Wait for a reply on the reliable stream before the first datagram
             // can overtake the parameters and reach an unestablished session.
-            s.ping().await.expect("peer ready for datagrams");
+            s.observation()
+                .ping()
+                .await
+                .expect("peer ready for datagrams");
             for i in 0..n {
                 let mut d = i.to_be_bytes().to_vec();
                 d.resize(100, 0);
-                s.send_datagram(Bytes::from(d.clone())).unwrap();
-                let e = tokio::time::timeout(Duration::from_secs(5), s.read_datagram())
+                s.try_send_datagram(Bytes::from(d.clone()), zmux::DatagramSendOptions::default())
+                    .unwrap();
+                let e = tokio::time::timeout(Duration::from_secs(5), s.receive_datagram())
                     .await
                     .expect("echo timeout")
                     .unwrap();
                 assert_eq!(&e[..], &d[..], "echo {i}");
             }
             stats(&s);
-            let _ = tokio::time::timeout(Duration::from_secs(2), s.close()).await;
+            let _ = tokio::time::timeout(Duration::from_secs(2), s.close(zmux::VarInt::ZERO, b""))
+                .await;
             drop(s);
             ep.wait_idle().await;
         }

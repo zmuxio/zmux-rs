@@ -4,8 +4,9 @@ use std::sync::Arc;
 
 use super::super::attachment::Attachment;
 use super::{AccountingTicket, Ledger, PipeAccounting, PipeId};
+use crate::adapter::{CarrierHalfSource, CarrierHalfSources};
 use crate::proto::record::{Framing, RecordReader};
-use crate::{AccountingPolicy, CarrierHalfSource, CarrierHalfSources, CarrierKind, PipeHalf};
+use crate::{AccountingPolicy, CarrierKind, PipeHalf};
 
 /// Test-only access to an attachment's production record ledger and ticket.
 pub struct AccountingProbe {

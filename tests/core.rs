@@ -7,10 +7,10 @@ use std::task::{Context, Poll};
 use std::time::Duration;
 
 use bytes::Bytes;
+use zmux::__private::frame::Dir;
+use zmux::__private::session::{Config, CoreEvent, Preamble, SessionCore, State};
 use zmux::Limiter;
-use zmux::proto::VarInt;
-use zmux::proto::frame::Dir;
-use zmux::proto::session::{Config, CoreEvent, Preamble, SessionCore, State};
+use zmux::VarInt;
 
 #[path = "common/core_pair.rs"]
 mod core_pair;
@@ -42,8 +42,8 @@ fn memory_pressure_honours_reserved_streams() {
 #[test]
 fn keep_alive_counts_sent_records_as_activity() {
     let mut cfg = Config::default();
-    cfg.max_idle_timeout = Some(Duration::from_secs(10));
-    cfg.liveness.keep_alive_period = Some(Duration::from_secs(4));
+    cfg.timeouts.max_idle_timeout = Some(Duration::from_secs(10));
+    cfg.scheduling.liveness.keep_alive_period = Some(Duration::from_secs(4));
     cfg.max_incoming_uni_streams = zmux::UniCredit::Limit(4);
     let mut p = Pair::with_events(cfg.clone(), cfg);
     // A only sends: its own records postpone its keep-alive as they
@@ -65,15 +65,15 @@ fn keep_alive_counts_sent_records_as_activity() {
 /// The default keep-alive is 15 s; None turns it off.
 #[test]
 fn keep_alive_default_and_off() {
-    let default = Config::default().liveness.keep_alive_period;
+    let default = Config::default().scheduling.liveness.keep_alive_period;
     assert_eq!(default, Some(Duration::from_secs(15)));
     for (period, pings) in [(default, true), (None, false)] {
         let mut cfg = Config::default();
-        cfg.max_idle_timeout = Some(Duration::from_secs(60));
-        cfg.liveness.probe_jitter = 0.0;
+        cfg.timeouts.max_idle_timeout = Some(Duration::from_secs(60));
+        cfg.scheduling.liveness.probe_jitter = 0.0;
         let mut b = cfg.clone();
-        b.liveness.keep_alive_period = None;
-        cfg.liveness.keep_alive_period = period;
+        b.scheduling.liveness.keep_alive_period = None;
+        cfg.scheduling.liveness.keep_alive_period = period;
         let mut p = Pair::with_events(cfg, b);
         let step = |p: &mut Pair, s| {
             p.now += Duration::from_secs(s);
@@ -98,11 +98,11 @@ fn keep_alive_default_and_off() {
 #[test]
 fn keep_alive_pings_once_per_activity() {
     let mut cfg = Config::default();
-    cfg.max_idle_timeout = Some(Duration::from_secs(60));
-    cfg.liveness.keep_alive_period = Some(Duration::from_secs(4));
-    cfg.liveness.probe_jitter = 0.0;
+    cfg.timeouts.max_idle_timeout = Some(Duration::from_secs(60));
+    cfg.scheduling.liveness.keep_alive_period = Some(Duration::from_secs(4));
+    cfg.scheduling.liveness.probe_jitter = 0.0;
     let mut b = cfg.clone();
-    b.liveness.keep_alive_period = None;
+    b.scheduling.liveness.keep_alive_period = None;
     let mut p = Pair::with_events(cfg, b);
     let sent = |p: &Pair| p.a.stats().records_sent;
     let t0 = p.now;
@@ -140,7 +140,7 @@ fn keep_alive_pings_once_per_activity() {
 #[test]
 fn idle_sessions_time_out_without_keep_alive() {
     let mut cfg = Config::default();
-    cfg.max_idle_timeout = Some(Duration::from_secs(5));
+    cfg.timeouts.max_idle_timeout = Some(Duration::from_secs(5));
     let mut p = Pair::with_events(cfg.clone(), cfg);
     p.now += Duration::from_secs(6);
     p.a.handle_timeout(p.now);
@@ -194,14 +194,19 @@ fn datagrams_waiting_for_the_limiter_stay_within_the_session_bytes() {
     let mut b_cfg = Config::default();
     b_cfg.enable_datagrams = true;
     // The item cap now includes the limiter stage. Isolate byte eviction.
-    b_cfg.datagram_receive_queue = 1200;
-    b_cfg.datagram_limiter.receive = Some(Arc::new(Budget(AtomicU64::new(u64::MAX))));
+    b_cfg.datagram.receive_queue = 1200;
+    b_cfg.datagram.limiter.receive = Some(Arc::new(Budget(AtomicU64::new(u64::MAX))));
     let mut p = Pair::with_events(a_cfg, b_cfg);
     let send = |p: &mut Pair, n: usize| {
         for _ in 0..n {
             for _ in 0..50 {
-                p.a.send_datagram(Bytes::from(vec![9u8; 1000]), true, p.now)
-                    .unwrap();
+                p.a.try_send_datagram(
+                    Bytes::from(vec![9u8; 1000]),
+                    zmux::DatagramSendOptions::default(),
+                    true,
+                    p.now,
+                )
+                .unwrap();
             }
             p.pump();
             assert!(p.b.held_bytes() <= LIMIT, "{} held", p.b.held_bytes());
@@ -243,10 +248,10 @@ fn application_bytes_count_payload_once_and_never_what_was_discarded() {
     let receive_budget = Arc::new(Budget(AtomicU64::new(600)));
     let mut a_cfg = Config::default();
     a_cfg.enable_datagrams = true;
-    a_cfg.datagram_limiter.send = Some(send_budget.clone());
+    a_cfg.datagram.limiter.send = Some(send_budget.clone());
     let mut b_cfg = Config::default();
     b_cfg.enable_datagrams = true;
-    b_cfg.datagram_limiter.receive = Some(receive_budget.clone());
+    b_cfg.datagram.limiter.receive = Some(receive_budget.clone());
     let mut p = Pair::with_events(a_cfg, b_cfg);
 
     // A preamble, then data the reader stops reading midway.
@@ -270,8 +275,12 @@ fn application_bytes_count_payload_once_and_never_what_was_discarded() {
     // with the permit otherwise.
     for _ in 0..3 {
         let permit = zmux::Permit::try_acquire(&*send_budget, 400, 400);
-        let queued =
-            p.a.send_datagram(Bytes::from_static(&[3; 400]), permit.is_some(), p.now);
+        let queued = p.a.try_send_datagram(
+            Bytes::from_static(&[3; 400]),
+            zmux::DatagramSendOptions::default(),
+            permit.is_some(),
+            p.now,
+        );
         if let Some(mut permit) = permit {
             queued.unwrap();
             permit.consume(400);
@@ -294,7 +303,7 @@ fn application_bytes_count_payload_once_and_never_what_was_discarded() {
         "not queued before it"
     );
     for d in &mut held {
-        d.set_granted(zmux::proto::limit::police(
+        d.set_granted(zmux::__private::limit::police(
             &*receive_budget,
             d.payload_len() as u64,
         ));
@@ -331,8 +340,8 @@ fn application_bytes_count_payload_once_and_never_what_was_discarded() {
 #[test]
 fn send_capacity_is_credit_left_minus_unsent_and_session_credit_wakes_it() {
     let mut b_cfg = Config::default();
-    b_cfg.initial_connection_receive_window = 20_000;
-    b_cfg.max_connection_receive_window = zmux::Cap::Fixed(20_000);
+    b_cfg.windows.initial_connection_receive_window = 20_000;
+    b_cfg.windows.max_connection_receive_window = zmux::Cap::Fixed(20_000);
     let mut p = Pair::with_events(Config::default(), b_cfg);
     let s = p.a.open(Dir::Bidi).unwrap();
     // The session's credit is the smaller.
@@ -364,8 +373,8 @@ fn send_capacity_is_credit_left_minus_unsent_and_session_credit_wakes_it() {
 #[test]
 fn write_room_is_what_a_write_takes_not_credit() {
     let mut b_cfg = Config::default();
-    b_cfg.initial_stream_receive_window = 64 * 1024;
-    b_cfg.max_stream_receive_window = zmux::Cap::Fixed(64 * 1024);
+    b_cfg.windows.initial_stream_receive_window = 64 * 1024;
+    b_cfg.windows.max_stream_receive_window = zmux::Cap::Fixed(64 * 1024);
     let mut p = Pair::with_events(Config::default(), b_cfg);
     let s = p.a.open(Dir::Bidi).unwrap();
     p.a.set_send_buffer(s, 16 * 1024).unwrap();
@@ -411,8 +420,8 @@ fn write_room_is_what_a_write_takes_not_credit() {
 #[test]
 fn send_capacity_wait_wakes_when_the_unsent_bytes_drain() {
     let mut b_cfg = Config::default();
-    b_cfg.initial_stream_receive_window = 16 * 1024;
-    b_cfg.max_stream_receive_window = zmux::Cap::Fixed(16 * 1024);
+    b_cfg.windows.initial_stream_receive_window = 16 * 1024;
+    b_cfg.windows.max_stream_receive_window = zmux::Cap::Fixed(16 * 1024);
     let mut p = Pair::with_events(Config::default(), b_cfg);
     let s = p.a.open(Dir::Bidi).unwrap();
     assert_eq!(p.a.write(s, &[7; 3 * 1024]).unwrap(), 3 * 1024);
@@ -440,8 +449,8 @@ fn send_capacity_wait_wakes_when_the_unsent_bytes_drain() {
 #[test]
 fn send_capacity_wait_is_woken_only_once_its_minimum_is_reached() {
     let mut b_cfg = Config::default();
-    b_cfg.initial_stream_receive_window = 16 * 1024;
-    b_cfg.max_stream_receive_window = zmux::Cap::Fixed(16 * 1024);
+    b_cfg.windows.initial_stream_receive_window = 16 * 1024;
+    b_cfg.windows.max_stream_receive_window = zmux::Cap::Fixed(16 * 1024);
     let mut p = Pair::with_events(Config::default(), b_cfg);
     let s = p.a.open(Dir::Bidi).unwrap();
     let small = p.a.open(Dir::Bidi).unwrap();
@@ -543,11 +552,15 @@ fn a_ping_whose_response_is_late_asks_again() {
 
 #[test]
 fn a_multipath_ack_can_measure_zero_rtt() {
-    use zmux::proto::session::{PipeAuth, RttSource};
+    use zmux::__private::session::{PipeAuth, RttSource};
 
     let mut cfg = Config::default();
-    cfg.pipe_auth = PipeAuth::psk([0; 32]).with_end_to_end();
-    cfg.session_policy = zmux::SessionPolicy::with_steady_attachments(2);
+    cfg.multipath.pipe_auth = PipeAuth {
+        psk: Some(zmux::JoinSecret::new([0; 32])),
+        end_to_end: true,
+        ..Default::default()
+    };
+    cfg.multipath.steady_attachments = 2;
     let p = Pair::new(cfg.clone(), cfg);
     assert!(p.a.is_multipath());
     let info = p.a.pipe_info(P0).unwrap();
@@ -579,8 +592,8 @@ fn a_carrier_minimum_rtt_of_zero_is_a_sample() {
 /// datagram is the peer's limit.
 #[test]
 fn single_pipe_sessions_report_pipe_zero() {
-    use zmux::proto::params::TransportParameters;
-    use zmux::proto::session::{OutboundState, RttSource};
+    use zmux::__private::params::TransportParameters;
+    use zmux::__private::session::{OutboundState, RttSource};
     let p = Pair::with_events(Config::default(), Config::default());
     let pipes = p.a.pipes();
     assert_eq!(pipes.len(), 1);
@@ -608,7 +621,7 @@ fn single_pipe_sessions_report_pipe_zero() {
         ..TransportParameters::default()
     });
     let mut p = Pair::with_events(a, qmux);
-    assert_eq!(p.a.max_datagram_size(), Some(16381));
+    assert_eq!(p.a.max_datagram_payload(), Some(16381));
     let i = p.a.pipes().remove(0);
     assert_eq!(
         i.rtt_source,
@@ -653,11 +666,14 @@ fn single_pipe_sessions_report_pipe_zero() {
 #[test]
 fn no_timeout_and_off_settings() {
     use std::time::Instant;
-    use zmux::proto::session::Role;
+    use zmux::__private::session::Role;
     let far = Duration::from_secs(1 << 30);
-    for (timeout, establishing) in [(Config::default().handshake_timeout, false), (None, true)] {
+    for (timeout, establishing) in [
+        (Config::default().timeouts.handshake_timeout, false),
+        (None, true),
+    ] {
         let mut c = Config::default();
-        c.handshake_timeout = timeout;
+        c.timeouts.handshake_timeout = timeout;
         let t0 = Instant::now();
         let mut s = SessionCore::new(c, Role::Client, None, t0).unwrap();
         s.handle_timeout(t0 + far);
@@ -668,8 +684,8 @@ fn no_timeout_and_off_settings() {
         );
     }
     let mut cfg = Config::default();
-    cfg.max_idle_timeout = None;
-    cfg.liveness.keep_alive_period = None;
+    cfg.timeouts.max_idle_timeout = None;
+    cfg.scheduling.liveness.keep_alive_period = None;
     cfg.memory_budget = Some(zmux::MemoryBudget::new(None));
     let mut p = Pair::with_events(cfg.clone(), cfg);
     p.pump();
@@ -680,14 +696,14 @@ fn no_timeout_and_off_settings() {
     assert_eq!((p.a.state(), p.b.state()), (State::Active, State::Active));
     for (d, ok) in [(0, false), (999, false), (1000, true)] {
         let mut c = Config::default();
-        c.max_idle_timeout = Some(Duration::from_micros(d));
+        c.timeouts.max_idle_timeout = Some(Duration::from_micros(d));
         let r = SessionCore::new(c, Role::Client, None, Instant::now());
         assert_eq!(r.is_ok(), ok, "{d} us");
     }
     // A keep-alive period is at least 1 s; zero has no meaning.
     for (ms, ok) in [(0, false), (999, false), (1000, true)] {
         let mut c = Config::default();
-        c.liveness.keep_alive_period = Some(Duration::from_millis(ms));
+        c.scheduling.liveness.keep_alive_period = Some(Duration::from_millis(ms));
         let r = SessionCore::new(c, Role::Client, None, Instant::now());
         assert_eq!(r.is_ok(), ok, "{ms} ms");
     }
@@ -701,8 +717,13 @@ fn datagram_pair() -> Pair {
 
 /// Sends `len` bytes from A and returns what B received.
 fn datagram_through(p: &mut Pair, len: usize) -> Option<usize> {
-    p.a.send_datagram(Bytes::from(vec![7; len]), true, p.now)
-        .unwrap();
+    p.a.try_send_datagram(
+        Bytes::from(vec![7; len]),
+        zmux::DatagramSendOptions::default(),
+        true,
+        p.now,
+    )
+    .unwrap();
     p.pump();
     p.b.recv_datagram(p.now).unwrap().map(|d| d.len())
 }
@@ -710,21 +731,26 @@ fn datagram_through(p: &mut Pair, len: usize) -> Option<usize> {
 #[test]
 fn the_largest_datagram_reported_is_exactly_the_largest_delivered() {
     let mut p = datagram_pair();
-    let max = p.a.max_datagram_size().unwrap();
+    let max = p.a.max_datagram_payload().unwrap();
     assert_eq!(datagram_through(&mut p, max), Some(max));
     assert!(matches!(
-        p.a.send_datagram(Bytes::from(vec![0; max + 1]), true, p.now),
-        Err(zmux::proto::session::DatagramError::TooLarge { max: m }) if m == max
+        p.a.try_send_datagram(Bytes::from(vec![0; max + 1]), zmux::DatagramSendOptions::default(), true, p.now),
+        Err(zmux::__private::session::DatagramError::TooLarge { max: m }) if m == max
     ));
     // A carrier whose records are smaller than the peer's bound (a TLS
     // record) bounds the datagrams with them.
     p.a.set_pipe_max_record(P0, 8192).unwrap();
-    let capped = p.a.max_datagram_size().unwrap();
+    let capped = p.a.max_datagram_payload().unwrap();
     assert!(capped < max && capped < 8192, "{capped}");
     assert_eq!(datagram_through(&mut p, capped), Some(capped));
     assert!(
-        p.a.send_datagram(Bytes::from(vec![0; capped + 1]), true, p.now)
-            .is_err()
+        p.a.try_send_datagram(
+            Bytes::from(vec![0; capped + 1]),
+            zmux::DatagramSendOptions::default(),
+            true,
+            p.now
+        )
+        .is_err()
     );
     assert_eq!(p.a.stats().datagrams_dropped_send, 0);
 }
@@ -732,9 +758,14 @@ fn the_largest_datagram_reported_is_exactly_the_largest_delivered() {
 #[test]
 fn a_datagram_no_carrier_takes_any_more_is_dropped_without_holding_the_queue() {
     let mut p = datagram_pair();
-    let max = p.a.max_datagram_size().unwrap();
-    p.a.send_datagram(Bytes::from(vec![1; max]), true, p.now)
-        .unwrap();
+    let max = p.a.max_datagram_payload().unwrap();
+    p.a.try_send_datagram(
+        Bytes::from(vec![1; max]),
+        zmux::DatagramSendOptions::default(),
+        true,
+        p.now,
+    )
+    .unwrap();
     // The carrier's records shrink before its turn.
     p.a.set_pipe_max_record(P0, 8192).unwrap();
     assert_eq!(datagram_through(&mut p, 10), Some(10));
@@ -776,8 +807,8 @@ fn a_flush_fails_only_on_a_stop_before_its_bytes_left() {
 #[test]
 fn a_larger_capacity_wait_does_not_hide_a_smaller_one() {
     let mut b_cfg = Config::default();
-    b_cfg.initial_stream_receive_window = 16 * 1024;
-    b_cfg.max_stream_receive_window = zmux::Cap::Fixed(16 * 1024);
+    b_cfg.windows.initial_stream_receive_window = 16 * 1024;
+    b_cfg.windows.max_stream_receive_window = zmux::Cap::Fixed(16 * 1024);
     let mut p = Pair::with_events(Config::default(), b_cfg);
     let s = p.a.open(Dir::Bidi).unwrap();
     assert_eq!(p.a.write(s, &[7; 16 * 1024]).unwrap(), 16 * 1024);
@@ -827,12 +858,12 @@ fn an_unopened_stream_reset_ends_its_receiving_part() {
 
 #[test]
 fn prompt_ack_samples_a_short_write_before_the_batch_ends() {
-    use zmux::proto::session::Transmit;
+    use zmux::__private::session::Transmit;
 
     let ms = Duration::from_millis(1);
     let mut cfg = Config::default();
     cfg.enable_datagrams = true;
-    cfg.max_send_record = 8192;
+    cfg.windows.max_send_record = 8192;
     let mut p = Pair::new(cfg.clone(), cfg);
     // Settle the handshake ping response before starting a new burst.
     p.now += 25 * ms;
@@ -842,8 +873,13 @@ fn prompt_ack_samples_a_short_write_before_the_batch_ends() {
     assert_eq!(initial.delivery_rate, Some(1_000_000));
     let sent = p.now + 50 * ms;
     for _ in 0..2 {
-        p.a.send_datagram(Bytes::from_static(&[7; 8000]), true, sent)
-            .unwrap();
+        p.a.try_send_datagram(
+            Bytes::from_static(&[7; 8000]),
+            zmux::DatagramSendOptions::default(),
+            true,
+            sent,
+        )
+        .unwrap();
     }
     assert_eq!(p.a.poll_transmit(P0, sent, &mut p.out), Transmit::Data);
     let mut data = Vec::new();
@@ -851,7 +887,7 @@ fn prompt_ack_samples_a_short_write_before_the_batch_ends() {
     let n = p.out.stream_len();
     p.a.transmit_progress(P0.into(), &mut p.out, n, true, sent);
     p.a.pipe_written(P0, n, sent);
-    let (body, width) = zmux::proto::varint::decode(&data).unwrap();
+    let (body, width) = zmux::__private::varint::decode(&data).unwrap();
     let first = width + usize::try_from(body).unwrap();
     assert!(data.len() >= first + 8000);
     assert_eq!(
@@ -885,4 +921,152 @@ fn prompt_ack_samples_a_short_write_before_the_batch_ends() {
     let complete = p.a.pipe_info(P0).unwrap();
     assert_eq!(complete.bytes_in_flight, Some(0));
     assert_eq!(complete.delivery_rate, Some(expected));
+}
+
+#[test]
+fn reverse_control_traffic_does_not_block_a_reply() {
+    // The upload keeps generating PIPE_ACK and credit updates. Only its
+    // return path needs pacing. No time passes between write opportunities.
+    let mut server = Config::default();
+    server.scheduling.spread_chunk = 256;
+    let mut p = Pair::attached(Config::default(), server);
+    p.b.set_pipe_low_water(P0, false);
+    p.pump();
+    let stream = p.a.open(Dir::Bidi).unwrap();
+    let mut buf = vec![0; 65536];
+    assert_eq!(p.a.write(stream, &buf).unwrap(), buf.len());
+    p.pump();
+    let peer = p.b.accept(Dir::Bidi).unwrap().unwrap();
+    for _ in 0..128 {
+        assert_eq!(p.b.read(peer, &mut buf).unwrap(), Some((buf.len(), false)));
+        assert_eq!(p.a.write(stream, &buf).unwrap(), buf.len());
+        p.pump();
+    }
+    assert_eq!(p.b.write(peer, &[1; 64]).unwrap(), 64);
+    p.pump();
+    assert_eq!(p.a.read(stream, &mut buf).unwrap(), Some((64, false)));
+}
+
+#[test]
+fn a_blocked_report_crossing_new_credit_is_not_a_duplicate() {
+    for stream in [false, true] {
+        let mut cfg = Config::default();
+        if stream {
+            cfg.windows.initial_stream_receive_window = 4096;
+            cfg.windows.max_stream_receive_window = zmux::Cap::Fixed(4096);
+        } else {
+            cfg.windows.initial_connection_receive_window = 4096;
+            cfg.windows.max_connection_receive_window = zmux::Cap::Fixed(4096);
+        }
+        let mut p = Pair::new(Config::default(), cfg);
+        let s = p.a.open(Dir::Bidi).unwrap();
+        let mut data = [1; 4096];
+        // Account for the opening preamble before filling the window.
+        assert_eq!(p.a.write(s, b"x").unwrap(), 1);
+        p.pump();
+        let left = usize::try_from(p.a.send_capacity(s).unwrap().capacity).unwrap();
+        assert_eq!(p.a.write(s, &data[..left]).unwrap(), left);
+        p.send(true);
+        let peer = p.b.accept(Dir::Bidi).unwrap().unwrap();
+        assert_eq!(p.b.read(peer, &mut data).unwrap(), Some((left + 1, false)));
+
+        // Send the update, but keep it in transit until the peer reports
+        // being blocked at the previous limit.
+        p.b.poll_transmit(P0, p.now, &mut p.out);
+        assert!(!p.out.is_empty());
+        let n = p.out.stream_len();
+        p.b.transmit_progress(P0.into(), &mut p.out, n, true, p.now);
+        p.b.pipe_written(P0, n, p.now);
+        let budget = p.b.stats().no_effect_budget;
+        assert_eq!(p.a.write(s, b"x").unwrap(), 1);
+        assert!(p.send(true) > 0);
+        assert_eq!(p.b.stats().no_effect_budget, budget);
+
+        // Only a repeat of the same report costs a token.
+        p.b.receive(P0, &p.wire, p.now);
+        assert_eq!(p.b.stats().no_effect_budget, budget - 1);
+    }
+}
+
+#[test]
+fn ended_handles_return_stream_credit() {
+    for dir in [Dir::Bidi, Dir::Uni] {
+        let mut cfg = Config::default();
+        cfg.max_incoming_streams = 1;
+        cfg.max_incoming_uni_streams = zmux::UniCredit::Limit(1);
+        let mut p = Pair::new(Config::default(), cfg);
+        let mut held = Vec::new();
+        for n in 1..=12 {
+            let a = p.a.open(dir).unwrap();
+            p.a.write(a, &[1; 12][..n]).unwrap();
+            p.a.finish(a).unwrap();
+            p.pump();
+            let b = p.b.accept(dir).unwrap().unwrap();
+            if dir == Dir::Bidi {
+                p.b.finish(b).unwrap();
+                p.pump();
+                assert_eq!(p.a.read(a, &mut [0]).unwrap(), Some((0, true)));
+            }
+            p.pump();
+            assert!(p.a.open(dir).is_err());
+            assert_eq!(p.b.read(b, &mut [0; 12]).unwrap(), Some((n, true)));
+            p.pump();
+            assert_eq!(p.b.stats().streams_active, 0);
+            held.push((a, b));
+        }
+        for (n, (a, b)) in held.into_iter().enumerate() {
+            assert_eq!(p.a.stream_id(a), p.b.stream_id(b));
+            assert_eq!(p.a.stream_stats(a).unwrap().bytes_written, n as u64 + 1);
+            assert_eq!(p.b.stream_stats(b).unwrap().bytes_read, n as u64 + 1);
+            assert_eq!(p.b.read(b, &mut [0]).unwrap(), Some((0, true)));
+            assert!(p.a.finish(a).is_err());
+            p.a.set_stream_scheduler(a, None).unwrap();
+            p.a.set_redundant(a, Some(true)).unwrap();
+            p.a.set_send_buffer(a, 1 << 20).unwrap();
+            p.b.set_receive_window(b, 1 << 17, 0).unwrap();
+            assert_eq!(p.a.stream_redundant(a), Ok(Some(true)));
+            assert_eq!(p.a.stream_send_buffer(a), Some(1 << 20));
+            assert_eq!(p.b.receive_window(b), Some((1 << 17, 0)));
+            assert_eq!(p.b.set_redundant(b, None).is_ok(), dir == Dir::Bidi);
+            p.a.release(a);
+            p.b.release(b);
+            assert!(p.b.stream_stats(b).is_none());
+        }
+    }
+}
+
+#[test]
+fn ended_handles_keep_reset_and_stop_errors() {
+    let mut cfg = Config::default();
+    cfg.max_incoming_streams = 1;
+    let mut p = Pair::new(Config::default(), cfg);
+    let code = VarInt::from_u32(17);
+    let a = p.a.open(Dir::Bidi).unwrap();
+    p.a.write(a, b"request").unwrap();
+    p.pump();
+    let b = p.b.accept(Dir::Bidi).unwrap().unwrap();
+    p.b.stop(b, code).unwrap();
+    p.b.reset(b, code).unwrap();
+    p.pump();
+    let reset = p.a.read(a, &mut [0]).unwrap_err();
+    p.pump();
+    let stopped = p.a.finish(a).unwrap_err();
+    assert_eq!(p.a.stats().streams_active, 0);
+    assert_eq!(p.b.stats().streams_active, 0);
+    let next = p.a.open(Dir::Bidi).unwrap();
+    p.a.write(next, b"new").unwrap();
+    p.pump();
+    let incoming = p.b.accept(Dir::Bidi).unwrap().unwrap();
+    assert_ne!(a, next);
+    assert_ne!(b, incoming);
+    assert_eq!(p.a.received_reset(a), Ok(Some((code, 0))));
+    assert_eq!(p.a.read(a, &mut [0]), Err(reset));
+    assert_eq!(p.a.write(a, b"late"), Err(stopped));
+    p.b.reset(b, code).unwrap();
+    p.b.stop(b, code).unwrap();
+    assert!(p.b.read(b, &mut [0]).is_err());
+    p.b.release(incoming);
+    p.pump();
+    assert_eq!(p.b.stats().streams_active, 0);
+    assert!(p.a.open(Dir::Bidi).is_ok());
 }

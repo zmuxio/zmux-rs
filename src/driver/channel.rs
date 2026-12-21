@@ -291,7 +291,7 @@ async fn run(
     ch: Arc<dyn DatagramChannel>,
     _receiving: Receiving,
 ) {
-    let clock = shared.lock().core.config().clock_domain.clone();
+    let clock = shared.lock().core.config().runtime.clock_domain.clone();
     let mut writes = ChannelWrites {
         shared: &shared,
         pipe,
@@ -319,7 +319,7 @@ async fn run(
         let dispatched = !writes.staged.is_empty();
         for NativeDatagram { bytes, outcome } in writes.staged.drain(..) {
             writes.pending.push(PendingSend {
-                io: Some(Box::pin(send_datagram(
+                io: Some(Box::pin(try_send_datagram(
                     ch.as_ref(),
                     bytes,
                     &clock,
@@ -438,7 +438,7 @@ impl Drop for ChannelWrites<'_> {
     }
 }
 
-async fn send_datagram(
+async fn try_send_datagram(
     channel: &dyn DatagramChannel,
     bytes: Bytes,
     clock: &crate::ClockDomain,

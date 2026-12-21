@@ -5,7 +5,6 @@
 use std::cmp::Ordering;
 use std::fmt;
 
-use crate::driver::handle::SessionApi;
 use crate::driver::handle::{Driver, Session};
 use crate::proto::VarInt;
 use crate::proto::session::State;
@@ -29,11 +28,8 @@ pub enum DuplicateError {
     /// A session is not established, or already closing.
     NotEstablished,
     /// Which endpoint dialed a session is not known
-    #[cfg_attr(
-        feature = "tokio",
-        doc = " ([`Session::set_dialer`](crate::Session#method.set_dialer))."
-    )]
-    #[cfg_attr(not(feature = "tokio"), doc = " (`Session::set_dialer`).")]
+    #[cfg_attr(feature = "tokio", doc = " (`Membership::designate_dialer`).")]
+    #[cfg_attr(not(feature = "tokio"), doc = " (`Membership::designate_dialer`).")]
     DialerUnknown,
     /// The same endpoint dialed both sessions: not a race; the dialer
     /// alone decides which to keep, and its peer leaves both to it.
@@ -70,13 +66,13 @@ pub(crate) fn resolve<D: Driver>(
 ) -> Result<(Session<D>, Session<D>, DuplicateRule, bool), DuplicateError> {
     for s in [s1, s2] {
         if !matches!(
-            s.state(),
+            s.info().state,
             State::Active | State::Draining | State::Suspended
         ) {
             return Err(DuplicateError::NotEstablished);
         }
     }
-    let (Some(d1), Some(d2)) = (s1.is_dialer(), s2.is_dialer()) else {
+    let (Some(d1), Some(d2)) = (s1.membership().is_dialer(), s2.membership().is_dialer()) else {
         return Err(DuplicateError::DialerUnknown);
     };
     if d1 == d2 {
@@ -87,10 +83,12 @@ pub(crate) fn resolve<D: Driver>(
     let (order, rule) = if let (Some(l), Some(p)) = (local_identity, peer_identity) {
         let pick = |d: bool| if d { l } else { p };
         (pick(d1).cmp(pick(d2)), DuplicateRule::Identity)
-    } else if let (Some(n1), Some(n2)) = (s1.session_nonces(), s2.session_nonces()) {
+    } else if let (Some(n1), Some(n2)) =
+        (s1.adapter().session_nonces(), s2.adapter().session_nonces())
+    {
         let pick = |d: bool, (l, p): ([u8; 16], [u8; 16])| if d { l } else { p };
         (pick(d1, n1).cmp(&pick(d2, n2)), DuplicateRule::SessionNonce)
-    } else if let (Some(n1), Some(n2)) = (s1.role_nonces(), s2.role_nonces()) {
+    } else if let (Some(n1), Some(n2)) = (s1.adapter().role_nonces(), s2.adapter().role_nonces()) {
         let pick = |d: bool, (l, p): (u64, u64)| if d { l } else { p };
         (pick(d1, n1).cmp(&pick(d2, n2)), DuplicateRule::RoleNonce)
     } else {
@@ -202,8 +200,14 @@ macro_rules! duplicate_api {
         /// applies ([`Resolved::rejoin_started`]).
         ///
         /// Fails, and changes nothing, when a session is not established, a
-        #[cfg_attr(feature = "tokio", doc = " dialer is unknown ([`Session::is_dialer`](crate::Session#method.is_dialer)), the same endpoint dialed")]
-        #[cfg_attr(not(feature = "tokio"), doc = " dialer is unknown (`Session::is_dialer`), the same endpoint dialed")]
+        #[cfg_attr(
+            feature = "tokio",
+            doc = " dialer is unknown (`Membership::is_dialer`), the same endpoint dialed"
+        )]
+        #[cfg_attr(
+            not(feature = "tokio"),
+            doc = " dialer is unknown (`Membership::is_dialer`), the same endpoint dialed"
+        )]
         /// both sessions, or no value decides.
         ///
         /// # Errors

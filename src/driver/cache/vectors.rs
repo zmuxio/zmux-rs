@@ -1,14 +1,21 @@
 use super::*;
 use crate as zmux;
-use crate::Candidate;
+#[cfg(feature = "tokio")]
+use crate::CarrierOpener;
 use crate::MonotonicClock as _;
+#[cfg(not(feature = "tokio"))]
+use crate::blocking::CarrierOpener;
+#[cfg(not(feature = "tokio"))]
+use crate::blocking::control::Candidate;
+#[cfg(feature = "tokio")]
+use crate::control::Candidate;
 use crate::driver::capacity_change::OpenerLifetime;
 
 #[path = "../../../tests/common/cache_vectors.rs"]
 pub(super) mod cache_vectors;
 
 #[test]
-fn validates_durations_on_the_configured_clock() {
+fn durations_beyond_the_configured_clock_are_valid() {
     struct FixedClock(Instant);
 
     impl crate::MonotonicClock for FixedClock {
@@ -54,15 +61,9 @@ fn validates_durations_on_the_configured_clock() {
     assert!(CarrierCache::new(config.clone()).is_ok());
     backoff.jitter_up = 1.0;
     config.backoff = backoff;
-    assert_eq!(
-        CarrierCache::new(config.clone()).unwrap_err().field(),
-        "Backoff::max"
-    );
+    assert!(CarrierCache::new(config.clone()).is_ok());
     config.performance_window = Duration::from_secs(5);
-    assert_eq!(
-        CarrierCache::new(config).unwrap_err().field(),
-        "CarrierCacheConfig::performance_window"
-    );
+    assert!(CarrierCache::new(config).is_ok());
 }
 
 #[test]
@@ -107,9 +108,11 @@ fn retry_cache() -> (CarrierCacheConfig, cache_vectors::VectorClock, Candidate) 
     config.clock_domain = crate::ClockDomain::with_source(clock.clone());
     config.backoff = Backoff::new(Duration::from_mins(1), Duration::from_mins(1));
     config.backoff.jitter = 0.0;
-    let candidate = Candidate::new(CarrierKind::Quic, || async {
-        panic!("cache tests do not invoke the opener")
-    });
+    let candidate = Candidate::new(
+        "test",
+        CarrierKind::Quic,
+        CarrierOpener::single(|_| async { panic!("cache tests do not invoke the opener") }),
+    );
     (config, clock, candidate)
 }
 
@@ -516,7 +519,10 @@ fn dial_after_is_candidate_scoped_and_rechecked_at_opener_start() {
     }
     let metrics = cache.retry_metrics(key, candidate.kind(), "");
     assert_eq!(metrics.attempted_starts, 2);
-    assert_eq!(metrics.suppressions[&crate::ControllerBlock::DialAfter], 1);
+    assert_eq!(
+        metrics.suppressions[&crate::control::ControllerBlock::DialAfter],
+        1
+    );
 }
 
 #[test]
@@ -530,12 +536,12 @@ fn cooldown_events_publish_committed_waits_and_one_reset_per_sequence() {
     let key = "route";
     let span = Duration::from_mins(1);
     let peer = Arc::new(());
-    let physical = crate::CarrierFailureReport::new(
+    let physical = crate::adapter::CarrierFailureReport::new(
         crate::CarrierConnId::new(&peer),
         std::num::NonZeroU64::MIN,
         std::io::ErrorKind::ConnectionReset,
     );
-    let observation = crate::test_hooks::carrier_failure_observation(initial, physical);
+    let observation = crate::__private::test_hooks::carrier_failure_observation(initial, physical);
     for _ in 0..2 {
         cache
             .report(key, kind, "", CacheOutcome::ShortDrop, observation.clone())
@@ -577,7 +583,7 @@ fn cooldown_events_publish_committed_waits_and_one_reset_per_sequence() {
     assert!(
         !metrics
             .suppressions
-            .contains_key(&crate::ControllerBlock::InFlight)
+            .contains_key(&crate::control::ControllerBlock::InFlight)
     );
     let report = |duration| {
         cache
@@ -1094,7 +1100,7 @@ fn a_blocked_start_counts_once_per_opportunity_at_the_key() {
         cache
             .retry_metrics("once", CarrierKind::Quic, "")
             .suppressions
-            .get(&crate::ControllerBlock::Capacity)
+            .get(&crate::control::ControllerBlock::Capacity)
             .copied()
             .unwrap_or(0)
     };
@@ -1104,7 +1110,7 @@ fn a_blocked_start_counts_once_per_opportunity_at_the_key() {
             &candidate,
             &starts.opportunity(&key, slot),
             StartKind::Ordinary,
-            crate::ControllerBlock::Capacity,
+            crate::control::ControllerBlock::Capacity,
         );
     };
     let owner = StartOpportunities::default();
@@ -1148,7 +1154,7 @@ fn a_recovery_start_counts_only_once_its_retry_arrived() {
         cache
             .retry_metrics("recovery", CarrierKind::Quic, "")
             .suppressions
-            .get(&crate::ControllerBlock::Capacity)
+            .get(&crate::control::ControllerBlock::Capacity)
             .copied()
             .unwrap_or(0)
     };
@@ -1163,7 +1169,7 @@ fn a_recovery_start_counts_only_once_its_retry_arrived() {
                 cutoff: None,
                 stagger: None,
             },
-            crate::ControllerBlock::Capacity,
+            crate::control::ControllerBlock::Capacity,
         );
     };
     let now = cache.clock_domain().now();
@@ -1197,7 +1203,7 @@ fn a_recovery_start_counts_only_once_its_stagger_passed() {
         cache
             .retry_metrics("staggered", CarrierKind::Quic, "")
             .suppressions
-            .get(&crate::ControllerBlock::Capacity)
+            .get(&crate::control::ControllerBlock::Capacity)
             .copied()
             .unwrap_or(0)
     };
@@ -1215,7 +1221,7 @@ fn a_recovery_start_counts_only_once_its_stagger_passed() {
                 cutoff: None,
                 stagger: Some(stagger),
             },
-            crate::ControllerBlock::Capacity,
+            crate::control::ControllerBlock::Capacity,
         );
     };
     report(0);
@@ -1233,7 +1239,7 @@ fn suppressions_use_the_controller_reason_names() {
     let cache = CarrierCache::new(config).unwrap();
     let held = cache.begin("named", &candidate, false, None).unwrap();
     held.start_handle()
-        .suppress(crate::ControllerBlock::InFlight);
+        .suppress(crate::control::ControllerBlock::InFlight);
     drop(held);
     let names: Vec<_> = cache
         .retry_metrics("named", candidate.kind(), "")

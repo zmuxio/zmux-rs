@@ -16,9 +16,9 @@ use std::time::Duration;
 mod mp_net;
 
 use mp_net::{A, B, MpNet, Observe};
-use zmux::proto::frame::{Dir, Frame, Gates};
-use zmux::proto::record::{Event as Rec, RecordReader};
-use zmux::proto::session::{
+use zmux::__private::frame::{Dir, Frame, Gates};
+use zmux::__private::record::{Event as Rec, RecordReader};
+use zmux::__private::session::{
     Config, CoreEvent, PipeAuth, PipeId, PipeOptions, PipeWrite, Scheduler, StreamKey,
 };
 
@@ -64,7 +64,7 @@ impl Observe for Seen {
                 Rec::Frame(Frame::PipeStatus(f)) => self.statuses.push((
                     f.pipe_id,
                     f.sequence,
-                    f.status == zmux::proto::frame::PipeStatusValue::Standby,
+                    f.status == zmux::__private::frame::PipeStatusValue::Standby,
                     f.priority,
                 )),
                 Rec::Frame(Frame::DataBlocked(_)) => self.a_data_blocked += 1,
@@ -97,21 +97,25 @@ type Net = MpNet<Seen, Vec<StreamKey>>;
 
 fn config(edit: impl Fn(&mut Config)) -> Config {
     let mut c = Config::default();
-    c.session_policy.limits.steady_attachments = 16;
-    c.pipe_auth = PipeAuth::psk(*b"0123456789abcdef0123456789abcdef").with_end_to_end();
-    c.scheduler = Scheduler::SpreadEta;
-    c.max_idle_timeout = Some(Duration::from_secs(120));
+    c.multipath.steady_attachments = 16;
+    c.multipath.pipe_auth = PipeAuth {
+        psk: Some(zmux::JoinSecret::new(*b"0123456789abcdef0123456789abcdef")),
+        end_to_end: true,
+        ..Default::default()
+    };
+    c.scheduling.scheduler = Scheduler::SpreadEta;
+    c.timeouts.max_idle_timeout = Some(Duration::from_secs(120));
     // Credit never limits the backlog here.
-    c.initial_stream_receive_window = 16 << 20;
-    c.max_stream_receive_window = zmux::Cap::Fixed(16 << 20);
-    c.initial_connection_receive_window = 24 << 20;
-    c.max_connection_receive_window = zmux::Cap::Fixed(24 << 20);
-    c.send_buffer = 64 << 20;
-    c.probation = None;
+    c.windows.initial_stream_receive_window = 16 << 20;
+    c.windows.max_stream_receive_window = zmux::Cap::Fixed(16 << 20);
+    c.windows.initial_connection_receive_window = 24 << 20;
+    c.windows.max_connection_receive_window = zmux::Cap::Fixed(24 << 20);
+    c.windows.send_buffer = 64 << 20;
+    c.scheduling.probation = None;
     // Without probe jitter the probe times are deterministic.
-    c.liveness.probe_jitter = 0.0;
+    c.scheduling.liveness.probe_jitter = 0.0;
     // Keep-alive would put a QX_PING on the control pipe every 15 s.
-    c.liveness.keep_alive_period = None;
+    c.scheduling.liveness.keep_alive_period = None;
     edit(&mut c);
     c
 }
@@ -187,8 +191,8 @@ fn two_tiers(edit: impl Fn(&mut Config)) -> Net {
 #[test]
 fn a_burst_that_drains_within_the_overflow_delay_stays_in_its_tier() {
     let mut n = two_tiers(|c| {
-        c.overflow_delay = Duration::from_millis(100);
-        c.liveness.suspect_floor = Duration::from_secs(5);
+        c.scheduling.overflow_delay = Duration::from_millis(100);
+        c.scheduling.liveness.suspect_floor = Duration::from_secs(5);
     });
     // Pipe 0 refuses bytes for a while (a full carrier): a burst it can
     // drain within D waits for it.
@@ -212,7 +216,7 @@ fn a_burst_that_drains_within_the_overflow_delay_stays_in_its_tier() {
 #[test]
 fn sustained_overload_overflows_only_the_excess() {
     let d = Duration::from_secs(5);
-    let mut n = two_tiers(|c| c.overflow_delay = d);
+    let mut n = two_tiers(|c| c.scheduling.overflow_delay = d);
     n.links.get_mut(&0).unwrap().flows[A].takes = false;
     let r0 = n.ends[A]
         .pipe_info(PipeId::new(0))
@@ -244,7 +248,7 @@ fn sustained_overload_overflows_only_the_excess() {
 
 #[test]
 fn a_standby_takeover_is_announced_and_withdrawn() {
-    let mut n = net(|c| c.resume_timeout = Some(Duration::from_secs(30)));
+    let mut n = net(|c| c.multipath.resume_timeout = Some(Duration::from_secs(30)));
     let mut opts = PipeOptions::default();
     opts.send_standby = zmux::Change::Set(true);
     opts.receive_standby = zmux::Change::Set(true);
@@ -300,7 +304,15 @@ fn a_down_attachment_states_its_request_on_another_pipe_after_its_first_record()
     opts.receive_priority = zmux::Change::Set(6);
     let down = n.add_pipe_directed(true, false, &opts).unwrap();
     let pipe = PipeId::new(down);
-    n.ends[A].set_pipe_receive_priority(pipe, 3).unwrap();
+    n.ends[A]
+        .update_pipe(
+            pipe,
+            &zmux::PipeUpdate {
+                receive_priority: zmux::Change::Set(3),
+                ..Default::default()
+            },
+        )
+        .unwrap();
     let on_any = |n: &Net| -> Vec<(u64, u64, bool, u64)> {
         n.links.values().flat_map(|l| l.statuses.clone()).collect()
     };
@@ -330,7 +342,15 @@ fn a_down_attachment_states_its_request_on_another_pipe_after_its_first_record()
         3
     );
     // Once it runs, a change goes at once, on another pipe.
-    n.ends[A].set_pipe_receive_standby(pipe, true).unwrap();
+    n.ends[A]
+        .update_pipe(
+            pipe,
+            &zmux::PipeUpdate {
+                receive_standby: zmux::Change::Set(true),
+                ..Default::default()
+            },
+        )
+        .unwrap();
     n.run_for(50);
     assert_eq!(n.links[&0].statuses.last(), Some(&(down, 2, true, 3)));
     assert!(
@@ -347,7 +367,13 @@ fn a_down_attachment_states_its_request_on_another_pipe_after_its_first_record()
     let up = n.add_pipe_directed(false, true, &opts).unwrap();
     n.run_for(100);
     let before = on_any(&n).len();
-    let _ = n.ends[A].set_pipe_receive_priority(PipeId::new(up), 4);
+    let _ = n.ends[A].update_pipe(
+        PipeId::new(up),
+        &zmux::PipeUpdate {
+            receive_priority: zmux::Change::Set(4),
+            ..Default::default()
+        },
+    );
     n.run_for(100);
     assert_eq!(on_any(&n).len(), before);
 }
@@ -358,7 +384,13 @@ fn a_bidi_attachment_states_its_request_on_itself() {
     let mut n = net(|_| {});
     let id = n.add_pipe(&PipeOptions::default()).unwrap();
     n.ends[A]
-        .set_pipe_receive_priority(PipeId::new(id), 3)
+        .update_pipe(
+            PipeId::new(id),
+            &zmux::PipeUpdate {
+                receive_priority: zmux::Change::Set(3),
+                ..Default::default()
+            },
+        )
         .unwrap();
     n.run_for(100);
     assert_eq!(n.links[&id].statuses, [(id, 1, false, 3)]);
@@ -375,8 +407,8 @@ fn a_fate_group_keeps_the_probation_backoff_across_rejoins() {
     };
     for (group, factor) in [(0, 1), (7, 2)] {
         let mut n = net(|c| {
-            c.probation = Some(zmux::Cap::Fixed(base));
-            c.resume_timeout = Some(Duration::from_secs(30));
+            c.scheduling.probation = Some(zmux::Cap::Fixed(base));
+            c.multipath.resume_timeout = Some(Duration::from_secs(30));
         });
         let mut opts = PipeOptions::default();
         opts.fate_group = group;
@@ -399,7 +431,7 @@ fn a_fate_group_keeps_the_probation_backoff_across_rejoins() {
 
 #[test]
 fn large_acknowledgement_snapshots_omit_unchanged_pipes() {
-    let mut n = net(|c| c.scheduler = Scheduler::Affinity);
+    let mut n = net(|c| c.scheduling.scheduler = Scheduler::Affinity);
     let ids: Vec<u64> = (0..10)
         .map(|_| {
             // Within the per-source bound of carriers before Confirmed.
@@ -430,7 +462,7 @@ fn large_acknowledgement_snapshots_omit_unchanged_pipes() {
 /// one).
 #[test]
 fn a_reinjection_hold_reports_no_false_blocked() {
-    let mut n = net(|c| c.resume_timeout = Some(Duration::from_secs(30)));
+    let mut n = net(|c| c.multipath.resume_timeout = Some(Duration::from_secs(30)));
     // Bytes in flight on pipe 0 that B never acknowledges.
     n.links.get_mut(&0).unwrap().stall(true);
     n.write(64 * 1024);
@@ -443,7 +475,7 @@ fn a_reinjection_hold_reports_no_false_blocked() {
         .iter()
         .find(|p| p.pipe.get() == id)
         .and_then(|p| p.outbound)
-        != Some(zmux::proto::session::OutboundState::Active)
+        != Some(zmux::__private::session::OutboundState::Active)
     {
         n.run_for(1);
     }
@@ -462,12 +494,12 @@ fn a_reinjection_hold_reports_no_false_blocked() {
 /// The newest pipe, whatever its state.
 struct Newest;
 
-impl zmux::proto::session::Pick for Newest {
+impl zmux::__private::session::Pick for Newest {
     fn pick(
         &self,
-        reqs: &[zmux::proto::session::FrameInfo],
-        pipes: &[zmux::proto::session::PipeSnapshot],
-        out: &mut [zmux::proto::session::PickAnswer],
+        reqs: &[zmux::__private::session::FrameInfo],
+        pipes: &[zmux::__private::session::PipeSnapshot],
+        out: &mut [zmux::__private::session::PickAnswer],
     ) {
         let newest = pipes
             .iter()
@@ -476,19 +508,19 @@ impl zmux::proto::session::Pick for Newest {
             .map(|(i, _)| i);
         for a in out.iter_mut().take(reqs.len()) {
             if let Some(index) = newest {
-                *a = zmux::proto::session::PickAnswer::Pipe { index, bytes: 0 };
+                *a = zmux::__private::session::PickAnswer::Pipe { index, bytes: 0 };
             }
         }
     }
 }
 
-/// BUG (custom policies and rule S1): a custom policy saw JOINING pipes
-/// and could put new data on one while another pipe was usable.
+/// Whatever a custom policy answers, a JOINING pipe gets no new data while
+/// another pipe is usable.
 #[test]
 fn a_custom_policy_never_puts_new_data_on_a_joining_pipe() {
     let mut n = net(|c| {
-        c.resume_timeout = Some(Duration::from_secs(30));
-        c.scheduler = Scheduler::Custom(std::sync::Arc::new(Newest));
+        c.multipath.resume_timeout = Some(Duration::from_secs(30));
+        c.scheduling.scheduler = Scheduler::Custom(std::sync::Arc::new(Newest));
     });
     let id = n.add_pipe(&PipeOptions::default()).unwrap();
     // The join never reaches B: the pipe stays JOINING.
@@ -502,16 +534,16 @@ fn a_custom_policy_never_puts_new_data_on_a_joining_pipe() {
 /// Holds every direction (`Wait`), and counts its calls.
 struct Waits(std::sync::atomic::AtomicU64);
 
-impl zmux::proto::session::Pick for Waits {
+impl zmux::__private::session::Pick for Waits {
     fn pick(
         &self,
-        reqs: &[zmux::proto::session::FrameInfo],
-        _pipes: &[zmux::proto::session::PipeSnapshot],
-        out: &mut [zmux::proto::session::PickAnswer],
+        reqs: &[zmux::__private::session::FrameInfo],
+        _pipes: &[zmux::__private::session::PipeSnapshot],
+        out: &mut [zmux::__private::session::PickAnswer],
     ) {
         self.0.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         for a in out.iter_mut().take(reqs.len()) {
-            *a = zmux::proto::session::PickAnswer::Wait;
+            *a = zmux::__private::session::PickAnswer::Wait;
         }
     }
 }
@@ -524,8 +556,8 @@ fn wait_answers_are_not_counted() {
     let waits = std::sync::Arc::new(Waits(std::sync::atomic::AtomicU64::new(0)));
     let policy = waits.clone();
     let mut n = net(move |c| {
-        c.resume_timeout = Some(Duration::from_secs(30));
-        c.scheduler = Scheduler::Custom(policy.clone());
+        c.multipath.resume_timeout = Some(Duration::from_secs(30));
+        c.scheduling.scheduler = Scheduler::Custom(policy.clone());
     });
     n.add_pipe(&PipeOptions::default()).unwrap();
     n.write(64 * 1024);
@@ -543,7 +575,7 @@ fn wait_answers_are_not_counted() {
 /// time arithmetic.
 #[test]
 fn probation_settings_take_effect_safely() {
-    let mut n = net(|c| c.resume_timeout = Some(Duration::from_secs(30)));
+    let mut n = net(|c| c.multipath.resume_timeout = Some(Duration::from_secs(30)));
     let mut opts = PipeOptions::default();
     opts.probation = zmux::Change::Set(Some(zmux::Cap::Fixed(Duration::from_secs(10))));
     let id = n.add_pipe(&opts).unwrap();
@@ -732,8 +764,8 @@ fn a_retired_pipe_hands_its_last_options_to_its_slot() {
 #[test]
 fn a_ping_answer_on_a_quiet_pipe_carries_a_liveness_ping() {
     let mut n = two_tiers(|c| {
-        c.liveness.standby_probe = None;
-        c.redundancy = zmux::Redundancy::Off;
+        c.scheduling.liveness.standby_probe = None;
+        c.scheduling.redundancy = zmux::Redundancy::Off;
     });
     n.run_for(3000);
     let before = n.links[&2].b_ack_pings.len();
@@ -777,11 +809,11 @@ fn quiet_sessions_probe_at_the_probe_interval() {
     for pings in quiet_minute(&mut n) {
         assert!((3..=5).contains(&pings), "{pings} probes");
     }
-    let mut n = two_tiers(|c| c.liveness.probe_interval = Some(Duration::from_secs(60)));
+    let mut n = two_tiers(|c| c.scheduling.liveness.probe_interval = Some(Duration::from_secs(60)));
     for pings in quiet_minute(&mut n) {
         assert!((1..=2).contains(&pings), "{pings} probes");
     }
-    let mut n = two_tiers(|c| c.liveness.probe_interval = None);
+    let mut n = two_tiers(|c| c.scheduling.liveness.probe_interval = None);
     assert_eq!(quiet_minute(&mut n), [0, 0]);
     // Traffic resumes: the less-preferred pipe is probed at once.
     let before = n.links[&2].a_pings;
@@ -796,10 +828,10 @@ fn quiet_sessions_probe_at_the_probe_interval() {
 #[test]
 fn intermittent_traffic_does_not_bring_probes_forward() {
     let mut n = two_tiers(|c| {
-        c.scheduler = Scheduler::Affinity;
-        c.redundancy = zmux::Redundancy::Off;
-        c.liveness.standby_probe = None;
-        c.liveness.probe_jitter = 0.25;
+        c.scheduling.scheduler = Scheduler::Affinity;
+        c.scheduling.redundancy = zmux::Redundancy::Off;
+        c.scheduling.liveness.standby_probe = None;
+        c.scheduling.liveness.probe_jitter = 0.25;
     });
     let message = |n: &mut Net| {
         n.write(100);
@@ -828,24 +860,26 @@ fn huge_timer_settings_never_overflow_the_clock() {
     let huge = Duration::MAX;
     let settings: [&dyn Fn(&mut Config); 4] = [
         &|c| {
-            c.liveness.probe_interval = Some(huge);
-            c.liveness.standby_probe = Some(huge);
+            c.scheduling.liveness.probe_interval = Some(huge);
+            c.scheduling.liveness.standby_probe = Some(huge);
         },
         &|c| {
-            c.liveness.probe_interval = Some(huge.checked_sub(Duration::from_secs(1)).unwrap());
-            c.liveness.standby_probe = Some(huge.checked_sub(Duration::from_secs(1)).unwrap());
-            c.liveness.probe_jitter = 0.99;
+            c.scheduling.liveness.probe_interval =
+                Some(huge.checked_sub(Duration::from_secs(1)).unwrap());
+            c.scheduling.liveness.standby_probe =
+                Some(huge.checked_sub(Duration::from_secs(1)).unwrap());
+            c.scheduling.liveness.probe_jitter = 0.99;
         },
         &|c| {
-            c.handshake_timeout = Some(huge);
-            c.max_idle_timeout = None;
-            c.liveness.keep_alive_period = Some(huge);
-            c.overflow_delay = huge;
+            c.timeouts.handshake_timeout = Some(huge);
+            c.timeouts.max_idle_timeout = None;
+            c.scheduling.liveness.keep_alive_period = Some(huge);
+            c.scheduling.overflow_delay = huge;
         },
         &|c| {
-            c.liveness.suspect_floor = huge;
-            c.liveness.dead_timeout = zmux::DeadTimeout::After(huge);
-            c.probation = Some(zmux::Cap::Fixed(huge));
+            c.scheduling.liveness.suspect_floor = huge;
+            c.scheduling.liveness.dead_timeout = zmux::DeadTimeout::After(huge);
+            c.scheduling.probation = Some(zmux::Cap::Fixed(huge));
         },
     ];
     for edit in settings {

@@ -17,7 +17,7 @@ use super::keys::{
 
 /// Labels starting with this key zmux's own joins:
 /// [`CarrierExporter::export_for_host`] refuses them.
-pub const RESERVED_EXPORTER_PREFIX: &str = "EXPORTER-zmux-";
+pub(crate) const RESERVED_EXPORTER_PREFIX: &str = "EXPORTER-zmux-";
 
 /// The length of the exporter values zmux reads.
 const VALUE_LEN: usize = 32;
@@ -25,7 +25,7 @@ const VALUE_LEN: usize = 32;
 /// Fills `out` with keying material for a label and a context (RFC 5705,
 /// RFC 8446 Section 7.5); `false` while the handshake is incomplete, or if
 /// the carrier cannot export.
-pub type ExportFn = dyn Fn(&str, &[u8], &mut [u8]) -> bool + Send + Sync;
+pub(crate) type ExportFn = dyn Fn(&str, &[u8], &mut [u8]) -> bool + Send + Sync;
 
 /// What a TLS (or QUIC) handshake this process ran negotiated. It answers
 /// only whether TLS ends in this process, as an entrance's test; it is no
@@ -55,7 +55,7 @@ impl TlsState {
 pub enum ExportError {
     /// The bootstrap carrier has no exporter.
     NoExporter,
-    /// The label starts with [`RESERVED_EXPORTER_PREFIX`].
+    /// The label starts with `EXPORTER-zmux-`.
     ReservedLabel,
     /// The carrier gave no value: its handshake is incomplete, or its
     /// connection is gone.
@@ -90,7 +90,7 @@ pub struct ExportRequest {
 pub type ExportFuture = Pin<Box<dyn Future<Output = std::io::Result<Vec<u8>>> + Send>>;
 
 /// The callable behind an asynchronous exporter.
-pub type AsyncExportFn = dyn Fn(ExportRequest) -> ExportFuture + Send + Sync;
+pub(crate) type AsyncExportFn = dyn Fn(ExportRequest) -> ExportFuture + Send + Sync;
 
 /// The labels zmux reads, each with an empty context and [`VALUE_LEN`] bytes.
 const ZMUX_LABELS: [&str; 4] = [

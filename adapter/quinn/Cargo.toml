@@ -1,6 +1,6 @@
 [package]
 name = "zmux-quinn"
-version = "1.4.6"
+version = "1.4.7"
 edition = "2024"
 rust-version = "1.95"
 license = "Apache-2.0"
@@ -23,7 +23,7 @@ bytes = "1.12.2"
 quinn = { version = "0.11.12", default-features = false, features = ["runtime-tokio"] }
 quinn-proto = { version = "0.11.19", default-features = false }
 tokio = { version = "1.54.2", default-features = false, features = ["io-util", "macros", "rt", "sync", "time"] }
-zmux = { version = "1.4.6", path = "../.." }
+zmux = { version = "1.4.7", path = "../.." }
 
 [dev-dependencies]
 zmux = { path = "../..", features = ["test-hooks"] }
@@ -43,3 +43,8 @@ harness = false
 [[bench]]
 name = "bulk"
 harness = false
+
+[[example]]
+name = "quic"
+required-features = ["rustls-ring"]
+test = true

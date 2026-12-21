@@ -53,9 +53,12 @@ impl Quic {
 
 fn config(auth: PipeAuth) -> Config {
     let mut c = Config::default();
-    c.session_policy.limits.steady_attachments = 4;
-    c.pipe_auth = auth.with_end_to_end();
-    c.allow_record_mode = Some(zmux::AllowRecordMode::new(|_, _, _| true));
+    c.multipath.steady_attachments = 4;
+    c.multipath.pipe_auth = PipeAuth {
+        end_to_end: true,
+        ..auth
+    };
+    c.security.allow_record_mode = Some(zmux::AllowRecordMode::new(|_, _, _| true));
     c
 }
 
@@ -72,14 +75,22 @@ async fn lanes_ride_further_streams_and_the_connection_closes_once_unused() {
     let accept = {
         let server = server.clone();
         tokio::spawn(async move {
-            Session::accept(server.accept_pipe().await.unwrap(), Config::default())
-                .await
-                .unwrap()
+            Session::start(
+                server.accept_pipe().await.unwrap(),
+                zmux::Role::Server,
+                Config::default(),
+            )
+            .await
+            .unwrap()
         })
     };
-    let cs = Session::connect(client.open_pipe().await.unwrap(), Config::default())
-        .await
-        .unwrap();
+    let cs = Session::start(
+        client.open_pipe(&[]).await.unwrap(),
+        zmux::Role::Client,
+        Config::default(),
+    )
+    .await
+    .unwrap();
     let ss = accept.await.unwrap();
     // The pipes keep their carriers (the lane opener, the accept loop that
     // routes the lanes) alive without the application's handles.
@@ -87,12 +98,17 @@ async fn lanes_ride_further_streams_and_the_connection_closes_once_unused() {
     transfer(&cs, &ss, 8, 4 << 20).await;
     // An additional lane may occupy the last QUIC unidirectional stream
     // slot. Observe the lanes of the transfer without waiting for a new slot.
-    assert!(cs.pipe_stats().iter().any(|pipe| pipe.lanes_out > 1));
+    assert!(
+        cs.observation()
+            .pipe_stats()
+            .iter()
+            .any(|pipe| pipe.lanes_out > 1)
+    );
     drop(cc);
 
     // Nothing of zmux keeps the connection once the sessions and their
     // pipes are gone: it closes, and the server sees it.
-    cs.close().await;
+    cs.close(zmux::VarInt::ZERO, b"").await;
     drop(cs);
     tokio::time::timeout(Duration::from_secs(10), sc.closed())
         .await
@@ -103,8 +119,14 @@ async fn lanes_ride_further_streams_and_the_connection_closes_once_unused() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_bound_join_over_a_second_connection() {
     let quic = Quic::new();
-    let listener = Listener::new(config(PipeAuth::exporter()), ListenerConfig::default())
-        .expect("valid listener configuration");
+    let listener = Listener::new(
+        config(PipeAuth {
+            exporter: true,
+            ..Default::default()
+        }),
+        ListenerConfig::default(),
+    )
+    .expect("valid listener configuration");
     let (c1, s1) = quic.connect().await;
     let (c2, s2) = quic.connect().await;
     let _s1 = Carrier::with_listener(s1, &listener, &common::adopted_options(Options::default()))
@@ -114,18 +136,25 @@ async fn a_bound_join_over_a_second_connection() {
     let q1 = Carrier::new(c1, &common::adopted_options(Options::default())).unwrap();
     let q2 = Carrier::new(c2, &common::adopted_options(Options::default())).unwrap();
     // The session secret comes from the first connection's exporter.
-    let client = Session::connect(q1.open_pipe().await.unwrap(), config(PipeAuth::exporter()))
-        .await
-        .unwrap();
+    let client = Session::start(
+        q1.open_pipe(&[]).await.unwrap(),
+        zmux::Role::Client,
+        config(PipeAuth {
+            exporter: true,
+            ..Default::default()
+        }),
+    )
+    .await
+    .unwrap();
     let server = listener.accept().await.unwrap();
-    assert_eq!(client.multipath(), zmux::Multipath::InUse);
+    assert_eq!(client.info().multipath, zmux::Multipath::InUse);
     let pipe = client
         .test_begin_join(
-            q2.open_pipe().await.unwrap(),
-            PipeOptions::default().with_record_mode(zmux::RecordMode::Bound),
+            q2.open_pipe(&[]).await.unwrap(),
+            &PipeOptions::default().with_record_mode(zmux::RecordMode::Bound),
         )
         .unwrap();
-    tokio::time::timeout(Duration::from_secs(60), pipe.attached())
+    tokio::time::timeout(Duration::from_secs(60), pipe.wait_attached())
         .await
         .expect("the pipe did not attach")
         .unwrap();
@@ -142,7 +171,7 @@ async fn a_bound_join_over_a_second_connection() {
     while let Ok(Some(e)) = tokio::time::timeout(Duration::ZERO, server.next_event()).await {
         assert!(!matches!(e, SessionEvent::JoinAuthFailed { .. }), "{e:?}");
     }
-    client.close().await;
+    client.close(zmux::VarInt::ZERO, b"").await;
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -152,10 +181,13 @@ async fn default_memory_budget_admits_sixty_four_full_receive_windows() {
 
     tokio::time::timeout(Duration::from_secs(120), async {
         let quic = Quic::new();
-        let mut config = config(PipeAuth::exporter());
-        config.initial_stream_receive_window = 2 * WINDOW as u64;
+        let mut config = config(PipeAuth {
+            exporter: true,
+            ..Default::default()
+        });
+        config.windows.initial_stream_receive_window = 2 * WINDOW as u64;
         // FIN on the same ordered lane establishes that the window arrived.
-        config.max_lanes = std::num::NonZeroU64::MIN;
+        config.multipath.max_lanes = std::num::NonZeroU64::MIN;
         let limits = ListenerConfig::default();
         assert!(limits.memory_budget.is_none());
         let listener = Listener::new(config.clone(), limits).unwrap();
@@ -168,11 +200,15 @@ async fn default_memory_budget_admits_sixty_four_full_receive_windows() {
                 Carrier::with_listener(s, &listener, &common::adopted_options(Options::default()))
                     .unwrap();
             let carrier = Carrier::new(c, &common::adopted_options(Options::default())).unwrap();
-            let client = Session::connect(carrier.open_pipe().await.unwrap(), config.clone())
-                .await
-                .unwrap();
+            let client = Session::start(
+                carrier.open_pipe(&[]).await.unwrap(),
+                zmux::Role::Client,
+                config.clone(),
+            )
+            .await
+            .unwrap();
             let server = listener.accept().await.unwrap();
-            let (mut send, response) = client.open_bi().await.unwrap();
+            let (mut send, response) = client.open_bi(None).await.unwrap();
             send.write_all(&payload).await.unwrap();
             send.finish().unwrap();
             let (reply, mut recv) = server.accept_bi().await.unwrap();
@@ -189,11 +225,11 @@ async fn default_memory_budget_admits_sixty_four_full_receive_windows() {
         let pipe = sessions[0]
             .0
             .test_begin_join(
-                carrier.open_pipe().await.unwrap(),
-                PipeOptions::default().with_record_mode(zmux::RecordMode::Bound),
+                carrier.open_pipe(&[]).await.unwrap(),
+                &PipeOptions::default().with_record_mode(zmux::RecordMode::Bound),
             )
             .unwrap();
-        pipe.attached().await.unwrap();
+        pipe.wait_attached().await.unwrap();
         for (_, _, _, _, _, recv) in &sessions {
             assert_eq!(recv.stats().recv_buffered, WINDOW as u64);
         }
@@ -228,15 +264,21 @@ async fn connect_and_serve_with_zmux_alpn() {
     let serving = tokio::spawn(zmux_quinn::serve(listener.clone(), server_ep, opts.clone()));
     let mut client_ep = quinn::Endpoint::client("127.0.0.1:0".parse().unwrap()).unwrap();
     client_ep.set_default_client_config(zmux_quinn::client_config(client_tls, &opts).unwrap());
-    let client = zmux_quinn::connect(&client_ep, addr, "localhost", &opts, Config::default())
-        .await
-        .unwrap();
+    let (client, _) = zmux_quinn::connect(
+        &client_ep,
+        ("localhost", addr.port()),
+        "localhost",
+        &opts,
+        Config::default(),
+    )
+    .await
+    .unwrap();
     let server = listener.accept().await.unwrap();
-    assert_eq!(client.protocol().as_deref(), Some("qmux-02"));
-    assert_eq!(server.protocol().as_deref(), Some("qmux-02"));
+    assert_eq!(client.info().protocol.as_deref(), Some("qmux-02"));
+    assert_eq!(server.info().protocol.as_deref(), Some("qmux-02"));
     transfer(&client, &server, 4, 1 << 20).await;
     transfer(&server, &client, 4, 1 << 20).await;
-    client.close().await;
+    client.close(zmux::VarInt::ZERO, b"").await;
     assert!(matches!(
         server.closing().await,
         zmux::SessionError::ApplicationClosed { remote: true, .. }
@@ -256,14 +298,22 @@ async fn a_lost_connection_is_a_failure_not_a_clean_end() {
     let accept = {
         let server = server.clone();
         tokio::spawn(async move {
-            Session::accept(server.accept_pipe().await.unwrap(), Config::default())
-                .await
-                .unwrap()
+            Session::start(
+                server.accept_pipe().await.unwrap(),
+                zmux::Role::Server,
+                Config::default(),
+            )
+            .await
+            .unwrap()
         })
     };
-    let cs = Session::connect(client.open_pipe().await.unwrap(), Config::default())
-        .await
-        .unwrap();
+    let cs = Session::start(
+        client.open_pipe(&[]).await.unwrap(),
+        zmux::Role::Client,
+        Config::default(),
+    )
+    .await
+    .unwrap();
     let ss = accept.await.unwrap();
     transfer(&cs, &ss, 2, 64 << 10).await;
     client.connection().close(7u32.into(), b"gone");
@@ -296,7 +346,7 @@ async fn a_pipe_dropped_unfinished_resets_its_stream() {
     let quic = Quic::new();
     let (cc, sc) = quic.connect().await;
     let client = Carrier::new(cc, &common::adopted_options(Options::default())).unwrap();
-    let pipe = client.open_pipe_with_prefix(b"x").await.unwrap();
+    let pipe = client.open_pipe(b"x").await.unwrap();
     let (_send, mut recv) = sc.accept_bi().await.unwrap();
     drop(pipe);
     let read = tokio::time::timeout(Duration::from_secs(10), recv.read_to_end(1 << 10))
@@ -304,7 +354,7 @@ async fn a_pipe_dropped_unfinished_resets_its_stream() {
         .expect("ended");
     assert!(
         matches!(read, Err(quinn::ReadToEndError::Read(quinn::ReadError::Reset(code)))
-            if code.into_inner() == zmux::proto::ApplicationErrorCode::ZMUX_CARRIER_FAILED.0),
+            if code.into_inner() == zmux::ApplicationErrorCode::ZMUX_CARRIER_FAILED.0),
         "{read:?}"
     );
     drop(client);
@@ -317,27 +367,40 @@ async fn a_pipe_dropped_unfinished_resets_its_stream() {
 async fn graceful_ends_finish_their_streams() {
     let quic = Quic::new();
     let (cc, sc) = quic.connect().await;
-    let listener = Listener::new(config(PipeAuth::exporter()), ListenerConfig::default())
-        .expect("valid listener configuration");
+    let listener = Listener::new(
+        config(PipeAuth {
+            exporter: true,
+            ..Default::default()
+        }),
+        ListenerConfig::default(),
+    )
+    .expect("valid listener configuration");
     let _server_carrier =
         Carrier::with_listener(sc, &listener, &common::adopted_options(Options::default()))
             .unwrap();
     let carrier = Carrier::new(cc, &common::adopted_options(Options::default())).unwrap();
-    let client = Session::connect(
-        carrier.open_pipe().await.unwrap(),
-        config(PipeAuth::exporter()),
+    let client = Session::start(
+        carrier.open_pipe(&[]).await.unwrap(),
+        zmux::Role::Client,
+        config(PipeAuth {
+            exporter: true,
+            ..Default::default()
+        }),
     )
     .await
     .unwrap();
     let server = listener.accept().await.unwrap();
     let pipe = client
-        .add_pipe(carrier.open_pipe().await.unwrap(), PipeOptions::default())
+        .add_pipe(
+            carrier.open_pipe(&[]).await.unwrap(),
+            PipeOptions::default(),
+        )
         .await
         .unwrap();
     for session in [&client, &server] {
         let stats = tokio::time::timeout(Duration::from_secs(60), async {
             loop {
-                let stats = session.pipe_stats();
+                let stats = session.observation().pipe_stats();
                 if stats.iter().all(|pipe| pipe.carrier_sample.is_some()) {
                     break stats;
                 }
@@ -358,7 +421,8 @@ async fn graceful_ends_finish_their_streams() {
     // Lanes on both pipes.
     transfer(&client, &server, 8, 1 << 20).await;
     let clean = |s: &Session| {
-        s.pipe_stats()
+        s.observation()
+            .pipe_stats()
             .iter()
             .all(|p| p.failure.is_none() && p.failure_count == 0)
     };
@@ -381,9 +445,9 @@ async fn graceful_ends_finish_their_streams() {
     })
     .await
     .expect("the pipe did not end");
-    assert!(clean(&server), "{:?}", server.pipe_stats());
+    assert!(clean(&server), "{:?}", server.observation().pipe_stats());
     transfer(&client, &server, 4, 256 << 10).await;
-    client.close().await;
+    client.close(zmux::VarInt::ZERO, b"").await;
     let e = tokio::time::timeout(Duration::from_secs(10), server.closed())
         .await
         .expect("the session ended");
@@ -394,7 +458,7 @@ async fn graceful_ends_finish_their_streams() {
         ),
         "{e:?}"
     );
-    assert!(clean(&server), "{:?}", server.pipe_stats());
+    assert!(clean(&server), "{:?}", server.observation().pipe_stats());
     while let Ok(Some(e)) = tokio::time::timeout(Duration::ZERO, server.next_event()).await {
         assert!(!matches!(e, SessionEvent::PipeFailed { .. }), "{e:?}");
     }
@@ -405,7 +469,7 @@ async fn graceful_ends_finish_their_streams() {
 mod close_delivery;
 use close_delivery::{close_delivery, lingering};
 
-/// N16 over QUIC: as on the other carriers, and the QUIC connection is
+/// Over QUIC, as on the other carriers, and the QUIC connection is
 /// closed after the zmux close was read, with the same application code
 /// (0 for the plain close). The server keeps its carrier, as `serve` does
 /// while the connection is open, so the client's adapter closes it.
@@ -424,13 +488,18 @@ async fn a_close_is_delivered_with_its_code_and_ends_the_connection_with_it() {
         let accept = {
             let server = server.clone();
             tokio::spawn(async move {
-                Session::accept(server.accept_pipe().await.unwrap(), Config::default())
-                    .await
-                    .unwrap()
+                Session::start(
+                    server.accept_pipe().await.unwrap(),
+                    zmux::Role::Server,
+                    Config::default(),
+                )
+                .await
+                .unwrap()
             })
         };
-        let cs = Session::connect(
-            client.open_pipe().await.unwrap(),
+        let cs = Session::start(
+            client.open_pipe(&[]).await.unwrap(),
+            zmux::Role::Client,
             lingering(Config::default()),
         )
         .await
@@ -463,14 +532,22 @@ async fn an_abort_ends_the_connection_with_its_code_after_the_close() {
     let accept = {
         let server = server.clone();
         tokio::spawn(async move {
-            Session::accept(server.accept_pipe().await.unwrap(), Config::default())
-                .await
-                .unwrap()
+            Session::start(
+                server.accept_pipe().await.unwrap(),
+                zmux::Role::Server,
+                Config::default(),
+            )
+            .await
+            .unwrap()
         })
     };
-    let cs = Session::connect(client.open_pipe().await.unwrap(), Config::default())
-        .await
-        .unwrap();
+    let cs = Session::start(
+        client.open_pipe(&[]).await.unwrap(),
+        zmux::Role::Client,
+        Config::default(),
+    )
+    .await
+    .unwrap();
     drop(client);
     let ss = accept.await.unwrap();
     cs.abort(zmux::VarInt::from_u32(9), b"gone");
@@ -523,7 +600,7 @@ async fn closed_waits_for_finished_quic_lanes() {
     use std::pin::{Pin, pin};
     use std::task::{Context, Poll, Waker};
     use tokio::io::AsyncWrite;
-    use zmux::adapter::CarrierConnId;
+    use zmux::CarrierConnId;
     use zmux_quinn::parts::{self, SendPart};
 
     struct Send {
@@ -571,10 +648,11 @@ async fn closed_waits_for_finished_quic_lanes() {
     let (cc, sc) = quic.connect().await;
     let peer = CarrierConnId::new(&Arc::new(()));
     let (a, b) = tokio::io::duplex(1 << 16);
-    let server = tokio::spawn(Session::accept(
+    let server = tokio::spawn(Session::start(
         zmux::PipeIo::new(b)
             .with_carrier_conn(peer.clone())
             .with_lanes(true),
+        zmux::Role::Server,
         Config::default(),
     ));
     let draining = Arc::new(tokio::sync::Notify::new());
@@ -610,11 +688,13 @@ async fn closed_waits_for_finished_quic_lanes() {
                 ))
             }
         });
-    let client = Session::connect(io, Config::default()).await.unwrap();
+    let client = Session::start(io, zmux::Role::Client, Config::default())
+        .await
+        .unwrap();
     let server = server.await.unwrap().unwrap();
     transfer(&client, &server, 3, 512 << 10).await;
     let pipe = client.pipe(zmux::PipeId::new(0)).unwrap();
-    client.close().await;
+    client.close(zmux::VarInt::ZERO, b"").await;
     tokio::time::timeout(Duration::from_secs(2), draining.notified())
         .await
         .expect("lane started its acknowledgement wait");
@@ -631,13 +711,12 @@ async fn closed_waits_for_finished_quic_lanes() {
 }
 
 #[tokio::test]
-// HS-57
 async fn a_connection_without_a_first_stream_releases_its_entry_at_setup_deadline() {
     let quic = Quic::new();
     let (_client, server) = quic.connect().await;
     let peer = server.remote_address();
     let mut config = ListenerConfig::default();
-    config.handshake_timeout = Duration::from_secs(4);
+    config.limits.handshake_timeout = Some(Duration::from_secs(4));
     config.limits.max_pending_per_source = 2;
     let listener = Listener::new(Config::default(), config).unwrap();
     let _other = listener.adapter().enter(peer, None).unwrap();
@@ -655,4 +734,20 @@ async fn a_connection_without_a_first_stream_releases_its_entry_at_setup_deadlin
     serving.await.unwrap();
     assert!(listener.adapter().enter(peer, None).is_some());
     assert_eq!(listener.stats().sessions, 0);
+}
+
+#[tokio::test]
+async fn empty_and_malformed_addresses_do_not_start_a_connection() {
+    let endpoint = quinn::Endpoint::client("127.0.0.1:0".parse().unwrap()).unwrap();
+    let options = Options::default();
+    let empty: &[std::net::SocketAddr] = &[];
+    let error = zmux_quinn::dial(&endpoint, empty, "localhost", &options)
+        .await
+        .unwrap_err();
+    assert_eq!(error.kind(), std::io::ErrorKind::AddrNotAvailable);
+    assert!(
+        zmux_quinn::dial(&endpoint, "missing-port", "localhost", &options)
+            .await
+            .is_err()
+    );
 }

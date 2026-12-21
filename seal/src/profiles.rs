@@ -10,7 +10,7 @@ const CLIENT_AES: [u64; 4] = [3, 5, 1, 4];
 pub(crate) const SERVER_DEFAULT: [u64; 2] = [1, 3];
 
 pub(crate) fn client_default() -> &'static [u64] {
-    if zmux::proto::seal::has_aes_hardware() {
+    if zmux::__private::seal::has_aes_hardware() {
         &CLIENT_AES
     } else {
         &CLIENT

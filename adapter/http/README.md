@@ -6,10 +6,10 @@ HTTP/1.1 and HTTP/2 carriers of [zmux](../../README.md) pipes over `hyper`.
   outbound direction and whose response body its inbound one, streamed at
   the same time (`dial_http1`, `Http2Connection::open_pipe`).
 - **Uplink** `POST` and **downlink** `GET`: one-way carriers
-  (`dial_http1_carrier_over`, `Http2Connection::open_carrier` with a
+  (`dial_http1_carrier_over`, `Http2Connection::open_pipe` with a
   `zmux::DialRequest`). An uplink and a downlink paired by `Zmux-Pipe-Pair` run one Join; the two together
   form a split bootstrap, paired by a random token in `Zmux-Pipe-Pair`
-  (`dial_http1_split`, `connect_http1_split`,
+  (`dial_http1_split`,
   `Http2Connection::open_split`), for paths that pass a streamed request
   body and a streamed response body but not both on one request. The
   pairing token is a bearer secret until the session is established: run
@@ -45,6 +45,18 @@ intermediary forwarded from TLS early data (`Early-Data: 1`) is answered
 direction; a failed pipe ends its body with an error (an HTTP/2 stream
 reset, an HTTP/1.1 connection closed mid-body), and a cut request is a read
 error at the other end, never a clean end.
+
+Before a session deadline that depends on peer input, a streaming carrier
+can poll its idle Hyper driver once and check its body again. On TCP and
+rustls over TCP this can read queued bytes even before a reactor wake.
+The check never waits for a busy driver, another TLS record or another
+HTTP/2 stream. Hyper delivers the first HTTP/2 response head in a separate
+task. Until that task runs, even a response already read from the socket
+may be unavailable to the carrier at its deadline.
+
+An application that owns Hyper and calls `handle_request` itself controls
+when it delivers body frames. Exchange carriers use only
+bytes already authenticated and assembled across their requests.
 
 - HTTP/1.1: one carrier per connection.
 - HTTP/2: one connection carries many carriers (`Http2Connection`), which
@@ -89,16 +101,16 @@ error at the other end, never a clean end.
   PROXY protocol header (`serve`) or a forwarding header field such as
   `X-Forwarded-For` (`request_source`). Keep the session's keep-alive
   period and probe interval below the shortest idle limit on the path.
-- Split carriers: `join_http1_split_with` (or `Http2Connection::join_split`)
+- Split carriers: `candidate_split(...).opener()` (or `h2.candidate_split().opener()`)
   joins a paired uplink and downlink as one further pipe of a session; a split
-  bootstrap's carrier makes pipe pair 0 only, and `Session::begin_change`
-  refuses it. A `zmux::SessionController` can maintain those pairs.
-- Candidates for a `zmux::SessionController` with several carrier modes: `candidate`
+  bootstrap's carrier makes pipe pair 0 only, and `Membership::begin_change`
+  refuses it. A `zmux::control::SessionController` can maintain those pairs.
+- Candidates for a `zmux::control::SessionController` with several carrier modes: `candidate`
   (bidirectional), `candidate_split` (split bootstrap and split joins) and
   `candidate_exchange` (exchange) over HTTP/1.1 connections the caller
   makes, and `Http2Connection::candidate` and
   `Http2Connection::candidate_split` on one HTTP/2 connection.
-- Client: `Options::carrier_credential` presents a `zmux::CarrierCredential`, such as an
+- Client: `Options::credential` presents a `zmux::CarrierCredential`, such as an
   `zmux::PrefixAuth` ticket, as a binary prefix on each independently
   admitted request body or as a header on an encrypted downlink `GET`.
   HTTP exchange uses its request envelope for authentication. When an
@@ -127,11 +139,13 @@ use zmux_http::Options;
 let listener = Listener::new(Config::default(), ListenerConfig::default())
     .expect("valid listener configuration");
 let tcp = tokio::net::TcpListener::bind("127.0.0.1:8080").await?;
-tokio::spawn(zmux_http::serve(listener.clone(), tcp, Options::default()));
+tokio::spawn(zmux_http::Endpoint::new(listener.clone(), Options::default()).unwrap().serve(tcp));
 
-let session = zmux_http::connect_http1("127.0.0.1:8080", &Options::default(), Config::default()).await?;
+let pipe = zmux_http::dial_http1("127.0.0.1:8080", &Options::default()).await?;
+let session = zmux::Session::start(pipe, zmux::Role::Client, Config::default()).await?;
 // The same server takes a split bootstrap on the same target.
-let split = zmux_http::connect_http1_split("127.0.0.1:8080", &Options::default(), Config::default()).await?;
+let pipe = zmux_http::dial_http1_split("127.0.0.1:8080", &Options::default()).await?;
+let split = zmux::Session::start(pipe, zmux::Role::Client, Config::default()).await?;
 # drop((session, split));
 # Ok(())
 # }
@@ -152,23 +166,23 @@ with a fixed-length authentication header (66 bytes, 88 in base64) under
 its own MAC, and ends with a MAC over its data.
 
 ```rust,no_run
-# async fn example() -> Result<(), Box<dyn std::error::Error>> {
+# async fn example(shared_key: [u8; 32]) -> Result<(), Box<dyn std::error::Error>> {
 use zmux::{Config, Listener, ListenerConfig};
 use zmux_http::{ExchangeOptions, ExchangeServer, Options};
 
-let options = ExchangeOptions::default().with_psk(*b"a shared secret");
+let options = ExchangeOptions::default().with_psk(shared_key);
 
-// Server: POSTs with a Content-Length under /zmux/exchange are exchange
-// requests (with_path("/zmux") shares the carriers' target).
+// The same listener accepts the exchange carrier on its default /zmux/exchange path.
 let listener = Listener::new(Config::default(), ListenerConfig::default())
     .expect("valid listener configuration");
 let exchange = ExchangeServer::new(&listener, options.clone())?;
 let tcp = tokio::net::TcpListener::bind("127.0.0.1:8080").await?;
-tokio::spawn(zmux_http::serve(listener.clone(), tcp, Options::default().with_exchange(exchange)));
+tokio::spawn(zmux_http::Endpoint::new(listener.clone(), Options::default().with_exchange(exchange)).unwrap().serve(tcp));
 
 // Client: the carrier exists at once; zmux's first record rides the
 // first UP request.
-let session = zmux_http::connect_exchange("127.0.0.1:8080", &options, Config::default()).await?;
+let pipe = zmux_http::dial_exchange("127.0.0.1:8080", &options)?;
+let session = zmux::Session::start(pipe, zmux::Role::Client, Config::default()).await?;
 # drop(session);
 # Ok(())
 # }

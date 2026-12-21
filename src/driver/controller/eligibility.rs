@@ -228,7 +228,7 @@ impl Eligibility {
 
     /// Accepts an end time for `candidate` in `directions` under `scope`,
     /// as an accepted update would, without its evidence check.
-    #[cfg(test)]
+    #[cfg(all(test, feature = "tokio"))]
     pub(super) fn accept_end(
         &mut self,
         candidate: &CandidateId,

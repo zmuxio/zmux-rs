@@ -25,12 +25,12 @@ fn config() -> Config {
 /// Both ends see datagrams bounded by the capped end's records, and a transfer on the
 /// capped end's pipe 0 is written in records of at most `CAP`.
 async fn check(capped: &Session, other: &Session) {
-    let max = capped.max_datagram_size().expect("datagrams on");
+    let max = capped.max_datagram_payload().expect("datagrams on");
     assert!(max < CAP, "{max}");
     // The other end's own pipe is not limited.
-    assert!(other.max_datagram_size().expect("datagrams on") > CAP);
+    assert!(other.max_datagram_payload().expect("datagrams on") > CAP);
 
-    let (mut send, _recv) = capped.open_bi().await.unwrap();
+    let (mut send, _recv) = capped.open_bi(None).await.unwrap();
     send.write_all(&[7; 200_000]).await.unwrap();
     send.finish().unwrap();
     let (_s, mut r) = other.accept_bi().await.unwrap();
@@ -42,19 +42,33 @@ async fn check(capped: &Session, other: &Session) {
         stats.records_sent
     );
     capped
-        .send_datagram(Bytes::from(vec![1; max]))
+        .try_send_datagram(
+            Bytes::from(vec![1; max]),
+            zmux::DatagramSendOptions::default(),
+        )
         .expect("the largest reported fits");
-    assert!(capped.send_datagram(Bytes::from(vec![1; max + 1])).is_err());
+    assert!(
+        capped
+            .try_send_datagram(
+                Bytes::from(vec![1; max + 1]),
+                zmux::DatagramSendOptions::default()
+            )
+            .is_err()
+    );
 }
 
 #[tokio::test]
 async fn connect_applies_the_carrier_record_limit() {
     tokio::time::timeout(LIMIT, async {
         let (a, b) = tokio::io::duplex(1 << 16);
-        let server = tokio::spawn(Session::accept(PipeIo::new(b), config()));
-        let client = Session::connect(PipeIo::new(a).with_max_record(CAP).unwrap(), config())
-            .await
-            .unwrap();
+        let server = tokio::spawn(Session::start(PipeIo::new(b), zmux::Role::Server, config()));
+        let client = Session::start(
+            PipeIo::new(a).with_max_record(CAP).unwrap(),
+            zmux::Role::Client,
+            config(),
+        )
+        .await
+        .unwrap();
         let server = server.await.unwrap().unwrap();
         check(&client, &server).await;
     })
@@ -66,10 +80,14 @@ async fn connect_applies_the_carrier_record_limit() {
 async fn accept_applies_the_carrier_record_limit() {
     tokio::time::timeout(LIMIT, async {
         let (a, b) = tokio::io::duplex(1 << 16);
-        let client = tokio::spawn(Session::connect(PipeIo::new(a), config()));
-        let server = Session::accept(PipeIo::new(b).with_max_record(CAP).unwrap(), config())
-            .await
-            .unwrap();
+        let client = tokio::spawn(Session::start(PipeIo::new(a), zmux::Role::Client, config()));
+        let server = Session::start(
+            PipeIo::new(b).with_max_record(CAP).unwrap(),
+            zmux::Role::Server,
+            config(),
+        )
+        .await
+        .unwrap();
         let client = client.await.unwrap().unwrap();
         check(&server, &client).await;
     })
@@ -91,7 +109,9 @@ async fn a_listener_applies_the_carrier_record_limit() {
                 )
                 .await;
         });
-        let client = Session::connect(PipeIo::new(a), config()).await.unwrap();
+        let client = Session::start(PipeIo::new(a), zmux::Role::Client, config())
+            .await
+            .unwrap();
         let server = listener.accept().await.unwrap();
         check(&server, &client).await;
     })
@@ -104,13 +124,15 @@ async fn a_listener_applies_the_carrier_record_limit() {
 /// limit holds a whole `SESSION_EPOCH` frame, which no record may split.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_sealed_join_keeps_the_carrier_record_limit() {
-    use zmux::proto::session::AllowRecordMode;
+    use zmux::__private::session::AllowRecordMode;
     use zmux::{PipeAuth, PipeOptions};
     fn mp() -> Config {
-        let mut c = Config::multipath(
-            PipeAuth::psk(*b"a pre-shared key of 32 bytes....").with_end_to_end(),
-        );
-        c.allow_record_mode = Some(AllowRecordMode::new(|_, _, _| true));
+        let mut c = Config::multipath(PipeAuth {
+            psk: Some(zmux::JoinSecret::new(*b"a pre-shared key of 32 bytes....")),
+            end_to_end: true,
+            ..Default::default()
+        });
+        c.security.allow_record_mode = Some(AllowRecordMode::new(|_, _, _| true));
         c
     }
     tokio::time::timeout(LIMIT, async {
@@ -121,7 +143,9 @@ async fn a_sealed_join_keeps_the_carrier_record_limit() {
             l.handle_pipe(PipeIo::new(first_b), PipeHint::default())
                 .await
         });
-        let client = Session::connect(PipeIo::new(first_a), mp()).await.unwrap();
+        let client = Session::start(PipeIo::new(first_a), zmux::Role::Client, mp())
+            .await
+            .unwrap();
         let server = listener.accept().await.unwrap();
         client.established().await.unwrap();
 
@@ -137,10 +161,10 @@ async fn a_sealed_join_keeps_the_carrier_record_limit() {
         let pipe = client
             .test_begin_join(
                 PipeIo::new(near).with_max_record(SEALED_CAP).unwrap(),
-                PipeOptions::new(),
+                &PipeOptions::new(),
             )
             .unwrap();
-        pipe.joined().await.unwrap();
+        pipe.wait_joined().await.unwrap();
         while server.pipes().len() < 2 {
             tokio::time::sleep(Duration::from_millis(2)).await;
         }
@@ -153,7 +177,7 @@ async fn a_sealed_join_keeps_the_carrier_record_limit() {
                 .find(|p| p.id() != PipeId::new(0))
                 .unwrap();
             let before = joined.stats().unwrap().records_sent;
-            let (mut send, _recv) = from.open_bi().await.unwrap();
+            let (mut send, _recv) = from.open_bi(None).await.unwrap();
             send.write_all(&[7; 200_000]).await.unwrap();
             send.finish().unwrap();
             let (_s, mut r) = to.accept_bi().await.unwrap();
@@ -194,13 +218,15 @@ fn a_record_limit_below_the_floor_is_an_invalid_configuration() {
 /// is refused when it is added: an invalid configuration, nothing attached.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_pipe_the_sealed_overhead_takes_below_the_floor_is_refused() {
-    use zmux::proto::session::AllowRecordMode;
+    use zmux::__private::session::AllowRecordMode;
     use zmux::{PipeAuth, PipeError, PipeOptions};
     fn mp() -> Config {
-        let mut c = Config::multipath(
-            PipeAuth::psk(*b"a pre-shared key of 32 bytes....").with_end_to_end(),
-        );
-        c.allow_record_mode = Some(AllowRecordMode::new(|_, _, _| true));
+        let mut c = Config::multipath(PipeAuth {
+            psk: Some(zmux::JoinSecret::new(*b"a pre-shared key of 32 bytes....")),
+            end_to_end: true,
+            ..Default::default()
+        });
+        c.security.allow_record_mode = Some(AllowRecordMode::new(|_, _, _| true));
         c
     }
     tokio::time::timeout(LIMIT, async {
@@ -211,13 +237,15 @@ async fn a_pipe_the_sealed_overhead_takes_below_the_floor_is_refused() {
             l.handle_pipe(PipeIo::new(first_b), PipeHint::default())
                 .await
         });
-        let client = Session::connect(PipeIo::new(first_a), mp()).await.unwrap();
+        let client = Session::start(PipeIo::new(first_a), zmux::Role::Client, mp())
+            .await
+            .unwrap();
         let _server = listener.accept().await.unwrap();
         client.established().await.unwrap();
         let (near, _far) = tokio::io::duplex(1 << 16);
         let r = client.test_begin_join(
             PipeIo::new(near).with_max_record(CAP).unwrap(),
-            PipeOptions::new(),
+            &PipeOptions::new(),
         );
         assert!(matches!(r.err(), Some(PipeError::InvalidOptions(_))));
         assert_eq!(client.pipes().len(), 1);
@@ -231,14 +259,16 @@ async fn a_pipe_the_sealed_overhead_takes_below_the_floor_is_refused() {
 /// so its records hold exactly 8192 bytes of plaintext after the 18 bytes of overhead.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn the_epoch_exchange_completes_with_every_pipe_at_the_floor() {
-    use zmux::proto::session::AllowRecordMode;
+    use zmux::__private::session::AllowRecordMode;
     use zmux::{PipeAuth, PipeOptions};
     const FLOOR_UNDER_SEALED: usize = 8192 + 18;
     fn mp() -> Config {
-        let mut c = Config::multipath(
-            PipeAuth::psk(*b"a pre-shared key of 32 bytes....").with_end_to_end(),
-        );
-        c.allow_record_mode = Some(AllowRecordMode::new(|_, _, _| true));
+        let mut c = Config::multipath(PipeAuth {
+            psk: Some(zmux::JoinSecret::new(*b"a pre-shared key of 32 bytes....")),
+            end_to_end: true,
+            ..Default::default()
+        });
+        c.security.allow_record_mode = Some(AllowRecordMode::new(|_, _, _| true));
         c
     }
     tokio::time::timeout(LIMIT, async {
@@ -249,7 +279,9 @@ async fn the_epoch_exchange_completes_with_every_pipe_at_the_floor() {
             l.handle_pipe(PipeIo::new(first_b), PipeHint::default())
                 .await
         });
-        let client = Session::connect(PipeIo::new(first_a), mp()).await.unwrap();
+        let client = Session::start(PipeIo::new(first_a), zmux::Role::Client, mp())
+            .await
+            .unwrap();
         let server = listener.accept().await.unwrap();
         client.established().await.unwrap();
 
@@ -269,25 +301,25 @@ async fn the_epoch_exchange_completes_with_every_pipe_at_the_floor() {
                 PipeIo::new(near)
                     .with_max_record(FLOOR_UNDER_SEALED)
                     .unwrap(),
-                PipeOptions::new(),
+                &PipeOptions::new(),
             )
             .unwrap();
-        pipe.joined().await.unwrap();
+        pipe.wait_joined().await.unwrap();
         while server.pipes().len() < 2 {
             tokio::time::sleep(Duration::from_millis(2)).await;
         }
         // The join starts the first epoch exchange (the pipe is the only one that may carry
         // it), and a request asks for one too: both ends reach epoch 1 over the capped pipe
         // alone, whose records hold the SESSION_EPOCH frames.
-        client.advance_epoch().unwrap();
-        while client.epoch() < Some(1) || server.epoch() < Some(1) {
+        client.security().advance_epoch().unwrap();
+        while client.security().epoch() < Some(1) || server.security().epoch() < Some(1) {
             tokio::time::sleep(Duration::from_millis(5)).await;
         }
         // The first pipe goes: the one left carries records of the floor's size.
         client.pipe(PipeId::new(0)).unwrap().abort().unwrap();
 
         for (from, to) in [(&client, &server), (&server, &client)] {
-            let (mut send, _recv) = from.open_bi().await.unwrap();
+            let (mut send, _recv) = from.open_bi(None).await.unwrap();
             send.write_all(&[7; 200_000]).await.unwrap();
             send.finish().unwrap();
             let (_s, mut r) = to.accept_bi().await.unwrap();

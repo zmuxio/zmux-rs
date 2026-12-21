@@ -107,7 +107,7 @@ impl JoinPipe {
     }
 
     /// Encodes the item with Status 2: the joiner holds the attachment from
-    /// its first byte (MULTIPATH Section 9.1; valid with no first batch).
+    /// its first byte (valid with no first batch).
     #[must_use]
     pub fn encode_held(&self) -> Vec<u8> {
         let mut out = self.encode();

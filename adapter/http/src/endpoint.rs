@@ -11,8 +11,8 @@ use http::{Request, Response};
 use hyper::body::Incoming;
 use tokio::io::{AsyncRead, AsyncWrite};
 use tokio::net::{TcpListener, TcpStream};
+use zmux::CarrierConnId;
 use zmux::Listener;
-use zmux::adapter::CarrierConnId;
 
 use crate::body::PipeBody;
 use crate::{Options, Unhandled, route_request};
@@ -149,14 +149,14 @@ impl Endpoint {
         }
     }
 
-    /// Serves one established connection ([`crate::serve_connection_with`]
+    /// Serves one established connection ([`Endpoint::serve_connection_with`]
     /// with [`Endpoint::route`]).
     pub async fn serve_connection<IO>(&self, io: IO, peer: Option<SocketAddr>)
     where
         IO: AsyncRead + AsyncWrite + Send + Unpin + 'static,
     {
         let this = self.clone();
-        crate::serve_connection_with(&self.listener, io, peer, &self.options, move |r, s, c| {
+        self.serve_connection_with(io, peer, move |r, s, c| {
             let this = this.clone();
             async move { this.route(r, s, c).await }
         })
@@ -164,7 +164,7 @@ impl Endpoint {
     }
 
     /// Serves the connections `accept` yields, set up by `setup`, which also
-    /// gives each connection's source (see [`crate::serve_proxied`]).
+    /// gives each connection's source (see [`Endpoint::serve_proxied`]).
     pub async fn serve_proxied<T, IO, A, AF, F, SF>(self, accept: A, setup: F)
     where
         A: FnMut() -> AF,
@@ -174,21 +174,15 @@ impl Endpoint {
         IO: AsyncRead + AsyncWrite + Send + Unpin + 'static,
     {
         let this = self.clone();
-        crate::serve_proxied_with(
-            self.listener.clone(),
-            accept,
-            setup,
-            (*self.options).clone(),
-            move |r, s, c| {
-                let this = this.clone();
-                async move { this.route(r, s, c).await }
-            },
-        )
+        self.serve_proxied_with(accept, setup, move |r, s, c| {
+            let this = this.clone();
+            async move { this.route(r, s, c).await }
+        })
         .await;
     }
 
     /// Serves the connections `accept` yields, each set up by `setup` (a
-    /// TLS handshake) first (see [`crate::serve_with`]).
+    /// TLS handshake) first (see [`Endpoint::serve_with`]).
     pub async fn serve_with<T, IO, A, AF, F, SF>(self, accept: A, setup: F)
     where
         A: FnMut() -> AF,
@@ -206,7 +200,7 @@ impl Endpoint {
 
     /// Serves HTTP/1.1 and HTTP/2 (prior knowledge) on a TCP listener until
     /// the listener is closed, reading the PROXY protocol header of a
-    /// trusted intermediary first (see [`crate::serve`]).
+    /// trusted intermediary first (see [`Endpoint::serve`]).
     pub async fn serve(self, tcp: TcpListener) {
         let trusted = Arc::new(self.listener.adapter().trusted_proxies().clone());
         self.serve_proxied(
@@ -232,4 +226,39 @@ where
     F: FnOnce(zmux::CarrierInfo) -> zmux::CarrierInfo,
 {
     f
+}
+
+impl Endpoint {
+    /// Serves with a custom request routing function.
+    pub async fn serve_connection_with<IO, H, HF>(&self, io: IO, peer: Option<SocketAddr>, route: H)
+    where
+        IO: AsyncRead + AsyncWrite + Send + Unpin + 'static,
+        H: Fn(Request<Incoming>, Option<SocketAddr>, CarrierConnId) -> HF + Send + Sync + 'static,
+        HF: Future<Output = Result<Response<PipeBody>, Unhandled<Incoming>>> + Send + 'static,
+    {
+        crate::server::serve_connection_with(&self.listener, io, peer, &self.options, route).await;
+    }
+}
+
+impl Endpoint {
+    /// Serves with a custom request routing function.
+    pub async fn serve_proxied_with<T, IO, A, AF, F, SF, H, HF>(self, accept: A, setup: F, route: H)
+    where
+        A: FnMut() -> AF,
+        AF: Future<Output = io::Result<(T, SocketAddr)>>,
+        F: Fn(T, SocketAddr) -> SF,
+        SF: Future<Output = io::Result<(IO, SocketAddr)>> + Send + 'static,
+        IO: AsyncRead + AsyncWrite + Send + Unpin + 'static,
+        H: Fn(Request<Incoming>, Option<SocketAddr>, CarrierConnId) -> HF + Send + Sync + 'static,
+        HF: Future<Output = Result<Response<PipeBody>, Unhandled<Incoming>>> + Send + 'static,
+    {
+        crate::server::serve_proxied_with(
+            self.listener,
+            accept,
+            setup,
+            (*self.options).clone(),
+            route,
+        )
+        .await;
+    }
 }

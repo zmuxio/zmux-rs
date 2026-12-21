@@ -84,9 +84,12 @@ impl Tls {
 
 fn config(auth: PipeAuth) -> Config {
     let mut c = Config::default();
-    c.session_policy.limits.steady_attachments = 4;
-    c.pipe_auth = auth.with_end_to_end();
-    c.allow_record_mode = Some(zmux::AllowRecordMode::new(|_, _, _| true));
+    c.multipath.steady_attachments = 4;
+    c.multipath.pipe_auth = PipeAuth {
+        end_to_end: true,
+        ..auth
+    };
+    c.security.allow_record_mode = Some(zmux::AllowRecordMode::new(|_, _, _| true));
     c
 }
 
@@ -101,15 +104,15 @@ async fn sessions(tls: &Tls, auth: PipeAuth) -> (Session, Session, Listener) {
         l.handle_pipe(zmux_rustls::over_tcp(s), PipeHint::default())
             .await
     });
-    let client = Session::connect(zmux_rustls::over_tcp(c), config(auth))
+    let client = Session::start(zmux_rustls::over_tcp(c), zmux::Role::Client, config(auth))
         .await
         .unwrap();
     let server = listener.accept().await.unwrap();
     assert!(
-        client.multipath() == zmux::Multipath::InUse
-            && server.multipath() == zmux::Multipath::InUse
+        client.info().multipath == zmux::Multipath::InUse
+            && server.info().multipath == zmux::Multipath::InUse
     );
-    assert_eq!(client.protocol().as_deref(), Some("zmux"));
+    assert_eq!(client.info().protocol.as_deref(), Some("zmux"));
     (client, server, listener)
 }
 
@@ -129,14 +132,14 @@ async fn join(
     let pipe = session
         .test_begin_join(
             client(c),
-            PipeOptions::default().with_record_mode(RecordMode::Bound),
+            &PipeOptions::default().with_record_mode(RecordMode::Bound),
         )
         .unwrap();
     tokio::time::timeout(Duration::from_secs(60), async {
         tokio::select! {
-            attached = pipe.attached() => attached.is_ok(),
+            attached = pipe.wait_attached() => attached.is_ok(),
             handled = &mut handled => {
-                handled.unwrap().is_ok() && pipe.attached().await.is_ok()
+                handled.unwrap().is_ok() && pipe.wait_attached().await.is_ok()
             }
         }
     })
@@ -153,7 +156,7 @@ async fn transfer(client: &Session, server: &Session) {
         send.write_all(&data).await.unwrap();
         send.finish().unwrap();
     });
-    let (mut send, mut recv) = client.open_bi().await.unwrap();
+    let (mut send, mut recv) = client.open_bi(None).await.unwrap();
     let data: Vec<u8> = (0..(1 << 20))
         .map(|i| u8::try_from(i % 251).unwrap())
         .collect();
@@ -195,7 +198,14 @@ fn futures_now<F: Future>(f: F) -> Option<F::Output> {
 async fn a_bound_join_with_the_session_secret_from_the_exporter() {
     let tls = Tls::new().await;
     // The session secret comes from the bootstrap carrier's exporter alone.
-    let (client, server, listener) = sessions(&tls, PipeAuth::exporter()).await;
+    let (client, server, listener) = sessions(
+        &tls,
+        PipeAuth {
+            exporter: true,
+            ..Default::default()
+        },
+    )
+    .await;
     assert!(
         join(
             &tls,
@@ -209,13 +219,17 @@ async fn a_bound_join_with_the_session_secret_from_the_exporter() {
     );
     transfer(&client, &server).await;
     assert_eq!(auth_failures(&server), 0);
-    client.close().await;
+    client.close(zmux::VarInt::ZERO, b"").await;
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn bound_needs_an_exporter_at_both_ends() {
     let tls = Tls::new().await;
-    let auth = PipeAuth::psk(*b"zmux-rustls-test-psk-0123456789a").with_end_to_end();
+    let auth = PipeAuth {
+        psk: Some(zmux::JoinSecret::new(*b"zmux-rustls-test-psk-0123456789a")),
+        end_to_end: true,
+        ..Default::default()
+    };
     let (client, server, listener) = sessions(&tls, auth).await;
     // The joiner's carrier has no exporter (as behind a TLS-terminating intermediary):
     // Bound fails at once at the joiner, without a byte.
@@ -224,7 +238,7 @@ async fn bound_needs_an_exporter_at_both_ends() {
         client
             .test_begin_join(
                 PipeIo::new(c),
-                PipeOptions::default().with_record_mode(RecordMode::Bound)
+                &PipeOptions::default().with_record_mode(RecordMode::Bound)
             )
             .unwrap_err(),
         zmux::PipeError::InvalidArgument
@@ -236,7 +250,7 @@ async fn bound_needs_an_exporter_at_both_ends() {
         "a bound join where the acceptor has no exporter"
     );
     assert_eq!(auth_failures(&server), 1);
-    client.close().await;
+    client.close(zmux::VarInt::ZERO, b"").await;
 }
 
 /// One step from an address to a session, and from a TCP listener to its
@@ -252,20 +266,19 @@ async fn connect_and_serve_with_zmux_alpn() {
     let tcp = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let addr = tcp.local_addr().unwrap();
     let serving = tokio::spawn(zmux_rustls::serve(listener.clone(), tcp, server_tls));
-    let client = zmux_rustls::connect(
-        addr,
-        "localhost",
-        client_tls,
-        &zmux_rustls::Options::new(),
-        Config::default(),
-    )
+    let client = async {
+        let pipe = zmux_rustls::dial(addr, "localhost", client_tls, &zmux_rustls::Options::new())
+            .await
+            .map_err(|e| zmux::ConnectError::Io(Arc::new(e)))?;
+        Session::start(pipe, zmux::Role::Client, Config::default()).await
+    }
     .await
     .unwrap();
     let server = listener.accept().await.unwrap();
-    assert_eq!(client.protocol().as_deref(), Some("qmux-02"));
-    assert_eq!(server.protocol().as_deref(), Some("qmux-02"));
+    assert_eq!(client.info().protocol.as_deref(), Some("qmux-02"));
+    assert_eq!(server.info().protocol.as_deref(), Some("qmux-02"));
     transfer(&client, &server).await;
-    client.close().await;
+    client.close(zmux::VarInt::ZERO, b"").await;
     assert!(matches!(
         server.closing().await,
         zmux::SessionError::ApplicationClosed { remote: true, .. }
@@ -286,13 +299,12 @@ async fn a_lost_connection_is_a_failure_not_a_clean_end() {
     let addr = tcp.local_addr().unwrap();
     tokio::spawn(zmux_rustls::serve(listener.clone(), tcp, server_tls));
     let (front, proxy) = proxy(addr).await;
-    let client = zmux_rustls::connect(
-        front,
-        "localhost",
-        client_tls,
-        &zmux_rustls::Options::new(),
-        Config::default(),
-    )
+    let client = async {
+        let pipe = zmux_rustls::dial(front, "localhost", client_tls, &zmux_rustls::Options::new())
+            .await
+            .map_err(|e| zmux::ConnectError::Io(Arc::new(e)))?;
+        Session::start(pipe, zmux::Role::Client, Config::default()).await
+    }
     .await
     .unwrap();
     let server = listener.accept().await.unwrap();
@@ -325,18 +337,17 @@ async fn no_alpn_is_filled_in() {
     let tcp = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let addr = tcp.local_addr().unwrap();
     tokio::spawn(zmux_rustls::serve(listener.clone(), tcp, server_tls));
-    let client = zmux_rustls::connect(
-        addr,
-        "localhost",
-        client_tls,
-        &zmux_rustls::Options::new(),
-        Config::default(),
-    )
+    let client = async {
+        let pipe = zmux_rustls::dial(addr, "localhost", client_tls, &zmux_rustls::Options::new())
+            .await
+            .map_err(|e| zmux::ConnectError::Io(Arc::new(e)))?;
+        Session::start(pipe, zmux::Role::Client, Config::default()).await
+    }
     .await
     .unwrap();
     let server = listener.accept().await.unwrap();
-    assert_eq!(client.protocol(), None);
-    assert_eq!(server.protocol(), None);
+    assert_eq!(client.info().protocol, None);
+    assert_eq!(server.info().protocol, None);
     listener.close();
 }
 
@@ -344,7 +355,11 @@ async fn no_alpn_is_filled_in() {
 async fn first_record() -> Vec<u8> {
     use tokio::io::AsyncReadExt;
     let (a, mut b) = tokio::io::duplex(64 * 1024);
-    let client = tokio::spawn(Session::connect(PipeIo::new(a), Config::default()));
+    let client = tokio::spawn(Session::start(
+        PipeIo::new(a),
+        zmux::Role::Client,
+        Config::default(),
+    ));
     let mut buf = vec![0u8; 4096];
     let n = tokio::time::timeout(Duration::from_secs(5), b.read(&mut buf))
         .await
@@ -419,12 +434,12 @@ async fn admission_by_bound_prefix_auth() {
                 Some(&[]),
             )
             .unwrap();
-        let info = zmux::CarrierInfo::new().with_prefix_binding(zmux::CarrierExporter::new(
-            move |_, _, out| {
+        let info = zmux::CarrierInfo::new().with_prefix_binding(
+            zmux::adapter::CarrierExporter::new(move |_, _, out| {
                 out.copy_from_slice(&b);
                 true
-            },
-        ));
+            }),
+        );
         auth.token(&info).unwrap().to_vec()
     };
     let (addr, listener, with_fallback) = serve(Some(fallback)).await;
@@ -435,9 +450,13 @@ async fn admission_by_bound_prefix_auth() {
         let mut tls = dial(addr).await;
         let tok = token(&tls);
         tls.write_all(&tok).await.unwrap();
-        let client = Session::connect(zmux_rustls::over_tcp(tls), Config::default())
-            .await
-            .unwrap();
+        let client = Session::start(
+            zmux_rustls::over_tcp(tls),
+            zmux::Role::Client,
+            Config::default(),
+        )
+        .await
+        .unwrap();
         let server = listener.accept().await.unwrap();
         transfer(&client, &server).await;
         client
@@ -447,13 +466,17 @@ async fn admission_by_bound_prefix_auth() {
         server.closing().await;
 
         // The dialer's credential: a bound token of its own connection.
-        let client = zmux_rustls::connect(
-            addr,
-            "localhost",
-            client_tls.clone(),
-            &zmux_rustls::Options::new().with_carrier_credential(Arc::new(auth.clone())),
-            Config::default(),
-        )
+        let client = async {
+            let pipe = zmux_rustls::dial(
+                addr,
+                "localhost",
+                client_tls.clone(),
+                &zmux_rustls::Options::new().with_credential(Arc::new(auth.clone())),
+            )
+            .await
+            .map_err(|e| zmux::ConnectError::Io(Arc::new(e)))?;
+            Session::start(pipe, zmux::Role::Client, Config::default()).await
+        }
         .await
         .unwrap();
         let server = listener.accept().await.unwrap();
@@ -569,12 +592,16 @@ async fn behind_a_proxy_protocol_intermediary() {
                 .connect(ServerName::try_from("localhost").unwrap(), tcp)
                 .await
                 .unwrap();
-            let client = Session::connect(zmux_rustls::over_tcp(tls), Config::default())
-                .await
-                .unwrap();
+            let client = Session::start(
+                zmux_rustls::over_tcp(tls),
+                zmux::Role::Client,
+                Config::default(),
+            )
+            .await
+            .unwrap();
             let server = listener.accept().await.unwrap();
             transfer(&client, &server).await;
-            client.close().await;
+            client.close(zmux::VarInt::ZERO, b"").await;
             server.closing().await;
         }
         let seen = rx.recv().await.unwrap().unwrap();
@@ -631,7 +658,11 @@ async fn more_reads_on_through_tls() {
     tls.write_all(b"ken").await.unwrap();
     let client = tokio::time::timeout(
         Duration::from_secs(10),
-        Session::connect(zmux_rustls::over_tcp(tls), Config::default()),
+        Session::start(
+            zmux_rustls::over_tcp(tls),
+            zmux::Role::Client,
+            Config::default(),
+        ),
     )
     .await
     .unwrap()
@@ -649,7 +680,7 @@ async fn more_reads_on_through_tls() {
 mod close_delivery;
 use close_delivery::{close_delivery, lingering};
 
-/// N16 over TCP and over TLS, through the adapter's `connect` and `serve`.
+/// Over TCP and over TLS, through the adapter's `connect` and `serve`.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_close_is_delivered_with_its_code_over_tcp_and_tls() {
     for (code, reason, slow) in [
@@ -668,8 +699,9 @@ async fn a_close_is_delivered_with_its_code_over_tcp_and_tls() {
             l.handle_pipe(PipeIo::from_tcp(s), PipeHint::from_peer(peer))
                 .await
         });
-        let client = Session::connect(
+        let client = Session::start(
             PipeIo::from_tcp(TcpStream::connect(addr).await.unwrap()),
+            zmux::Role::Client,
             lingering(Config::default()),
         )
         .await
@@ -688,13 +720,13 @@ async fn a_close_is_delivered_with_its_code_over_tcp_and_tls() {
         let tcp = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let addr = tcp.local_addr().unwrap();
         let serving = tokio::spawn(zmux_rustls::serve(listener.clone(), tcp, server_tls));
-        let client = zmux_rustls::connect(
-            addr,
-            "localhost",
-            client_tls,
-            &zmux_rustls::Options::new(),
-            lingering(Config::default()),
-        )
+        let client = async {
+            let pipe =
+                zmux_rustls::dial(addr, "localhost", client_tls, &zmux_rustls::Options::new())
+                    .await
+                    .map_err(|e| zmux::ConnectError::Io(Arc::new(e)))?;
+            Session::start(pipe, zmux::Role::Client, lingering(Config::default())).await
+        }
         .await
         .unwrap();
         let server = listener.accept().await.unwrap();
@@ -800,4 +832,40 @@ async fn tcp_reset_wait_does_not_wake_on_an_idle_socket() {
     tokio::task::yield_now().await;
     assert_eq!(counter.0.load(Ordering::Relaxed), 0);
     drop(client);
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn timer_reads_tls_before_reactor_wake() {
+    let tls = Tls::new().await;
+    let (client, server) = tls.pair().await;
+    server.get_ref().0.set_nodelay(true).unwrap();
+    check_timer(zmux_rustls::over_tcp(client), server).await;
+    let (client, server) = tls.pair().await;
+    client.get_ref().0.set_nodelay(true).unwrap();
+    check_timer(zmux_rustls::over_tcp(server), client).await;
+    // HTTP and WebSocket hosts can supply either concrete tokio-rustls stream.
+    let (client, server) = tls.pair().await;
+    client.get_ref().0.set_nodelay(true).unwrap();
+    check_timer(PipeIo::reader(zmux_rustls::Input(server)), client).await;
+    let (client, server) = tls.pair().await;
+    server.get_ref().0.set_nodelay(true).unwrap();
+    check_timer(PipeIo::reader(zmux_rustls::Input(client)), server).await;
+}
+
+#[cfg(unix)]
+async fn check_timer(mut pipe: PipeIo, mut server: impl tokio::io::AsyncWrite + Unpin) {
+    use std::task::{Context, Poll, Waker};
+    use tokio::io::AsyncWriteExt;
+    let mut buf = Vec::new();
+    let mut read = std::pin::pin!(pipe.read_handshake(&mut buf));
+    let mut cx = Context::from_waker(Waker::noop());
+    assert!(read.as_mut().poll(&mut cx).is_pending());
+    server.write_all(b"reply").await.unwrap();
+    server.flush().await.unwrap();
+    assert!(read.as_mut().poll(&mut cx).is_pending());
+    assert!(matches!(
+        zmux::__private::with_timer_input(|| read.as_mut().poll(&mut cx)),
+        Poll::Ready(Ok(5))
+    ));
 }

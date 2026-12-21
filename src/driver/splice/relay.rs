@@ -27,9 +27,9 @@ use crate::{
 };
 
 use super::{
-    AbortSlot, ControlledSpliceOptions, POLL_STEPS, Progress, STEP, SpliceAbort, SpliceBudget,
-    SpliceCommandError as CommandError, SpliceControl, SpliceController, SpliceDirection,
-    SpliceDisposition, SpliceDropReason as DropReason, SpliceDrops, SpliceEnd, SpliceError,
+    AbortSlot, ControlledSpliceOptions, Counts, POLL_STEPS, Progress, STEP, SpliceAbort,
+    SpliceBudget, SpliceCommandError as CommandError, SpliceControl, SpliceController,
+    SpliceDirection, SpliceDisposition, SpliceDropReason as DropReason, SpliceEnd, SpliceError,
     SpliceEvent, SpliceEventSink, SpliceInjection, SpliceInjectionStatus as Status, SpliceKind,
     SpliceLimits, SpliceMeta, SpliceMirror, SpliceOptions, SpliceReceipt, SpliceResult,
     SpliceRoute, code,
@@ -53,7 +53,7 @@ type Halves = (SendStream, RecvStream);
 /// # Errors
 ///
 /// Invalid initial options or streams that would forward into themselves.
-pub fn controlled_splice(
+pub fn start_splice(
     a: Halves,
     b: Halves,
     opts: ControlledSpliceOptions,
@@ -67,7 +67,7 @@ pub fn controlled_splice(
 /// # Errors
 ///
 /// Invalid initial options or streams that would forward into themselves.
-pub fn controlled_splice_packets(
+pub fn start_splice_packets(
     a: Halves,
     b: Halves,
     opts: ControlledSpliceOptions,
@@ -185,27 +185,6 @@ async fn run(
         }
     })
     .await
-}
-
-#[derive(Default)]
-struct Counts {
-    input_units: u64,
-    input_bytes: u64,
-    enqueued_items: u64,
-    replacements: u64,
-    mirror_misses: u64,
-    wait_us: u64,
-    /// Bytes the target accepted, capsule headers included: what
-    /// `complete_output` advances by (the result's `bytes` and
-    /// `datagram_bytes` are the progress accumulator's).
-    output: u64,
-    drops: SpliceDrops,
-    converted: u64,
-    capsules: u64,
-    accepted_bytes: u64,
-    payload_copy_bytes: u64,
-    encode_bytes: u64,
-    mirror_copy_bytes: u64,
 }
 
 type Completion = oneshot::Sender<SpliceDisposition>;
@@ -437,12 +416,6 @@ impl Admission {
             enqueued_items: 0,
         }
     }
-
-    fn settle(&self, receipt: Option<Completion>, status: Status) {
-        if let Some(receipt) = receipt {
-            let _ = receipt.send(self.disposition(status));
-        }
-    }
 }
 
 struct Assembly {
@@ -633,6 +606,9 @@ impl Source {
 
 struct Direct {
     data: crate::Chunk,
+    // The receive offset includes the preamble. Reset boundaries and
+    // progress use application offsets instead.
+    pinned: u64,
     offset: u64,
 }
 
@@ -839,35 +815,18 @@ impl<'a> Relay<'a> {
     }
 
     fn result(&self, end: SpliceEnd) -> SpliceDirection {
-        let n = &self.counts;
-        SpliceDirection {
-            bytes: self.progress.bytes(),
-            datagram_bytes: self.progress.datagram_bytes(),
-            datagrams_as_capsules: n.converted,
-            input_units: n.input_units,
-            input_bytes: n.input_bytes,
-            enqueued_items: n.enqueued_items,
-            replacements: n.replacements,
-            drops: n.drops,
-            mirror_misses: n.mirror_misses,
-            wait_us: n.wait_us,
-            capsule_count: n.capsules,
-            accepted_bytes: n.accepted_bytes,
-            handoffs: self.handoffs.clone(),
+        self.counts.result(
+            &self.progress,
             end,
-            cause: self.cause,
-            payload_copy_bytes: n.payload_copy_bytes,
-            encode_bytes: n.encode_bytes,
-            mirror_copy_bytes: n.mirror_copy_bytes,
-            pre_admission_refunded_bytes: self.requests.as_ref().map_or(0, Requests::refunded),
-        }
+            self.handoffs.clone(),
+            self.cause,
+            self.requests.as_ref().map_or(0, Requests::refunded),
+        )
     }
 
     fn fail(&mut self, end: SpliceEnd, error: VarInt) {
         if self.end.is_none() {
-            let _ = self.r.stop_shared(error);
-            let _ = self.w.reset_shared(error);
-            self.finish(end);
+            self.finish(end.terminate(self.r, self.w, error));
         }
     }
 
@@ -989,14 +948,12 @@ impl<'a> Relay<'a> {
 
     fn source_failed(&mut self, error: &StreamError) {
         let (reason, error) = super::upstream_end(error);
-        let _ = self.w.reset_shared(error);
-        self.finish(reason);
+        self.finish(reason.terminate(self.r, self.w, error));
     }
 
     fn target_failed(&mut self, error: &StreamError) {
         let (reason, error) = super::downstream_end(error);
-        let _ = self.r.stop_shared(error);
-        self.finish(reason);
+        self.finish(reason.terminate(self.r, self.w, error));
     }
 
     fn expired(group: &Group, now: Instant) -> bool {
@@ -1336,12 +1293,10 @@ impl<'a> Relay<'a> {
             None,
             Some(done),
         );
-        if let Some(group) = group {
-            if group.hook.is_some() || !group.items.is_empty() {
-                self.enqueue(group);
-            } else {
-                group.complete();
-            }
+        if group.hook.is_some() || !group.items.is_empty() {
+            self.enqueue(group);
+        } else {
+            group.complete();
         }
     }
 
@@ -1392,17 +1347,12 @@ impl<'a> Relay<'a> {
         header: Option<crate::Chunk>,
         hooks: Option<&HookChain>,
         receipt: Option<Completion>,
-    ) -> Option<Group> {
+    ) -> Group {
         let is_datagram = matches!(kind, SpliceKind::Datagram { .. });
         let options = if is_datagram {
-            let Ok(mut options) = self
+            let mut options = self
                 .w
-                .resolve_splice_datagram_options(self.dg_options, admission.at.into_std())
-            else {
-                self.counts.drops.count(DropReason::Blocked);
-                admission.settle(receipt, Status::Dropped(DropReason::Blocked));
-                return None;
-            };
+                .resolve_splice_datagram_options(self.dg_options, admission.at.into_std());
             if let Some(expires) = admission.receive_expiry.map(Instant::into_std) {
                 options.deadline = Some(options.deadline.map_or(expires, |at| at.min(expires)));
             }
@@ -1478,7 +1428,7 @@ impl<'a> Relay<'a> {
         } else {
             self.apply_verdict(&mut group, Ok((vec![payload], Readiness::default(), 0)));
         }
-        Some(group)
+        group
     }
 
     fn poll_hook(&mut self, cx: &mut Context<'_>, group: &mut Group) -> Poll<()> {
@@ -1646,10 +1596,10 @@ impl<'a> Relay<'a> {
         }
         // One input may be evaluated while the delayed queue is full. The
         // verdict and its children determine whether it needs a queue slot.
-        pending_hook.is_none() && self.read_datagram(cx)
+        pending_hook.is_none() && self.receive_datagram(cx)
     }
 
-    fn read_datagram(&mut self, cx: &mut Context<'_>) -> bool {
+    fn receive_datagram(&mut self, cx: &mut Context<'_>) -> bool {
         if self.dg_wait.is_none() {
             return false;
         }
@@ -1705,27 +1655,26 @@ impl<'a> Relay<'a> {
         } else {
             Payload::leased(data)
         };
-        if let Some(mut group) = self.group(
+        let mut group = self.group(
             &admission,
             SpliceKind::Datagram { context },
             payload,
             None,
             None,
             None,
-        ) {
-            if group.hook.is_some() {
-                self.datagrams.push(group);
-            } else if group.items.is_empty() {
-                group.complete();
-            } else if Self::expired(&group, now) {
-                self.drop_datagram(group, DropReason::Expired);
-            } else if group.readiness.ready(cx, now) {
-                self.submit_datagrams(cx, group);
-            } else if self.limits.datagram_delay {
-                self.enqueue(group);
-            } else {
-                self.drop_datagram(group, DropReason::Blocked);
-            }
+        );
+        if group.hook.is_some() {
+            self.datagrams.push(group);
+        } else if group.items.is_empty() {
+            group.complete();
+        } else if Self::expired(&group, now) {
+            self.drop_datagram(group, DropReason::Expired);
+        } else if group.readiness.ready(cx, now) {
+            self.submit_datagrams(cx, group);
+        } else if self.limits.datagram_delay {
+            self.enqueue(group);
+        } else {
+            self.drop_datagram(group, DropReason::Blocked);
         }
         true
     }
@@ -2022,8 +1971,7 @@ impl<'a> Relay<'a> {
     }
 
     fn reset_after_prefix(&mut self, reason: SpliceEnd, code: VarInt, through: Option<u64>) {
-        let _ = self.w.set_reliable_boundary_shared(through);
-        if through != Some(0) && !self.w.peer_accepts_reset_stream_at() {
+        if super::reset_needs_flush(self.w, through) {
             self.flush = Some(PendingReset {
                 reason,
                 code,
@@ -2035,11 +1983,7 @@ impl<'a> Relay<'a> {
     }
 
     fn reset_target(&mut self, reason: SpliceEnd, code: VarInt) {
-        if reason == SpliceEnd::PacketError {
-            let _ = self.r.stop_shared(code);
-        }
-        let _ = self.w.reset_shared(code);
-        self.finish(reason);
+        self.finish(reason.terminate(self.r, self.w, code));
     }
 
     fn begin_reliable_batch(&mut self, readable: Option<usize>) {
@@ -2202,14 +2146,14 @@ impl<'a> Relay<'a> {
                     if let Some(compact) = assembly.compact {
                         assembly.payload = Payload::single(crate::Chunk::from(compact));
                     }
-                    self.active = self.group(
+                    self.active = Some(self.group(
                         &assembly.admission,
                         kind,
                         assembly.payload,
                         Some(header),
                         Some(&assembly.hooks),
                         None,
-                    );
+                    ));
                     return true;
                 }
                 header.payload - assembly.payload.len
@@ -2283,10 +2227,11 @@ impl<'a> Relay<'a> {
         let mut n = n.min(self.bounds.chunk);
         let transparent = self.reliable_policy().1.stream.is_none() && self.mirror.is_none();
         if transparent {
-            let room = match self.w.poll_capacity_with(
+            let room = match self.w.poll_capacity(
                 cx.waker(),
                 &mut self.w_wait.ticket,
                 n.min(STEP) as u64,
+                crate::driver::handle::WriteInterest::Transfer,
             ) {
                 Poll::Ready(Ok(room)) => crate::util::usize_sat(room),
                 Poll::Ready(Err(e)) => {
@@ -2298,8 +2243,22 @@ impl<'a> Relay<'a> {
             n = n.min(room);
         }
         let offset = self.source_offset;
+        let mut pinned = 0;
         let result = if transparent {
-            self.read(cx, n)
+            let limit = self.read_limit(n);
+            if limit == 0 {
+                return false;
+            }
+            let result = self
+                .r
+                .poll_pin_read(cx.waker(), &mut self.r_wait.ticket, limit)
+                .map_ok(|item| {
+                    item.map(|(position, chunk)| {
+                        pinned = position;
+                        chunk
+                    })
+                });
+            self.read_result(result)
         } else {
             let limit = self.limits.group_backing_bytes;
             self.read_splice(cx, n, |root| root.size <= limit, |len| len <= limit)
@@ -2308,7 +2267,11 @@ impl<'a> Relay<'a> {
             Poll::Pending => false,
             Poll::Ready(None) => true,
             Poll::Ready(Some(data)) if transparent => {
-                self.direct = Some(Direct { data, offset });
+                self.direct = Some(Direct {
+                    data,
+                    pinned,
+                    offset,
+                });
                 self.direct_step(cx)
             }
             Poll::Ready(Some(data)) => {
@@ -2316,14 +2279,14 @@ impl<'a> Relay<'a> {
                 let hooks = hooks.clone();
                 let mut admission = self.sequence(now, Some(offset), false, generation);
                 admission.source_end = Some(self.source_offset);
-                self.active = self.group(
+                self.active = Some(self.group(
                     &admission,
                     SpliceKind::Stream,
                     Payload::leased(data),
                     None,
                     Some(&hooks),
                     None,
-                );
+                ));
                 true
             }
         }
@@ -2344,10 +2307,12 @@ impl<'a> Relay<'a> {
         if direct.data.is_empty() {
             return true;
         }
-        let room = match self
-            .w
-            .poll_capacity_with(cx.waker(), &mut self.w_wait.ticket, 1)
-        {
+        let room = match self.w.poll_capacity(
+            cx.waker(),
+            &mut self.w_wait.ticket,
+            1,
+            crate::driver::handle::WriteInterest::Transfer,
+        ) {
             Poll::Ready(Ok(room)) => room,
             Poll::Ready(Err(e)) => {
                 self.target_failed(&e);
@@ -2370,6 +2335,11 @@ impl<'a> Relay<'a> {
         let status = self.commit_piece(cx, &mut direct.data, allowed, None, None);
         if let Poll::Ready(Write::Progress(n)) = status {
             self.permit = None;
+            if !self.r.commit_pinned(direct.pinned, n) {
+                self.observe_source(cx);
+                return true;
+            }
+            direct.pinned += n as u64;
             direct.offset += n as u64;
             self.progress.add_bytes(n as u64);
         }
@@ -2474,7 +2444,12 @@ impl<'a> Relay<'a> {
                 self.packet_error();
                 return true;
             }
-            let capacity = match self.w.poll_capacity_with(waker, &mut self.w_wait.ticket, 1) {
+            let capacity = match self.w.poll_capacity(
+                waker,
+                &mut self.w_wait.ticket,
+                1,
+                crate::driver::handle::WriteInterest::Transfer,
+            ) {
                 Poll::Ready(Ok(room)) => crate::util::usize_sat(room),
                 Poll::Ready(Err(e)) => {
                     self.target_failed(&e);
@@ -2531,10 +2506,12 @@ impl<'a> Relay<'a> {
         let Some(piece) = out.header.as_mut().or_else(|| out.pieces.front_mut()) else {
             return Poll::Ready(Write::Progress(0));
         };
-        let room = match self
-            .w
-            .poll_capacity_with(cx.waker(), &mut self.w_wait.ticket, 1)
-        {
+        let room = match self.w.poll_capacity(
+            cx.waker(),
+            &mut self.w_wait.ticket,
+            1,
+            crate::driver::handle::WriteInterest::Transfer,
+        ) {
             Poll::Ready(Ok(room)) => room,
             Poll::Ready(Err(error)) => {
                 self.target_failed(&error);

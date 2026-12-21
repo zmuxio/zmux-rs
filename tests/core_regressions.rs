@@ -16,12 +16,12 @@ use std::collections::VecDeque;
 use std::time::{Duration, Instant};
 
 use bytes::Bytes;
-use zmux::VarInt;
-use zmux::proto::frame::Dir;
-use zmux::proto::record::Framing;
-use zmux::proto::session::{
+use zmux::__private::frame::Dir;
+use zmux::__private::record::Framing;
+use zmux::__private::session::{
     Cap, Config, OpenError, Preamble, Role, SessionCore, State, StreamKey, TransmitBuf,
 };
+use zmux::VarInt;
 
 #[path = "common/core_pair.rs"]
 mod core_pair;
@@ -36,6 +36,7 @@ fn take(s: &mut SessionCore, out: &mut TransmitBuf, now: Instant) -> Vec<u8> {
         if out.is_empty() {
             break;
         }
+        s.pipe_written(P0, out.stream_len(), now);
         out.copy_to_vec(&mut wire);
         n += 1;
         assert!(n < 10_000, "runaway");
@@ -84,8 +85,8 @@ fn session_credit_stall_does_not_spin() {
     let mut a_cfg = Config::default();
     a_cfg.test_hooks().grease_tlv = Some((0x21, Vec::new()));
     let mut b_cfg = Config::default();
-    b_cfg.initial_stream_receive_window = 65_436;
-    b_cfg.initial_connection_receive_window = 65_536;
+    b_cfg.windows.initial_stream_receive_window = 65_436;
+    b_cfg.windows.initial_connection_receive_window = 65_536;
     b_cfg.max_incoming_uni_streams = zmux::UniCredit::Limit(4);
     let mut p = Pair::new(a_cfg, b_cfg);
     let k1 = p.a.open(Dir::Uni).unwrap();
@@ -126,7 +127,7 @@ fn session_credit_stall_does_not_spin() {
 #[test]
 fn small_send_records_still_carry_stream_data() {
     let mut a_cfg = Config::default();
-    a_cfg.max_send_record = 8192; // accepted by Config::validate
+    a_cfg.windows.max_send_record = 8192; // accepted by Config::validate
     let mut b_cfg = Config::default();
     b_cfg.max_incoming_uni_streams = zmux::UniCredit::Limit(4);
     let mut p = Pair::new(a_cfg, b_cfg);
@@ -268,7 +269,7 @@ fn no_stream_opens_after_a_goaway() {
 fn stream_datagrams_stay_within_their_stream_bound() {
     let mut cfg = Config::default();
     cfg.enable_datagrams = true;
-    cfg.datagram_stream_queue = Some(64);
+    cfg.datagram.stream_queue = Some(64);
     let mut p = Pair::new(cfg.clone(), cfg);
     let mut keys = Vec::new();
     for _ in 0..4 {
@@ -285,8 +286,15 @@ fn stream_datagrams_stay_within_their_stream_bound() {
     let payload = Bytes::from(vec![9u8; 16_000]);
     for &k in &keys {
         for _ in 0..64 {
-            p.a.send_stream_datagram(k, 0, payload.clone(), true, p.now)
-                .unwrap();
+            p.a.try_send_stream_datagram(
+                k,
+                0,
+                payload.clone(),
+                zmux::DatagramSendOptions::default(),
+                true,
+                p.now,
+            )
+            .unwrap();
             p.pump();
         }
     }
@@ -373,7 +381,7 @@ fn shutdown_handoff_still_expires_after_an_on_time_linger_poll() {
 fn stop_before_first_frame_is_sent_with_it() {
     let mut p = Pair::new(Config::default(), Config::default());
     let k = p.a.open(Dir::Bidi).unwrap();
-    // `let (mut send, _) = session.open_bi()` drops the receiving half here.
+    // `let (mut send, _) = session.open_bi(None)` drops the receiving half here.
     p.a.release_recv(k);
     p.a.write(k, b"req").unwrap();
     p.a.finish(k).unwrap();
@@ -401,10 +409,10 @@ fn stop_before_first_frame_is_sent_with_it() {
 fn config_out_of_varint_range_is_rejected() {
     let now = Instant::now();
     let mut cfg = Config::default();
-    cfg.max_connection_receive_window = Cap::Fixed(1 << 62);
+    cfg.windows.max_connection_receive_window = Cap::Fixed(1 << 62);
     assert!(SessionCore::new(cfg, Role::Client, None, now).is_err());
     let mut cfg = Config::default();
-    cfg.send_buffer = 0;
+    cfg.windows.send_buffer = 0;
     assert!(SessionCore::new(cfg, Role::Client, None, now).is_err());
 }
 
@@ -413,7 +421,7 @@ fn pinned_openings_go_out_in_identifier_order() {
     // A peer advertising less than the floor (scripted, as a plain peer
     // may): 250 bytes of session credit.
     let mut b_cfg = Config::default();
-    b_cfg.test_hooks().transport_parameters = Some(zmux::proto::params::TransportParameters {
+    b_cfg.test_hooks().transport_parameters = Some(zmux::__private::params::TransportParameters {
         initial_max_data: Some(250),
         initial_max_streams_bidi: Some(16),
         initial_max_stream_data_bidi_remote: Some(65536),
@@ -439,8 +447,8 @@ fn pinned_openings_go_out_in_identifier_order() {
     assert!(!p.a.wants_write(P0), "no spinning while blocked");
 }
 
-/// An application close reason is cut to 1024 bytes at a character boundary (SPEC.md
-/// Section 4.3), whichever way the session closes: the peer reads valid UTF-8 of at most
+/// An application close reason is cut to 1024 bytes at a character boundary,
+/// whichever way the session closes: the peer reads valid UTF-8 of at most
 /// 1024 bytes, a prefix of what was given.
 #[test]
 fn application_close_reasons_are_cut_at_a_character_boundary() {
@@ -802,7 +810,7 @@ fn paced_single_pipe_keeps_the_rate_of_a_long_fat_path() {
         let mut l = Line::new(rate, Duration::from_millis(50), late, || {
             let mut c = Config::default();
             if let Some(chunk) = chunk {
-                c.spread_chunk = chunk;
+                c.scheduling.spread_chunk = chunk;
             }
             c
         });
@@ -827,16 +835,16 @@ fn paced_single_pipe_keeps_the_rate_of_a_long_fat_path() {
 fn paced_pipe_of_a_receiving_endpoint_is_not_held_by_its_acknowledgements() {
     let mut l = Line::new(1e9, Duration::from_millis(1), Duration::ZERO, || {
         let mut c = Config::default();
-        c.spread_chunk = 1024;
+        c.scheduling.spread_chunk = 1024;
         // No credit update, which would elicit an acknowledgement, within
         // the test.
         let w = 16 << 30;
         // Disable admission accounting for the deliberately oversized windows.
         c.memory_budget = Some(zmux::MemoryBudget::new(None));
-        c.initial_stream_receive_window = w;
-        c.max_stream_receive_window = Cap::Fixed(w);
-        c.initial_connection_receive_window = w;
-        c.max_connection_receive_window = Cap::Fixed(w);
+        c.windows.initial_stream_receive_window = w;
+        c.windows.max_stream_receive_window = Cap::Fixed(w);
+        c.windows.initial_connection_receive_window = w;
+        c.windows.max_connection_receive_window = Cap::Fixed(w);
         c
     });
     l.ends[1].bulk = true;
@@ -879,8 +887,8 @@ fn unsent_counts_on_a_single_pipe_are_taken() {
 #[test]
 fn rejected_carrier_early_data_is_sent_again_whole() {
     let mut a_cfg = Config::default();
-    a_cfg.early_data = zmux::EarlyData::default().with_carrier_early_data(true);
-    let remembered = zmux::proto::params::TransportParameters {
+    a_cfg.security.early_data = zmux::EarlyData::default().with_carrier_early_data(true);
+    let remembered = zmux::__private::params::TransportParameters {
         initial_max_data: Some(1 << 20),
         initial_max_streams_bidi: Some(8),
         initial_max_streams_uni: Some(8),
@@ -943,7 +951,7 @@ fn rejected_carrier_early_data_is_sent_again_whole() {
 /// A preamble is checked when it is set, against the local limit, and again
 /// when the stream's identifier is due: once the peer's smaller limit
 /// arrived, only that stream fails, nothing of it is sent, and the
-/// session goes on (N8).
+/// session goes on.
 #[test]
 fn a_preamble_beyond_the_peer_limit_fails_only_its_stream() {
     // The peer announces a limit smaller than the local one.
@@ -962,7 +970,7 @@ fn a_preamble_beyond_the_peer_limit_fails_only_its_stream() {
         Some(OpenError::NotEstablished)
     );
     // The peer's parameters arrive before the stream's first frame.
-    p.send(false);
+    p.pump();
     assert!(p.a.is_established());
     assert!(p.b.accept(Dir::Bidi).unwrap().is_none(), "nothing was sent");
     // Now the peer's limit applies at once.
@@ -1032,9 +1040,9 @@ fn a_slow_close_delivery_keeps_its_linger() {
 /// Rewrites the byte-stream records of `bytes`, the peer's parameters
 /// without `zmux_pipe_ack`: a peer that does not acknowledge pipes.
 fn without_pipe_ack(bytes: &[u8]) -> Vec<u8> {
-    use zmux::proto::frame::{Frame, Gates, QxTransportParameters};
-    use zmux::proto::params::TransportParameters;
-    use zmux::proto::varint;
+    use zmux::__private::frame::{Frame, Gates, QxTransportParameters};
+    use zmux::__private::params::TransportParameters;
+    use zmux::__private::varint;
     let mut out = Vec::new();
     let mut rest = bytes;
     while let Some((len, width)) = varint::decode(rest) {
@@ -1114,7 +1122,7 @@ fn a_peer_s_idle_end_drains_nothing() {
     p.pump();
     let s = p.b.accept(Dir::Bidi).unwrap().expect("opened");
     let now = p.now;
-    p.b.pipe_ended(P0, zmux::proto::session::PipeEnd::Eof, now);
+    p.b.pipe_ended(P0, zmux::__private::session::PipeEnd::Eof, now);
     let e = p.b.error().cloned().expect("ended");
     assert!(
         matches!(e, zmux::SessionError::IdleTimeout { remote: true }),
@@ -1148,12 +1156,12 @@ fn end_before_the_close(reset: bool) -> (Pair, StreamKey) {
     p.pump();
     p.b.close(VarInt::from_u32(0x2a), b"bye", p.now);
     p.pump();
-    p.a.pipe_ended(P0, zmux::proto::session::PipeEnd::Eof, p.now);
+    p.a.pipe_ended(P0, zmux::__private::session::PipeEnd::Eof, p.now);
     (p, k)
 }
 
-/// The read drain keeps a stream's end, not only its bytes (SPEC.md Section
-/// 6.5): a finish or a reset received before the peer's close holds the
+/// The read drain keeps a stream's end, not only its bytes:
+/// a finish or a reset received before the peer's close holds the
 /// closing session until the application reads it, though every carrier has
 /// ended, and the read reports the end, not the session's error.
 #[test]

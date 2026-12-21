@@ -14,7 +14,13 @@ use super::accounts::{
     Account, AccountKind, AccountMeter, AccountStats, Balance, Budget, ChargeId, CreditAmount,
     Limits, MAX_TRANCHES, Scope, Transfer, UnitClass, Window, name_heap_bytes,
 };
-use super::shaping::{CostPrecision, EstablishReceipt};
+use super::shaping::CostPrecision;
+
+mod receipt;
+
+pub use receipt::{
+    CarrierPayment, ChargeReceipt, EstablishReceipts, HandshakePayer, OfferedRecord,
+};
 
 /// The frozen accounts kept per scope; beyond them the one frozen longest is discarded.
 const MAX_FROZEN: usize = 64;
@@ -570,6 +576,8 @@ struct Policy {
     local: Vec<u16>,
     /// The chains of each charge, as slots.
     charges: Vec<Vec<Vec<u16>>>,
+    /// The name of each charge.
+    names: Vec<Arc<str>>,
     defaults: [Option<ChargeId>; UnitClass::COUNT],
     /// The local chains of each class.
     require: [Vec<u16>; UnitClass::COUNT],
@@ -590,6 +598,8 @@ impl Policy {
                         + charge.iter().map(chains).sum::<usize>()
                 })
                 .sum::<usize>()
+            + self.names.capacity() * size_of::<Arc<str>>()
+            + self.names.iter().map(name_heap_bytes).sum::<usize>()
             + self.require.iter().map(chains).sum::<usize>()
     }
 }
@@ -890,6 +900,7 @@ impl Accounts {
                         .collect()
                 })
                 .collect();
+            policy.names = budget.charges.iter().map(|c| c.name.clone()).collect();
             policy.defaults = budget.defaults;
             for class in UnitClass::ALL {
                 policy.require[class.index()] = limits
@@ -989,11 +1000,10 @@ impl Accounts {
         }
     }
 
-    /// Starts the instances of a new outbound attachment; one that exists stays. Returns
-    /// whether the attachment is new.
-    pub fn attach(&mut self, pipe: u64, at: At) -> bool {
+    /// Starts the instances of a new outbound attachment; one that exists stays.
+    pub fn attach(&mut self, pipe: u64, at: At) {
         match self.pipes.get(&pipe) {
-            Some(scope) if !scope.ended => return false,
+            Some(scope) if !scope.ended => return,
             // Another attachment of the pipe: the readings of the ended one stay the
             // session's.
             Some(_) => self.retire(pipe, at),
@@ -1020,11 +1030,10 @@ impl Accounts {
             }
         }
         self.pipes.insert(pipe, Box::new(scope));
-        true
     }
 
-    /// Withdraws the attachment of `pipe` that [`Self::attach`] just started and that never
-    /// took effect: nothing of it remains in the readings. Its payments were released.
+    /// Withdraws the attachment of `pipe`, which never took effect: nothing of it remains in
+    /// the readings. Its payments were released or settled.
     fn detach(&mut self, pipe: u64) {
         let scope = self.pipes.remove(&pipe);
         debug_assert!(
@@ -1295,42 +1304,7 @@ impl Accounts {
         let extend =
             extend && !payment.committed && payment.units.back().is_some_and(|u| u.pays == pays);
         if let Some(pays) = pays.filter(|_| take != 0) {
-            let charge = pays.charge.index();
-            let chains = self.tables.policy.charges[charge].len();
-            let local = self.tables.policy.require[pays.class.index()].len();
-            for c in 0..chains + local {
-                let len = if c < chains {
-                    self.tables.policy.charges[charge][c].len()
-                } else {
-                    1
-                };
-                let mut rest = take;
-                for a in 0..len {
-                    let slot = if c < chains {
-                        self.tables.policy.charges[charge][c][a]
-                    } else {
-                        self.tables.policy.require[pays.class.index()][c - chains]
-                    };
-                    let before = payment.parts.len();
-                    rest -= self.reserve(payment, usize::from(slot), pipe, rest, at);
-                    if payment.parts.len() == before {
-                        payment.parts.push(Part {
-                            slot,
-                            epoch: self.tables.slots[usize::from(slot)].epoch,
-                            tranche: 0,
-                            bytes: 0,
-                            short: 0,
-                            last: false,
-                        });
-                    }
-                    payment.parts.last_mut().expect("a part").short = rest;
-                    if rest == 0 {
-                        break;
-                    }
-                }
-                debug_assert_eq!(rest, 0, "a chain pays what the charge admits");
-                payment.parts.last_mut().expect("a part").last = true;
-            }
+            self.pay_chains(payment, pipe, pays, take, None, at);
         }
         if extend {
             let last = payment.units.back_mut().expect("the unit extended");
@@ -1346,6 +1320,62 @@ impl Accounts {
             payment.units.push_back(unit);
         }
         take
+    }
+
+    /// Reserves `take` bytes, which `pays` admits, in every chain: from its accounts in
+    /// order, each as much as it has, or with `shares` exactly what the account's share of
+    /// the budget's chains says.
+    fn pay_chains(
+        &mut self,
+        payment: &mut Payment,
+        pipe: u64,
+        pays: Pays,
+        take: u64,
+        shares: Option<&[receipt::Share]>,
+        at: At,
+    ) {
+        let charge = pays.charge.index();
+        let chains = self.tables.policy.charges[charge].len();
+        let local = self.tables.policy.require[pays.class.index()].len();
+        let mut first = 0;
+        for c in 0..chains + local {
+            let len = if c < chains {
+                self.tables.policy.charges[charge][c].len()
+            } else {
+                1
+            };
+            let mut rest = take;
+            for a in 0..len {
+                let slot = if c < chains {
+                    self.tables.policy.charges[charge][c][a]
+                } else {
+                    self.tables.policy.require[pays.class.index()][c - chains]
+                };
+                let want = match shares {
+                    Some(shares) if c < chains => shares[first + a].paid(),
+                    _ => rest,
+                };
+                let before = payment.parts.len();
+                rest -= self.reserve(payment, usize::from(slot), pipe, want, at);
+                if payment.parts.len() == before {
+                    payment.parts.push(Part {
+                        slot,
+                        epoch: self.tables.slots[usize::from(slot)].epoch,
+                        tranche: 0,
+                        bytes: 0,
+                        short: 0,
+                        last: false,
+                    });
+                }
+                payment.parts.last_mut().expect("a part").short = rest;
+                if rest == 0 {
+                    break;
+                }
+            }
+            first += len;
+            debug_assert_eq!(rest, 0, "a chain pays what the charge admits");
+            payment.parts.last_mut().expect("a part").last = true;
+        }
     }
 
     /// Makes the parts from `start` and those from `mid`, each the chains of `pays` in
@@ -1545,37 +1575,6 @@ impl Accounts {
             }
         }
         prefix
-    }
-
-    /// Takes the handshake messages that ran before the attachment of `pipe`, each the
-    /// optional bytes it adds under its charge, as one: every message is admitted in full
-    /// after those before it, or none is. On failure every reservation is released and
-    /// the pipe instances created for the transfer are discarded with no readings.
-    pub fn admit_handshake(
-        &mut self,
-        pipe: u64,
-        messages: impl IntoIterator<Item = (Option<ChargeId>, u64)>,
-        at: At,
-    ) -> Option<Vec<Payment>> {
-        let fresh = self.attach(pipe, at);
-        let mut payments = Vec::new();
-        for (charge, extra) in messages {
-            let mut payment = Payment::default();
-            let pays = self.pays(UnitClass::Handshake, charge);
-            if self.admit(&mut payment, pipe, pays, Ask::whole(extra), at) != extra {
-                self.release(payment, at);
-                // Newest first, as every return.
-                while let Some(payment) = payments.pop() {
-                    self.release(payment, at);
-                }
-                if fresh {
-                    self.detach(pipe);
-                }
-                return None;
-            }
-            payments.push(payment);
-        }
-        Some(payments)
     }
 
     /// The handoff of `payment` is irreversible: its parts are bound to the dispatch second
@@ -2033,27 +2032,6 @@ impl Accounts {
         stats.short_bytes = counters.short;
         stats
     }
-}
-
-/// What an Establish message may add under `charge` after `earlier` messages: the accounts
-/// of a session that does not exist yet, started for its first attachment.
-#[must_use]
-pub fn establish_room(
-    budget: &Budget,
-    limits: &Limits,
-    earlier: &[EstablishReceipt],
-    charge: Option<ChargeId>,
-) -> u64 {
-    let at = At::default();
-    let mut accounts = Accounts::default();
-    accounts.install(at, Some(budget), limits);
-    let earlier = earlier.iter().map(|r| (r.charge, r.extra));
-    if accounts.admit_handshake(0, earlier, at).is_none() {
-        return 0;
-    }
-    accounts
-        .pays(UnitClass::Handshake, charge)
-        .map_or(0, |pays| accounts.room(0, pays, at))
 }
 
 /// What a window can pay at `second`.

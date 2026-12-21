@@ -199,30 +199,11 @@ pub enum VerifyError {
     /// The verifier could not decide now, for example its own service is unreachable: no
     /// fault of the peer.
     Unavailable(String),
-    /// The gate refused a session with an application close.
-    Refused(RefusalError),
     /// [`Gate::resolve`] does not know the Handle: the local reason
-    /// `unknown_handle`. From any other `Gate` method, or any other error
+    /// `unknown_handle`. From [`Gate::credential`], or any other error
     /// of `resolve`, the reason is `gate_error`.
     UnknownHandle,
 }
-
-/// An application close selected by [`Gate::commit`].
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct RefusalError {
-    /// The code sent to the peer.
-    pub code: zmux::VarInt,
-    /// The reason sent to the peer, clipped at a UTF-8 boundary to 1024 bytes.
-    pub reason: String,
-}
-
-impl std::fmt::Display for RefusalError {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        write!(f, "session refused (code {}): {}", self.code, self.reason)
-    }
-}
-
-impl std::error::Error for RefusalError {}
 
 impl VerifyError {
     /// A rejection with a reason.
@@ -238,7 +219,7 @@ impl VerifyError {
     /// Whether this is a rejection of the peer.
     #[must_use]
     pub fn is_rejection(&self) -> bool {
-        matches!(self, Self::Rejected(_) | Self::Refused(_))
+        matches!(self, Self::Rejected(_))
     }
 }
 
@@ -247,20 +228,12 @@ impl std::fmt::Display for VerifyError {
         match self {
             Self::Rejected(why) => write!(f, "peer rejected: {why}"),
             Self::Unavailable(why) => write!(f, "verification unavailable: {why}"),
-            Self::Refused(r) => r.fmt(f),
             Self::UnknownHandle => f.write_str("unknown handle"),
         }
     }
 }
 
-impl std::error::Error for VerifyError {
-    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
-        match self {
-            Self::Refused(error) => Some(error),
-            _ => None,
-        }
-    }
-}
+impl std::error::Error for VerifyError {}
 
 /// Decides whether a peer is trusted: called once per handshake message that identifies
 /// the peer. It does not see the transcript: the handshake checks the proof the verdict
@@ -556,6 +529,8 @@ pub enum InvalidResolution {
     },
     /// The static key's scalar is all zero.
     ZeroStaticKey,
+    /// The resolution names no static key, and the server has no default one.
+    NoStaticKey,
 }
 
 impl std::fmt::Display for InvalidResolution {
@@ -566,6 +541,9 @@ impl std::fmt::Display for InvalidResolution {
                 "resolved pre-shared key is {actual} bytes, the Profile needs {expected}"
             ),
             Self::ZeroStaticKey => f.write_str("resolved static key is all zero"),
+            Self::NoStaticKey => {
+                f.write_str("no static key is resolved and the server has no default one")
+            }
         }
     }
 }
@@ -618,19 +596,26 @@ pub trait Gate: Send + Sync {
     /// Admits a client after message 3 verified: every server state that may land only
     /// after a handshake passed is committed here. If message 2 carried session
     /// parameters, an error sends a terminal `CONNECTION_CLOSE` before closing the
-    /// carrier. [`VerifyError::Refused`] selects an application close. Other
-    /// errors send the transport code `CONNECTION_REFUSED`.
+    /// carrier, the one of its [`zmux::RefusalError`]: an application close,
+    /// `CONNECTION_REFUSED`, or `INTERNAL_ERROR` for a failure of the gate
+    /// itself, a panic included. [`zmux::ListenerConfig::session_config`]
+    /// refuses with the same type.
     ///
     /// The handshake deadline is checked before the call and does not bound
     /// it: once it starts, the server waits for its result however long it
     /// takes. An implementation that may block (a database or a remote
     /// service) must bound its own time and return an error when the bound
-    /// passes.
+    /// passes. Once the listener closes it has at most a second
+    /// more; then its future is dropped, and what that future did is its own to
+    /// undo.
+    ///
+    /// Once it returns a value, the client is the host's: when its session never reaches
+    /// `accept`, [`zmux::ListenerConfig::on_abandon`] is told once, with that value.
     fn commit<'a>(
         &'a self,
         admission: Admission<'a>,
         source: Option<SocketAddr>,
-    ) -> BoxFuture<'a, Result<zmux::AdmittedValue, VerifyError>>;
+    ) -> BoxFuture<'a, Result<zmux::AdmittedValue, zmux::RefusalError>>;
 }
 
 /// A local configuration mistake, named: nothing was sent.

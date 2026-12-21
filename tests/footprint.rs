@@ -1,6 +1,6 @@
 //! Idle live heap measured by requested layout size, independent of the
-//! allocator's size classes. IMPLEMENTATION §9.3 fixes the first valid
-//! measurement for each platform and method. Improvements leave that
+//! allocator's size classes. The first valid measurement for each platform and
+//! method is a fixed anchor. Improvements leave that
 //! anchor intact. A full Linux run requires a matching calibration.
 //! Diagnostic subsets report their absolute bounds separately.
 //!
@@ -36,10 +36,10 @@ use std::sync::atomic::{AtomicI64, Ordering::Relaxed};
 use std::time::{Duration, Instant};
 
 use tokio::io::{AsyncReadExt, AsyncWriteExt, DuplexStream};
-use zmux::proto::frame::Dir;
-use zmux::proto::record::Framing;
-use zmux::proto::session::{self as core, PipeId, Role};
-use zmux::proto::varint;
+use zmux::__private::frame::Dir;
+use zmux::__private::record::Framing;
+use zmux::__private::session::{self as core, PipeId, Role};
+use zmux::__private::varint;
 use zmux::sched::Scheduler;
 use zmux::{
     Config, Listener, ListenerConfig, OutboundState, PipeAuth, PipeHint, PipeIo, PipeOptions,
@@ -91,7 +91,7 @@ static GLOBAL: Counting = Counting;
 /// The live heap, without the buffers of the process-wide read pool (a
 /// shared pool is not any session's footprint).
 fn live() -> i64 {
-    LIVE.load(Relaxed) - zmux::test_hooks::read_pool_idle_bytes() as i64
+    LIVE.load(Relaxed) - zmux::__private::test_hooks::read_pool_idle_bytes() as i64
 }
 
 /// The public gates use exact batch totals. The two internal diagnostics
@@ -212,7 +212,7 @@ const fn anchor(apple: u64, linux_arm64: u64, linux_x86_64: u64) -> Option<u64> 
 /// Datagram scheduler state is allocated separately when negotiated.
 /// The Linux x86-64 measurement includes the live receive-credit grants,
 /// send backing domain and ACK delivery evidence. Receive arenas and the
-/// write registry are allocated only when used. Z19 tracks per-session
+/// write registry are allocated only when used. `benches/z19.rs` tracks per-session
 /// totals separately from the shared budget (96 B on Linux x86-64).
 /// Private budgets keep public scheduling and reporting state lazy.
 const CORE: Row = Row {
@@ -254,8 +254,8 @@ const PAIR_MEMORY: Row = Row {
 };
 
 /// The same over loopback TCP (the sockets' user-space state counted).
-/// The first record of a pipe is acknowledged at once (MULTIPATH.md 6.3,
-/// rule 2), so the paced state of a carrier without a low-water mark exists
+/// The first record of a pipe is acknowledged at once,
+/// so the paced state of a carrier without a low-water mark exists
 /// from the first round trip rather than after the acknowledgement delay.
 const PAIR_TCP: Row = Row {
     name: "idle session pair, loopback TCP",
@@ -290,8 +290,8 @@ const MULTIPATH: Row = Row {
 fn config() -> Arc<Config> {
     static C: std::sync::LazyLock<Arc<Config>> = std::sync::LazyLock::new(|| {
         let mut c = Config::default();
-        c.max_idle_timeout = None;
-        c.liveness.keep_alive_period = None;
+        c.timeouts.max_idle_timeout = None;
+        c.scheduling.liveness.keep_alive_period = None;
         // Keep the usual eight-byte parameter ID and the mean payload
         // length (uniform from 0 to 16) identical across both populations.
         c.test_hooks().grease_tp = Some((31 * (1 << 31) + 27, vec![0; 8]));
@@ -309,15 +309,19 @@ fn mp_clock() -> &'static (clock::ManualClock, ClockDomain) {
 fn mp_config() -> Arc<Config> {
     static C: std::sync::LazyLock<Arc<Config>> = std::sync::LazyLock::new(|| {
         let mut c = Config::default();
-        c.max_idle_timeout = None;
-        c.liveness.keep_alive_period = None;
-        c.clock_domain = mp_clock().1.clone();
-        c.session_policy.limits.steady_attachments = 8;
-        c.pipe_auth = PipeAuth::psk(*b"footprint-psk---0123456789abcdef").with_end_to_end();
-        c.probation = None;
+        c.timeouts.max_idle_timeout = None;
+        c.scheduling.liveness.keep_alive_period = None;
+        c.runtime.clock_domain = mp_clock().1.clone();
+        c.multipath.steady_attachments = 8;
+        c.multipath.pipe_auth = PipeAuth {
+            psk: Some(zmux::JoinSecret::new(*b"footprint-psk---0123456789abcdef")),
+            end_to_end: true,
+            ..Default::default()
+        };
+        c.scheduling.probation = None;
         // As the measurement the bound was set from (`scale` in
         // benches/session.rs).
-        c.scheduler = Scheduler::Affinity;
+        c.scheduling.scheduler = Scheduler::Affinity;
         Arc::new(c)
     });
     C.clone()
@@ -372,13 +376,13 @@ fn core_rows() -> (i64, i64, usize) {
 async fn stream_population<const N: usize>() -> i64 {
     let mut cfg = Config::default();
     cfg.max_incoming_streams = 20_000;
-    cfg.max_idle_timeout = None;
-    cfg.liveness.keep_alive_period = None;
+    cfg.timeouts.max_idle_timeout = None;
+    cfg.scheduling.liveness.keep_alive_period = None;
     let cfg = Arc::new(cfg);
     let (a, b) = tokio::io::duplex(1 << 20);
     let (client, server) = tokio::join!(
-        Session::connect(PipeIo::new(a), cfg.clone()),
-        Session::accept(PipeIo::new(b), cfg)
+        Session::start(PipeIo::new(a), Role::Client, cfg.clone()),
+        Session::start(PipeIo::new(b), Role::Server, cfg)
     );
     let (client, server) = (client.unwrap(), server.unwrap());
     let mut handles = Vec::with_capacity(N);
@@ -386,8 +390,8 @@ async fn stream_population<const N: usize>() -> i64 {
     tokio::join!(client.wait_quiescent(), server.wait_quiescent());
     let before = settled(idle).await;
     for _ in 0..N {
-        let (mut send, recv) = client.open_bi().await.unwrap();
-        tokio::io::AsyncWriteExt::flush(&mut send).await.unwrap();
+        let (mut send, recv) = client.open_bi(None).await.unwrap();
+        AsyncWriteExt::flush(&mut send).await.unwrap();
         let peer = server.accept_bi().await.unwrap();
         let observers = (send.handle(), peer.0.handle());
         handles.push((send, recv, peer, observers));
@@ -449,12 +453,12 @@ fn bootstrap_idle_memory(crossed: bool) -> usize {
         let c = Arc::new(c);
         let (a, mut client_wire) = tokio::io::duplex(4096);
         let (b, mut server_wire) = tokio::io::duplex(4096);
-        let client = tokio::spawn(Session::connect(PipeIo::new(a), c.clone()));
+        let client = tokio::spawn(Session::start(PipeIo::new(a), Role::Client, c.clone()));
         let client_tp = wire_record(&mut client_wire).await;
         if !crossed {
             server_wire.write_all(&client_tp).await.unwrap();
         }
-        let server = tokio::spawn(Session::accept(PipeIo::new(b), c));
+        let server = tokio::spawn(Session::start(PipeIo::new(b), Role::Server, c));
         let server_tp = wire_record(&mut server_wire).await;
         if crossed {
             server_wire.write_all(&client_tp).await.unwrap();
@@ -470,7 +474,7 @@ fn bootstrap_idle_memory(crossed: bool) -> usize {
 
         let client = client.await.unwrap().unwrap();
         let server = server.await.unwrap().unwrap();
-        assert!(client.pipe_ack_in_use() && server.pipe_ack_in_use());
+        assert!(client.info().pipe_ack_in_use && server.info().pipe_ack_in_use);
         // The paused runtime advances through the driver's idle release
         // before waking this task.
         tokio::time::sleep(Duration::from_secs(2)).await;
@@ -511,14 +515,19 @@ async fn pairs(n: usize, tcp: Option<&tokio::net::TcpListener>) -> Vec<(Session,
             let (a, b) = tokio::io::duplex(1 << 20);
             (PipeIo::new(a), PipeIo::new(b))
         };
-        let (client, server) =
-            tokio::join!(Session::connect(a, config()), Session::accept(b, config()));
+        let (client, server) = tokio::join!(
+            Session::start(a, Role::Client, config()),
+            Session::start(b, Role::Server, config())
+        );
         v.push((client.unwrap(), server.unwrap()));
     }
     for (a, b) in &v {
         tokio::join!(a.wait_quiescent(), b.wait_quiescent());
     }
-    assert_eq!(zmux::test_hooks::resources().session_tasks, 2 * n);
+    assert_eq!(
+        zmux::__private::test_hooks::resources().session_tasks,
+        2 * n
+    );
     v
 }
 
@@ -575,7 +584,7 @@ const WINDOW: Duration = Duration::from_secs(2);
 async fn quiesce() {
     let deadline = tokio::time::Instant::now() + Duration::from_secs(20);
     while {
-        let resources = zmux::test_hooks::resources();
+        let resources = zmux::__private::test_hooks::resources();
         resources.sessions != 0 || resources.session_tasks != 0 || resources.pipes != 0
     } {
         assert!(
@@ -608,7 +617,7 @@ async fn mp_pairs(
 ) -> Vec<(Session, Session)> {
     let connect = async || {
         if let Some(addr) = tcp {
-            zmux::PipeIo::from_tcp(tokio::net::TcpStream::connect(addr).await.unwrap())
+            PipeIo::from_tcp(tokio::net::TcpStream::connect(addr).await.unwrap())
         } else {
             let (a, b) = tokio::io::duplex(64 * 1024);
             let l = listener.clone();
@@ -622,7 +631,7 @@ async fn mp_pairs(
     };
     let mut v = Vec::with_capacity(n);
     for _ in 0..n {
-        let client = Session::connect(connect().await, mp_config())
+        let client = Session::start(connect().await, Role::Client, mp_config())
             .await
             .unwrap();
         let server = listener.accept().await.unwrap();
@@ -633,7 +642,9 @@ async fn mp_pairs(
         let pipe = client.add_pipe(c, opts).await.unwrap();
         assert!(
             client
-                .members()
+                .membership()
+                .capacity()
+                .members
                 .iter()
                 .any(|m| m.complete && m.pipes.contains(&pipe.id()))
         );
@@ -661,7 +672,7 @@ async fn active_mp(tcp: bool) -> i64 {
     } else {
         None
     };
-    assert_eq!(zmux::test_hooks::resources().sessions, 0);
+    assert_eq!(zmux::__private::test_hooks::resources().sessions, 0);
     // Keep the paused runtime from skipping past ACK or suspect deadlines.
     let pump = keep_time_paused();
     let sizes: Vec<_> = SIZES.iter().map(|s| s.load(Relaxed)).collect();
@@ -691,14 +702,14 @@ async fn active_mp(tcp: bool) -> i64 {
     let mut workspace = 0;
     for (a, b) in &v {
         for (i, s) in [a, b].into_iter().enumerate() {
-            let stats = s.pipe_stats();
+            let stats = s.observation().pipe_stats();
             assert_eq!(stats.len(), 2);
             for p in stats {
                 assert_eq!(p.outbound, Some(OutboundState::Active));
                 assert_eq!(p.inbound, Some(zmux::InboundState::Open));
                 active += 1;
             }
-            let sizes = zmux::test_hooks::idle_layout(s);
+            let sizes = zmux::__private::test_hooks::idle_layout(s);
             if i == 0 {
                 assert_eq!(sizes[2], 0, "a completed add_pipe kept join control");
                 assert_eq!(sizes[3], 1, "one live member binding");
@@ -733,12 +744,15 @@ async fn active_mp(tcp: bool) -> i64 {
             );
         }
     }
-    assert_eq!(zmux::test_hooks::resources().session_tasks, 2 * N);
+    assert_eq!(
+        zmux::__private::test_hooks::resources().session_tasks,
+        2 * N
+    );
     pump.abort();
     listener.close();
     drop((v, listener));
     let deadline = tokio::time::Instant::now() + Duration::from_secs(20);
-    while zmux::test_hooks::resources().sessions != 0 {
+    while zmux::__private::test_hooks::resources().sessions != 0 {
         assert!(
             tokio::time::Instant::now() < deadline,
             "multipath sessions did not end"
@@ -785,7 +799,7 @@ fn idle_footprint_stays_within_its_bounds_and_baselines() {
         let crossed = bootstrap_idle_memory(true);
         println!("BOOTSTRAP idle core bytes sequential={sequential} crossed={crossed}");
         assert_eq!(sequential, crossed);
-        let sizes = zmux::test_hooks::attachment_footprint(|| LIVE.load(Relaxed));
+        let sizes = zmux::__private::test_hooks::attachment_footprint(|| LIVE.load(Relaxed));
         println!(
             "ATTACHMENT bytes idle={} worker={} split_adopt={}",
             sizes[0], sizes[1], sizes[2]

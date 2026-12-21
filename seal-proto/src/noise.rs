@@ -1,13 +1,13 @@
 //! The Noise symmetric state and the token engine.
 
-use zmux::proto::seal::{Error, Payload, Proof, Secret};
+use zmux::__private::seal::{Error, Payload, Proof, Secret};
 
-use zmux::proto::seal::fill_random;
+use zmux::__private::seal::fill_random;
 
 use crate::Profile;
 use crate::profile::{KemFn, Params, Token};
 
-use zmux::proto::seal::MAX_UNIT;
+use zmux::__private::seal::MAX_UNIT;
 /// The payload type of application data.
 const APP_DATA: u64 = 2;
 
@@ -500,7 +500,7 @@ impl Engine {
 mod tests {
     use super::Engine;
     use crate::Profile;
-    use zmux::proto::seal::Proof;
+    use zmux::__private::seal::Proof;
 
     fn engine() -> Engine {
         let params = Profile::all().next().unwrap().0;

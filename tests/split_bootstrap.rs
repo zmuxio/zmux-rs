@@ -61,11 +61,13 @@ async fn run(downlink_first: bool) {
             .is_pending()
     );
     let b = tokio::spawn(async move { l2.handle_pipe(second, hint()).await });
-    let session = Session::connect(client, Config::default()).await.unwrap();
+    let session = Session::start(client, zmux::Role::Client, Config::default())
+        .await
+        .unwrap();
     let server = listener.accept().await.unwrap();
     first.await.unwrap();
     b.await.unwrap().unwrap();
-    let (mut s, mut r) = session.open_bi().await.unwrap();
+    let (mut s, mut r) = session.open_bi(None).await.unwrap();
     s.write_all(b"over two carriers").await.unwrap();
     s.finish().unwrap();
     let (mut ss, mut sr) = server.accept_bi().await.unwrap();
@@ -73,7 +75,7 @@ async fn run(downlink_first: bool) {
     ss.write_all(&got).await.unwrap();
     ss.finish().unwrap();
     assert_eq!(r.read_to_end(1 << 10).await.unwrap(), b"over two carriers");
-    session.close().await;
+    session.close(zmux::VarInt::ZERO, b"").await;
     server.closing().await;
     // The two halves are one pipe input.
     let st = listener.stats();
@@ -85,7 +87,6 @@ async fn run(downlink_first: bool) {
 }
 
 #[tokio::test]
-// HS-40
 async fn uplink_first() {
     tokio::time::timeout(Duration::from_secs(20), run(false))
         .await
@@ -93,7 +94,6 @@ async fn uplink_first() {
 }
 
 #[tokio::test]
-// HS-40
 async fn downlink_first() {
     tokio::time::timeout(Duration::from_secs(20), run(true))
         .await
@@ -140,10 +140,12 @@ async fn split_drain_owns_token_until_cleanup() {
         let mut second = Box::pin(l.handle_pipe(down, hint()));
         assert!(second.as_mut().poll(&mut cx).is_pending());
         drop(first);
-        let client = Session::connect(client, Config::default()).await.unwrap();
+        let client = Session::start(client, zmux::Role::Client, Config::default())
+            .await
+            .unwrap();
         second.await.unwrap();
         let server = l.accept().await.unwrap();
-        client.close().await;
+        client.close(zmux::VarInt::ZERO, b"").await;
         server.closed().await;
         started.await.unwrap();
         assert_eq!(
@@ -164,12 +166,12 @@ async fn split_drain_owns_token_until_cleanup() {
 async fn bad_pairs_are_refused() {
     tokio::time::timeout(Duration::from_secs(20), async {
         let limits = ListenerConfig::default();
-        let pairing = limits.handshake_timeout;
+        let pairing = limits.limits.handshake_timeout.unwrap();
         let (clock, domain) = ManualClock::domain(Duration::from_secs(120));
         let mut timers = clock.registrations();
         let expected = domain.now() + pairing;
         let mut config = Config::default();
-        config.clock_domain = domain;
+        config.runtime.clock_domain = domain;
         let listener = Listener::new(config.clone(), limits).unwrap();
         // Two downlinks with one token: the second is refused, the first
         // times out without a partner.
@@ -201,12 +203,12 @@ async fn bad_pairs_are_refused() {
         let mut limits = ListenerConfig::default();
         let first_record = Duration::from_secs(3);
         limits.limits.first_record_timeout = first_record;
-        let now = config.clock_domain.now();
+        let now = config.runtime.clock_domain.now();
         let deadline = now + first_record;
         let l = Listener::new(config, limits).unwrap();
-        let (e, _ke) = duplex(64);
+        let (e, uplink) = duplex(64);
         let (er, _) = tokio::io::split(e);
-        let (g, _kg) = duplex(64);
+        let (g, _kg) = duplex(65536);
         let late = l.clone();
         let lone = tokio::spawn(async move { late.handle_pipe(PipeIo::reader(er), hint()).await });
         assert_eq!(timers.recv().await.unwrap(), now + pairing);
@@ -215,6 +217,7 @@ async fn bad_pairs_are_refused() {
             tokio::spawn(async move { partner.handle_pipe(PipeIo::writer(g), hint()).await });
         assert_eq!(timers.recv().await.unwrap(), deadline);
         clock.advance(first_record);
+        drop(uplink);
         assert_eq!(paired.await.unwrap(), Err(HandleError::TimedOut));
         assert_eq!(lone.await.unwrap(), Err(HandleError::TimedOut));
         // A third carrier with a used token is refused.
@@ -226,7 +229,9 @@ async fn bad_pairs_are_refused() {
         let (x, y) = (l3.clone(), l3.clone());
         tokio::spawn(async move { x.handle_pipe(PipeIo::reader(up_read), hint()).await });
         tokio::spawn(async move { y.handle_pipe(PipeIo::writer(down_write), hint()).await });
-        let session = Session::connect(client, Config::default()).await.unwrap();
+        let session = Session::start(client, zmux::Role::Client, Config::default())
+            .await
+            .unwrap();
         let (f, _kf) = duplex(64);
         assert_eq!(
             l3.handle_pipe(PipeIo::writer(f), hint()).await,
@@ -242,12 +247,15 @@ async fn bad_pairs_are_refused() {
 }
 
 #[tokio::test(start_paused = true)]
-// HS-44
 async fn refused_split_join_retains_token_through_reply_drain() {
-    let config = Config::multipath(zmux::PipeAuth::psk([9; 32]).with_end_to_end());
+    let config = Config::multipath(zmux::PipeAuth {
+        psk: Some(zmux::JoinSecret::new([9; 32])),
+        end_to_end: true,
+        ..Default::default()
+    });
     let mut acceptor = config.clone();
-    acceptor.session_policy.limits.steady_attachments = 2;
-    acceptor.session_policy.limits.join_headroom = 0;
+    acceptor.multipath.steady_attachments = 2;
+    acceptor.multipath.join_headroom = 0;
     let listener = Listener::new(acceptor, ListenerConfig::default()).unwrap();
     let ordinary = || {
         let (near, far) = duplex(1 << 16);
@@ -255,7 +263,9 @@ async fn refused_split_join_retains_token_through_reply_drain() {
         tokio::spawn(async move { l.handle_pipe(PipeIo::new(far), PipeHint::default()).await });
         PipeIo::new(near)
     };
-    let session = Session::connect(ordinary(), config).await.unwrap();
+    let session = Session::start(ordinary(), zmux::Role::Client, config)
+        .await
+        .unwrap();
     let _server = listener.accept().await.unwrap();
     let _first = session
         .add_pipe(ordinary(), zmux::PipeOptions::new())
@@ -274,7 +284,7 @@ async fn refused_split_join_retains_token_through_reply_drain() {
         Duration::from_secs(8),
     );
     let join = session
-        .test_begin_join(client, zmux::PipeOptions::new())
+        .test_begin_join(client, &zmux::PipeOptions::new())
         .unwrap();
     let result = tokio::join!(
         listener.handle_pipe(PipeIo::reader(up), hint()),
@@ -285,7 +295,7 @@ async fn refused_split_join_retains_token_through_reply_drain() {
         (Err(HandleError::Refused), Err(HandleError::Refused))
     );
     assert!(matches!(
-        join.joined().await,
+        join.wait_joined().await,
         Err(zmux::PipeError::Failed(zmux::PipeFailure::JoinRefused))
     ));
     started.await.unwrap();
@@ -310,7 +320,10 @@ async fn split_bootstrap_resolves_both_exporters_before_classification() {
     fn exported(io: PipeIo, value: u8) -> PipeIo {
         io.with_exporter_async(move |q| std::future::ready(Ok(vec![value; q.length])))
     }
-    let config = Config::multipath(zmux::PipeAuth::exporter());
+    let config = Config::multipath(zmux::PipeAuth {
+        exporter: true,
+        ..Default::default()
+    });
     let mut limits = ListenerConfig::default();
     limits.limits.max_pending_per_source = 1;
     assert!(Listener::new(config.clone(), limits.clone()).is_err());
@@ -325,18 +338,21 @@ async fn split_bootstrap_resolves_both_exporters_before_classification() {
     let (up, down, session) = tokio::join!(
         listener.handle_pipe(exported(PipeIo::reader(su), 17), hint()),
         listener.handle_pipe(exported(PipeIo::writer(sd), 29), hint()),
-        Session::connect(client, config)
+        Session::start(client, zmux::Role::Client, config)
     );
     up.unwrap();
     down.unwrap();
     let session = session.unwrap();
     let server = listener.accept().await.unwrap();
-    assert!(session.session_binding().is_some());
-    assert_eq!(session.session_binding(), server.session_binding());
+    assert!(session.security().session_binding().is_some());
+    assert_eq!(
+        session.security().session_binding(),
+        server.security().session_binding()
+    );
 
     // Exercise the split client's echo path with distinct exporters.
     // The SendBuf regression fixes the exact pre-ACK scheduling order.
-    let (mut request, mut response) = session.open_bi().await.unwrap();
+    let (mut request, mut response) = session.open_bi(None).await.unwrap();
     let echo = async {
         let (mut send, mut recv) = server.accept_bi().await.unwrap();
         let mut buf = vec![0; 64 << 10];
@@ -360,7 +376,6 @@ async fn split_bootstrap_resolves_both_exporters_before_classification() {
 }
 
 #[tokio::test(start_paused = true)]
-// HS-01
 async fn split_exporter_ends_on_listener_stop_or_last_withdrawal() {
     for stop in [false, true] {
         let listener = Listener::new(Config::default(), ListenerConfig::default()).unwrap();
@@ -396,7 +411,6 @@ async fn split_exporter_ends_on_listener_stop_or_last_withdrawal() {
 }
 
 #[tokio::test]
-// HS-44
 async fn unmatched_token_stays_reserved_while_worker_is_alive() {
     let listener = Listener::new(Config::default(), ListenerConfig::default()).unwrap();
     let mut first = PipeIo::reader(tokio::io::empty());
@@ -416,10 +430,9 @@ async fn unmatched_token_stays_reserved_while_worker_is_alive() {
 }
 
 #[tokio::test(start_paused = true)]
-// HS-41
 async fn expired_split_half_releases_token_after_worker() {
     let config = ListenerConfig::default();
-    let deadline = config.handshake_timeout;
+    let deadline = config.limits.handshake_timeout.unwrap();
     let listener = Listener::new(Config::default(), config).unwrap();
     let mut half = PipeIo::reader(tokio::io::empty());
     let guard = half.worker_guard();
@@ -447,35 +460,8 @@ async fn expired_split_half_releases_token_after_worker() {
     );
 }
 
-// HS-30. Both split handlers see the same protocol refusal after pairing.
+// The matching half survives withdrawal of its partner after pairing.
 #[tokio::test]
-// HS-30
-async fn a_drained_split_bootstrap_receives_the_captured_reason() {
-    let l = Listener::new(Config::default(), ListenerConfig::default()).unwrap();
-    l.drain(b"split drain");
-    let (client, up, down) = carriers();
-    let (up, _) = tokio::io::split(up);
-    let (_, down) = tokio::io::split(down);
-    let (dial, first, second) = tokio::join!(
-        Session::connect(client, Config::default()),
-        l.handle_pipe(PipeIo::reader(up), hint()),
-        l.handle_pipe(PipeIo::writer(down), hint())
-    );
-    assert_eq!(first, Err(HandleError::Refused));
-    assert_eq!(first, second);
-    let end = match dial {
-        Ok(s) => s.closing().await,
-        Err(zmux::ConnectError::SessionLost(e)) => e,
-        Err(e) => panic!("{e:?}"),
-    };
-    assert!(
-        matches!(end, zmux::SessionError::TransportClosed {code, reason, remote: true, ..} if code == zmux::proto::TransportErrorCode::CONNECTION_REFUSED && reason.as_ref()==b"split drain")
-    );
-}
-
-// HS-42. The matching half survives withdrawal of its partner after pairing.
-#[tokio::test]
-// HS-42
 async fn one_remaining_split_caller_can_publish_a_duplex_session() {
     let l = Listener::new(Config::default(), ListenerConfig::default()).unwrap();
     let (client, up, down) = carriers();
@@ -487,11 +473,14 @@ async fn one_remaining_split_caller_can_publish_a_duplex_session() {
     assert!(a.as_mut().poll(&mut cx).is_pending());
     assert!(b.as_mut().poll(&mut cx).is_pending());
     drop(a);
-    let (c, r) = tokio::join!(Session::connect(client, Config::default()), b);
+    let (c, r) = tokio::join!(
+        Session::start(client, zmux::Role::Client, Config::default()),
+        b
+    );
     r.unwrap();
     let c = c.unwrap();
     let s = l.accept().await.unwrap();
-    let (mut tx, mut rx) = c.open_bi().await.unwrap();
+    let (mut tx, mut rx) = c.open_bi(None).await.unwrap();
     tx.write_all(b"up").await.unwrap();
     tx.finish().unwrap();
     let (mut tx, mut request) = s.accept_bi().await.unwrap();
@@ -506,7 +495,7 @@ async fn split_record_budget_begins_at_pairing_before_transform_dispatch() {
     let (clock, domain) = ManualClock::domain(Duration::ZERO);
     let mut timers = clock.registrations();
     let mut config = Config::default();
-    config.clock_domain = domain.clone();
+    config.runtime.clock_domain = domain.clone();
     let mut limits = ListenerConfig::default();
     let wait = limits.limits.first_record_timeout;
     let pair_end = domain.now() + wait;

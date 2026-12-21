@@ -81,7 +81,7 @@ struct Rig {
 
 fn config() -> Config {
     let mut c = Config::default();
-    c.max_idle_timeout = None;
+    c.timeouts.max_idle_timeout = None;
     c
 }
 
@@ -89,7 +89,8 @@ async fn rig() -> Rig {
     let log = Log::default();
     let (calls_tx, calls) = mpsc::unbounded_channel();
     let hook_log = log.clone();
-    let server_config = config().with_before_active(BeforeActive::new_async(move |point| {
+    let mut server_config = config();
+    server_config.hooks.before_active = Some(BeforeActive::new_async(move |point| {
         hook_log.lock().unwrap().push(Ev::Mark);
         let (release, gate) = oneshot::channel();
         calls_tx.send(Call { point, release }).unwrap();
@@ -106,7 +107,9 @@ async fn rig() -> Rig {
         l.handle_pipe(far, PipeHint::from_peer(([127, 0, 0, 1], 0).into()))
             .await
     });
-    let client = Session::connect(PipeIo::new(near), config()).await.unwrap();
+    let client = Session::start(PipeIo::new(near), zmux::Role::Client, config())
+        .await
+        .unwrap();
     Rig {
         client,
         listener,
@@ -153,7 +156,7 @@ async fn za05_the_responder_holds_after_its_parameters() {
         server.established().await.unwrap();
         // Only the parameters record went out; without shaping it is one write.
         assert_eq!(rig.before_mark(Ev::Write), 1);
-        let (mut send, mut recv) = rig.client.open_bi().await.unwrap();
+        let (mut send, mut recv) = rig.client.open_bi(None).await.unwrap();
         send.write_all(b"held").await.unwrap();
         send.finish().unwrap();
         tokio::time::sleep(Duration::from_secs(5)).await;
@@ -192,9 +195,7 @@ async fn za10_a_session_closed_during_the_hook_writes_nothing_after_it() {
         let call = next(&mut rig.calls).await;
         let server = rig.listener.accept().await.unwrap();
         // The hook is still running: close and its wait return.
-        server
-            .close_with_error(zmux::VarInt::from_u32(7), b"DRAIN")
-            .await;
+        server.close(zmux::VarInt::from_u32(7), b"DRAIN").await;
         let _ = server.closed().await;
         assert!(call.point.cancel.is_cancelled());
         tokio::time::sleep(Duration::from_millis(100)).await;
@@ -218,15 +219,13 @@ async fn za10_a_close_pending_at_the_release_goes_out_after_it() {
         let mut rig = rig().await;
         let call = next(&mut rig.calls).await;
         let server = rig.listener.accept().await.unwrap();
-        let (mut send, _recv) = server.open_bi().await.unwrap();
+        let (mut send, _recv) = server.open_bi(None).await.unwrap();
         send.write_all(b"last").await.unwrap();
         send.finish().unwrap();
         // A graceful close waits for the stream, which the hold keeps back.
         let closing = server.clone();
         let close = tokio::spawn(async move {
-            closing
-                .close_with_error(zmux::VarInt::from_u32(7), b"DRAIN")
-                .await;
+            closing.close(zmux::VarInt::from_u32(7), b"DRAIN").await;
         });
         tokio::time::sleep(Duration::from_millis(100)).await;
         assert_eq!(rig.after_mark(Ev::Write), 0);
@@ -250,9 +249,7 @@ async fn za10_close_during_a_failing_hook_writes_nothing() {
         let mut rig = rig().await;
         let call = next(&mut rig.calls).await;
         let server = rig.listener.accept().await.unwrap();
-        server
-            .close_with_error(zmux::VarInt::from_u32(7), b"DRAIN")
-            .await;
+        server.close(zmux::VarInt::from_u32(7), b"DRAIN").await;
         let _ = server.closed().await;
         call.release.send(Err("host write failed".into())).unwrap();
         tokio::time::sleep(Duration::from_secs(1)).await;

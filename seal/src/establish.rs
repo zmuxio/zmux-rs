@@ -3,9 +3,9 @@
 use std::sync::{Arc, OnceLock};
 use std::{fmt, io};
 
-use zmux::proto::seal::{Framing, RecordMode, cut_unit};
+use zmux::__private::seal::{Framing, RecordMode, cut_unit};
 use zmux::shaping::{
-    AccountId, Budget, EstablishReceipt, HandshakeShaper, HandshakeView, Limits, PlanAnswer,
+    AccountId, Budget, HandshakePayer, HandshakeShaper, HandshakeView, Limits, PlanAnswer,
     UnitPlan, ask_handshake, establish_hello_len, fit_item, item_size, message_len,
 };
 use zmux::{CarrierKind, PipeIo};
@@ -38,6 +38,11 @@ impl Shaping<'_> {
         );
         let none = Limits::default();
         f(&budget, self.limits.unwrap_or(&none))
+    }
+
+    /// The accounts that pay the messages of one Establish.
+    pub(crate) fn payer(self) -> HandshakePayer {
+        self.with(|_, limits| HandshakePayer::new(self.budget, limits))
     }
 }
 
@@ -97,36 +102,31 @@ pub(crate) fn session_shaping(
     Ok((budget, limits))
 }
 
-/// The outgoing payload and the receipt for this unit's chosen layout, after the
-/// `earlier` messages of the same Establish.
+/// The outgoing payload of this unit's chosen layout, its padding paid by `payer`.
 pub(crate) fn shaped_payload(
     plan: &UnitPlan,
     (seq, profile): (usize, Profile),
     items: &[(u64, &[u8])],
     (head, over): (impl Fn(usize) -> usize, usize),
-    (shaping, earlier): (Shaping<'_>, &[EstablishReceipt]),
-) -> Result<(Vec<u8>, EstablishReceipt), Error> {
-    let noise = profile.empty_message_len(seq) + zmux::proto::seal::encode_payload(items).len();
+    payer: &mut HandshakePayer,
+) -> Result<Vec<u8>, Error> {
+    let noise = profile.empty_message_len(seq) + zmux::__private::seal::encode_payload(items).len();
     let baseline = head(noise).saturating_sub(over);
-    let room = zmux::proto::seal::MAX_UNIT
+    let room = zmux::__private::seal::MAX_UNIT
         .saturating_sub(noise)
-        .min(zmux::proto::seal::HANDSHAKE_MESSAGE_FLOOR.saturating_sub(baseline));
-    let admitted =
-        shaping.with(|budget, limits| budget.establish_room(limits, earlier, plan.charge));
+        .min(zmux::__private::seal::HANDSHAKE_MESSAGE_FLOOR.saturating_sub(baseline));
+    let admitted = payer.allowance(plan.charge);
     let allowance = plan
         .handshake_room(baseline + over, room)
         .min(usize::try_from(admitted).unwrap_or(usize::MAX));
     let value = fit_item(allowance);
     let random = seq == 0 && !has_psk(profile);
     let payload = handshake_payload(value, items, random)?;
-    let receipt = EstablishReceipt {
-        at: std::time::Instant::now(),
-        baseline: baseline as u64,
-        charge: plan.charge,
-        extra: value.map_or(0, |v| item_size(v) as u64),
-        delay: plan.delay,
-    };
-    Ok((payload, receipt))
+    let extra = value.map_or(0, |v| item_size(v) as u64);
+    if !payer.pay(plan.charge, baseline as u64, extra, plan.delay) {
+        return Err(Error::InvalidConfig);
+    }
+    Ok(payload)
 }
 
 /// What an Establish learned of the other end.
@@ -224,7 +224,7 @@ impl StaticKey {
     /// fails (early boot, a sandbox without it); there is no fallback.
     pub fn generate() -> Result<Self, Error> {
         let mut k = Self([0; 32]);
-        zmux::proto::seal::fill_random(&mut k.0)?;
+        zmux::__private::seal::fill_random(&mut k.0)?;
         Ok(k)
     }
 
@@ -242,7 +242,7 @@ impl StaticKey {
     /// Never: X25519 maps every 32-byte scalar to a 32-byte public key.
     #[must_use]
     pub fn public_key(&self) -> [u8; 32] {
-        zmux::proto::seal::kex::x25519_public(&self.0)
+        zmux::__private::seal::kex::x25519_public(&self.0)
             .ok()
             .and_then(|k| k.try_into().ok())
             .expect("a 32-byte X25519 scalar has a 32-byte public key")
@@ -257,7 +257,7 @@ impl StaticKey {
 
 impl Drop for StaticKey {
     fn drop(&mut self) {
-        zmux::proto::seal::wipe(&mut self.0);
+        zmux::__private::seal::wipe(&mut self.0);
     }
 }
 
@@ -291,7 +291,7 @@ pub struct ClientConfig {
     /// one without.
     pub handle: Vec<u8>,
     /// The pre-shared key (cleared when dropped).
-    pub psk: zmux::proto::seal::Secret,
+    pub psk: zmux::__private::seal::Secret,
     /// The client's static key (default [`StaticKeySource::Process`]).
     pub static_key: StaticKeySource,
     /// The Profiles this client may use, the first that fits the pre-shared key being
@@ -334,7 +334,7 @@ impl Default for ClientConfig {
             verifier: None,
             allow_psk_only: false,
             handle: Vec::new(),
-            psk: zmux::proto::seal::Secret::default(),
+            psk: zmux::__private::seal::Secret::default(),
             static_key: StaticKeySource::Process,
             allowed_profiles: client_default().to_vec(),
             record_mode: RecordMode::Sealed,
@@ -388,7 +388,7 @@ fn process_key() -> Result<[u8; 32], Error> {
         return Ok(*k);
     }
     let mut k = [0; 32];
-    zmux::proto::seal::fill_random(&mut k)?;
+    zmux::__private::seal::fill_random(&mut k)?;
     Ok(*KEY.get_or_init(|| k))
 }
 
@@ -469,7 +469,7 @@ pub(crate) fn binding_of<C: Carrier>(p: &C, mode: RecordMode) -> Result<Vec<u8>,
     p.binding().ok_or(Error::InvalidConfig)
 }
 
-/// Runs the client's handshake on `p` and returns the carrier for `Session::connect`, with
+/// Runs the client's handshake on `p` and returns the carrier for `Session::start`, with
 /// what it learned of the server. On a failure the carrier is dropped, and nothing is
 /// retried: a different choice is a new carrier. A caller bounds it with a timeout.
 ///
@@ -551,13 +551,14 @@ pub(crate) async fn run_client<C: Carrier>(
         budget: cfg.shaping_budget.as_ref(),
         limits: cfg.shaping_limits.as_ref(),
     };
+    let mut payer = shaping.payer();
     let stream = framing == Framing::ByteStream;
     let over = usize::from(p.overhead());
     let clock = zmux::ClockDomain::default();
     let plan = plan_of::<C>(&p.wait(&clock), p.kind(), shaper, shaping, "hello").await;
     let handle = psk;
     let items = message_items(&[], &early, &[], &[]);
-    let (payload, mut hello_receipt) = shaped_payload(
+    let payload = shaped_payload(
         &plan,
         (0, profile),
         &items,
@@ -565,15 +566,12 @@ pub(crate) async fn run_client<C: Carrier>(
             |noise| establish_hello_len(profile.value(), handle, stream, noise, over),
             over,
         ),
-        (shaping, &[]),
+        &mut payer,
     )
     .map_err(invalid)?;
     let (hello, wait) = init.write_hello(&payload).map_err(invalid)?;
-    hello_receipt.at = clock.now();
-    debug_assert_eq!(
-        hello.len() as u64,
-        hello_receipt.baseline + hello_receipt.extra
-    );
+    payer.dispatched();
+    debug_assert_eq!(hello.len() as u64, payer.message_len());
     p.write(&hello).await?;
     let mut buf = Vec::new();
     let reply = {
@@ -591,7 +589,7 @@ pub(crate) async fn run_client<C: Carrier>(
     let verify = wait.read_reply(&reply).map_err(auth)?;
     let peer_key = verify.peer_static().to_vec();
     // The start of the server's zmux bytes (Profiles 1 and 3), handed to zmux once the
-    // server is verified below, after the handshake (Section 6.2).
+    // server is verified below, after the handshake.
     let first = verify
         .payload()
         .first_bytes()
@@ -650,12 +648,12 @@ pub(crate) async fn run_client<C: Carrier>(
     let value = credential_value(cfg.credential.as_ref());
     let proof = proof_placeholder(cfg.signer.as_ref());
     let plan = plan_of::<C>(&p.wait(&clock), p.kind(), shaper, shaping, "finish").await;
-    let (payload, mut finish_receipt) = shaped_payload(
+    let payload = shaped_payload(
         &plan,
         (2, profile),
         &message_items(&value, &late, &[], &proof),
         (|noise| message_len(stream, noise, over), over),
-        (shaping, &[hello_receipt]),
+        &mut payer,
     )
     .map_err(invalid)?;
     let finish = verify.accept();
@@ -671,11 +669,8 @@ pub(crate) async fn run_client<C: Carrier>(
             pending.finish(&sig).map_err(invalid)?
         }
     };
-    finish_receipt.at = clock.now();
-    debug_assert_eq!(
-        finish.len() as u64,
-        finish_receipt.baseline + finish_receipt.extra
-    );
+    payer.dispatched();
+    debug_assert_eq!(finish.len() as u64, payer.message_len());
     p.write(&finish).await?;
     let peer = Peer {
         static_key: peer_key,
@@ -691,6 +686,6 @@ pub(crate) async fn run_client<C: Carrier>(
     let pipe = p
         .finish(buf, complete, mode)
         .first_bytes(first)
-        .with_establish_receipts([Some(hello_receipt), Some(finish_receipt)]);
+        .with_establish_receipts(payer.into_receipts());
     Ok((pipe, peer))
 }

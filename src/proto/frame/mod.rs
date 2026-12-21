@@ -28,7 +28,7 @@ pub use pipe::{
     EpochPhase, JoinDirection, LANE_KEY_LEN, MAX_LOCATOR_LEN, PipeAbandon, PipeAck, PipeAckEntry,
     PipeHold, PipeLane, PipeStatus, PipeStatusValue, SessionEpoch,
 };
-pub use pipe_quality::{MAX_PIPE_QUALITY_SIZE, PipeQuality, PipeQualityEntry};
+pub use pipe_quality::{MAX_PIPE_QUALITY_SIZE, PipeQuality, PipeQualityEntry, PipeQualityLoss};
 pub use qmux::{QxPing, QxTransportParameters};
 use quic::parse_stream_header;
 pub use quic::{

@@ -378,7 +378,7 @@ impl RecvFlow {
         if value > old {
             self.tuner.window(self.window, old, now);
             self.tuner
-                .sent(old, self.used, self.blocked_seen.take(), now, domain);
+                .sent(old, self.used, self.blocked_seen, now, domain);
         }
         bottleneck
     }
@@ -676,11 +676,10 @@ impl Streams {
 
     /// `DATA_BLOCKED` from the peer at `limit`, new: credit may be due.
     pub(in super::super) fn data_blocked_received(&mut self, limit: u64) {
-        if limit != self.recv_flow.limit_sent {
-            return;
-        }
         self.recv_flow.blocked_seen = Some(limit);
-        self.check_session_credit();
+        if limit == self.recv_flow.limit_sent {
+            self.check_session_credit();
+        }
     }
 
     /// Stream data arrived on `key` (its highest received offset `off`):
@@ -743,9 +742,6 @@ impl Streams {
                 now,
                 self.chunks.domain.as_ref(),
             );
-            if r.cold().blocked_seen.is_some() {
-                r.cold_mut().blocked_seen = None;
-            }
         }
     }
 
@@ -918,7 +914,7 @@ mod tests {
         assert_eq!(flow.unbacked_credit(), 0);
     }
 
-    /// SPEC.md Section 8.3 rule 4: while the unread buffered bytes stay
+    /// While the unread buffered bytes stay
     /// below the cap, a byte's session credit is released when it is
     /// buffered, so data a stream leaves unread holds back nothing; bytes
     /// buffered at the cap are held until consumed (under memory pressure,

@@ -7,7 +7,7 @@
 #![no_main]
 
 use libfuzzer_sys::fuzz_target;
-use zmux::test_hooks::decode_capsules;
+use zmux::__private::test_hooks::decode_capsules;
 
 fuzz_target!(|data: &[u8]| {
     let [max, step, bytes @ ..] = data else {

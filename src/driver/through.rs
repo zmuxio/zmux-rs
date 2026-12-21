@@ -258,8 +258,20 @@ pub(crate) enum Polled {
     Busy,
 }
 
+// Only the read-through owner can publish, while holding the side.
+// The timer claims an outcome and the reader clears it under the core lock.
+const EMPTY: u8 = 0;
+const PUBLISHED: u8 = 1;
+const CLAIMED: u8 = 2;
+
+#[cfg(all(test, not(loom)))]
+thread_local! {
+    pub(super) static BEFORE_APPLY: std::cell::Cell<Option<Arc<std::sync::Barrier>>> = const { std::cell::Cell::new(None) };
+}
+
 /// A pipe's read side (see the module documentation).
 pub(crate) struct ReadPath<S> {
+    input: AtomicU8,
     side: TryMutex<S>,
     /// The side is closed (mirrors `!is_open()`).
     closed: AtomicBool,
@@ -280,12 +292,23 @@ impl<S: Carrier> ReadPath<S> {
             readable: AtomicBool::new(true),
         });
         Self {
+            input: AtomicU8::new(EMPTY),
             closed: AtomicBool::new(!side.is_open()),
             contended: AtomicU8::new(NONE),
             side: TryMutex::new(side),
             waker: Waker::from(wake.clone()),
             wake,
         }
+    }
+
+    /// Under the core lock. Owning the side alone promises no progress.
+    #[cfg(not(loom))]
+    pub(crate) fn claim_input(&self) -> bool {
+        if self.input.load(Ordering::Acquire) != PUBLISHED {
+            return false;
+        }
+        self.input.store(CLAIMED, Ordering::Relaxed);
+        true
     }
 
     /// The side is closed.
@@ -318,6 +341,7 @@ impl<S: Carrier> ReadPath<S> {
         &self,
         core: &Mutex<C>,
         task: &Waker,
+        poll: impl FnOnce(&mut S, &mut Context<'_>) -> Poll<S::Outcome>,
         apply: impl FnOnce(&mut S, S::Outcome, &mut C),
     ) -> Polled {
         if self.is_closed() {
@@ -331,9 +355,7 @@ impl<S: Carrier> ReadPath<S> {
         }
         self.wake.register(TASK, task);
         self.wake.readable.store(false, Ordering::SeqCst);
-        let Poll::Ready(outcome) =
-            side.poll_read(&mut Context::from_waker(&self.waker), usize::MAX)
-        else {
+        let Poll::Ready(outcome) = poll(&mut *side, &mut Context::from_waker(&self.waker)) else {
             return Polled::Idle;
         };
         // The carrier may hold more.
@@ -385,7 +407,7 @@ impl<S: Carrier> ReadPath<S> {
         core: &'a Mutex<C>,
         locked: Locked<'a, C>,
         reader: &Waker,
-        mut apply: impl FnMut(&mut S, S::Outcome, &mut C),
+        mut apply: impl FnMut(&mut S, S::Outcome, &mut C, bool),
         repoll: impl FnOnce(&mut C),
         task: impl FnOnce(&C) -> Option<Waker>,
     ) -> (Locked<'a, C>, bool) {
@@ -438,9 +460,19 @@ impl<S: Carrier> ReadPath<S> {
                 more = false;
                 break;
             };
+            self.input.store(PUBLISHED, Ordering::Release);
             self.wake.readable.store(true, Ordering::SeqCst);
             bytes += S::outcome_bytes(&outcome);
-            self.apply(held.side(), core, outcome, &mut apply);
+            #[cfg(all(test, not(loom)))]
+            if let Some(pause) = BEFORE_APPLY.take() {
+                pause.wait();
+                pause.wait();
+            }
+            self.apply(held.side(), core, outcome, |side, outcome, c| {
+                let claimed = self.input.load(Ordering::Relaxed) == CLAIMED;
+                self.input.store(EMPTY, Ordering::Relaxed);
+                apply(side, outcome, c, claimed);
+            });
         }
         // The hand-over below is the normal one.
         let side = held.side.take().expect("held");

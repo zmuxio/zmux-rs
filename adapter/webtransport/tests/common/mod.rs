@@ -26,7 +26,12 @@ impl Wt {
     }
 
     pub(crate) fn with_alpn(opts: &Options, alpn: Vec<Vec<u8>>) -> Self {
-        let (client_tls, tls) = tls::configs(&Ipv4Addr::LOCALHOST.to_string(), alpn);
+        Self::named(opts, &Ipv4Addr::LOCALHOST.to_string(), alpn)
+    }
+
+    /// The server's certificate names it `name`.
+    pub(crate) fn named(opts: &Options, name: &str, alpn: Vec<Vec<u8>>) -> Self {
+        let (client_tls, tls) = tls::configs(name, alpn);
         let mut server_config = quinn::ServerConfig::with_crypto(Arc::new(
             crypto::QuicServerConfig::try_from(tls).unwrap(),
         ));

@@ -1,6 +1,5 @@
-//! The std driver's listener presents the session a carrier would start
-//! (SPEC.md Section 6.1, carrier handshake completion, rule 4, and Section
-//! 13.2 rule 7): its parameters leave before the carrier is classified, on a
+//! The std driver's listener presents the session a carrier would start:
+//! its parameters leave before the carrier is classified, on a
 //! writer thread beside the first read, so that neither a peer that writes
 //! only once answered nor one that reads only once it wrote holds the other
 //! side up; the thread is joined before the carrier goes on, and none is left
@@ -20,7 +19,8 @@ use std::thread;
 use std::time::Duration;
 
 use clock::ManualClock;
-use zmux::blocking::{Listener, PipeHint, PipeIo, Session};
+use zmux::blocking::adapter::PipeHint;
+use zmux::blocking::{Listener, PipeIo, Session};
 use zmux::{Config, ListenerConfig};
 
 fn tcp_pair() -> (TcpStream, TcpStream) {
@@ -87,12 +87,12 @@ fn the_parameters_leave_before_the_peer_writes() {
         let pipe = PipeIo::from_halves(reader, ours).with_closer(move |how| {
             let _ = closer.shutdown(how);
         });
-        let client = Session::connect(pipe, Config::default()).unwrap();
+        let client = Session::start(pipe, zmux::Role::Client, Config::default()).unwrap();
         handled.join().unwrap().unwrap();
         let server = listener.accept().unwrap();
         assert_eq!(listener.presenting_writers(), 0);
         drop(server);
-        client.close();
+        client.close(zmux::VarInt::ZERO, b"");
         listener.close();
     });
 }
@@ -107,12 +107,17 @@ fn a_peer_that_writes_first_is_answered() {
         let l = listener.clone();
         let handled =
             thread::spawn(move || l.handle_pipe(PipeIo::from_tcp(theirs), PipeHint::default()));
-        let client = Session::connect(PipeIo::from_tcp(ours), Config::default()).unwrap();
+        let client = Session::start(
+            PipeIo::from_tcp(ours),
+            zmux::Role::Client,
+            Config::default(),
+        )
+        .unwrap();
         handled.join().unwrap().unwrap();
         let server = listener.accept().unwrap();
         assert_eq!(listener.presenting_writers(), 0);
         drop(server);
-        client.close();
+        client.close(zmux::VarInt::ZERO, b"");
         listener.close();
     });
 }
@@ -161,7 +166,7 @@ fn a_blocked_write_ends_with_the_close_bound() {
     let (clock, domain) = ManualClock::domain(Duration::from_secs(120));
     let mut timers = clock.registrations();
     let mut config = Config::default();
-    config.clock_domain = domain.clone();
+    config.runtime.clock_domain = domain.clone();
     let listener = Listener::new(config, ListenerConfig::default(), None).unwrap();
     let state = Arc::new((Mutex::new(Shut::default()), Condvar::new()));
     let (entered, writing) = mpsc::sync_channel(1);
@@ -208,11 +213,15 @@ const JOIN_TIMEOUT: Duration = Duration::from_secs(60);
 
 fn joining(domain: Option<&ClockDomain>) -> Config {
     let mut c = Config::default();
-    c.session_policy.limits.steady_attachments = 4;
-    c.pipe_auth = zmux::PipeAuth::psk(*b"pending-locator-psk-0123456789ab").with_end_to_end();
-    c.join_timeout = JOIN_TIMEOUT;
+    c.multipath.steady_attachments = 4;
+    c.multipath.pipe_auth = zmux::PipeAuth {
+        psk: Some(zmux::JoinSecret::new(*b"pending-locator-psk-0123456789ab")),
+        end_to_end: true,
+        ..Default::default()
+    };
+    c.timeouts.join_timeout = JOIN_TIMEOUT;
     if let Some(d) = domain {
-        c.clock_domain = d.clone();
+        c.runtime.clock_domain = d.clone();
     }
     c
 }
@@ -271,7 +280,8 @@ fn held_join(
 ) {
     let mut limits = ListenerConfig::default();
     limits.limits.first_record_timeout = Duration::from_secs(3600);
-    limits.handshake_timeout = Duration::from_secs(3600);
+    limits.limits.handshake_timeout = Some(Duration::from_secs(3600));
+    limits.limits.pending_join_timeout = JOIN_TIMEOUT;
     let listener = Listener::new(joining(Some(domain)), limits, None).unwrap();
     let gate: GateState = Arc::new((Mutex::new(Opened::Closed), Condvar::new()));
     let (client0, server0) = tcp_pair();
@@ -287,7 +297,8 @@ fn held_join(
         let _ = l.handle_pipe(pipe, PipeHint::default());
     });
     // The client establishes on the presented parameters alone.
-    let client = Session::connect(PipeIo::from_tcp(client0), joining(None)).unwrap();
+    let client =
+        Session::start(PipeIo::from_tcp(client0), zmux::Role::Client, joining(None)).unwrap();
     let (client1, server1) = tcp_pair();
     let l = listener.clone();
     thread::spawn(move || {
@@ -320,7 +331,7 @@ fn a_join_before_registration_joins_once_registered() {
         assert_eq!(hear.recv().unwrap(), Heard::Joined(true));
         assert_eq!(listener.stats().joins, 1);
         drop(server);
-        client.close();
+        client.close(zmux::VarInt::ZERO, b"");
         listener.close();
     });
 }

@@ -703,7 +703,7 @@ pub(crate) fn step(verdict: AdmissionVerdict, round: &Round) -> Step {
 /// The request header fields of an HTTP carrier: calls `each(name, value)`
 /// for every field, in order.
 /// Visits the header fields of a request head `R`: `(request, each)`.
-pub type VisitFields<R> = fn(&R, &mut dyn FnMut(&str, &[u8]));
+pub(crate) type VisitFields<R> = fn(&R, &mut dyn FnMut(&str, &[u8]));
 
 type HeadersFn = dyn Fn(&mut dyn FnMut(&str, &[u8])) + Send + Sync;
 

@@ -50,7 +50,7 @@ fn fill(send: &mut SendStream) -> usize {
 async fn try_write_takes_what_fits_and_never_waits() {
     watchdog(20, "try_write", async {
         let (client, server) = pair().await;
-        let (mut send, _recv) = client.open_bi().await.unwrap();
+        let (mut send, _recv) = client.open_bi(None).await.unwrap();
         send.set_send_buffer(1).unwrap();
         assert_eq!(send.try_write(&[]).unwrap(), 0, "empty");
         let window = send.send_capacity() as usize;
@@ -70,7 +70,7 @@ async fn try_write_takes_what_fits_and_never_waits() {
             if n == 0 && send.stats().bytes_sent >= window as u64 {
                 break;
             }
-            let room = tokio::time::timeout(Duration::from_secs(5), send.writable())
+            let room = tokio::time::timeout(Duration::from_secs(5), send.wait_writable())
                 .await
                 .expect("room while credit is left")
                 .unwrap() as usize;
@@ -98,7 +98,7 @@ async fn try_write_takes_what_fits_and_never_waits() {
             sr.read_exact(&mut buf).await.unwrap();
             sr
         };
-        let (room, mut sr) = tokio::join!(send.writable(), read);
+        let (room, mut sr) = tokio::join!(send.wait_writable(), read);
         let room = room.unwrap() as usize;
         assert!(room > 0);
         let n = send.try_write(&big).unwrap();
@@ -133,7 +133,7 @@ async fn writable_then_try_write_never_spins() {
             }
             got
         });
-        let (mut send, _recv) = client.open_bi().await.unwrap();
+        let (mut send, _recv) = client.open_bi(None).await.unwrap();
         let buf = vec![9u8; 48 * 1024];
         let (mut taken, mut polls, mut writes, mut wasted) = (0, 0u64, 0u64, 0u64);
         while taken < TOTAL {
@@ -166,7 +166,7 @@ async fn writable_then_try_write_never_spins() {
 async fn try_write_chunk_advances_and_reset_ends_it() {
     watchdog(20, "try_write_chunk", async {
         let (client, server) = pair().await;
-        let (mut send, _recv) = client.open_bi().await.unwrap();
+        let (mut send, _recv) = client.open_bi(None).await.unwrap();
         send.set_send_buffer(1).unwrap();
         let window = send.send_capacity() as usize;
         let data = Chunk::from(vec![3u8; window * 4]);
@@ -200,12 +200,18 @@ fn blocking_try_write_never_waits() {
     let addr = l.local_addr().unwrap();
     let server = std::thread::spawn(move || {
         let (c, _) = l.accept().unwrap();
-        Session::accept(PipeIo::from_tcp(c), small_windows(Config::default())).unwrap()
+        Session::start(
+            PipeIo::from_tcp(c),
+            zmux::Role::Server,
+            small_windows(Config::default()),
+        )
+        .unwrap()
     });
     let c = std::net::TcpStream::connect(addr).unwrap();
-    let client = Session::connect(PipeIo::from_tcp(c), Config::default()).unwrap();
+    let client =
+        Session::start(PipeIo::from_tcp(c), zmux::Role::Client, Config::default()).unwrap();
     let server = server.join().unwrap();
-    let (mut send, _recv) = client.open_bi().unwrap();
+    let (mut send, _recv) = client.open_bi(None).unwrap();
     send.set_send_buffer(1).unwrap();
     let mut total = 0;
     let buf = vec![9u8; 64 * 1024];
@@ -262,13 +268,13 @@ async fn shared_room_waits_are_all_woken_and_cancel_alone() {
     use std::future::Future;
     watchdog(20, "shared writable", async {
         let (client, server) = pair().await;
-        let (mut send, _recv) = client.open_bi().await.unwrap();
+        let (mut send, _recv) = client.open_bi(None).await.unwrap();
         let total = fill_until_waiting(&mut send).await;
         let send = &send;
         let mut cx = std::task::Context::from_waker(std::task::Waker::noop());
-        let mut a = std::pin::pin!(send.writable());
+        let mut a = std::pin::pin!(send.wait_writable());
         let mut b = std::pin::pin!(send.wait_send_capacity(1));
-        let mut c = Box::pin(send.writable());
+        let mut c = Box::pin(send.wait_writable());
         assert!(a.as_mut().poll(&mut cx).is_pending());
         assert!(b.as_mut().poll(&mut cx).is_pending());
         assert!(c.as_mut().poll(&mut cx).is_pending());
@@ -295,35 +301,35 @@ async fn readable_then_try_read_loses_nothing() {
     use zmux::TryRead;
     watchdog(20, "readable", async {
         let (client, server) = pair().await;
-        let (mut send, _r) = client.open_bi().await.unwrap();
+        let (mut send, _r) = client.open_bi(None).await.unwrap();
         send.write_all(b"hello").await.unwrap();
         let (_s, mut recv) = server.accept_bi().await.unwrap();
         let h = recv.handle();
         assert_eq!(h.id(), recv.id());
         // A wait cancelled after it completed took nothing.
-        let mut w = Box::pin(h.readable());
+        let mut w = Box::pin(h.wait_readable());
         let mut cx = std::task::Context::from_waker(std::task::Waker::noop());
         let _ = w.as_mut().poll(&mut cx);
         drop(w);
-        h.readable().await;
+        h.wait_readable().await;
         assert_eq!(
             recv.try_read_chunk(100).unwrap(),
             TryRead::Data(Chunk::from_static(b"hello"))
         );
         assert_eq!(recv.try_read_chunk(100).unwrap(), TryRead::WouldBlock);
         send.finish().unwrap();
-        h.readable().await;
+        h.wait_readable().await;
         let mut buf = [0u8; 4];
         assert_eq!(recv.try_read(&mut buf).unwrap(), TryRead::Finished);
         // The other direction: a pending wait ends when its part goes.
-        let (mut s2, _r2) = client.open_bi().await.unwrap();
+        let (mut s2, _r2) = client.open_bi(None).await.unwrap();
         s2.write_all(b"x").await.unwrap();
         let (_a2, mut recv2) = server.accept_bi().await.unwrap();
         let h2 = recv2.handle();
         let mut one = [0u8; 1];
         recv2.read_exact(&mut one).await.unwrap();
         // Nothing more arrives while the sender holds its half open.
-        let mut wait = Box::pin(h2.readable());
+        let mut wait = Box::pin(h2.wait_readable());
         assert!(wait.as_mut().poll(&mut cx).is_pending(), "nothing to read");
         drop(recv2);
         // Its part ended (a stop by this endpoint): the wait reports
@@ -348,13 +354,13 @@ async fn readable_is_ok_at_every_end_of_the_receiving_part() {
         let mut cx = std::task::Context::from_waker(std::task::Waker::noop());
 
         // Nothing yet: pending; the FIN: ready, then the read ends.
-        let (mut send, _r) = client.open_bi().await.unwrap();
+        let (mut send, _r) = client.open_bi(None).await.unwrap();
         send.write_all(b"a").await.unwrap();
         let (_s, mut recv) = server.accept_bi().await.unwrap();
-        recv.readable().await;
+        recv.wait_readable().await;
         let mut b = [0u8; 8];
         assert_eq!(recv.read(&mut b).await.unwrap(), Some(1));
-        let mut w = Box::pin(recv.readable());
+        let mut w = Box::pin(recv.wait_readable());
         assert!(w.as_mut().poll(&mut cx).is_pending());
         send.finish().unwrap();
         tokio::time::timeout(Duration::from_secs(5), w)
@@ -363,12 +369,12 @@ async fn readable_is_ok_at_every_end_of_the_receiving_part() {
         assert_eq!(recv.read(&mut b).await.unwrap(), None);
 
         // A reset by the peer: ready; the read reports the reset.
-        let (mut send, _r) = client.open_bi().await.unwrap();
+        let (mut send, _r) = client.open_bi(None).await.unwrap();
         send.write_all(b"a").await.unwrap();
         let (_s, mut recv) = server.accept_bi().await.unwrap();
-        recv.readable().await;
+        recv.wait_readable().await;
         assert_eq!(recv.read(&mut b).await.unwrap(), Some(1));
-        let mut w = Box::pin(recv.readable());
+        let mut w = Box::pin(recv.wait_readable());
         assert!(w.as_mut().poll(&mut cx).is_pending());
         send.reset(VarInt::from_u32(7)).unwrap();
         tokio::time::timeout(Duration::from_secs(5), w)
@@ -380,14 +386,14 @@ async fn readable_is_ok_at_every_end_of_the_receiving_part() {
         ));
 
         // The session's end: ready; the read reports it.
-        let (mut send, _r) = client.open_bi().await.unwrap();
+        let (mut send, _r) = client.open_bi(None).await.unwrap();
         send.write_all(b"a").await.unwrap();
         let (_s, mut recv) = server.accept_bi().await.unwrap();
-        recv.readable().await;
+        recv.wait_readable().await;
         assert_eq!(recv.read(&mut b).await.unwrap(), Some(1));
-        let mut w = Box::pin(recv.readable());
+        let mut w = Box::pin(recv.wait_readable());
         assert!(w.as_mut().poll(&mut cx).is_pending());
-        client.close().await;
+        client.close(VarInt::ZERO, b"").await;
         tokio::time::timeout(Duration::from_secs(5), w)
             .await
             .unwrap();

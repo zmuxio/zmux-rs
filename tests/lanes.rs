@@ -24,9 +24,9 @@ use std::time::{Duration, Instant};
 #[path = "common/budgets.rs"]
 mod budgets;
 
-use zmux::proto::frame::Dir;
-use zmux::proto::record::Framing;
-use zmux::proto::session::{
+use zmux::__private::frame::Dir;
+use zmux::__private::record::Framing;
+use zmux::__private::session::{
     Config, CoreEvent, LaneAccept, LaneId, PipeEnd, PipeId, Role, SessionCore, State, StreamKey,
     Transmit, TransmitBuf,
 };
@@ -145,8 +145,9 @@ impl LanePair {
                 }
                 self.wire.clear();
                 self.out.copy_to_vec(&mut self.wire);
+                from.pipe_written(at, self.out.stream_len(), self.now);
                 let mut at_byte = 0;
-                while let Some((size, n)) = zmux::proto::varint::decode(&self.wire[at_byte..]) {
+                while let Some((size, n)) = zmux::__private::varint::decode(&self.wire[at_byte..]) {
                     self.widest = self.widest.max(size as usize);
                     if at_byte == 0 && a_to_b && lane != 0 {
                         first_a.entry(lane).or_insert(n + size as usize);
@@ -478,8 +479,12 @@ fn lanes_reserve_no_record_buffer() {
 fn urgent_data_of_a_single_pipe_tier_is_copied_on_the_copy_lane() {
     let multipath = || {
         let mut c = Config::default();
-        c.session_policy.limits.steady_attachments = 2;
-        c.pipe_auth = zmux::PipeAuth::psk(*b"lanes-psk-------0123456789abcdef").with_end_to_end();
+        c.multipath.steady_attachments = 2;
+        c.multipath.pipe_auth = zmux::PipeAuth {
+            psk: Some(zmux::JoinSecret::new(*b"lanes-psk-------0123456789abcdef")),
+            end_to_end: true,
+            ..Default::default()
+        };
         c
     };
     let mut p = LanePair::new(multipath(), multipath());
@@ -647,8 +652,8 @@ fn a_simultaneous_close_with_lanes_ends_both_waits_at_once() {
     assert!(p.a.pipe_info(P0).unwrap().lanes_out > 1);
     assert!(p.b.pipe_info(P0).unwrap().lanes_out > 1);
     let start = p.now;
-    p.a.close(zmux::proto::VarInt::from_u32(1), b"", start);
-    p.b.close(zmux::proto::VarInt::from_u32(2), b"", start);
+    p.a.close(zmux::VarInt::from_u32(1), b"", start);
+    p.b.close(zmux::VarInt::from_u32(2), b"", start);
     // Time moves from timer to timer only: an acknowledgement that no
     // timer asks for never goes.
     while p.shut.iter().any(Option::is_none) && p.now - start < Duration::from_secs(5) {
@@ -715,7 +720,7 @@ fn the_last_inbound_end_during_the_close_wait_ends_its_wait() {
     };
     pump(&mut p);
     let now = p.now;
-    p.a.close(zmux::proto::VarInt::from_u32(1), b"", now);
+    p.a.close(zmux::VarInt::from_u32(1), b"", now);
     pump(&mut p);
     assert!(p.shut[0].is_none(), "the close waits for the lanes' data");
     p.a.pipe_ended(P0.lane(0), PipeEnd::Eof, now);
@@ -805,7 +810,7 @@ fn spread_run(p: &mut LanePair, streams: usize, len: usize) -> Vec<Option<u64>> 
 fn three_lane_config() -> Config {
     let mut c = Config::default();
     // Lane 0 and three data lanes.
-    c.max_lanes = 4u64.try_into().unwrap();
+    c.multipath.max_lanes = 4u64.try_into().unwrap();
     c
 }
 
@@ -864,7 +869,7 @@ fn a_graceful_close_flush_opens_no_lane() {
     let data = pattern(0, 64 * 1024);
     assert!(p.a.write(key, &data).unwrap() > 0);
     p.a.finish(key).ok();
-    p.a.close(zmux::proto::VarInt::from_u32(1), b"", p.now);
+    p.a.close(zmux::VarInt::from_u32(1), b"", p.now);
     p.run(Duration::from_millis(200));
     assert_eq!(p.lanes_a, Vec::<u64>::new(), "lanes opened");
 }

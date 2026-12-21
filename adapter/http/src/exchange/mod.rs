@@ -13,7 +13,7 @@
 //! The client is [`dial_exchange`] (or [`dial_exchange_with`] over
 //! connections of the caller's, such as TLS): it returns the carrier at
 //! once, without a round trip. The server is an [`ExchangeServer`], served
-//! by [`serve`](crate::serve) and the other serve functions through
+//! by [`crate::Endpoint::serve`](crate::serve) and the other serve functions through
 //! [`Options::with_exchange`](crate::Options::with_exchange), or called by
 //! an HTTP server of the application's own ([`ExchangeServer::handle`]).
 //!
@@ -31,9 +31,7 @@ use std::time::Duration;
 use zmux::Backoff;
 use zmux::Cap;
 
-pub use client::{
-    ExchangeEndpoint, connect_exchange, dial_exchange, dial_exchange_split, dial_exchange_with,
-};
+pub use client::{ExchangeEndpoint, dial_exchange, dial_exchange_split, dial_exchange_with};
 pub use server::ExchangeServer;
 
 /// How the binary request and response bodies travel in HTTP bodies; both
@@ -82,7 +80,7 @@ pub struct ExchangeOptions {
     /// accompanies the request that creates the exchange, for server admission
     /// ([`zmux::ListenerConfig::admission`]; none by default).
     /// Exchange uses its own request envelope and rejects `zmux::PrefixAuth`.
-    pub carrier_credential: Option<std::sync::Arc<dyn zmux::CarrierCredential>>,
+    pub credential: Option<std::sync::Arc<dyn zmux::CarrierCredential>>,
     /// The body encoding (default binary).
     pub encoding: BodyEncoding,
     /// Client: the request path. `{instance}` is replaced by a random
@@ -192,7 +190,7 @@ impl std::fmt::Debug for ExchangeOptions {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("ExchangeOptions")
             .field("psk", &if self.psk.is_empty() { "none" } else { "set" })
-            .field("carrier_credential", &self.carrier_credential.is_some())
+            .field("credential", &self.credential.is_some())
             .field("encoding", &self.encoding)
             .field("path", &self.path)
             .field("query", &self.query)
@@ -206,7 +204,7 @@ impl Default for ExchangeOptions {
     fn default() -> Self {
         Self {
             psk: Vec::new(),
-            carrier_credential: None,
+            credential: None,
             encoding: BodyEncoding::Binary,
             path: "/zmux/exchange".into(),
             down_path: Cap::Auto,
@@ -242,11 +240,11 @@ impl Default for ExchangeOptions {
 impl ExchangeOptions {
     /// Client: authenticates the creating request with the header of `credential`.
     #[must_use]
-    pub fn with_carrier_credential(
+    pub fn with_credential(
         mut self,
         credential: std::sync::Arc<dyn zmux::CarrierCredential>,
     ) -> Self {
-        self.carrier_credential = Some(credential);
+        self.credential = Some(credential);
         self
     }
 

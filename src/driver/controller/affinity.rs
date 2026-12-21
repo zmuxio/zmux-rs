@@ -150,6 +150,15 @@ pub(super) struct QuotaMembers<'a> {
     pub(super) members: Vec<&'a MemberSnapshot>,
 }
 
+/// Why a start moves a quota off its anchor.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum Move {
+    /// The anchor is unavailable, for this reason.
+    Failover(RetryAdmission),
+    /// A better-ranked candidate takes over.
+    Return,
+}
+
 #[derive(Debug, Default)]
 struct AnchorState {
     anchor: Option<CandidateId>,
@@ -212,24 +221,24 @@ impl Anchors {
             .filter_map(|state| state.anchor.as_ref())
     }
 
-    /// Records that a start for the quota is a failover from its anchor.
-    pub(super) fn start_failover(
-        &mut self,
-        group: &str,
-        quota: &str,
-        to: CandidateId,
-        blocker: RetryAdmission,
-    ) {
+    /// Records a start that was made and moves the quota off its anchor once
+    /// its member is confirmed.
+    pub(super) fn started(&mut self, (group, quota): (&str, &str), to: CandidateId, why: Move) {
         if let Some(state) = self.quotas.get_mut(&(group.to_owned(), quota.to_owned())) {
-            state.failover = Some((to, blocker));
+            match why {
+                Move::Failover(blocker) => state.failover = Some((to, blocker)),
+                Move::Return => state.returning = Some(to),
+            }
         }
     }
 
-    /// Records that a start for the quota is a return replacement.
-    pub(super) fn start_return(&mut self, group: &str, quota: &str, to: CandidateId) {
-        if let Some(state) = self.quotas.get_mut(&(group.to_owned(), quota.to_owned())) {
-            state.returning = Some(to);
-        }
+    /// Whether a start that moves the quota off its anchor was made and is
+    /// not confirmed.
+    #[cfg(all(test, feature = "tokio"))]
+    pub(super) fn moving(&self, group: &str, quota: &str) -> bool {
+        self.quotas
+            .get(&(group.to_owned(), quota.to_owned()))
+            .is_some_and(|state| state.failover.is_some() || state.returning.is_some())
     }
 
     /// Applies the commit points to the observed member table.
@@ -377,7 +386,7 @@ pub(super) fn return_eligible_at(since: Option<Instant>, hold: Duration) -> Opti
     since.and_then(|since| since.checked_add(hold))
 }
 
-#[cfg(all(test, zmux_dev_checkout))]
+#[cfg(all(test, feature="tokio", zmux_dev_checkout))]
 #[rustfmt::skip]
 #[path = "affinity_vectors.rs"]
 mod vectors;

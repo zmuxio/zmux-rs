@@ -367,9 +367,13 @@ fn options() -> Options {
 
 fn mp_config() -> Config {
     let mut c = Config::default();
-    c.session_policy.limits.steady_attachments = 4;
-    c.pipe_auth = PipeAuth::psk(*b"quicnet-bench-psk-0123456789abcd").with_end_to_end();
-    c.scheduler = Scheduler::SpreadEta;
+    c.multipath.steady_attachments = 4;
+    c.multipath.pipe_auth = PipeAuth {
+        psk: Some(zmux::JoinSecret::new(*b"quicnet-bench-psk-0123456789abcd")),
+        end_to_end: true,
+        ..Default::default()
+    };
+    c.scheduling.scheduler = Scheduler::SpreadEta;
     c
 }
 
@@ -454,7 +458,7 @@ async fn urgent(s: Session, t0: Instant, end: f64) {
     let mut tick = tokio::time::interval(Duration::from_millis(10));
     while t0.elapsed().as_secs_f64() < end {
         tick.tick().await;
-        let Ok(mut send) = s.open_uni().await else {
+        let Ok(mut send) = s.open_uni(None).await else {
             return;
         };
         let _ = send.set_priority(Priority::new(0, false).unwrap());
@@ -486,7 +490,7 @@ async fn flows(s: Session, t0: Instant, end: f64, load: f64, seed: u64) {
         };
         let s = s.clone();
         tokio::spawn(async move {
-            let Ok(mut stream) = s.open_uni().await else {
+            let Ok(mut stream) = s.open_uni(None).await else {
                 return;
             };
             let mut data = header(FLOW, t0);
@@ -505,7 +509,7 @@ async fn bulk(s: Session, t0: Instant, end: f64, n: usize) {
     for _ in 0..n {
         let (s, chunk) = (s.clone(), chunk.clone());
         tasks.push(tokio::spawn(async move {
-            let Ok(mut send) = s.open_uni().await else {
+            let Ok(mut send) = s.open_uni(None).await else {
                 return;
             };
             if send.write_all(&header(BULK, t0)).await.is_err() {
@@ -588,10 +592,14 @@ async fn quic_pair(loss: f64, lanes: bool, seed: u64) -> (Session, Session, Quic
     let server = Carrier::new(sc, &options()).unwrap();
     let accept = tokio::spawn(async move {
         let io = server.accept_pipe().await.unwrap().with_lanes(lanes);
-        Session::accept(io, mp_config()).await.unwrap()
+        Session::start(io, zmux::Role::Server, mp_config())
+            .await
+            .unwrap()
     });
-    let io = client.open_pipe().await.unwrap().with_lanes(lanes);
-    let cs = Session::connect(io, mp_config()).await.unwrap();
+    let io = client.open_pipe(&[]).await.unwrap().with_lanes(lanes);
+    let cs = Session::start(io, zmux::Role::Client, mp_config())
+        .await
+        .unwrap();
     let ss = accept.await.unwrap();
     (cs, ss, quic)
 }
@@ -651,7 +659,7 @@ async fn run_flows(loss: f64, lanes: bool, seed: u64, secs: f64) {
 
 /// Closes a run's sessions, then its endpoints.
 async fn end(cs: Session, ss: Session, quic: Quic) {
-    cs.close().await;
+    cs.close(zmux::VarInt::ZERO, b"").await;
     let _ = tokio::time::timeout(Duration::from_secs(2), ss.closing()).await;
     drop((cs, ss));
     quic.client.close(0u32.into(), b"");
@@ -679,7 +687,7 @@ async fn run_bulk(loss: f64, lanes: bool, seed: u64, secs: f64) {
                         st.path.sent_packets
                     );
                 }
-                for p in cs.pipe_stats() {
+                for p in cs.observation().pipe_stats() {
                     eprintln!(
                         "TRACE t={:.1} pipe={} queued={:?} qdelay={:?} rate={:?} srtt={:?} inflight={:?} writable={}",
                         t0.elapsed().as_secs_f64(),
@@ -746,8 +754,9 @@ async fn run_failover(loss: f64, seed: u64, secs: f64) {
         });
     }
     let tcp_addr = tcp_relay(tcp_server, tcp_link);
-    let client = Session::connect(
+    let client = Session::start(
         PipeIo::from_tcp(TcpStream::connect(tcp_addr).await.unwrap()),
+        zmux::Role::Client,
         mp_config(),
     )
     .await
@@ -767,8 +776,8 @@ async fn run_failover(loss: f64, seed: u64, secs: f64) {
     let client_quic = Carrier::new(cc, &options()).unwrap();
     let pipe = client
         .test_begin_join(
-            client_quic.open_pipe().await.unwrap(),
-            PipeOptions::default().with_record_mode(zmux::RecordMode::Bound),
+            client_quic.open_pipe(&[]).await.unwrap(),
+            &PipeOptions::default().with_record_mode(zmux::RecordMode::Bound),
         )
         .unwrap();
     let deadline = Instant::now() + Duration::from_secs(10);

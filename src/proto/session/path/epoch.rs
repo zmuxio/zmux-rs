@@ -41,9 +41,9 @@ pub const DEFAULT_EPOCH_PERIOD: Duration = Duration::from_secs(3600);
 /// The default number of joins after which an exchange starts.
 pub const DEFAULT_EPOCH_JOINS: u64 = 1 << 16;
 /// The upper bound of a join deadline.
-pub const MAX_JOIN_DEADLINE: Duration = Duration::from_secs(60);
+pub const MAX_JOIN_TIMEOUT: Duration = Duration::from_secs(60);
 /// R: how long an end keeps the old epoch after it switched to the new one.
-pub const EPOCH_RETENTION: Duration = MAX_JOIN_DEADLINE.saturating_mul(3);
+pub const EPOCH_RETENTION: Duration = MAX_JOIN_TIMEOUT.saturating_mul(3);
 
 /// When an endpoint starts an exchange on its own, and when it replaces carriers
 /// (local policy). Every value is local: the peer neither sees
@@ -79,10 +79,16 @@ impl EpochPolicy {
     /// Whether the policy is valid: a set period and join count above zero.
     pub fn validate(&self) -> Result<(), crate::InvalidConfig> {
         if self.period.is_some_and(|p| p.is_zero()) {
-            return Err(crate::InvalidConfig::new("epoch_policy.period", "zero"));
+            return Err(crate::InvalidConfig::new(
+                "security.epoch_policy.period",
+                "set a positive value or disable with None",
+            ));
         }
         if self.joins == Some(0) {
-            return Err(crate::InvalidConfig::new("epoch_policy.joins", "zero"));
+            return Err(crate::InvalidConfig::new(
+                "security.epoch_policy.joins",
+                "set a positive value or disable with None",
+            ));
         }
         Ok(())
     }
@@ -124,8 +130,8 @@ impl Own {
 enum St {
     Stable,
     /// O sent its offer and holds the private values. There is no way out
-    /// but the answer (or a crossed offer, rule 4): the offer is repeated
-    /// until a record carrying it is acknowledged (MULTIPATH.md Section 10),
+    /// but the answer (or a crossed offer): the offer is repeated
+    /// until a record carrying it is acknowledged,
     /// and a peer that never answers is the peer's failure, not a reason to
     /// give up an exchange the peer may already have committed. The cost is
     /// bounded: one exchange, one set of private values per session.
@@ -353,6 +359,7 @@ impl SessionCore {
         let ep = self.epochs()?;
         let &(_, _, at) = ep.joined.iter().find(|(p, _, _)| *p == id)?;
         self.config
+            .security
             .epoch_policy
             .period
             .and_then(|p| at.checked_add(p.saturating_mul(2)))
@@ -370,7 +377,7 @@ impl SessionCore {
     /// A Sealed or Bound pipe exists now; with a secret from a TLS exporter or a pre-shared
     /// key, that starts the first exchange.
     pub(in crate::proto::session) fn epoch_first_pipe(&mut self) {
-        let policy = self.config.epoch_policy;
+        let policy = self.config.security.epoch_policy;
         let from_establish = self.first_pipe_mode.is_some();
         let Some(mp) = self.mp.as_deref_mut() else {
             return;
@@ -386,7 +393,7 @@ impl SessionCore {
 
     /// Leaving a suspension: once, when Stable.
     pub(in crate::proto::session) fn epoch_after_resume(&mut self, now: Instant) {
-        if self.config.epoch_policy.after_resume
+        if self.config.security.epoch_policy.after_resume
             && let Some(mp) = self.mp.as_deref_mut()
             && matches!(mp.epochs.st, St::Stable)
         {
@@ -412,7 +419,7 @@ impl SessionCore {
     }
 
     /// Whether `SESSION_EPOCH` goes on pipe `id`: an epoch pipe that is not
-    /// held (MULTIPATH Section 10.7, rule S1a).
+    /// held.
     fn epoch_send_pipe(&self, id: u64) -> bool {
         self.epoch_pipe(id)
             && crate::proto::session::hold::may_send(
@@ -438,7 +445,7 @@ impl SessionCore {
                 self.enter_stable(now);
             }
             St::Stable => {
-                let policy = self.config.epoch_policy;
+                let policy = self.config.security.epoch_policy;
                 let ep = &self.mp().epochs;
                 let due = ep.wanted
                     || policy
@@ -483,7 +490,10 @@ impl SessionCore {
     /// A new local Locator for epoch `e`: the test hook's `prefix ‖ e`, else the instance
     /// identifier followed by random bytes, at least 8 of them.
     fn new_locator(&self, e: u64) -> Vec<u8> {
-        if let Some(prefix) = &self.config.hooks.epoch_locator_prefix {
+        #[cfg(not(feature = "test-hooks"))]
+        let _ = e;
+        #[cfg(feature = "test-hooks")]
+        if let Some(prefix) = &self.config.test_hooks.epoch_locator_prefix {
             let mut l = prefix.clone();
             l.extend_from_slice(e.to_string().as_bytes());
             return l;
@@ -808,7 +818,7 @@ impl SessionCore {
         match ep.st {
             St::Switched { since } => at(since.checked_add(EPOCH_RETENTION)),
             St::Stable => {
-                if let Some(p) = self.config.epoch_policy.period {
+                if let Some(p) = self.config.security.epoch_policy.period {
                     at(ep.stable_at.checked_add(p));
                 }
             }

@@ -6,22 +6,29 @@ use crate::proto::error::{EncodeError, Error};
 use crate::proto::varint;
 
 const TYPE: u64 = FrameType::DATAGRAM_ACK.0;
+/// Maximum encoded acknowledgement size in bytes.
 pub const MAX_DATAGRAM_ACK_SIZE: usize = 8192;
+/// Maximum number of ranges in one acknowledgement.
 pub const MAX_DATAGRAM_ACK_RANGES: usize = 4090;
 
 /// The carrier on which a reported datagram arrived.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
 #[repr(u8)]
 pub enum DatagramChannelKind {
+    /// Datagrams carried in records.
     Record = 0,
+    /// Datagrams carried by the native transport.
     Native = 1,
 }
 
 /// A validated `DATAGRAM_ACK` frame. Ranges are inclusive and descend.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct DatagramAck<'a> {
+    /// Attachment that carried the datagrams.
     pub pipe: u64,
+    /// Datagram transport on the attachment.
     pub channel: DatagramChannelKind,
+    /// Receiver delay in microseconds.
     pub delay_micros: u64,
     largest: u64,
     first_range: u64,
@@ -85,6 +92,7 @@ impl<'a> DatagramAck<'a> {
     }
 
     #[must_use]
+    /// Number of bytes required by the encoding.
     pub fn encoded_len(self) -> usize {
         varint::len(TYPE)
             + varint::len(self.pipe)

@@ -104,17 +104,26 @@ const FIRST_COPY: usize = 1024;
 
 /// Frame properties accumulated for each record after layout.
 #[derive(Debug, Clone, Copy, Default)]
+#[expect(
+    clippy::struct_excessive_bools,
+    reason = "A mixed record can have any combination of frame properties"
+)]
 pub(super) struct RecordFlags {
+    /// Encoded data frames, including copies. Control bypasses pacing.
+    pub(super) paced: u32,
     pub(super) data: bool,
     pub(super) control: bool,
     pub(super) eliciting: bool,
+    pub(super) reliable: bool,
 }
 
 impl RecordFlags {
     pub(super) fn include(&mut self, other: Self) {
+        self.paced += other.paced;
         self.data |= other.data;
         self.control |= other.control;
         self.eliciting |= other.eliciting;
+        self.reliable |= other.reliable;
     }
 }
 
@@ -488,6 +497,57 @@ impl TransmitBuf {
         self.stream_len
     }
 
+    /// The batch for another session's accounts: its bytes and records, not
+    /// the settlement of their shaping.
+    #[cfg(all(any(feature = "tokio", feature = "blocking"), not(loom)))]
+    pub(super) fn copy(&self) -> Self {
+        Self {
+            buf: self.buf.clone(),
+            parts: self.parts.clone(),
+            messages: self.messages.clone(),
+            records: self.records.clone(),
+            shaping: self.shaping.as_deref().map(|s| {
+                Box::new(BatchShaping {
+                    write: None,
+                    write_boundaries: s.write_boundaries.clone(),
+                    releases: s.releases.clone(),
+                })
+            }),
+            plain_write: None,
+            #[cfg(all(feature = "tokio", not(loom)))]
+            handoffs: VecDeque::new(),
+            ..*self
+        }
+    }
+
+    /// The batch as the carrier takes it, one write each: its messages, or
+    /// its bytes split at the write boundaries.
+    #[cfg(all(any(feature = "tokio", feature = "blocking"), not(loom)))]
+    pub(crate) fn units(&self) -> Vec<Vec<u8>> {
+        let mut bytes = Vec::new();
+        self.copy_to_vec(&mut bytes);
+        let mut rest = bytes.as_slice();
+        let mut units = Vec::new();
+        if self.message_lens().is_empty() {
+            let mut start = 0;
+            for &end in self.write_boundaries() {
+                let (unit, tail) = rest.split_at(end - start);
+                units.push(unit.to_vec());
+                (rest, start) = (tail, end);
+            }
+            if !rest.is_empty() {
+                units.push(rest.to_vec());
+            }
+        } else {
+            for &len in self.message_lens() {
+                let (unit, tail) = rest.split_at(len);
+                units.push(unit.to_vec());
+                rest = tail;
+            }
+        }
+        units
+    }
+
     /// Carrier-bound volume of the closed records.
     pub(super) fn wire_volume(&self, overhead: usize) -> u64 {
         if self.is_records() {
@@ -733,6 +793,23 @@ impl TransmitBuf {
     /// Record boundaries and protocol-owned byte attribution.
     pub(crate) fn records(&self) -> &[RecordWrite] {
         &self.records
+    }
+
+    /// Data frames and the framing of their records after splitting.
+    pub(super) fn paced_bytes(&self) -> u64 {
+        self.records
+            .iter()
+            .filter(|r| r.flags.paced != 0)
+            .map(|r| u64::from(r.flags.paced) + self.size_width(r.body as usize) as u64)
+            .sum()
+    }
+
+    /// End of the last record carrying stream output, after layout and splitting.
+    pub(super) fn reliable_end(&self) -> u64 {
+        self.records
+            .iter()
+            .rfind(|r| r.flags.reliable)
+            .map_or(0, |r| r.end)
     }
 
     /// The last ack-eliciting record in this handoff, after any splits.

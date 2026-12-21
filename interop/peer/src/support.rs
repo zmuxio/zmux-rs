@@ -15,9 +15,15 @@ pub(crate) fn config(multipath: bool) -> Config {
     c.enable_datagrams = true;
     c.max_incoming_uni_streams = zmux::UniCredit::Limit(16);
     if multipath {
-        c.session_policy.limits.steady_attachments = 4;
-        c.pipe_auth = PipeAuth::psk(b"zmux interop pre-shared key 0123".to_vec()).with_end_to_end();
-        c.allow_record_mode = Some(zmux::proto::session::AllowRecordMode::new(|_, _, _| true));
+        c.multipath.steady_attachments = 4;
+        c.multipath.pipe_auth = PipeAuth {
+            psk: Some(zmux::JoinSecret::new(
+                b"zmux interop pre-shared key 0123".to_vec(),
+            )),
+            end_to_end: true,
+            ..Default::default()
+        };
+        c.security.allow_record_mode = Some(zmux::AllowRecordMode::new(|_, _, _| true));
     }
     c
 }
@@ -123,7 +129,7 @@ pub(crate) async fn join_carrier(
         AttachmentSpec, AttemptReason, CarrierOpener, ChangeRequest, Directions, MemberSpec,
         PipeOptions,
     };
-    let mut request = ChangeRequest::new(session.capacity(), Duration::from_secs(30));
+    let mut request = ChangeRequest::new(&session.membership().capacity(), Duration::from_secs(30));
     request.add.push(MemberSpec {
         candidate: None,
         attachments: vec![AttachmentSpec::new(
@@ -132,6 +138,7 @@ pub(crate) async fn join_carrier(
         )],
     });
     let change = session
+        .membership()
         .begin_change(request)
         .map_err(|error| error.to_string())?;
     let attempt = change

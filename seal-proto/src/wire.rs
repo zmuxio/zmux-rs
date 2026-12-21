@@ -1,6 +1,6 @@
 //! The Establish Hello.
 
-use zmux::proto::seal::{
+use zmux::__private::seal::{
     Error, Framing, HANDSHAKE_MESSAGE_FLOOR, RecordMode, frame, message_tail, put_varint, short,
     shortest_varint,
 };

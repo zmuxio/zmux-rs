@@ -517,7 +517,7 @@ impl SessionCore {
 
     /// The overflow delay D of tier saturation.
     pub(in crate::proto::session) fn overflow_delay(&self) -> Duration {
-        self.config.overflow_delay
+        self.config.scheduling.overflow_delay
     }
 
     /// Calls `f` with the usable tiers in order of preference, while it
@@ -555,7 +555,7 @@ impl SessionCore {
         // the other pipes, which carry nothing, count neither in Q_t nor in
         // R_t.
         let only = [t.active];
-        let pipes = match self.config.scheduler {
+        let pipes = match self.config.scheduling.scheduler {
             Scheduler::SessionAffinity => &only[..],
             _ => views.pipes(t),
         };
@@ -681,7 +681,7 @@ impl SessionCore {
         if tier <= gate.fed {
             return true;
         }
-        let sa = matches!(self.config.scheduler, Scheduler::SessionAffinity);
+        let sa = matches!(self.config.scheduling.scheduler, Scheduler::SessionAffinity);
         let open = |b: &Attachment| b.out().is_some_and(|o| o.open() && !o.limiter_held());
         let views = self.views();
         if views.class() != Some(gate.class()) {
@@ -867,26 +867,19 @@ impl SessionCore {
                 tier.set_weight(send.weight);
             });
         }
-        let received = inbound
-            && self
-                .set_local_receive_preference(pipe, Some(receive))
-                .unwrap_or(false);
+        let received = inbound && self.apply_receive_preference(i, pipe, Some(receive));
         send_changed || received
     }
 
-    #[cfg(all(any(feature = "tokio", feature = "blocking"), not(loom)))]
-    pub(crate) fn set_local_receive_preference(
+    fn apply_receive_preference(
         &mut self,
+        i: usize,
         pipe: PipeId,
         preference: Option<crate::PathPreference>,
-    ) -> Result<bool, PipeError> {
-        let i = self.tier_att(pipe)?;
-        if self.atts.at(i).inp().is_none() {
-            return Err(PipeError::InvalidArgument);
-        }
+    ) -> bool {
         let mp = self.mp_mut();
         if preference.is_none() && mp.join_control.is_none() {
-            return Ok(false);
+            return false;
         }
         let control = mp.join_control.get_or_insert_default();
         let mut changed = control.receive.get(&pipe) != preference.as_ref();
@@ -910,11 +903,10 @@ impl SessionCore {
                 changed = true;
             }
         }
-        Ok(changed)
+        changed
     }
 
-    #[cfg(all(any(feature = "tokio", feature = "blocking"), not(loom)))]
-    pub(crate) fn local_receive_preference(&self, pipe: PipeId) -> Option<crate::PathPreference> {
+    fn local_receive_preference(&self, pipe: PipeId) -> Option<crate::PathPreference> {
         self.mp
             .as_ref()?
             .join_control
@@ -932,81 +924,25 @@ impl SessionCore {
         std::mem::take(&mut control.receive_changed).then_some(&control.receive)
     }
 
-    /// Sets the priority of the local outbound direction of a pipe (lower
-    /// preferred); `None` clears the local setting, returning to the peer's
-    /// request, else 0. Used from the next scheduling decision; nothing is
-    /// sent.
-    pub fn set_pipe_send_priority(
-        &mut self,
-        pipe: PipeId,
-        priority: Option<u64>,
-    ) -> Result<(), PipeError> {
-        let i = self.tier_att(pipe)?;
-        self.change_tier(i, |t| t.set_send_priority(priority));
-        Ok(())
-    }
-
-    /// Sets whether the local outbound direction of a pipe is standby
-    /// (data only on failover); `None` clears the local setting, returning
-    /// to the peer's request, else available. Nothing is sent.
-    pub fn set_pipe_send_standby(
-        &mut self,
-        pipe: PipeId,
-        standby: Option<bool>,
-    ) -> Result<(), PipeError> {
-        let i = self.tier_att(pipe)?;
-        self.change_tier(i, |t| t.set_send_standby(standby));
-        Ok(())
-    }
-
-    /// Sets the priority requested for the peer's outbound direction of a
-    /// pipe; the request goes out at once as `PIPE_STATUS`.
-    pub fn set_pipe_receive_priority(
-        &mut self,
-        pipe: PipeId,
-        priority: u64,
-    ) -> Result<(), PipeError> {
-        let i = self.tier_att(pipe)?;
-        self.change_tier(i, |t| t.set_receive(None, Some(priority)));
-        self.request_status(i);
-        Ok(())
-    }
-
-    /// Asks the peer to use its outbound direction of a pipe only on
-    /// failover (`true`) or as an ordinary pipe; the request goes out at
-    /// once as `PIPE_STATUS`.
-    pub fn set_pipe_receive_standby(
-        &mut self,
-        pipe: PipeId,
-        standby: bool,
-    ) -> Result<(), PipeError> {
-        let i = self.tier_att(pipe)?;
-        self.change_tier(i, |t| t.set_receive(Some(standby), None));
-        self.request_status(i);
-        Ok(())
-    }
-
-    /// Sets the whole request for the peer's outbound direction of a pipe,
-    /// standby flag and priority, sent at once as one `PIPE_STATUS`.
-    pub fn set_pipe_receive_status(
-        &mut self,
-        pipe: PipeId,
-        standby: bool,
-        priority: u64,
-    ) -> Result<(), PipeError> {
-        let i = self.tier_att(pipe)?;
-        self.change_tier(i, |t| t.set_receive(Some(standby), Some(priority)));
-        self.request_status(i);
-        Ok(())
-    }
-
     /// Applies the changes of `update` to a pipe together: an invalid
     /// value is [`PipeError::InvalidOptions`] and changes nothing, and one
     /// `PIPE_STATUS` carries both receive fields when the request in force
     /// changes.
     pub fn update_pipe(&mut self, pipe: PipeId, update: &PipeUpdate) -> Result<(), PipeError> {
         let i = self.tier_att(pipe)?;
+        if (!update.hold.is_keep() || !update.liveness.is_keep()) && self.atts.at(i).unattached() {
+            return Err(PipeError::UnknownPipe);
+        }
         let u = update;
+        if !matches!(u.replica_domain, Change::Keep) && self.atts.at(i).out().is_none() {
+            return Err(PipeError::UnknownPipe);
+        }
+        if !matches!(u.local_receive_preference, Change::Keep) && self.atts.at(i).inp().is_none() {
+            return Err(PipeError::InvalidArgument);
+        }
+        if let Change::Set(pref) = u.local_receive_preference {
+            crate::PipeOptions::check_preference(pref, u.receive_priority, u.receive_standby)?;
+        }
         if let Change::Set(l) = &u.liveness {
             l.validate().map_err(PipeError::InvalidOptions)?;
         }
@@ -1019,6 +955,15 @@ impl SessionCore {
                 "a base of zero: turn probation off with None",
             )));
         }
+        u.replica_domain.apply(|domain| {
+            if self.atts.at(i).replica_domain() != domain {
+                self.atts.at_mut(i).set_replica_domain(domain);
+                self.reset_datagram_pairings(pipe.0);
+            }
+        });
+        u.local_receive_preference.apply(|pref| {
+            self.apply_receive_preference(i, pipe, pref);
+        });
         let t = self.atts.at(i).tier();
         let before = (t.receive_standby(), t.receive_priority());
         let after = (
@@ -1051,23 +996,28 @@ impl SessionCore {
                 Change::Set(w) => t.set_weight(w),
             }
         });
-        if after != before {
-            self.request_status(i);
-        }
         match u.probation {
             Change::Keep => {}
-            Change::Clear => self.set_pipe_probation(pipe, Inherit::Session)?,
-            Change::Set(p) => self.set_pipe_probation(pipe, Inherit::Set(p))?,
+            Change::Clear => self.apply_pipe_probation(i, Inherit::Session),
+            Change::Set(p) => self.apply_pipe_probation(i, Inherit::Set(p)),
         }
         match u.liveness {
             Change::Keep => {}
-            Change::Clear => self.set_pipe_liveness(pipe, &PipeLiveness::default())?,
-            Change::Set(l) => self.set_pipe_liveness(pipe, &l)?,
+            Change::Clear => self.apply_pipe_liveness(i, &PipeLiveness::default()),
+            Change::Set(l) => self.apply_pipe_liveness(i, &l),
         }
         match u.quality_band {
             Change::Keep => {}
-            Change::Clear => self.set_pipe_quality_band(pipe, Inherit::Session)?,
-            Change::Set(b) => self.set_pipe_quality_band(pipe, Inherit::Set(b))?,
+            Change::Clear => self.apply_pipe_quality_band(pipe, Inherit::Session),
+            Change::Set(b) => self.apply_pipe_quality_band(pipe, Inherit::Set(b)),
+        }
+        let requested = match u.hold {
+            Change::Keep => false,
+            Change::Clear => self.apply_hold(i, false),
+            Change::Set(value) => self.apply_hold(i, value),
+        };
+        if after != before && !requested {
+            self.request_status(i);
         }
         Ok(())
     }
@@ -1081,6 +1031,8 @@ impl SessionCore {
     pub fn pipe_options(&self, pipe: PipeId) -> Option<crate::proto::session::PipeOptions> {
         let a = self.att(pipe.0).filter(|a| !a.unattached())?;
         let mut o = a.options().cloned().unwrap_or_default();
+        o.local_receive_preference = self.local_receive_preference(pipe);
+        o.replica_domain = a.replica_domain();
         o.report_tier(a.tier().settings());
         o.report_quality_band(self.pipe_band_setting(pipe));
         o.fate_group = a.fate_group();
@@ -1092,14 +1044,6 @@ impl SessionCore {
             o.key_group = Inherit::Set(group);
         }
         Some(o)
-    }
-
-    /// Sets the weight of a pipe's outbound direction for
-    /// `spread-round-robin` and `spread-rate-weighted` (local only).
-    pub fn set_pipe_weight(&mut self, pipe: PipeId, weight: u64) -> Result<(), PipeError> {
-        let i = self.tier_att(pipe)?;
-        self.change_tier(i, |t| t.set_weight(weight));
-        Ok(())
     }
 
     /// `RevalidatePipes` / `Revalidate`: the named
@@ -1153,12 +1097,7 @@ impl SessionCore {
 
     /// Sets the probation base of a pipe, or makes it follow the session's.
     /// Applies from the pipe's next probation.
-    fn set_pipe_probation(
-        &mut self,
-        pipe: PipeId,
-        probation: Inherit<Option<Cap<Duration>>>,
-    ) -> Result<(), PipeError> {
-        let i = self.tier_att(pipe)?;
+    fn apply_pipe_probation(&mut self, i: usize, probation: Inherit<Option<Cap<Duration>>>) {
         self.atts.at_mut(i).tier_mut().set_probation(probation);
         if self.probation_base(self.atts.at(i)).is_none()
             && let Some(o) = self.atts.at_mut(i).out_mut()
@@ -1168,7 +1107,6 @@ impl SessionCore {
             self.advance_pick_generation();
             self.check_standby_takeover();
         }
-        Ok(())
     }
 
     /// Applies a change to an attachment's settings and reports a change
@@ -1236,6 +1174,15 @@ impl SessionCore {
             opts.weight_value(),
             opts.own_probation(),
         );
+        if let Some(domain) = opts.replica_domain {
+            self.atts.at_mut(i).set_replica_domain(Some(domain));
+        }
+        if let Some(pref) = opts.local_receive_preference {
+            let id = PipeId(self.atts.at(i).id());
+            let control = self.mp_mut().join_control.get_or_insert_default();
+            control.receive.insert(id, pref);
+            control.receive_changed = true;
+        }
         // A held join: Status 2 in the Hello, an empty first batch.
         if self.atts.at_mut(i).tier_mut().set_hold_local(opts.hold) {
             self.enter_hold(i, false);
@@ -1321,7 +1268,7 @@ impl SessionCore {
         let class = self.class();
         for i in 0..self.atts.len() {
             let a = self.atts.at(i);
-            // A held pipe never takes over (MULTIPATH Section 9).
+            // A held pipe never takes over.
             let want = a.tier().receive_standby()
                 && !a.held()
                 && a.standby()
@@ -1341,7 +1288,7 @@ impl SessionCore {
     /// `smoothed_rtt`) otherwise; `None` when probation is disabled.
     fn probation_base(&self, a: &Attachment) -> Option<Duration> {
         let srtt = a.out()?.est().srtt;
-        match a.tier().probation().or(self.config.probation)? {
+        match a.tier().probation().or(self.config.scheduling.probation)? {
             Cap::Fixed(d) => Some(d),
             Cap::Auto if self.history(a).trouble() => Some(PROBATION_FLOOR.max(srtt * 4)),
             Cap::Auto => Some(srtt * 4),
@@ -1352,7 +1299,7 @@ impl SessionCore {
     /// 1 s floor.
     fn backoff_base(&self, a: &Attachment) -> Duration {
         let srtt = a.out().map_or_else(Duration::default, |o| o.est().srtt);
-        match a.tier().probation().or(self.config.probation) {
+        match a.tier().probation().or(self.config.scheduling.probation) {
             Some(Cap::Fixed(d)) => d,
             _ => PROBATION_FLOOR.max(srtt * 4),
         }
@@ -1662,6 +1609,13 @@ fn effective(a: &Attachment) -> (u64, bool, u64) {
 /// ```
 #[derive(Debug, Clone, Copy, Default, PartialEq)]
 pub struct PipeUpdate {
+    /// Local failure domain for replicas.
+    pub replica_domain: Change<std::num::NonZeroU64>,
+    /// Order local reads and request the same standby and tier from the peer.
+    /// Clearing this setting preserves the last peer request.
+    pub local_receive_preference: Change<crate::PathPreference>,
+    /// Local hold. Clearing releases only this endpoint's request.
+    pub hold: Change<bool>,
     /// The tier of the local outbound direction.
     pub send_priority: Change<u64>,
     /// The tier requested for the peer's outbound direction.

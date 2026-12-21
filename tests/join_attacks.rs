@@ -16,23 +16,26 @@ use std::time::{Duration, Instant};
 
 use tokio::io::{AsyncReadExt, AsyncWriteExt, duplex};
 use tokio::time::timeout;
-use zmux::adapter::CarrierExporter;
-use zmux::proto::record::Framing;
-use zmux::proto::seal::RecordMode;
-use zmux::proto::seal::join::JoinHello;
-use zmux::proto::session::{
+use zmux::__private::record::Framing;
+use zmux::__private::seal::RecordMode;
+use zmux::__private::seal::join::JoinHello;
+use zmux::__private::session::{
     AllowRecordMode, ClaimedHello, Config, CoreEvent, OpenedHello, PeerCarrier, PipeId,
     SessionCore, State,
 };
+use zmux::adapter::CarrierExporter;
 use zmux::shaping::UnitPlan;
 use zmux::{
     Listener, ListenerConfig, OnReject, PipeAuth, PipeIo, PipeOptions, RejectAction, Session,
 };
 
 fn config() -> Config {
-    let mut c =
-        Config::multipath(PipeAuth::psk(*b"a pre-shared key of 32 bytes....").with_end_to_end());
-    c.allow_record_mode = Some(AllowRecordMode::new(|_, _, _| true));
+    let mut c = Config::multipath(PipeAuth {
+        psk: Some(zmux::JoinSecret::new(*b"a pre-shared key of 32 bytes....")),
+        end_to_end: true,
+        ..Default::default()
+    });
+    c.security.allow_record_mode = Some(AllowRecordMode::new(|_, _, _| true));
     c
 }
 
@@ -45,7 +48,9 @@ async fn sessions() -> (Session, Session, Listener) {
         l.handle_pipe(PipeIo::new(b), zmux::PipeHint::default())
             .await
     });
-    let client = Session::connect(PipeIo::new(a), config()).await.unwrap();
+    let client = Session::start(PipeIo::new(a), zmux::Role::Client, config())
+        .await
+        .unwrap();
     let server = listener.accept().await.unwrap();
     client.established().await.unwrap();
     (client, server, listener)
@@ -101,7 +106,7 @@ async fn a_third_party_reads_one_hello_and_nothing_else() {
                 });
             }
             let pipe = client
-                .test_begin_join(io, PipeOptions::new().with_record_mode(mode))
+                .test_begin_join(io, &PipeOptions::new().with_record_mode(mode))
                 .unwrap();
             let mut hello = vec![0; 4096];
             let n = far.read(&mut hello).await.unwrap();
@@ -124,7 +129,7 @@ async fn a_third_party_reads_one_hello_and_nothing_else() {
                 "{mode:?} {name}: ACTIVE without a Reply"
             );
             // The session goes on over pipe 0.
-            let (mut send, _r) = client.open_bi().await.unwrap();
+            let (mut send, _r) = client.open_bi(None).await.unwrap();
             send.write_all(b"real").await.unwrap();
             send.flush().await.unwrap();
             let (_s, mut r) = timeout(Duration::from_secs(5), server.accept_bi())
@@ -134,7 +139,7 @@ async fn a_third_party_reads_one_hello_and_nothing_else() {
             let mut b = [0; 4];
             r.read_exact(&mut b).await.unwrap();
             assert_eq!(&b, b"real", "{mode:?} {name}");
-            client.close().await;
+            client.close(zmux::VarInt::ZERO, b"").await;
         }
     }
 }
@@ -160,10 +165,13 @@ async fn a_bound_join_through_a_relay_fails_at_the_acceptor() {
         .with_carrier_secure()
         .with_exporter(exporter(2));
     let pipe = client
-        .test_begin_join(near, PipeOptions::new().with_record_mode(RecordMode::Bound))
+        .test_begin_join(
+            near,
+            &PipeOptions::new().with_record_mode(RecordMode::Bound),
+        )
         .unwrap();
     assert!(
-        timeout(Duration::from_secs(5), pipe.joined())
+        timeout(Duration::from_secs(5), pipe.wait_joined())
             .await
             .unwrap()
             .is_err()
@@ -198,7 +206,10 @@ async fn a_bound_join_with_another_binding_is_closed_at_once_by_default() {
         .with_carrier_secure()
         .with_exporter(exporter(2));
     let pipe = client
-        .test_begin_join(near, PipeOptions::new().with_record_mode(RecordMode::Bound))
+        .test_begin_join(
+            near,
+            &PipeOptions::new().with_record_mode(RecordMode::Bound),
+        )
         .unwrap();
     let (r, took) = timeout(Duration::from_secs(5), served)
         .await
@@ -207,7 +218,7 @@ async fn a_bound_join_with_another_binding_is_closed_at_once_by_default() {
     assert_eq!(r, Err(zmux::HandleError::Rejected));
     assert!(took < Duration::from_secs(2), "{took:?}");
     assert!(
-        timeout(Duration::from_secs(5), pipe.joined())
+        timeout(Duration::from_secs(5), pipe.wait_joined())
             .await
             .unwrap()
             .is_err()
@@ -247,9 +258,9 @@ async fn a_sealed_join_passes_a_relay_that_sees_no_plaintext() {
             .await
     });
     let pipe = client
-        .test_begin_join(PipeIo::new(near), PipeOptions::new())
+        .test_begin_join(PipeIo::new(near), &PipeOptions::new())
         .unwrap();
-    timeout(Duration::from_secs(5), pipe.joined())
+    timeout(Duration::from_secs(5), pipe.wait_joined())
         .await
         .unwrap()
         .unwrap();
@@ -259,7 +270,7 @@ async fn a_sealed_join_passes_a_relay_that_sees_no_plaintext() {
         tokio::time::sleep(Duration::from_millis(2)).await;
     }
     client.pipe(PipeId::new(0)).unwrap().abort().unwrap();
-    let (mut send, _r) = client.open_bi().await.unwrap();
+    let (mut send, _r) = client.open_bi(None).await.unwrap();
     send.write_all(b"a secret that stays inside").await.unwrap();
     send.flush().await.unwrap();
     let (_s, mut r) = timeout(Duration::from_secs(5), server.accept_bi())
@@ -349,9 +360,9 @@ async fn a_sealed_end_at_a_record_boundary_is_a_failure() {
             .await
     });
     let pipe = client
-        .test_begin_join(PipeIo::new(near), PipeOptions::new().with_probation(None))
+        .test_begin_join(PipeIo::new(near), &PipeOptions::new().with_probation(None))
         .unwrap();
-    timeout(Duration::from_secs(5), pipe.joined())
+    timeout(Duration::from_secs(5), pipe.wait_joined())
         .await
         .unwrap()
         .unwrap();
@@ -374,7 +385,7 @@ async fn a_sealed_end_at_a_record_boundary_is_a_failure() {
         }
     };
     until("the acceptor's pipe", &|| server.pipes().len() >= 2).await;
-    let (mut send, _r) = client.open_bi().await.unwrap();
+    let (mut send, _r) = client.open_bi(None).await.unwrap();
     send.write_all(&[7]).await.unwrap();
     send.flush().await.unwrap();
     let (_s, mut recv) = timeout(Duration::from_secs(5), server.accept_bi())
@@ -398,6 +409,7 @@ async fn a_sealed_end_at_a_record_boundary_is_a_failure() {
     fin.store(true, SeqCst);
     until("the end to fail the pipe", &|| {
         server
+            .observation()
             .pipe_stats()
             .iter()
             .find(|p| p.pipe == id)
@@ -419,7 +431,7 @@ async fn a_sealed_end_at_a_record_boundary_is_a_failure() {
         .unwrap();
     assert_eq!(all.len(), total);
     assert!(all.iter().all(|&b| b == 7));
-    assert_eq!(client.state(), server.state());
+    assert_eq!(client.info().state, server.info().state);
 }
 
 /// A Hello in Bound on a carrier with no Binding is refused as auth and counted.
@@ -439,7 +451,9 @@ async fn a_bound_hello_without_a_binding_is_refused_as_auth() {
         l.handle_pipe(PipeIo::new(b), zmux::PipeHint::default())
             .await
     });
-    let client = Session::connect(PipeIo::new(a), config()).await.unwrap();
+    let client = Session::start(PipeIo::new(a), zmux::Role::Client, config())
+        .await
+        .unwrap();
     let server = listener.accept().await.unwrap();
     client.established().await.unwrap();
     let (near, far) = duplex(1 << 16);
@@ -455,9 +469,14 @@ async fn a_bound_hello_without_a_binding_is_refused_as_auth() {
         },
     );
     let e = client
-        .test_begin_join(near, PipeOptions::new().with_record_mode(RecordMode::Bound))
+        .test_begin_join(
+            near,
+            &PipeOptions::new().with_record_mode(RecordMode::Bound),
+        )
         .unwrap();
-    let joined = timeout(Duration::from_secs(10), e.joined()).await.unwrap();
+    let joined = timeout(Duration::from_secs(10), e.wait_joined())
+        .await
+        .unwrap();
     assert!(joined.is_err());
     assert_eq!(reason.lock().unwrap().as_str(), "auth");
     assert_eq!(server.stats().join_auth_failures, 1);
@@ -489,7 +508,7 @@ fn carrier() -> PeerCarrier {
     let f = Some(Framing::ByteStream);
     PeerCarrier {
         setup: None,
-        sources: zmux::CarrierHalfSources::default(),
+        sources: zmux::adapter::CarrierHalfSources::default(),
         inbound: f,
         outbound: f,
         looped: false,
@@ -580,7 +599,7 @@ fn a_bound_hello_does_not_verify_on_another_carrier() {
 /// than taking that source out of the secret.
 #[test]
 fn a_cleared_secret_flag_is_no_downgrade() {
-    use zmux::proto::keys::{SecretFlags, secret_flags, select_secret_source};
+    use zmux::__private::keys::{SecretFlags, secret_flags, select_secret_source};
     let both = secret_flags::EXPORTER | secret_flags::PSK;
     assert_eq!(
         select_secret_source(both, secret_flags::EXPORTER),
@@ -598,7 +617,7 @@ fn a_cleared_secret_flag_is_no_downgrade() {
 #[test]
 fn a_changed_suite_set_makes_joins_fail() {
     let mut narrow = config();
-    narrow.session_crypto.suites = vec![1];
+    narrow.security.session_crypto.suites = vec![1];
     let mut p = pair(config(), narrow);
     let now = p.now;
     // Both ends agree on what they saw: the join works.
@@ -608,18 +627,18 @@ fn a_changed_suite_set_makes_joins_fail() {
         OpenedHello::Verified(_)
     ));
     // An end that believes another set derives other keys.
-    let sc = |suites: &[u64]| zmux::proto::seal::SessionCrypto {
+    let sc = |suites: &[u64]| zmux::__private::seal::SessionCrypto {
         suites: suites.to_vec(),
         groups: vec![1, 2],
     };
-    let wide = zmux::proto::seal::session_crypto(&sc(&[1, 2]), &sc(&[1])).unwrap();
-    let real = zmux::proto::seal::session_crypto(&sc(&[1]), &sc(&[1])).unwrap();
-    let suite = zmux::proto::seal::Suite::from_value(1).unwrap();
+    let wide = zmux::__private::seal::session_crypto(&sc(&[1, 2]), &sc(&[1])).unwrap();
+    let real = zmux::__private::seal::session_crypto(&sc(&[1]), &sc(&[1])).unwrap();
+    let suite = zmux::__private::seal::Suite::from_value(1).unwrap();
     let k = |s: &[u8]| {
-        zmux::proto::seal::derive_join_psk(
+        zmux::__private::seal::derive_join_psk(
             suite,
             &[7; 32],
-            zmux::proto::seal::JoinRole::Initiator,
+            zmux::__private::seal::JoinRole::Initiator,
             s,
         )
         .unwrap()
@@ -632,7 +651,7 @@ fn a_changed_suite_set_makes_joins_fail() {
 #[test]
 fn a_suite_outside_the_session_is_unknown_suite() {
     let mut narrow = config();
-    narrow.session_crypto.suites = vec![1];
+    narrow.security.session_crypto.suites = vec![1];
     let mut p = pair(config(), narrow);
     let now = p.now;
     let (_, mut hello) = trusted_hello(&mut p.a, now);
@@ -658,7 +677,7 @@ fn prepared(core: &mut SessionCore, mode: RecordMode, now: Instant) -> (PipeId, 
 /// within three times what was received in Sealed and not in Trusted.
 #[test]
 fn plans_reach_the_wire() {
-    use zmux::proto::session::JoinStep;
+    use zmux::__private::session::JoinStep;
     for mode in [RecordMode::Sealed, RecordMode::Trusted] {
         let mut p = pair(config(), config());
         let now = p.now;
@@ -722,13 +741,13 @@ fn a_closing_session_ends_a_prepared_join() {
 #[test]
 fn an_early_limit_beyond_the_ciphertext_keeps_the_join() {
     let mut a = config();
-    a.join_early_hello = Some(1 << 20);
-    a.resume_timeout = Some(Duration::from_secs(60));
+    a.multipath.join_early_hello = Some(1 << 20);
+    a.multipath.resume_timeout = Some(Duration::from_secs(60));
     let mut b = config();
-    b.resume_timeout = a.resume_timeout;
+    b.multipath.resume_timeout = a.multipath.resume_timeout;
     let mut p = pair(a, b);
     let now = p.now;
-    let k = p.a.open(zmux::proto::frame::Dir::Bidi).unwrap();
+    let k = p.a.open(zmux::__private::frame::Dir::Bidi).unwrap();
     assert!(p.a.write(k, &vec![7; 128 << 10]).unwrap() >= 66_000);
     p.a.write_failed(PipeId::new(0), std::io::ErrorKind::BrokenPipe, now);
     let (id, name) = prepared(&mut p.a, RecordMode::Sealed, now);
@@ -750,13 +769,13 @@ fn an_early_limit_beyond_the_ciphertext_keeps_the_join() {
 #[test]
 fn a_hello_with_the_largest_locator_and_a_full_batch_fits_the_floor() {
     let mut client = config();
-    client.resume_timeout = Some(Duration::from_secs(60));
+    client.multipath.resume_timeout = Some(Duration::from_secs(60));
     let mut server = config();
-    server.resume_timeout = client.resume_timeout;
+    server.multipath.resume_timeout = client.multipath.resume_timeout;
     server.test_hooks().locator = vec![b'L'; 255];
     let mut p = core_pair::CorePair::new(client, server);
     let now = p.now;
-    let k = p.a.open(zmux::proto::frame::Dir::Bidi).unwrap();
+    let k = p.a.open(zmux::__private::frame::Dir::Bidi).unwrap();
     assert!(p.a.write(k, &vec![7; 128 << 10]).unwrap() >= 66_000);
     p.a.write_failed(PipeId::new(0), std::io::ErrorKind::BrokenPipe, now);
     let (id, name) = prepared(&mut p.a, RecordMode::Sealed, now);
@@ -796,11 +815,11 @@ async fn refused_joins_stall_for_the_listeners_join_timeout() {
     }));
     lc.session_config = Some(zmux::SessionConfigFn::new(|_| {
         let mut c = config();
-        c.join_timeout = Duration::from_secs(60);
+        c.timeouts.join_timeout = Duration::from_secs(60);
         Ok(Some(c))
     }));
     let mut base = config();
-    base.join_timeout = Duration::from_secs(3);
+    base.timeouts.join_timeout = Duration::from_secs(3);
     let listener = Listener::new(base, lc).expect("valid listener configuration");
     let (a, b) = duplex(1 << 20);
     let l = listener.clone();
@@ -808,7 +827,9 @@ async fn refused_joins_stall_for_the_listeners_join_timeout() {
         l.handle_pipe(PipeIo::new(b), zmux::PipeHint::default())
             .await
     });
-    let client = Session::connect(PipeIo::new(a), config()).await.unwrap();
+    let client = Session::start(PipeIo::new(a), zmux::Role::Client, config())
+        .await
+        .unwrap();
     let _server = listener.accept().await.unwrap();
     client.established().await.unwrap();
     let stalled = |far: PipeIo| {
@@ -844,7 +865,10 @@ async fn refused_joins_stall_for_the_listeners_join_timeout() {
         },
     );
     let _join = client
-        .test_begin_join(near, PipeOptions::new().with_record_mode(RecordMode::Bound))
+        .test_begin_join(
+            near,
+            &PipeOptions::new().with_record_mode(RecordMode::Bound),
+        )
         .unwrap();
     task.await;
     assert_eq!(*reasons.lock().unwrap(), ["malformed", "auth"]);
@@ -858,7 +882,7 @@ async fn a_carrier_over_its_source_limit_is_closed_at_once() {
     let seen = reasons.clone();
     let mut lc = ListenerConfig::default();
     lc.limits.max_pending_per_source = 3;
-    lc.handshake_timeout = Duration::from_millis(500);
+    lc.limits.handshake_timeout = Some(Duration::from_millis(500));
     lc.limits.first_record_timeout = Duration::from_secs(60);
     lc.on_reject = Some(OnReject::new(move |i| {
         seen.lock().unwrap().push((i.profile, i.reason.to_string()));
@@ -902,7 +926,7 @@ async fn the_listener_refuses_a_suite_outside_the_session_as_unknown_suite() {
         RejectAction::Close
     }));
     let mut base = config();
-    base.session_crypto.suites = vec![1];
+    base.security.session_crypto.suites = vec![1];
     let listener = Listener::new(base, lc).expect("valid listener configuration");
     let (a, b) = duplex(1 << 20);
     let l = listener.clone();
@@ -910,13 +934,15 @@ async fn the_listener_refuses_a_suite_outside_the_session_as_unknown_suite() {
         l.handle_pipe(PipeIo::new(b), zmux::PipeHint::default())
             .await
     });
-    let client = Session::connect(PipeIo::new(a), config()).await.unwrap();
+    let client = Session::start(PipeIo::new(a), zmux::Role::Client, config())
+        .await
+        .unwrap();
     let _server = listener.accept().await.unwrap();
     client.established().await.unwrap();
     // The client's Hello, its Suite changed on the way.
     let (cnear, mut cfar) = duplex(1 << 16);
     let _join = client
-        .test_begin_join(PipeIo::new(cnear).records(), PipeOptions::new())
+        .test_begin_join(PipeIo::new(cnear).records(), &PipeOptions::new())
         .unwrap();
     let mut hello = vec![0u8; 1 << 16];
     let n = cfar.read(&mut hello).await.unwrap();
@@ -935,16 +961,15 @@ async fn the_listener_refuses_a_suite_outside_the_session_as_unknown_suite() {
 }
 
 /// Deliver the first ACK for bytes already sent on a locally installed join.
-/// The timer need not have run when the packet is taken off the healthy pipe.
+/// The last input pass precedes the verdict. A retired pipe stays retired.
 #[test]
-// HS-22, HS-23
-fn a_late_ack_cannot_attach_an_expired_installed_pipe() {
-    use zmux::proto::frame::{Frame, PipeAck, PipeAckEntry};
-    use zmux::proto::session::{ConfirmedJoin, JoinStep, PipeError, PipeFailure};
+fn an_installed_pipe_accepts_ack_until_the_timeout_verdict() {
+    use zmux::__private::frame::{Frame, PipeAck, PipeAckEntry};
+    use zmux::__private::session::{ConfirmedJoin, JoinStep, PipeError, PipeFailure};
 
     for (on_time, timer_ran) in [(true, false), (false, false), (false, true)] {
         let mut cfg = config();
-        cfg.join_timeout = Duration::from_secs(3);
+        cfg.timeouts.join_timeout = Duration::from_secs(3);
         let mut p = pair(cfg.clone(), cfg.clone());
         let now = p.now;
         let (id, hello) = trusted_hello(&mut p.a, now);
@@ -963,7 +988,12 @@ fn a_late_ack_cannot_attach_an_expired_installed_pipe() {
         let done = p.a.join_finish(id, &plan, now).unwrap();
         assert!(join.read_confirm(&done.confirm).unwrap().is_some());
         assert!(matches!(
-            p.b.confirm_join(*join, &carrier(), now),
+            p.b.confirm_join(
+                *join,
+                &carrier(),
+                &zmux::__private::session::CarrierPayment::default(),
+                now
+            ),
             ConfirmedJoin::Attached { .. }
         ));
         assert!(matches!(p.a.pipe_joined(id), Some(Ok(()))));
@@ -985,7 +1015,7 @@ fn a_late_ack_cannot_attach_an_expired_installed_pipe() {
             .encode(&mut ack)
             .unwrap();
         let ack = framed(&ack[..n]);
-        let deadline = now + cfg.join_timeout;
+        let deadline = now + cfg.timeouts.join_timeout;
         let arrival = if on_time {
             deadline.checked_sub(Duration::from_nanos(1)).unwrap()
         } else {
@@ -1001,9 +1031,7 @@ fn a_late_ack_cannot_attach_an_expired_installed_pipe() {
             );
         }
         let result = p.a.pipe_attached(id);
-        if on_time {
-            assert!(matches!(result, Some(Ok(()))), "{result:?}");
-        } else {
+        if timer_ran {
             assert!(
                 matches!(
                     result,
@@ -1011,6 +1039,8 @@ fn a_late_ack_cannot_attach_an_expired_installed_pipe() {
                 ),
                 "{result:?}"
             );
+        } else {
+            assert!(matches!(result, Some(Ok(()))), "{result:?}");
         }
         let mut attached_events = 0;
         while let Some(event) = p.a.poll_event() {
@@ -1018,21 +1048,22 @@ fn a_late_ack_cannot_attach_an_expired_installed_pipe() {
                 attached_events += 1;
             }
         }
-        assert_eq!(attached_events, usize::from(on_time));
+        assert_eq!(attached_events, usize::from(!timer_ran));
         let listed = p.a.pipes().into_iter().find(|s| s.pipe == id);
-        assert_eq!(listed.map(|s| s.peer_attached), on_time.then_some(true));
+        assert_eq!(
+            listed.map(|s| s.peer_attached),
+            (!timer_ran).then_some(true)
+        );
     }
 }
 
 #[test]
-// HS-28
 fn a_deferred_join_keeps_its_abort_after_immediate_retirement() {
     let mut cfg = config();
-    cfg.session_policy.limits.steady_attachments = 2;
+    cfg.multipath.steady_attachments = 2;
     let mut p = pair(cfg.clone(), cfg.clone());
     let f = Some(Framing::ByteStream);
-    let id = (0..=cfg.session_policy.limits.steady_attachments
-        + cfg.session_policy.limits.join_headroom)
+    let id = (0..=cfg.multipath.steady_attachments + cfg.multipath.join_headroom)
         .find_map(|_| {
             let id =
                 p.a.add_pipe(f, f, &PipeOptions::new(), RecordMode::Trusted, None, p.now)
@@ -1055,7 +1086,6 @@ fn a_deferred_join_keeps_its_abort_after_immediate_retirement() {
 }
 
 #[test]
-// HS-24a
 fn a_carrier_error_uses_the_cores_advanced_join_clock() {
     use zmux::{PipeError, PipeFailure};
 
@@ -1066,7 +1096,7 @@ fn a_carrier_error_uses_the_cores_advanced_join_clock() {
         if expired {
             // Advance only the core. The I/O error still carries the older
             // driver timestamp and the timer handler has not run.
-            p.a.set_pipe_unsent(core_pair::P0, 0, p.now + cfg.join_timeout);
+            p.a.set_pipe_unsent(core_pair::P0, 0, p.now + cfg.timeouts.join_timeout);
         }
         let kind = std::io::ErrorKind::UnexpectedEof;
         p.a.join_carrier_failed(id, kind, p.now);

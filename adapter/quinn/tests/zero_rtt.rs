@@ -37,12 +37,12 @@ fn provider() -> Arc<rustls::crypto::CryptoProvider> {
 
 fn early() -> Config {
     let mut c = Config::default();
-    c.early_data = EarlyData::default().with_carrier_early_data(true);
+    c.security.early_data = EarlyData::default().with_carrier_early_data(true);
     c
 }
 
 fn plain_early() -> Config {
-    use zmux::proto::params::TransportParameters;
+    use zmux::__private::params::TransportParameters;
 
     let mut config = early();
     config.test_hooks().transport_parameters = Some(TransportParameters {
@@ -58,18 +58,28 @@ fn plain_early() -> Config {
 /// Carrier early data in a session offering multipath (PSK joins).
 fn early_multipath() -> Config {
     let mut c = early();
-    c.session_policy.limits.steady_attachments = 4;
-    c.pipe_auth =
-        zmux::PipeAuth::psk(b"zero-rtt test pre-shared key 012".to_vec()).with_end_to_end();
+    c.multipath.steady_attachments = 4;
+    c.multipath.pipe_auth = zmux::PipeAuth {
+        psk: Some(zmux::JoinSecret::new(
+            b"zero-rtt test pre-shared key 012".to_vec(),
+        )),
+        end_to_end: true,
+        ..Default::default()
+    };
     c
 }
 
 /// Carrier early data in a single-pipe session offering resume.
 fn early_resume() -> Config {
     let mut c = early();
-    c.resume_timeout = Some(Duration::from_secs(5));
-    c.pipe_auth =
-        zmux::PipeAuth::psk(b"zero-rtt test pre-shared key 012".to_vec()).with_end_to_end();
+    c.multipath.resume_timeout = Some(Duration::from_secs(5));
+    c.multipath.pipe_auth = zmux::PipeAuth {
+        psk: Some(zmux::JoinSecret::new(
+            b"zero-rtt test pre-shared key 012".to_vec(),
+        )),
+        end_to_end: true,
+        ..Default::default()
+    };
     c
 }
 
@@ -131,7 +141,7 @@ fn client(t: &Tls, opts: &Options) -> quinn::Endpoint {
 /// A request and its echo over a new stream; returns whether the server's
 /// stream was replayable when it took it.
 async fn exchange(c: &Session, s: &Listener, msg: &[u8]) -> bool {
-    let (mut send, mut recv) = c.open_bi().await.unwrap();
+    let (mut send, mut recv) = c.open_bi(None).await.unwrap();
     send.write_all(msg).await.unwrap();
     send.finish().unwrap();
     let server = tokio::time::timeout(Duration::from_secs(5), s.accept())
@@ -178,24 +188,22 @@ async fn resumed_connections_send_and_accept_0rtt() {
     let addr = ep.local_addr().unwrap();
     let c_ep = client(&t, &opts);
     // A full handshake: the server's parameters are kept.
-    let (first, report) =
-        zmux_quinn::connect_with_report(&c_ep, addr, "localhost", &opts, plain_early())
-            .await
-            .unwrap();
+    let (first, report) = zmux_quinn::connect(&c_ep, addr, "localhost", &opts, plain_early())
+        .await
+        .unwrap();
     assert!(!report.sent() && report.accepted().is_none());
     assert!(!exchange(&first, &listener, b"first").await);
     assert!(memory.get("localhost").is_some());
-    first.close().await;
+    first.close(zmux::VarInt::ZERO, b"").await;
     // Resumed: the request goes as 0-RTT data.
-    let (second, report) =
-        zmux_quinn::connect_with_report(&c_ep, addr, "localhost", &opts, plain_early())
-            .await
-            .unwrap();
+    let (second, report) = zmux_quinn::connect(&c_ep, addr, "localhost", &opts, plain_early())
+        .await
+        .unwrap();
     // The handshake may complete before the application takes the stream.
     // Its current replayability is not evidence of whether 0-RTT was sent.
     exchange(&second, &listener, b"second, in 0-RTT").await;
     settled(&report, true);
-    second.close().await;
+    second.close(zmux::VarInt::ZERO, b"").await;
     listener.close();
     serving.await.unwrap();
 }
@@ -217,14 +225,13 @@ async fn zmux_family_cannot_authorize_0rtt() {
         let addr = ep.local_addr().unwrap();
         let c_ep = client(&t, &opts);
         for _ in 0..2 {
-            let (session, report) =
-                zmux_quinn::connect_with_report(&c_ep, addr, "localhost", &opts, config())
-                    .await
-                    .unwrap();
+            let (session, report) = zmux_quinn::connect(&c_ep, addr, "localhost", &opts, config())
+                .await
+                .unwrap();
             assert!(!report.sent());
             assert!(!exchange(&session, &listener, b"same family").await);
             assert!(memory.get("localhost").is_none());
-            session.close().await;
+            session.close(zmux::VarInt::ZERO, b"").await;
         }
         listener.close();
         serving.await.unwrap();
@@ -241,11 +248,11 @@ async fn rejected_0rtt_sent_again(cfg: fn() -> Config) {
     let (ep, listener, serving) = server(&t, &opts, cfg);
     let addr = ep.local_addr().unwrap();
     let c_ep = client(&t, &opts);
-    let first = zmux_quinn::connect(&c_ep, addr, "localhost", &opts, cfg())
+    let (first, _) = zmux_quinn::connect(&c_ep, addr, "localhost", &opts, cfg())
         .await
         .unwrap();
     exchange(&first, &listener, b"first").await;
-    first.close().await;
+    first.close(zmux::VarInt::ZERO, b"").await;
     first.closed().await;
     listener.close();
     serving.await.unwrap();
@@ -253,19 +260,19 @@ async fn rejected_0rtt_sent_again(cfg: fn() -> Config) {
     // The fresh server configuration cannot read the old ticket.
     ep.set_server_config(Some(server_config(&t, &opts)));
     let (listener2, serving) = serve(&ep, &opts, cfg);
-    let (second, report) = zmux_quinn::connect_with_report(&c_ep, addr, "localhost", &opts, cfg())
+    let (second, report) = zmux_quinn::connect(&c_ep, addr, "localhost", &opts, cfg())
         .await
         .unwrap();
     assert!(!exchange(&second, &listener2, b"sent again after the rejection").await);
     settled(&report, false);
-    second.close().await;
+    second.close(zmux::VarInt::ZERO, b"").await;
     listener2.close();
     serving.await.unwrap();
 }
 
 #[test]
 fn parameter_memory_capacity_forgets_the_oldest_name() {
-    let tp = zmux::proto::session::SessionCore::new(
+    let tp = zmux::__private::session::SessionCore::new(
         Config::default(),
         zmux::Role::Client,
         None,
@@ -361,29 +368,25 @@ async fn refused_carries_early_streams_once(cfg: fn() -> Config) {
         .with_plain_qmux_resumption();
     let ([(a_ep, a), (b_ep, b)], resumed) = sharing_servers(&t, &opts, cfg);
     let c_ep = client(&t, &opts);
-    let first = zmux_quinn::connect(&c_ep, a_ep.local_addr().unwrap(), "localhost", &opts, cfg())
-        .await
-        .unwrap();
+    let (first, _) =
+        zmux_quinn::connect(&c_ep, a_ep.local_addr().unwrap(), "localhost", &opts, cfg())
+            .await
+            .unwrap();
     exchange(&first, &a, b"first").await;
-    first.close().await;
+    first.close(zmux::VarInt::ZERO, b"").await;
     // `b` resumes the session of `a` and refuses its 0-RTT data.
-    let (second, report) = zmux_quinn::connect_with_report(
-        &c_ep,
-        b_ep.local_addr().unwrap(),
-        "localhost",
-        &opts,
-        cfg(),
-    )
-    .await
-    .unwrap();
+    let (second, report) =
+        zmux_quinn::connect(&c_ep, b_ep.local_addr().unwrap(), "localhost", &opts, cfg())
+            .await
+            .unwrap();
     // Streams written while 0-RTT is undecided: data and FIN, data and a
     // reset, data alone.
-    let (mut fin, mut fin_r) = second.open_bi().await.unwrap();
+    let (mut fin, mut fin_r) = second.open_bi(None).await.unwrap();
     fin.write_all(b"data then fin").await.unwrap();
     fin.finish().unwrap();
-    let (mut rst, _rst_r) = second.open_bi().await.unwrap();
+    let (mut rst, _rst_r) = second.open_bi(None).await.unwrap();
     rst.write_all(b"data then reset").await.unwrap();
-    let (mut open, mut open_r) = second.open_bi().await.unwrap();
+    let (mut open, mut open_r) = second.open_bi(None).await.unwrap();
     open.write_all(b"data, still open").await.unwrap();
     let server = tokio::time::timeout(Duration::from_secs(5), b.accept())
         .await
@@ -434,7 +437,7 @@ async fn refused_carries_early_streams_once(cfg: fn() -> Config) {
     assert_eq!(fin_r.read_to_end(16).await.unwrap(), b"ok");
     assert_eq!(open_r.read_to_end(16).await.unwrap(), b"ok");
     settled(&report, false);
-    second.close().await;
+    second.close(zmux::VarInt::ZERO, b"").await;
     tokio::time::timeout(Duration::from_secs(60), server.closed())
         .await
         .expect("the server did not see the close");
@@ -501,11 +504,11 @@ async fn prefix_ticket_refuses_quic_early_data_after_the_handshake() {
         let (endpoint, plain, serving) = server(&t, &opts, plain_early);
         let addr = endpoint.local_addr().unwrap();
         let client_ep = client(&t, &opts);
-        let one = zmux_quinn::connect(&client_ep, addr, "localhost", &opts, plain_early())
+        let (one, _) = zmux_quinn::connect(&client_ep, addr, "localhost", &opts, plain_early())
             .await
             .unwrap();
         exchange(&one, &plain, b"obtain a resumption ticket").await;
-        one.close().await;
+        one.close(zmux::VarInt::ZERO, b"").await;
         plain.close();
         serving.await.unwrap();
 
@@ -561,15 +564,22 @@ async fn prefix_ticket_refuses_quic_early_data_after_the_handshake() {
             .unwrap();
         let pipe = zmux_quinn::Carrier::new(resumed, &options)
             .unwrap()
-            .open_pipe_with_prefix(&token)
+            .open_pipe(&token)
             .await
             .unwrap();
-        let session = Session::connect(pipe, Config::default()).await.unwrap();
+        let session = Session::start(pipe, zmux::Role::Client, Config::default())
+            .await
+            .unwrap();
         assert_eq!(
-            protected.accept().await.unwrap().bound_prefix_principal(),
+            protected
+                .accept()
+                .await
+                .unwrap()
+                .security()
+                .bound_prefix_principal(),
             None
         );
-        session.close().await;
+        session.close(zmux::VarInt::ZERO, b"").await;
         service.stop_admission();
         service.admission_stopped().await;
         protected.close();
@@ -595,11 +605,11 @@ async fn the_session_configuration_sees_sni_and_alpn_in_0rtt() {
         "127.0.0.1:0".parse().unwrap(),
     )
     .unwrap();
-    let seen: Arc<std::sync::Mutex<Vec<Option<zmux::TlsState>>>> = Arc::default();
+    let seen: Arc<std::sync::Mutex<Vec<zmux::CarrierInfo>>> = Arc::default();
     let s = seen.clone();
     let mut limits = ListenerConfig::default();
-    limits.session_config = Some(zmux::SessionConfigFn::new(move |carrier| {
-        s.lock().unwrap().push(carrier.tls.clone());
+    limits.session_config = Some(zmux::SessionConfigFn::new(move |request| {
+        s.lock().unwrap().push(request.carrier.info.clone());
         Ok(None)
     }));
     let listener = Listener::new(plain_early(), limits).expect("valid listener configuration");
@@ -620,17 +630,15 @@ async fn the_session_configuration_sees_sni_and_alpn_in_0rtt() {
     let mut c_ep = quinn::Endpoint::client("127.0.0.1:0".parse().unwrap()).unwrap();
     c_ep.set_default_client_config(zmux_quinn::client_config(client_tls, &opts).unwrap());
     for msg in [&b"first"[..], b"second, in 0-RTT"] {
-        let (c, _) =
-            zmux_quinn::connect_with_report(&c_ep, addr, "localhost", &opts, plain_early())
-                .await
-                .unwrap();
+        let (c, _) = zmux_quinn::connect(&c_ep, addr, "localhost", &opts, plain_early())
+            .await
+            .unwrap();
         exchange(&c, &listener, msg).await;
-        c.close().await;
+        c.close(zmux::VarInt::ZERO, b"").await;
     }
     let seen = seen.lock().unwrap().clone();
     assert_eq!(seen.len(), 2);
     for tls in seen {
-        let tls = tls.expect("the carrier's handshake");
         assert_eq!(tls.server_name.as_deref(), Some("localhost"));
         assert_eq!(tls.alpn.as_deref(), Some(&b"zmux"[..]));
     }

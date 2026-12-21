@@ -38,7 +38,7 @@ impl SegmentProfile {
     /// unordered, overlapping or unrepresentable ranges.
     pub fn compile(budget: Budget, segments: Vec<Segment>) -> Result<Self, Error> {
         budget.validate().map_err(|e| err("range", e.to_string()))?;
-        let max = usize::try_from(zmux::proto::record::ZMUX_MAX_RECORD_SIZE + 8)
+        let max = usize::try_from(zmux::__private::record::ZMUX_MAX_RECORD_SIZE + 8)
             .map_err(|_| err("range", "native length is unrepresentable"))?;
         let mut end = 0;
         for segment in &segments {

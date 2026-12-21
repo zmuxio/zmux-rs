@@ -9,7 +9,7 @@ use std::task::{Context, Poll};
 
 use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
 use tokio_rustls::TlsStream;
-use tokio_rustls::rustls::{CommonState, ConnectionCommon, ProtocolVersion};
+use tokio_rustls::rustls::{CommonState, ConnectionCommon, ProtocolVersion, SideData};
 use zmux::{CarrierInfo, PipeIo, TlsState};
 
 /// Whether the carriers on a rustls connection meet the Bound contract
@@ -22,13 +22,35 @@ pub fn is_bound(conn: &CommonState) -> bool {
 }
 
 /// A tokio-rustls stream, client or server, as the shared connection holds it.
-trait Stream: AsyncRead + AsyncWrite + Send + Unpin {
+pub(super) trait Stream: AsyncRead + AsyncWrite + Send + Unpin {
+    fn poll_input(&mut self, cx: &mut Context<'_>, buf: &mut ReadBuf<'_>) -> Poll<io::Result<()>>;
     fn common(&self) -> &CommonState;
     fn tcp(&self) -> Option<&tokio::net::TcpStream>;
     fn export(&self, label: &[u8], context: &[u8], out: &mut [u8]) -> bool;
 }
 
 impl<IO: AsyncRead + AsyncWrite + Send + Unpin + 'static> Stream for TlsStream<IO> {
+    fn poll_input(&mut self, cx: &mut Context<'_>, buf: &mut ReadBuf<'_>) -> Poll<io::Result<()>> {
+        loop {
+            let polled = Pin::new(&mut *self).poll_read(cx, buf);
+            if polled.is_ready() || self.common().is_handshaking() {
+                return polled;
+            }
+            // Feed ciphertext to the same rustls connection. A partial
+            // record stays in its decoder until a future read.
+            match self {
+                TlsStream::Server(stream) => {
+                    let (io, conn) = stream.get_mut();
+                    std::task::ready!(feed_tcp(io, conn))?;
+                }
+                TlsStream::Client(stream) => {
+                    let (io, conn) = stream.get_mut();
+                    std::task::ready!(feed_tcp(io, conn))?;
+                }
+            }
+        }
+    }
+
     fn common(&self) -> &CommonState {
         self.get_ref().1
     }
@@ -52,6 +74,28 @@ impl<IO: AsyncRead + AsyncWrite + Send + Unpin + 'static> Stream for TlsStream<I
                 .export_keying_material(out, label, Some(context)),
         }
         .is_ok()
+    }
+}
+
+fn feed_tcp<Data: SideData>(
+    io: &dyn Any,
+    conn: &mut ConnectionCommon<Data>,
+) -> Poll<io::Result<()>> {
+    let Some(mut input) = io
+        .downcast_ref::<tokio::net::TcpStream>()
+        .and_then(zmux::__private::timer_input)
+    else {
+        return Poll::Pending;
+    };
+    match conn.read_tls(&mut input) {
+        Ok(0) => Poll::Pending,
+        Ok(_) => {
+            conn.process_new_packets()
+                .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))?;
+            Poll::Ready(Ok(()))
+        }
+        Err(e) if e.kind() == io::ErrorKind::WouldBlock => Poll::Pending,
+        Err(e) => Poll::Ready(Err(e)),
     }
 }
 
@@ -221,7 +265,7 @@ impl AsyncRead for TlsConnection {
         cx: &mut Context<'_>,
         buf: &mut ReadBuf<'_>,
     ) -> Poll<io::Result<()>> {
-        Pin::new(&mut **lock(&self.stream)).poll_read(cx, buf)
+        lock(&self.stream).poll_input(cx, buf)
     }
 }
 
@@ -313,7 +357,7 @@ impl TlsBinding {
             self.state.server_name.as_deref(),
             self.terminated_tls().is_some(),
             self.is_bound(),
-            zmux::CarrierExporter::new(move |label, context, out| {
+            zmux::adapter::CarrierExporter::new(move |label, context, out| {
                 binding.export(label, context, out)
             }),
         )
@@ -345,7 +389,7 @@ pub(crate) fn tls_info(
     server_name: Option<&str>,
     complete: bool,
     bound: bool,
-    exporter: zmux::CarrierExporter,
+    exporter: zmux::adapter::CarrierExporter,
 ) -> CarrierInfo {
     let mut info = CarrierInfo::new().with_server_name(server_name);
     info.alpn = alpn.map(Arc::from);
@@ -359,11 +403,82 @@ pub(crate) fn tls_info(
 }
 
 /// The exporter values zmux reads from `conn` now
-/// ([`zmux::CarrierExporter::snapshot`]), for a stream borrowed only for the
+/// ([`zmux::adapter::CarrierExporter::snapshot`]), for a stream borrowed only for the
 /// call.
-pub(crate) fn snapshot_exporter<D>(conn: &ConnectionCommon<D>) -> zmux::CarrierExporter {
-    zmux::CarrierExporter::snapshot(|label, context, out| {
+pub(crate) fn snapshot_exporter<D>(conn: &ConnectionCommon<D>) -> zmux::adapter::CarrierExporter {
+    zmux::adapter::CarrierExporter::snapshot(|label, context, out| {
         conn.export_keying_material(out, label.as_bytes(), Some(context))
             .is_ok()
     })
+}
+
+/// Socket input below a framing decoder. A pending read can bypass stale
+/// readiness only in the bounded input turn of the socket owner.
+#[doc(hidden)]
+pub struct Input<S>(pub S);
+
+impl<S: AsyncRead + Unpin + 'static> AsyncRead for Input<S> {
+    fn poll_read(
+        mut self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        buf: &mut ReadBuf<'_>,
+    ) -> Poll<io::Result<()>> {
+        use tokio::net::TcpStream;
+        loop {
+            let result = Pin::new(&mut self.0).poll_read(cx, buf);
+            if result.is_ready() || !zmux::__private::checking_input() {
+                return result;
+            }
+            // An HTTP host can hand us either half of tokio-rustls directly.
+            let io = &mut self.0 as &mut dyn Any;
+            if let Some(tcp) = io.downcast_ref::<TcpStream>() {
+                return zmux::__private::timer_input(tcp)
+                    .map_or(Poll::Pending, |i| i.poll_into(buf));
+            }
+            if let Some(tls) = io.downcast_mut::<TlsStream<TcpStream>>() {
+                return tls.poll_input(cx, buf);
+            }
+            if let Some(tls) = io.downcast_mut::<tokio_rustls::server::TlsStream<TcpStream>>() {
+                let (tcp, conn) = tls.get_mut();
+                std::task::ready!(feed_tcp(tcp, conn))?;
+            } else if let Some(tls) =
+                io.downcast_mut::<tokio_rustls::client::TlsStream<TcpStream>>()
+            {
+                let (tcp, conn) = tls.get_mut();
+                std::task::ready!(feed_tcp(tcp, conn))?;
+            } else {
+                return Poll::Pending;
+            }
+        }
+    }
+}
+
+impl<S: AsyncWrite + Unpin> AsyncWrite for Input<S> {
+    fn poll_write(
+        mut self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        buf: &[u8],
+    ) -> Poll<io::Result<usize>> {
+        Pin::new(&mut self.0).poll_write(cx, buf)
+    }
+
+    fn poll_flush(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        Pin::new(&mut self.0).poll_flush(cx)
+    }
+
+    fn poll_shutdown(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        Pin::new(&mut self.0).poll_shutdown(cx)
+    }
+
+    fn poll_write_vectored(
+        mut self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        bufs: &[io::IoSlice<'_>],
+    ) -> Poll<io::Result<usize>> {
+        Pin::new(&mut self.0).poll_write_vectored(cx, bufs)
+    }
+
+    fn is_write_vectored(&self) -> bool {
+        self.0.is_write_vectored()
+    }
 }

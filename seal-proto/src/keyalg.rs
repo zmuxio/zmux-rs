@@ -2,7 +2,7 @@
 //! pin and a verdict name a key. A new algorithm is a new row of the table.
 
 use libcrux_ml_dsa::ml_dsa_44;
-use zmux::proto::seal::{SHA256, put_varint};
+use zmux::__private::seal::{SHA256, put_varint};
 
 /// A `KeyId`: SHA-256 of a key with its `KeyAlg`.
 pub type KeyId = [u8; 32];

@@ -1,4 +1,4 @@
-//! Held attachments (MULTIPATH Section 9.1) sans IO: two cores joined by
+//! Held attachments sans IO: two cores joined by
 //! in-memory pipes on a paused clock, every frame each end puts on each
 //! pipe decoded at the carrier exit and counted by type.
 
@@ -13,9 +13,9 @@ use std::time::Duration;
 mod mp_net;
 
 use mp_net::{A, B, MpNet, Observe};
-use zmux::proto::frame::{Dir, Frame, Gates};
-use zmux::proto::record::{Event as Rec, RecordReader};
-use zmux::proto::session::{
+use zmux::__private::frame::{Dir, Frame, Gates};
+use zmux::__private::record::{Event as Rec, RecordReader};
+use zmux::__private::session::{
     Config, CoreEvent, PipeAuth, PipeError, PipeId, PipeOptions, PipeUpdate, Scheduler, State,
     StreamKey,
 };
@@ -99,16 +99,20 @@ type Net = MpNet<Seen, Vec<StreamKey>>;
 
 fn config(edit: &impl Fn(&mut Config)) -> Config {
     let mut c = Config::default();
-    c.session_policy.limits.steady_attachments = 16;
-    c.pipe_auth = PipeAuth::psk(*b"0123456789abcdef0123456789abcdef").with_end_to_end();
-    c.scheduler = Scheduler::SpreadRoundRobin;
-    c.max_idle_timeout = Some(Duration::from_secs(120));
-    c.initial_stream_receive_window = 16 << 20;
-    c.initial_connection_receive_window = 24 << 20;
-    c.send_buffer = 64 << 20;
-    c.probation = None;
-    c.liveness.probe_jitter = 0.0;
-    c.liveness.keep_alive_period = None;
+    c.multipath.steady_attachments = 16;
+    c.multipath.pipe_auth = PipeAuth {
+        psk: Some(zmux::JoinSecret::new(*b"0123456789abcdef0123456789abcdef")),
+        end_to_end: true,
+        ..Default::default()
+    };
+    c.scheduling.scheduler = Scheduler::SpreadRoundRobin;
+    c.timeouts.max_idle_timeout = Some(Duration::from_secs(120));
+    c.windows.initial_stream_receive_window = 16 << 20;
+    c.windows.initial_connection_receive_window = 24 << 20;
+    c.windows.send_buffer = 64 << 20;
+    c.scheduling.probation = None;
+    c.scheduling.liveness.probe_jitter = 0.0;
+    c.scheduling.liveness.keep_alive_period = None;
     edit(&mut c);
     c
 }
@@ -170,7 +174,13 @@ impl Net {
     }
 
     fn hold(&mut self, side: usize, pipe: u64, hold: bool) -> Result<(), PipeError> {
-        self.ends[side].set_pipe_hold(PipeId::new(pipe), hold)
+        self.ends[side].update_pipe(
+            PipeId::new(pipe),
+            &PipeUpdate {
+                hold: zmux::Change::Set(hold),
+                ..Default::default()
+            },
+        )
     }
 
     fn held(&self, side: usize, pipe: u64) -> (bool, bool, bool) {
@@ -232,7 +242,7 @@ fn a_held_attachment_carries_only_keepalive_frames_both_ways() {
         .find(|m| m.pipes.contains(&PipeId::new(2)))
         .unwrap();
     assert_eq!(m.held, vec![PipeId::new(2)]);
-    assert_eq!(m.covered, zmux::proto::session::Directions::NONE);
+    assert_eq!(m.covered, zmux::__private::session::Directions::NONE);
     assert!(n.events[A].iter().any(|e| matches!(
         e,
         CoreEvent::PipeHold { pipe, held: true, .. } if *pipe == PipeId::new(2)
@@ -244,8 +254,8 @@ fn a_held_pipe_is_probed_while_the_session_is_idle() {
     // Idle probes every 30 s; standby probing off: a held pipe is still
     // probed at the default standby_probe cadence.
     let mut n = two_pipes(|c| {
-        c.liveness.probe_interval = Some(Duration::from_secs(30));
-        c.liveness.standby_probe = None;
+        c.scheduling.liveness.probe_interval = Some(Duration::from_secs(30));
+        c.scheduling.liveness.standby_probe = None;
     });
     n.hold(A, 2, true).unwrap();
     n.run_for(50);
@@ -299,7 +309,7 @@ fn ordinary_join_observation_follows_its_original_writer() {
     let stream = core.open(Dir::Bidi).unwrap();
     core.write(stream, b"ordinary output on the bootstrap pipe")
         .unwrap();
-    let mut out = zmux::proto::session::TransmitBuf::default();
+    let mut out = zmux::__private::session::TransmitBuf::default();
     core.poll_transmit(pipe, n.now, &mut out);
     let bytes = out.stream_len();
     assert!(bytes > 2);
@@ -322,7 +332,7 @@ fn ordinary_join_observation_follows_its_original_writer() {
 
 #[test]
 fn holding_the_last_serving_pipe_suspends_and_release_resumes() {
-    let mut n = net(|c| c.resume_timeout = Some(Duration::from_secs(30)));
+    let mut n = net(|c| c.multipath.resume_timeout = Some(Duration::from_secs(30)));
     let pipe = PipeId::new(0);
     let core = &mut n.ends[A];
     core.set_shaper(Some(std::sync::Arc::new(
@@ -331,7 +341,7 @@ fn holding_the_last_serving_pipe_suspends_and_release_resumes() {
     .unwrap();
     let stream = core.open(Dir::Bidi).unwrap();
     core.write(stream, b"before suspend").unwrap();
-    let mut out = zmux::proto::session::TransmitBuf::default();
+    let mut out = zmux::__private::session::TransmitBuf::default();
     core.poll_transmit(pipe, n.now, &mut out);
     let bytes = out.stream_len();
     assert!(bytes > 0);
@@ -416,14 +426,20 @@ fn frames_in_flight_when_the_hold_takes_effect_are_processed_and_counted() {
 fn hold_needs_multipath() {
     // Without pipe authentication the session is not multipath.
     let mut c = Config::default();
-    c.pipe_auth = PipeAuth::default();
+    c.multipath.pipe_auth = PipeAuth::default();
     let mut n = Net::new(c.clone(), c, Vec::new());
     for _ in 0..8 {
         n.step(usize::MAX);
     }
     assert!(!n.ends[A].is_multipath());
     assert!(matches!(
-        n.ends[A].set_pipe_hold(PipeId::new(0), true),
+        n.ends[A].update_pipe(
+            PipeId::new(0),
+            &PipeUpdate {
+                hold: zmux::Change::Set(true),
+                ..Default::default()
+            }
+        ),
         Err(PipeError::NotNegotiated)
     ));
 }
@@ -556,7 +572,7 @@ fn a_hold_does_not_settle_on_a_pipe_that_goes_away() {
 
 #[test]
 fn a_hold_is_confirmed_again_after_a_suspension() {
-    let mut n = two_pipes(|c| c.resume_timeout = Some(Duration::from_secs(30)));
+    let mut n = two_pipes(|c| c.multipath.resume_timeout = Some(Duration::from_secs(30)));
     n.hold(A, 2, true).unwrap();
     n.run_for(300);
     assert!(n.settled(A, 2).unwrap());

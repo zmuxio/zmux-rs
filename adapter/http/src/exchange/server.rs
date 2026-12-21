@@ -31,7 +31,7 @@ use crate::body::{Gathered, PipeBody, ReplayBody, read_to};
 /// carrier into one pipe handed to its [`Listener`]. Cheap to clone; all
 /// clones share the carriers.
 ///
-/// Serve it with [`crate::serve`] and the other serve functions
+/// Serve it with [`crate::Endpoint::serve`] and the other serve functions
 /// ([`Options::with_exchange`](crate::Options::with_exchange)), which
 /// route requests whose path starts with the fixed part of
 /// [`ExchangeOptions::path`] or `ExchangeOptions::down_path` here, or call
@@ -62,7 +62,7 @@ struct Shared {
     window: i64,
     /// The listener's handshake timeout: the rest of an authenticated body
     /// arrives within it.
-    handshake: Duration,
+    handshake: Option<Duration>,
     /// The `Content-Length` of a request, in the body encoding.
     bodies: std::ops::RangeInclusive<usize>,
     /// The length of the authentication header in the body encoding.
@@ -299,12 +299,17 @@ impl ExchangeServer {
         };
         // The request's slots from its arrival; none for a closed listener,
         // which still authenticates the request to answer GONE.
-        let entry = match s.listener.adapter().enter(peer, Some(source)) {
+        let mut entry = match s.listener.adapter().enter(peer, Some(source)) {
             Some(e) => Some(e),
             None if s.listener.adapter().is_closed() => None,
             None => {
                 return Ok(crate::server::status(http::StatusCode::SERVICE_UNAVAILABLE));
             }
+        };
+        // A request that may be a new carrier's is refused at the limit.
+        let reserve = |entry: &mut Option<Entry>, bytes| match entry {
+            Some(entry) => entry.reserve_memory(bytes),
+            None => adapter.reserve_memory(bytes),
         };
         let reject = |entry: Option<Entry>, status| {
             if let Some(e) = entry {
@@ -321,7 +326,7 @@ impl ExchangeServer {
 
         // The authentication header, and nothing more, within the
         // listener's first-record timeout as the request arrived.
-        let Ok(raw_charge) = adapter.reserve_memory(len as u64 + PIECE_COST as u64) else {
+        let Ok(raw_charge) = reserve(&mut entry, len as u64 + PIECE_COST as u64) else {
             return reject(entry, http::StatusCode::SERVICE_UNAVAILABLE);
         };
         let mut read = Gathered::new(len);
@@ -366,7 +371,7 @@ impl ExchangeServer {
             &mut body,
             &mut read,
             len,
-            clock.sleep_until(clock.now().checked_add(s.handshake)),
+            clock.sleep_until(s.handshake.and_then(|t| clock.now().checked_add(t))),
         )
         .await
             && read.len() == len;
@@ -378,7 +383,7 @@ impl ExchangeServer {
                 super::BodyEncoding::Binary => Some(rest),
                 super::BodyEncoding::Base64 => {
                     // The decoder's output fits inside the encoded length.
-                    let Ok(grant) = adapter.reserve_memory(rest.len() as u64 + PIECE_COST as u64)
+                    let Ok(grant) = reserve(&mut entry, rest.len() as u64 + PIECE_COST as u64)
                     else {
                         return reject(entry, http::StatusCode::SERVICE_UNAVAILABLE);
                     };
@@ -408,7 +413,7 @@ impl ExchangeServer {
             super::BodyEncoding::Binary => 2 * payload_space + wire::RESPONSE_HEAD as u64,
             super::BodyEncoding::Base64 => 2 * payload_space + 3 * binary_space,
         } + 2 * PIECE_COST as u64;
-        let Ok(response_charge) = adapter.reserve_memory(response_space) else {
+        let Ok(response_charge) = reserve(&mut entry, response_space) else {
             return reject(entry, http::StatusCode::SERVICE_UNAVAILABLE);
         };
         let mut creation = None;
@@ -707,7 +712,7 @@ impl Shared {
         self: &Arc<Self>,
         cid: CarrierId,
         key: Key,
-        (entry, head): Arrival,
+        (mut entry, head): Arrival,
     ) -> Result<Arc<Carrier>, u8> {
         let o = &self.options;
         let carrier = {
@@ -724,11 +729,11 @@ impl Shared {
                 entry.release();
                 return Err(BUSY);
             }
-            let Ok(carrier) = Carrier::new(cid, key, Arc::downgrade(self), o, &self.listener)
-            else {
+            let Ok(memory) = entry.reserve_memory(Carrier::space(o)) else {
                 entry.release();
                 return Err(BUSY);
             };
+            let carrier = Carrier::new(cid, key, Arc::downgrade(self), o, (&self.listener, memory));
             let c = Arc::new(carrier);
             t.live.insert(cid, c.clone());
             c
@@ -1099,19 +1104,9 @@ impl Carrier {
         key: Key,
         server: Weak<Shared>,
         o: &ExchangeOptions,
-        listener: &Listener,
-    ) -> io::Result<Self> {
-        // UP payload roots own their grants. Keep room for the queue and
-        // tree entries, including an out-of-order run moved into the queue.
-        let up = (o.up_store as u64)
-            .saturating_mul(4)
-            .saturating_add(4 * PIECE_COST as u64);
-        let down = (o.down_piece_size() as u64)
-            .saturating_mul(2)
-            .saturating_add(2 * PIECE_COST as u64)
-            .saturating_mul(o.down_window.max(1).saturating_add(2));
-        let memory = listener.adapter().reserve_memory(up.saturating_add(down))?;
-        Ok(Self {
+        (listener, memory): (&Listener, MemoryCharge),
+    ) -> Self {
+        Self {
             clock: listener.adapter().clock_domain().clone(),
             worker: std::sync::OnceLock::new(),
             cid,
@@ -1134,7 +1129,21 @@ impl Carrier {
             }),
             changed: Notify::new(),
             ended: Notify::new(),
-        })
+        }
+    }
+
+    /// What a carrier may hold, charged to the listener as it is made.
+    fn space(o: &ExchangeOptions) -> u64 {
+        // UP payload roots own their grants. Keep room for the queue and
+        // tree entries, including an out-of-order run moved into the queue.
+        let up = (o.up_store as u64)
+            .saturating_mul(4)
+            .saturating_add(4 * PIECE_COST as u64);
+        let down = (o.down_piece_size() as u64)
+            .saturating_mul(2)
+            .saturating_add(2 * PIECE_COST as u64)
+            .saturating_mul(o.down_window.max(1).saturating_add(2));
+        up.saturating_add(down)
     }
 
     fn lock(&self) -> MutexGuard<'_, State> {
@@ -1536,8 +1545,7 @@ mod tests {
     }
 
     #[tokio::test]
-    // HS-15, HS-17
-    // HS-17. Discarding a response without a header receipt closes the pending takeover.
+    // Discarding a response without a header receipt closes the pending takeover.
     async fn a_new_exchange_routes_fallback_and_takeover_once() {
         use tokio::io::AsyncReadExt;
         for verdict in ["fallback", "takeover", "discard"] {
@@ -1747,19 +1755,47 @@ mod tests {
         assert!(!read.load(Ordering::Relaxed), "the body was read");
     }
 
+    /// What [`Carrier::new`] takes of `listener`.
+    fn reserved(listener: &Listener, o: &ExchangeOptions) -> MemoryCharge {
+        let space = Carrier::space(o);
+        listener.adapter().reserve_memory(space).unwrap()
+    }
+
+    /// Too little memory for a new carrier's request, or for the carrier,
+    /// refuses it at a limit.
     #[tokio::test]
-    async fn the_body_is_unread_when_its_workspace_cannot_be_reserved() {
-        let mut limits = zmux::ListenerConfig::default();
-        limits.memory_budget = Some(zmux::MemoryBudget::new(Some(1)));
-        let listener = Listener::new(zmux::Config::default(), limits).unwrap();
-        let server =
-            ExchangeServer::new(&listener, ExchangeOptions::default().with_psk(*b"test PSK"))
-                .unwrap();
-        let nonce = NONCES.fetch_add(1, Ordering::Relaxed).to_be_bytes();
-        let (_, req) = request(&[2; 16], Kind::Up, 0, 0, wire::unix_time(), nonce, b"x");
-        assert_unread_503(&server, req, None).await;
-        assert_eq!(server.carriers(), 0);
-        assert!(listener.adapter().reserve_memory(1).is_ok());
+    async fn a_carrier_without_memory_is_refused() {
+        let options = ExchangeOptions::default().with_psk(*b"test PSK");
+        for admit in [false, true] {
+            for budget in [1, Carrier::space(&options)] {
+                let mut limits = zmux::ListenerConfig::default();
+                limits.memory_budget = Some(zmux::MemoryBudget::new(Some(budget)));
+                if admit {
+                    limits.admission = Some(zmux::Admission::new(0, |_, _| {
+                        zmux::AdmissionVerdict::accept(0)
+                    }));
+                }
+                let listener = Listener::new(zmux::Config::default(), limits).unwrap();
+                let server = ExchangeServer::new(&listener, options.clone()).unwrap();
+                let nonce = NONCES.fetch_add(1, Ordering::Relaxed).to_be_bytes();
+                let (_, req) = request(&[2; 16], Kind::Up, 0, 0, wire::unix_time(), nonce, b"x");
+                if budget == 1 {
+                    assert_unread_503(&server, req, None).await;
+                } else {
+                    let answer = server.handle(req, None, &PairField::default()).await;
+                    drop(answer.unwrap_or_else(|_| panic!("handed back")));
+                }
+                assert_eq!(server.carriers(), 0);
+                let s = listener.stats();
+                let a = &s.admission;
+                assert_eq!(
+                    (s.refused, s.setup_failures, a.handshake_failed, a.closed),
+                    (1, 0, 0, 0),
+                    "{admit}, {budget}"
+                );
+                assert!(listener.adapter().reserve_memory(1).is_ok());
+            }
+        }
     }
 
     #[tokio::test]
@@ -1888,13 +1924,17 @@ mod tests {
                 });
             }
         });
-        let client = crate::connect_exchange(&addr.to_string(), &options, zmux::Config::default())
-            .await
-            .unwrap();
+        let client = async {
+            let pipe = crate::dial_exchange(&addr.to_string(), &options)
+                .map_err(|e| zmux::ConnectError::Io(Arc::new(e)))?;
+            zmux::Session::start(pipe, zmux::Role::Client, zmux::Config::default()).await
+        }
+        .await
+        .unwrap();
         let session = listener.accept().await.unwrap();
         let client_pipe = client.pipe(zmux::PipeId::new(0)).unwrap();
         let server_pipe = session.pipe(zmux::PipeId::new(0)).unwrap();
-        client.close().await;
+        client.close(zmux::VarInt::ZERO, b"").await;
         tokio::time::timeout(Duration::from_secs(8), seen)
             .await
             .unwrap()
@@ -1980,9 +2020,9 @@ mod tests {
         let (clock, domain) = crate::test_clock::ManualClock::domain(Duration::from_secs(120));
         let mut timers = clock.registrations();
         let mut limits = zmux::ListenerConfig::default();
-        limits.handshake_timeout = wait;
+        limits.limits.handshake_timeout = Some(wait);
         let mut config = zmux::Config::default();
-        config.clock_domain = domain.clone();
+        config.runtime.clock_domain = domain.clone();
         let listener = Listener::new(config, limits).expect("valid listener configuration");
         let server =
             ExchangeServer::new(&listener, ExchangeOptions::default().with_psk(*b"test PSK"))
@@ -2129,7 +2169,7 @@ mod tests {
         let mut limits = zmux::ListenerConfig::default();
         limits.limits.first_record_timeout = wait;
         let mut config = zmux::Config::default();
-        config.clock_domain = domain;
+        config.runtime.clock_domain = domain;
         let listener = Listener::new(config, limits).expect("valid listener configuration");
         let server =
             ExchangeServer::new(&listener, ExchangeOptions::default().with_psk(*b"test PSK"))
@@ -2231,15 +2271,22 @@ mod tests {
             .await
             .unwrap();
         let addr = tcp.local_addr().unwrap().to_string();
-        let serving = tokio::spawn(crate::serve(
-            listener.clone(),
-            tcp,
-            crate::Options::default().with_exchange(exchange.clone()),
-        ));
+        let serving = tokio::spawn(
+            crate::Endpoint::new(
+                listener.clone(),
+                crate::Options::default().with_exchange(exchange.clone()),
+            )
+            .unwrap()
+            .serve(tcp),
+        );
         tokio::time::timeout(Duration::from_secs(8), async {
-            let client = crate::connect_exchange(&addr, &opts, zmux::Config::default())
-                .await
-                .unwrap();
+            let client = async {
+                let pipe = crate::dial_exchange(&addr, &opts)
+                    .map_err(|e| zmux::ConnectError::Io(Arc::new(e)))?;
+                zmux::Session::start(pipe, zmux::Role::Client, zmux::Config::default()).await
+            }
+            .await
+            .unwrap();
             let session = listener.accept().await.unwrap();
             let pipe = session.pipe(zmux::PipeId::new(0)).unwrap();
             let cid = *lock(&exchange.inner.table).live.keys().next().unwrap();
@@ -2260,7 +2307,7 @@ mod tests {
                     .poll(&mut Context::from_waker(Waker::noop()))
                     .is_pending()
             );
-            client.close().await;
+            client.close(zmux::VarInt::ZERO, b"").await;
             session.closed().await;
             while exchange.carriers() != 0 {
                 tokio::task::yield_now().await;
@@ -2469,20 +2516,17 @@ mod tests {
         let (clock, domain) = crate::test_clock::ManualClock::domain(Duration::ZERO);
         let mut timers = clock.registrations();
         let mut config = zmux::Config::default();
-        config.clock_domain = domain.clone();
+        config.runtime.clock_domain = domain.clone();
         let listener = Listener::new(config, zmux::ListenerConfig::default()).unwrap();
         let options = ExchangeOptions::default().with_psk(*b"test PSK");
         let cid = [3; 16];
-        let carrier = Arc::new(
-            Carrier::new(
-                cid,
-                Key::new(b"test PSK", &cid),
-                Weak::new(),
-                &options,
-                &listener,
-            )
-            .unwrap(),
-        );
+        let carrier = Arc::new(Carrier::new(
+            cid,
+            Key::new(b"test PSK", &cid),
+            Weak::new(),
+            &options,
+            (&listener, reserved(&listener, &options)),
+        ));
         let idle = tokio::spawn(carrier.clone().watch_idle());
         assert_eq!(
             timers.recv().await.unwrap(),
@@ -2504,9 +2548,13 @@ mod tests {
         let mut o = ExchangeOptions::default().with_psk(*b"test PSK");
         o.down_piece = zmux::Cap::Fixed(64);
         let cid = [3; 16];
-        let carrier = Arc::new(
-            Carrier::new(cid, Key::new(b"test PSK", &cid), Weak::new(), &o, &listener).unwrap(),
-        );
+        let carrier = Arc::new(Carrier::new(
+            cid,
+            Key::new(b"test PSK", &cid),
+            Weak::new(),
+            &o,
+            (&listener, reserved(&listener, &o)),
+        ));
         let mut w = DownWriter(carrier.clone());
         let mut cx = Context::from_waker(Waker::noop());
         let count = || carrier.lock().unsent();

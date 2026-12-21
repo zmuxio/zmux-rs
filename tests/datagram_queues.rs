@@ -11,8 +11,8 @@
 use std::time::{Duration, Instant};
 
 use bytes::Bytes;
-use zmux::proto::frame::Dir;
-use zmux::proto::session::{Config, Role, SessionCore};
+use zmux::__private::frame::Dir;
+use zmux::__private::session::{Config, Role, SessionCore};
 
 #[path = "common/core_pair.rs"]
 mod core_pair;
@@ -45,7 +45,8 @@ fn a_datagram_from_opaque_bytes_uses_a_funded_private_root() {
     let storage = Bytes::from(vec![42; 128 * 1024]);
     let body = storage.slice(..16 * 1024);
     let original = body.as_ptr();
-    p.a.send_datagram(body, true, p.now).unwrap();
+    p.a.try_send_datagram(body, zmux::DatagramSendOptions::default(), true, p.now)
+        .unwrap();
     assert!(storage.is_unique());
     assert_eq!(p.a.stats().memory.datagram_backing, 16 * 1024);
     p.a.poll_transmit(core_pair::P0, p.now, &mut p.out);
@@ -56,10 +57,15 @@ fn a_datagram_from_opaque_bytes_uses_a_funded_private_root() {
 
 #[test]
 fn the_send_queue_keeps_the_newest() {
-    let mut p = pair(config(|c| c.datagram_send_queue = 2), config(|_| {}));
+    let mut p = pair(config(|c| c.datagram.send_queue = 2), config(|_| {}));
     for i in 0..3u8 {
-        p.a.send_datagram(Bytes::from(vec![i]), true, p.now)
-            .unwrap();
+        p.a.try_send_datagram(
+            Bytes::from(vec![i]),
+            zmux::DatagramSendOptions::default(),
+            true,
+            p.now,
+        )
+        .unwrap();
     }
     assert!(p.a.datagram_queue_full());
     p.pump();
@@ -72,10 +78,15 @@ fn the_send_queue_keeps_the_newest() {
 
 #[test]
 fn the_receive_queue_keeps_the_newest() {
-    let mut p = pair(config(|_| {}), config(|c| c.datagram_receive_queue = 2));
+    let mut p = pair(config(|_| {}), config(|c| c.datagram.receive_queue = 2));
     for i in 0..3u8 {
-        p.a.send_datagram(Bytes::from(vec![i]), true, p.now)
-            .unwrap();
+        p.a.try_send_datagram(
+            Bytes::from(vec![i]),
+            zmux::DatagramSendOptions::default(),
+            true,
+            p.now,
+        )
+        .unwrap();
     }
     p.pump();
     assert_eq!(
@@ -89,15 +100,22 @@ fn the_receive_queue_keeps_the_newest() {
 fn the_stream_queue_keeps_the_newest() {
     let mut p = pair(
         config(|_| {}),
-        config(|c| c.datagram_stream_queue = Some(2)),
+        config(|c| c.datagram.stream_queue = Some(2)),
     );
     let k = p.a.open(Dir::Bidi).unwrap();
     p.a.write(k, b"x").unwrap();
     p.pump();
     let s = p.b.accept(Dir::Bidi).unwrap().expect("opened");
     for i in 0..3u8 {
-        p.a.send_stream_datagram(k, 0, Bytes::from(vec![i]), true, p.now)
-            .unwrap();
+        p.a.try_send_stream_datagram(
+            k,
+            0,
+            Bytes::from(vec![i]),
+            zmux::DatagramSendOptions::default(),
+            true,
+            p.now,
+        )
+        .unwrap();
     }
     p.pump();
     let got: Vec<_> = std::iter::from_fn(|| p.b.recv_stream_datagram(s, p.now).unwrap()).collect();
@@ -110,15 +128,22 @@ fn the_stream_queue_keeps_the_newest() {
 #[test]
 fn the_stream_queue_default_and_unbounded() {
     for (bound, kept) in [(Some(0), 32), (None, 40)] {
-        let set = |c: &mut Config| c.datagram_stream_queue = bound;
+        let set = |c: &mut Config| c.datagram.stream_queue = bound;
         let mut p = pair(config(set), config(set));
         let k = p.a.open(Dir::Bidi).unwrap();
         p.a.write(k, b"x").unwrap();
         p.pump();
         let s = p.b.accept(Dir::Bidi).unwrap().expect("opened");
         for i in 0..40u8 {
-            p.a.send_stream_datagram(k, 0, Bytes::from(vec![i]), true, p.now)
-                .unwrap();
+            p.a.try_send_stream_datagram(
+                k,
+                0,
+                Bytes::from(vec![i]),
+                zmux::DatagramSendOptions::default(),
+                true,
+                p.now,
+            )
+            .unwrap();
         }
         p.pump();
         let got = std::iter::from_fn(|| p.b.recv_stream_datagram(s, p.now).unwrap()).count();
@@ -130,9 +155,9 @@ fn the_stream_queue_default_and_unbounded() {
 #[test]
 fn the_stream_bytes_zero_is_the_default() {
     let set = |c: &mut Config| {
-        c.datagram_stream_queue = None;
-        c.datagram_send_queue = 1000;
-        c.datagram_config_mut().stream_receive_bytes = Some(0);
+        c.datagram.stream_queue = None;
+        c.datagram.send_queue = 1000;
+        c.datagram.stream_receive_bytes = Some(0);
     };
     let mut p = pair(config(set), config(set));
     let k = p.a.open(Dir::Bidi).unwrap();
@@ -140,10 +165,11 @@ fn the_stream_bytes_zero_is_the_default() {
     p.pump();
     let s = p.b.accept(Dir::Bidi).unwrap().expect("opened");
     for i in 0..600u16 {
-        p.a.send_stream_datagram(
+        p.a.try_send_stream_datagram(
             k,
             0,
             Bytes::from(vec![i.to_le_bytes()[0]; 1000]),
+            zmux::DatagramSendOptions::default(),
             true,
             p.now,
         )
@@ -157,10 +183,15 @@ fn the_stream_bytes_zero_is_the_default() {
 
 #[test]
 fn the_receive_bytes_bound_the_session_queue() {
-    let mut p = pair(config(|_| {}), config(|c| c.datagram_receive_bytes = 100));
+    let mut p = pair(config(|_| {}), config(|c| c.datagram.receive_bytes = 100));
     for i in 0..3u8 {
-        p.a.send_datagram(Bytes::from(vec![i; 60]), true, p.now)
-            .unwrap();
+        p.a.try_send_datagram(
+            Bytes::from(vec![i; 60]),
+            zmux::DatagramSendOptions::default(),
+            true,
+            p.now,
+        )
+        .unwrap();
     }
     p.pump();
     assert_eq!(received(&mut p.b, p.now), [Bytes::from(vec![2; 60])]);
@@ -176,21 +207,33 @@ fn to_an_unread_stream(b: Config, n: u8, len: usize) -> (Vec<(u64, Bytes)>, u64)
     p.pump();
     let s = p.b.accept(Dir::Bidi).unwrap().expect("opened");
     for i in 0..n {
-        p.a.send_stream_datagram(k, 0, Bytes::from(vec![i; len]), true, p.now)
-            .unwrap();
+        p.a.try_send_stream_datagram(
+            k,
+            0,
+            Bytes::from(vec![i; len]),
+            zmux::DatagramSendOptions::default(),
+            true,
+            p.now,
+        )
+        .unwrap();
     }
     p.pump();
     // Mix both queue types within the same session budget.
-    let whole = p.b.config().datagram_receive_bytes.min(1000);
-    p.a.send_datagram(Bytes::from(vec![0xee; whole]), true, p.now)
-        .unwrap();
+    let whole = p.b.config().datagram.receive_bytes.min(1000);
+    p.a.try_send_datagram(
+        Bytes::from(vec![0xee; whole]),
+        zmux::DatagramSendOptions::default(),
+        true,
+        p.now,
+    )
+    .unwrap();
     p.pump();
     assert_eq!(received(&mut p.b, p.now), [Bytes::from(vec![0xee; whole])]);
     let got = std::iter::from_fn(|| p.b.recv_stream_datagram(s, p.now).unwrap()).collect();
     (got, p.b.stats().datagrams_dropped_recv)
 }
 
-/// N18: a stream's datagram queue is bounded by its own bytes as well as
+/// A stream's datagram queue is bounded by its own bytes as well as
 /// its count, the oldest making room, each drop counted; unlimited bytes
 /// leave the count and session limit in force.
 #[test]
@@ -198,8 +241,8 @@ fn the_stream_bytes_bound_each_stream_queue() {
     let kib4 = 4 * 1024;
     let (got, dropped) = to_an_unread_stream(
         config(|c| {
-            c.datagram_config_mut().stream_receive_bytes = Some(16 * 1024);
-            c.datagram_receive_bytes = 64 * 1024;
+            c.datagram.stream_receive_bytes = Some(16 * 1024);
+            c.datagram.receive_bytes = 64 * 1024;
         }),
         10,
         kib4,
@@ -210,8 +253,8 @@ fn the_stream_bytes_bound_each_stream_queue() {
 
     let (got, dropped) = to_an_unread_stream(
         config(|c| {
-            c.datagram_config_mut().stream_receive_bytes = None;
-            c.datagram_receive_bytes = 64 * 1024;
+            c.datagram.stream_receive_bytes = None;
+            c.datagram.receive_bytes = 64 * 1024;
         }),
         10,
         kib4,
@@ -221,7 +264,7 @@ fn the_stream_bytes_bound_each_stream_queue() {
 
     // A datagram larger than the bound alone is kept alone.
     let (got, dropped) = to_an_unread_stream(
-        config(|c| c.datagram_config_mut().stream_receive_bytes = Some(1000)),
+        config(|c| c.datagram.stream_receive_bytes = Some(1000)),
         2,
         1500,
     );
@@ -237,9 +280,9 @@ fn the_stream_bytes_bound_each_stream_queue() {
 #[test]
 fn zero_is_not_a_queue_size() {
     let sets: [fn(&mut Config); 3] = [
-        |c| c.datagram_send_queue = 0,
-        |c| c.datagram_receive_queue = 0,
-        |c| c.datagram_receive_bytes = 0,
+        |c| c.datagram.send_queue = 0,
+        |c| c.datagram.receive_queue = 0,
+        |c| c.datagram.receive_bytes = 0,
     ];
     for set in sets {
         let r = SessionCore::new(config(set), Role::Client, None, Instant::now());
@@ -259,8 +302,15 @@ fn releasing_the_receiving_part_drops_the_streams_datagrams() {
     p.pump();
     let s = p.b.accept(Dir::Bidi).unwrap().expect("opened");
     for i in 0..2u8 {
-        p.a.send_stream_datagram(k, 0, Bytes::from(vec![i]), true, p.now)
-            .unwrap();
+        p.a.try_send_stream_datagram(
+            k,
+            0,
+            Bytes::from(vec![i]),
+            zmux::DatagramSendOptions::default(),
+            true,
+            p.now,
+        )
+        .unwrap();
     }
     p.pump();
     assert_eq!(p.b.stream_stats(s).unwrap().datagrams_received, 2);
@@ -270,8 +320,15 @@ fn releasing_the_receiving_part_drops_the_streams_datagrams() {
     assert_eq!(p.b.recv_stream_datagram(s, p.now).unwrap(), None);
     assert_eq!(p.b.stats().datagrams_dropped_recv, 2);
     // A later one is dropped on arrival.
-    p.a.send_stream_datagram(k, 0, Bytes::from_static(b"late"), true, p.now)
-        .unwrap();
+    p.a.try_send_stream_datagram(
+        k,
+        0,
+        Bytes::from_static(b"late"),
+        zmux::DatagramSendOptions::default(),
+        true,
+        p.now,
+    )
+    .unwrap();
     p.pump();
     assert_eq!(p.b.recv_stream_datagram(s, p.now).unwrap(), None);
     assert_eq!(p.b.stats().datagrams_dropped_recv, 3);
@@ -287,8 +344,8 @@ fn a_stream_queue_read_late_drops_by_sojourn() {
     let mut p = pair(
         config(|_| {}),
         config(|c| {
-            c.datagram_stream_queue = Some(1000);
-            c.datagram_config_mut().stream_receive_bytes = None;
+            c.datagram.stream_queue = Some(1000);
+            c.datagram.stream_receive_bytes = None;
         }),
     );
     let k = p.a.open(Dir::Bidi).unwrap();
@@ -296,8 +353,15 @@ fn a_stream_queue_read_late_drops_by_sojourn() {
     p.pump();
     let s = p.b.accept(Dir::Bidi).unwrap().expect("opened");
     for i in 0..100u8 {
-        p.a.send_stream_datagram(k, 0, Bytes::from(vec![i]), true, p.now)
-            .unwrap();
+        p.a.try_send_stream_datagram(
+            k,
+            0,
+            Bytes::from(vec![i]),
+            zmux::DatagramSendOptions::default(),
+            true,
+            p.now,
+        )
+        .unwrap();
         p.pump();
         p.now += Duration::from_millis(1);
     }
@@ -315,4 +379,40 @@ fn a_stream_queue_read_late_drops_by_sojourn() {
     );
     assert_eq!(dropped, 100 - got.len() as u64);
     assert_eq!(got.last(), Some(&99), "the last one is kept");
+}
+
+#[test]
+fn ended_handles_keep_queued_datagrams() {
+    let mut p = pair(config(|_| {}), config(|c| c.max_incoming_streams = 1));
+    let k = p.a.open(Dir::Bidi).unwrap();
+    p.a.write(k, b"a").unwrap();
+    p.pump();
+    let s = p.b.accept(Dir::Bidi).unwrap().unwrap();
+    p.a.try_send_stream_datagram(
+        k,
+        0,
+        Bytes::from_static(b"old"),
+        zmux::DatagramSendOptions::default(),
+        true,
+        p.now,
+    )
+    .unwrap();
+    p.pump();
+    p.a.finish(k).unwrap();
+    p.b.finish(s).unwrap();
+    p.pump();
+    assert_eq!(p.b.read(s, &mut [0]).unwrap(), Some((1, true)));
+    p.pump();
+    let next = p.a.open(Dir::Bidi).unwrap();
+    p.a.write(next, b"b").unwrap();
+    p.pump();
+    let new = p.b.accept(Dir::Bidi).unwrap().unwrap();
+    assert_eq!(p.b.recv_stream_datagram(new, p.now).unwrap(), None);
+    assert_eq!(
+        p.b.recv_stream_datagram(s, p.now).unwrap(),
+        Some((0, Bytes::from_static(b"old")))
+    );
+    assert_eq!(p.b.stream_stats(s).unwrap().datagram_bytes_received, 3);
+    p.b.release(s);
+    assert!(p.b.stream_stats(s).is_none());
 }

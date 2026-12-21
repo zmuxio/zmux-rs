@@ -28,22 +28,24 @@ use std::time::{Duration, Instant};
 
 use bytes::Bytes;
 use serde_json::{Value, json};
-use zmux::proto::error::{APPLICATION_ERRORS, TRANSPORT_ERRORS};
-use zmux::proto::frame::{Dir, Priority};
-use zmux::proto::keys::lane_key_eq;
-use zmux::proto::listener::{
+use zmux::__private::error::{APPLICATION_ERRORS, TRANSPORT_ERRORS};
+use zmux::__private::frame::Gates;
+use zmux::__private::frame::{Dir, Priority};
+use zmux::__private::keys::lane_key_eq;
+use zmux::__private::listener::{
     CarrierId, Classified, Entered, ListenerConfig, ListenerCore, Paired, Slot, source_name,
 };
-use zmux::proto::params::{Features, Role, TransportParameters};
-use zmux::proto::record::{self, Framing};
-use zmux::proto::seal::{self, join as seal_join};
-use zmux::proto::session::{
+use zmux::__private::params::{Features, Role, TransportParameters};
+use zmux::__private::record::{self, Framing};
+use zmux::__private::seal::{self, join as seal_join};
+use zmux::__private::session::{
     ClaimedHello, Config, ConfirmedJoin, CoreEvent, DEFAULT_OVERFLOW_DELAY, DatagramError,
     JoinStep, LaneAccept, LaneId, OpenError, OpenedHello, PeerCarrier, PipeAuth, PipeEnd,
     PipeError, PipeHalf, PipeId, PipeOptions, PipeWrite, Preamble, Redundancy, Scheduler,
     SessionCore, SessionError, State, StreamError, StreamKey, Transmit, TransmitBuf,
 };
-use zmux::proto::{Gates, VarInt, varint};
+use zmux::__private::varint;
+use zmux::VarInt;
 
 use crate::model::{
     Call, CarrierHandshake, CloseSpec, ClosedHow, Direction, DownHow, EarlyVerdict, ErrorSpace,
@@ -102,8 +104,7 @@ struct PipeIo {
     acceptor: Option<seal_join::Unconfirmed>,
     reply_in: Vec<u8>,
     framing: Option<Framing>,
-    /// The carrier's handshake, while it is pending (SPEC.md 6.1, carrier
-    /// handshake completion), with the peer's bytes the adapter buffers
+    /// The carrier's handshake, while it is pending, with the peer's bytes the adapter buffers
     /// meanwhile (and how they were chunked).
     handshake: Option<CarrierHandshake>,
     /// Bytes waiting for the carrier's handshake, and whether they are
@@ -147,9 +148,9 @@ struct Carrier {
     /// A Hello held until establishment or the join keys.
     waiting: Option<Vec<u8>>,
     pause_authorization: bool,
-    authorization: Option<Box<zmux::proto::session::PeerJoin>>,
+    authorization: Option<Box<zmux::__private::session::PeerJoin>>,
     /// An Unconfirmed carrier's join; the carrier's bytes until Confirmed.
-    join: Option<Box<zmux::proto::session::PeerJoin>>,
+    join: Option<Box<zmux::__private::session::PeerJoin>>,
     buf: Vec<u8>,
     msgs: Vec<Vec<u8>>,
     /// The scripted peer's handshake.
@@ -159,6 +160,8 @@ struct Carrier {
     reply: Option<Vec<u8>>,
     decision: Option<bool>,
     outcome: Option<&'static str>,
+    /// The end of its first record's interval, until that arrives.
+    first_by: Option<Instant>,
     /// Its handshake timeout.
     deadline: Option<Instant>,
     /// Closed by the local endpoint without writing.
@@ -172,12 +175,19 @@ struct Carrier {
     /// out to be, once accepted, with its unconsumed bytes.
     lane: Option<LaneId>,
     inbuf: Vec<u8>,
-    /// The pipe of the join it accepted (TRACES.md 5.1: steps name the
+    /// The pipe of the join it accepted (steps name the
     /// carrier by it), Unconfirmed until `pipe` is set.
     join_pipe: Option<u64>,
     /// A carrier whose handshake is pending: the listener's slot it holds
     /// meanwhile, its pairing token and source, and the bytes buffered.
     pending: Option<Box<PendingHandshake>>,
+}
+
+impl Carrier {
+    /// Whether the listener has the carrier and no first record of it yet.
+    fn awaits_first(&self) -> bool {
+        self.id.is_some() && self.pipe.is_none() && self.deadline.is_none()
+    }
 }
 
 /// A listener carrier before its handshake completed: it counts against the
@@ -229,9 +239,10 @@ struct EpochPeer {
 }
 
 fn pipe_auth(a: &crate::model::PipeAuth) -> PipeAuth {
-    a.psk
-        .as_ref()
-        .map_or_else(PipeAuth::none, |p| PipeAuth::psk(p.0.clone()))
+    a.psk.as_ref().map_or_else(PipeAuth::default, |p| PipeAuth {
+        psk: Some(zmux::JoinSecret::new(p.0.clone())),
+        ..Default::default()
+    })
 }
 
 fn policy(name: &str) -> Result<Scheduler, String> {
@@ -245,8 +256,8 @@ fn policy(name: &str) -> Result<Scheduler, String> {
     })
 }
 
-fn state_name(s: zmux::proto::session::DirectionState) -> PipeStateName {
-    use zmux::proto::session::{DirectionState as D, InboundState as I, OutboundState as O};
+fn state_name(s: zmux::__private::session::DirectionState) -> PipeStateName {
+    use zmux::__private::session::{DirectionState as D, InboundState as I, OutboundState as O};
     match s {
         D::Outbound(O::Joining) | D::Inbound(I::Joining) => PipeStateName::Joining,
         D::Outbound(O::Active) => PipeStateName::Active,
@@ -342,18 +353,18 @@ impl Runner {
 
         let mut config = Config::default();
         // Exchanges start only when a trace asks for one.
-        config.epoch_policy = zmux::proto::session::EpochPolicy::MANUAL;
+        config.security.epoch_policy = zmux::__private::session::EpochPolicy::MANUAL;
         // A trace's 0 (and an absent keep-alive or idle timeout) is off.
         let period = |ms: u64| (ms != 0).then(|| Duration::from_millis(ms));
         if let Some(ms) = cfg.handshake_timeout {
-            config.handshake_timeout = Some(Duration::from_millis(ms));
+            config.timeouts.handshake_timeout = Some(Duration::from_millis(ms));
         }
-        config.liveness.keep_alive_period = period(cfg.keep_alive_period.unwrap_or(0));
-        config.max_idle_timeout = period(tp.max_idle_timeout.unwrap_or(0));
+        config.scheduling.liveness.keep_alive_period = period(cfg.keep_alive_period.unwrap_or(0));
+        config.timeouts.max_idle_timeout = period(tp.max_idle_timeout.unwrap_or(0));
         config.enable_datagrams = cfg.enable_datagrams.unwrap_or(false);
-        config.peer_quality = cfg.peer_quality.unwrap_or(false);
+        config.scheduling.peer_quality = cfg.peer_quality.unwrap_or(false);
         if let Some(d) = &hooks.datagram {
-            let datagrams = config.datagram_config_mut();
+            let datagrams = &mut config.datagram;
             if let Some(window) = d.window {
                 datagrams.dedup_window = window;
             }
@@ -375,7 +386,7 @@ impl Runner {
             None => zmux::UniCredit::Limit(tp_uni),
         };
         if let Some(m) = cfg.max_pipes {
-            config.session_policy.limits.steady_attachments = m;
+            config.multipath.steady_attachments = m;
         }
         // The test-mode sender : the ETA choice,
         // no probation, no redundant copies, standby pipes probed at 15 s.
@@ -390,19 +401,19 @@ impl Runner {
             Some(other) => return Err(format!("unknown sender {other}")),
         }
         if let Some(s) = &cfg.scheduler {
-            config.scheduler = policy(s)?;
+            config.scheduling.scheduler = policy(s)?;
         }
         if let Some(a) = &cfg.pipe_auth {
-            config.pipe_auth = pipe_auth(a);
+            config.multipath.pipe_auth = pipe_auth(a);
         }
         if cfg.declared_end_to_end.unwrap_or(true) {
-            config.pipe_auth = config.pipe_auth.clone().with_end_to_end();
+            config.multipath.pipe_auth.end_to_end = true;
         }
         if let Some(c) = &tp.zmux_session_crypto {
-            config.session_crypto = c.clone();
+            config.security.session_crypto = c.clone();
         }
         let modes = cfg.record_modes.clone().unwrap_or_default();
-        config.allow_record_mode = Some(zmux::proto::session::AllowRecordMode::new(
+        config.security.allow_record_mode = Some(zmux::__private::session::AllowRecordMode::new(
             move |_, m, _| {
                 let name = match m {
                     seal::RecordMode::Sealed => "sealed",
@@ -413,36 +424,39 @@ impl Runner {
                 modes.iter().any(|x| x == name)
             },
         ));
-        config.resume_timeout = cfg.resume_timeout.map(Duration::from_millis);
+        config.multipath.resume_timeout = cfg.resume_timeout.map(Duration::from_millis);
         if let Some(f) = cfg.suspect_floor {
-            config.liveness.suspect_floor = Duration::from_millis(f);
+            config.scheduling.liveness.suspect_floor = Duration::from_millis(f);
         }
-        config.liveness.dead_timeout = cfg.dead_timeout.map_or(zmux::DeadTimeout::Auto, |t| {
-            zmux::DeadTimeout::After(Duration::from_millis(t))
-        });
-        config.probation = match cfg.probation.flatten() {
+        config.scheduling.liveness.dead_timeout =
+            cfg.dead_timeout.map_or(zmux::DeadTimeout::Auto, |t| {
+                zmux::DeadTimeout::After(Duration::from_millis(t))
+            });
+        config.scheduling.probation = match cfg.probation.flatten() {
             None => Some(zmux::Cap::Auto),
             Some(0) => None,
             Some(ms) => Some(zmux::Cap::Fixed(Duration::from_millis(ms))),
         };
         if let Some(d) = cfg.overflow_delay {
-            config.overflow_delay = d.map_or(DEFAULT_OVERFLOW_DELAY, Duration::from_millis);
+            config.scheduling.overflow_delay =
+                d.map_or(DEFAULT_OVERFLOW_DELAY, Duration::from_millis);
         }
         if let Some(r) = &cfg.redundancy {
-            config.redundancy = match r.as_str() {
+            config.scheduling.redundancy = match r.as_str() {
                 "urgent" => Redundancy::Urgent,
                 "off" => Redundancy::Off,
                 other => return Err(format!("unknown redundancy {other}")),
             };
         }
         if let Some(p) = cfg.standby_probe {
-            config.liveness.standby_probe = period(p);
+            config.scheduling.liveness.standby_probe = period(p);
         }
         if let Some(j) = cfg.probe_jitter {
-            config.liveness.probe_jitter = j;
+            config.scheduling.liveness.probe_jitter = j;
         }
         if let Some(e) = &cfg.early_data {
-            config.early_data = zmux::EarlyData::default().with_carrier_early_data(e.replayable);
+            config.security.early_data =
+                zmux::EarlyData::default().with_carrier_early_data(e.replayable);
         }
         if trace.steps.iter().any(|s| {
             matches!(
@@ -453,14 +467,14 @@ impl Runner {
                 }
             )
         }) {
-            config.early_data.carrier_early_data = true;
+            config.security.early_data.carrier_early_data = true;
         }
         if let Some(m) = &tp.zmux_multipath {
             config.test_hooks().locator = m.locator.as_bytes().to_vec();
         }
 
         if let Some(cap) = hooks.unconfirmed_cap {
-            config.session_policy.limits.pending_peer_joins = usize::try_from(cap)
+            config.multipath.pending_peer_joins = usize::try_from(cap)
                 .ok()
                 .and_then(std::num::NonZeroUsize::new)
                 .ok_or("unconfirmed_cap")?;
@@ -632,7 +646,7 @@ impl Runner {
                         // The simulated carrier takes each batch whole at
                         // once, and says so as a driver does: the core's
                         // hand-off and linger follow what carriers took.
-                        self.session.pipe_written(at, bytes.len() as u64, now);
+                        self.session.pipe_written(at, stream_len, now);
                     }
                     self.decode_out(id, lane, &bytes, &lens, stream_len)?;
                     if let Some(infos) = infos
@@ -690,7 +704,7 @@ impl Runner {
     fn scheduling_oracle(
         &mut self,
         id: u64,
-        infos: &[zmux::proto::session::PipeStats],
+        infos: &[zmux::__private::session::PipeStats],
         before: usize,
     ) -> Result<(), String> {
         let stream_bytes: usize = self.pipes[&id].out.all[before..]
@@ -707,10 +721,10 @@ impl Runner {
         let others = || {
             infos.iter().filter(move |i| {
                 i.pipe.get() != id
-                    && i.outbound == Some(zmux::proto::session::OutboundState::Active)
+                    && i.outbound == Some(zmux::__private::session::OutboundState::Active)
             })
         };
-        if me.outbound == Some(zmux::proto::session::OutboundState::Joining)
+        if me.outbound == Some(zmux::__private::session::OutboundState::Joining)
             && let Some(o) = others().next()
         {
             return Err(format!(
@@ -917,7 +931,7 @@ impl Runner {
         let now = self.now();
         self.session.receive_message(
             PipeId::new(id),
-            zmux::proto::ReceivedRecord::copy_from_slice(m),
+            zmux::__private::ReceivedRecord::copy_from_slice(m),
             now,
         );
         self.drain_events();
@@ -927,7 +941,7 @@ impl Runner {
     fn advance(&mut self, ms: u64) -> Result<(), String> {
         let target = self.ms + ms;
         loop {
-            let due = [self.session.poll_timeout(), self.listener.poll_timeout()]
+            let due = [self.session.poll_timeout(), self.first_records_due()]
                 .into_iter()
                 .flatten()
                 .min()
@@ -941,7 +955,7 @@ impl Runner {
                     self.flush()?;
                     // A timer at the same instant may stay armed; avoid a
                     // busy loop on an unchanged deadline.
-                    let again = [self.session.poll_timeout(), self.listener.poll_timeout()]
+                    let again = [self.session.poll_timeout(), self.first_records_due()]
                         .into_iter()
                         .flatten()
                         .min()
@@ -964,16 +978,21 @@ impl Runner {
         Ok(())
     }
 
+    /// The next end of a first record's interval.
+    fn first_records_due(&self) -> Option<Instant> {
+        let waiting = self.carriers.values().filter(|c| c.awaits_first());
+        waiting.filter_map(|c| c.first_by).min()
+    }
+
     fn listener_timeouts(&mut self, now: Instant) {
-        for id in self.listener.expired(now) {
-            for c in self.carriers.values_mut() {
-                if c.id == Some(id) && c.pipe.is_none() {
-                    c.rejected = true;
-                    c.outcome = Some("reject");
-                    c.waiting = None;
-                    c.join = None;
-                    c.id = None;
-                }
+        for c in self.carriers.values_mut() {
+            if c.awaits_first()
+                && c.first_by.is_some_and(|at| now >= at)
+                && let Some(id) = c.id.take()
+            {
+                self.listener.done(id);
+                c.rejected = true;
+                c.outcome = Some("reject");
             }
         }
     }
@@ -1082,7 +1101,8 @@ impl Runner {
         match self.listener.enter(src) {
             // Nothing stalls here, so no carrier is evicted.
             Entered::Taken { slot, .. } => {
-                c.id = Some(self.listener.open(Some(slot), framing, now));
+                c.id = Some(self.listener.open(Some(slot), framing));
+                c.first_by = now.checked_add(self.listener.config().limits.first_record_timeout);
             }
             Entered::SourceFull | Entered::Full => c.rejected = true,
         }
@@ -1296,7 +1316,7 @@ impl Runner {
         let c = &self.carriers[name];
         PeerCarrier {
             setup: c.id,
-            sources: zmux::CarrierHalfSources::default(),
+            sources: zmux::adapter::CarrierHalfSources::default(),
             inbound: c.can_read.then_some(c.framing),
             outbound: c.can_write.then_some(c.framing),
             looped: false,
@@ -1344,12 +1364,13 @@ impl Runner {
         let allowed = self
             .session
             .config()
+            .security
             .allow_record_mode
             .clone()
             .is_none_or(|f| {
                 matches!(
                     f.allows(
-                        &zmux::proto::session::RecordPolicyInput::default(),
+                        &zmux::__private::session::RecordPolicyInput::default(),
                         join.mode(),
                         None,
                     ),
@@ -1367,7 +1388,7 @@ impl Runner {
         self.claim_peer_hello(name, join);
     }
 
-    fn claim_peer_hello(&mut self, name: &str, mut join: Box<zmux::proto::session::PeerJoin>) {
+    fn claim_peer_hello(&mut self, name: &str, mut join: Box<zmux::__private::session::PeerJoin>) {
         let now = self.now();
         if self.carriers[name]
             .deadline
@@ -1465,7 +1486,12 @@ impl Runner {
         }
         let pipe = join.pipe().id;
         let direction = join.pipe().direction;
-        let confirmed = self.session.confirm_join(*join, &carrier, now);
+        let confirmed = self.session.confirm_join(
+            *join,
+            &carrier,
+            &zmux::__private::session::CarrierPayment::default(),
+            now,
+        );
         self.drain_events();
         match confirmed {
             ConfirmedJoin::Attached { .. } => {
@@ -1487,6 +1513,7 @@ impl Runner {
                 }
             }
             ConfirmedJoin::Refused
+            | ConfirmedJoin::Unfunded(_)
             | ConfirmedJoin::Close
             | ConfirmedJoin::AuthorizationChanged
             | ConfirmedJoin::UnknownSource => {
@@ -1544,7 +1571,7 @@ impl Runner {
             .or_insert_with(|| f.clone());
         let hx = |k: &str| crate::support::hex(f[k].as_str().unwrap_or(""));
         let (share, locator) = (hx("share"), hx("locator"));
-        let body = zmux::proto::frame::SessionEpoch {
+        let body = zmux::__private::frame::SessionEpoch {
             phase: wire::epoch_phase(&phase),
             epoch,
             share: &share,
@@ -1613,8 +1640,8 @@ impl Runner {
             (their, own, their_set, own_set)
         };
         let encoded = seal::session_crypto(&i_set, &r_set).expect("sets");
-        let key = self.session.config().pipe_auth.psk_bytes();
-        let secret = zmux::proto::keys::session_secret(&i_nonce, &r_nonce, &[], key);
+        let key = self.session.config().multipath.pipe_auth.psk_bytes();
+        let secret = zmux::__private::keys::session_secret(&i_nonce, &r_nonce, &[], key);
         (secret.to_vec(), encoded)
     }
 
@@ -1787,7 +1814,7 @@ impl Runner {
                 if *via == Some(crate::model::Via::Lane) {
                     // A new stream the peer opened on connection `conn`.
                     let name = carrier.clone().ok_or("lane pipe_up without a carrier")?;
-                    let id = self.listener.open_stream(framing, now);
+                    let id = self.listener.open_stream(framing);
                     self.carriers.insert(
                         name,
                         Carrier {
@@ -1809,6 +1836,7 @@ impl Runner {
                             reply: None,
                             decision: None,
                             outcome: None,
+                            first_by: None,
                             deadline: None,
                             rejected: false,
                             pairing: None,
@@ -1856,7 +1884,7 @@ impl Runner {
                         if pipe == 0 && *kind == CarrierHandshake::Seal {
                             // A first pipe over the secure carrier.
                             self.session
-                                .debug_secure_first_pipe(zmux::proto::seal::RecordMode::Sealed);
+                                .debug_secure_first_pipe(seal::RecordMode::Sealed);
                         }
                         let p = self.pipe_mut(pipe);
                         p.handshake = Some(*kind);
@@ -1899,6 +1927,7 @@ impl Runner {
                     reply: None,
                     decision: None,
                     outcome: None,
+                    first_by: None,
                     deadline: None,
                     rejected: false,
                     pairing: None,
@@ -2203,7 +2232,7 @@ impl Runner {
                     let mut frames: Vec<Value> = Vec::new();
                     let mut b = payload.frames().unwrap_or_default();
                     while !b.is_empty() {
-                        let (f, n) = zmux::proto::frame::Frame::decode(b, &gates)
+                        let (f, n) = zmux::__private::frame::Frame::decode(b, &gates)
                             .map_err(|e| format!("first batch: {e}"))?;
                         frames.push(wire::frame_json(&f));
                         b = &b[n..];
@@ -2402,8 +2431,8 @@ impl Runner {
                                         group.respond(offer_share).map_err(|e| e.to_string())?;
                                     let offer_body =
                                         self.epochs.local_last[&("offer".into(), *epoch)].0.clone();
-                                    let body = zmux::proto::frame::SessionEpoch {
-                                        phase: zmux::proto::frame::EpochPhase::Answer,
+                                    let body = zmux::__private::frame::SessionEpoch {
+                                        phase: zmux::__private::frame::EpochPhase::Answer,
                                         epoch: *epoch,
                                         share: &share,
                                         locator: &locator.0,
@@ -2418,7 +2447,7 @@ impl Runner {
                         }
                         (p, _) => return Err(format!("peer_epoch phase {p}")),
                     };
-                    let f = zmux::proto::frame::SessionEpoch {
+                    let f = zmux::__private::frame::SessionEpoch {
                         phase: wire::epoch_phase(phase),
                         epoch: *epoch,
                         share: &share,
@@ -2428,8 +2457,9 @@ impl Runner {
                     if let Some(kex) = derive {
                         self.epochs.offers.insert(*epoch, (kex, f.body()));
                     }
-                    let mut buf = vec![0; zmux::proto::frame::Frame::SessionEpoch(f).encoded_len()];
-                    zmux::proto::frame::Frame::SessionEpoch(f)
+                    let mut buf =
+                        vec![0; zmux::__private::frame::Frame::SessionEpoch(f).encoded_len()];
+                    zmux::__private::frame::Frame::SessionEpoch(f)
                         .encode(&mut buf)
                         .map_err(|e| e.to_string())?;
                     self.epochs.written.insert(key, buf.clone());
@@ -2638,7 +2668,7 @@ impl Runner {
                 let Some(p) = self.pipes.get(pipe) else {
                     // A carrier that accepted the join of this pipe and was
                     // closed while Unconfirmed, before the pipe had state
-                    // (an eviction, TRACES.md 5.1).
+                    // (an eviction).
                     let c = self
                         .carriers
                         .values()
@@ -2878,15 +2908,21 @@ impl Runner {
                 let r = match &a.stream {
                     Some(st) => {
                         let key = self.key(st)?;
-                        self.session.send_stream_datagram(
+                        self.session.try_send_stream_datagram(
                             key,
                             a.context.unwrap_or(0),
                             data,
+                            zmux::DatagramSendOptions::default(),
                             true,
                             self.now(),
                         )
                     }
-                    None => self.session.send_datagram(data, true, self.now()),
+                    None => self.session.try_send_datagram(
+                        data,
+                        zmux::DatagramSendOptions::default(),
+                        true,
+                        self.now(),
+                    ),
                 };
                 match r {
                     Ok(()) => ok,
@@ -2987,24 +3023,67 @@ impl Runner {
                 let p = PipeId::new(a.pipe);
                 let r = (|| {
                     if let Some(v) = a.send_priority {
-                        s.set_pipe_send_priority(p, v)?;
+                        s.update_pipe(
+                            p,
+                            &zmux::PipeUpdate {
+                                send_priority: v.map_or(zmux::Change::Clear, zmux::Change::Set),
+                                ..Default::default()
+                            },
+                        )?;
                     }
                     if let Some(v) = a.send_standby {
-                        s.set_pipe_send_standby(p, v)?;
+                        s.update_pipe(
+                            p,
+                            &zmux::PipeUpdate {
+                                send_standby: v.map_or(zmux::Change::Clear, zmux::Change::Set),
+                                ..Default::default()
+                            },
+                        )?;
                     }
                     // The request: one PIPE_STATUS for the call.
                     let standby = a.receive_standby.or(a.standby);
                     match (a.receive_priority, standby) {
-                        (Some(v), Some(b)) => s.set_pipe_receive_status(p, b, v)?,
-                        (Some(v), None) => s.set_pipe_receive_priority(p, v)?,
-                        (None, Some(b)) => s.set_pipe_receive_standby(p, b)?,
+                        (Some(v), Some(b)) => s.update_pipe(
+                            p,
+                            &zmux::PipeUpdate {
+                                receive_standby: zmux::Change::Set(b),
+                                receive_priority: zmux::Change::Set(v),
+                                ..Default::default()
+                            },
+                        )?,
+                        (Some(v), None) => s.update_pipe(
+                            p,
+                            &zmux::PipeUpdate {
+                                receive_priority: zmux::Change::Set(v),
+                                ..Default::default()
+                            },
+                        )?,
+                        (None, Some(b)) => s.update_pipe(
+                            p,
+                            &zmux::PipeUpdate {
+                                receive_standby: zmux::Change::Set(b),
+                                ..Default::default()
+                            },
+                        )?,
                         (None, None) => {}
                     }
                     if let Some(v) = a.standby {
-                        s.set_pipe_send_standby(p, Some(v))?;
+                        s.update_pipe(
+                            p,
+                            &zmux::PipeUpdate {
+                                send_standby: zmux::Change::Set(v),
+                                ..Default::default()
+                            },
+                        )?;
                     }
                     if let Some(v) = a.weight {
-                        s.set_pipe_weight(p, v)?;
+                        s.update_pipe(
+                            p,
+                            &zmux::PipeUpdate {
+                                weight: zmux::Change::Set(v),
+                                ..Default::default()
+                            },
+                        )?;
                     }
                     Ok(())
                 })();
@@ -3022,7 +3101,7 @@ impl Runner {
                         Err(e) => stream_error(&e),
                     }
                 } else {
-                    self.session.set_scheduler(p);
+                    self.session.set_scheduler(zmux::Direction::Send, p);
                     ok
                 }
             }
@@ -3125,13 +3204,13 @@ fn session_fields(e: &SessionError) -> (ErrorSpace, Value, bool) {
         // Locally, CONNECTION_CLOSE(ZMUX_RESUME_TIMEOUT) (the resume deadline passed).
         SessionError::ResumeTimeout { .. } => (
             ErrorSpace::Transport,
-            json!(zmux::proto::TransportErrorCode::ZMUX_RESUME_TIMEOUT.0),
+            json!(zmux::TransportErrorCode::ZMUX_RESUME_TIMEOUT.0),
             false,
         ),
         // CONNECTION_CLOSE(ZMUX_RESUME_FAILED), sent or received.
         SessionError::ResumeFailed { remote, .. } => (
             ErrorSpace::Transport,
-            json!(zmux::proto::TransportErrorCode::ZMUX_RESUME_FAILED.0),
+            json!(zmux::TransportErrorCode::ZMUX_RESUME_FAILED.0),
             *remote,
         ),
         other => (ErrorSpace::Local, json!(format!("{other:?}")), false),
@@ -3465,7 +3544,7 @@ fn frame_matches(pattern: &Value, frame: &Value) -> bool {
             let grease = params.iter().any(|p| {
                 p["id"]
                     .as_u64()
-                    .is_some_and(zmux::proto::params::is_grease_id)
+                    .is_some_and(zmux::__private::params::is_grease_id)
             });
             if !grease {
                 return false;

@@ -35,9 +35,10 @@ type TransformFn = dyn Fn(PipeIo, &PipeHint) -> Pin<Box<dyn Future<Output = io::
 ///
 /// The result keeps the carrier's kind: the same halves (directions) and
 /// framing as the carrier given, or the carrier is closed; its
-/// [`crate::CarrierKind`] is set to the carrier's. An error, a result of
-/// another kind or the bound closes the carrier and counts as a setup
-/// failure ([`crate::ListenerStats::setup_failures`]).
+/// [`crate::CarrierKind`] is set to the carrier's. An error or a result of
+/// another kind closes the carrier and counts as a setup failure
+/// ([`crate::ListenerStats::setup_failures`]), the bound as a timeout
+/// ([`crate::ListenerStats::timed_out`]).
 ///
 /// A layer over a carrier, here or wherever a carrier is wrapped, must
 /// make each write on the carrier it returns exactly one write on the

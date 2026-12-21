@@ -89,7 +89,7 @@ pub async fn serve_sessions(listener: Listener) {
 ///
 /// The failed step's error, as text.
 pub async fn ping(session: &Session) -> Result<String, String> {
-    let (mut send, mut recv) = session.open_bi().await.map_err(|e| e.to_string())?;
+    let (mut send, mut recv) = session.open_bi(None).await.map_err(|e| e.to_string())?;
     send.write_all(b"ping").await.map_err(|e| e.to_string())?;
     send.finish().map_err(|e| e.to_string())?;
     let got = recv.read_to_end(1 << 16).await.map_err(|e| e.to_string())?;

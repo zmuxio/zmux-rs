@@ -63,7 +63,7 @@ pub struct MemberSnapshot {
     pub complete: bool,
     /// Graceful removal of at least one attachment has started.
     pub draining: bool,
-    /// Its held attachments (MULTIPATH Section 9.1): kept and probed, but
+    /// Its held attachments: kept and probed, but
     /// covering no direction.
     pub held: Vec<super::PipeId>,
 }
@@ -116,7 +116,9 @@ impl Directions {
 /// A view of one session's local limits and occupancy.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 #[non_exhaustive]
-pub struct CapacitySnapshot {
+pub struct CapacitySnapshot<M = Vec<MemberSnapshot>> {
+    /// Members observed together with the limits.
+    pub members: M,
     /// Observation watermark for change notification.
     pub observed: u64,
     /// Local protocol slots reserved by work that has not submitted a Join.
@@ -149,7 +151,7 @@ pub struct CapacitySnapshot {
     pub covered: Directions,
     /// Covered directions which have settled.
     pub stable: Directions,
-    /// Unretired held attachments (MULTIPATH Section 9.1), counted apart:
+    /// Unretired held attachments, counted apart:
     /// they cover no direction.
     pub held_attachments: usize,
 }
@@ -186,12 +188,15 @@ impl Default for CapacityLimits {
 impl CapacityLimits {
     pub(super) fn validate(self) -> Result<(), InvalidConfig> {
         if self.steady_attachments == 0 {
-            return Err(InvalidConfig::new("steady_attachments", "zero"));
+            return Err(InvalidConfig::new(
+                "multipath.steady_attachments",
+                "0 is invalid, set at least 1",
+            ));
         }
         let envelope = u64::from(self.steady_attachments) + u64::from(self.join_headroom);
         if usize::try_from(envelope * 2).is_err() {
             return Err(InvalidConfig::new(
-                "CapacityLimits",
+                "multipath.join_headroom",
                 "attachment envelope exceeds the resource index range",
             ));
         }
@@ -310,7 +315,15 @@ impl std::fmt::Display for SessionPolicyError {
     }
 }
 
-impl std::error::Error for SessionPolicyError {}
+impl std::error::Error for SessionPolicyError {
+    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+        match self {
+            Self::Closed(error) => Some(error),
+            Self::Capacity(error) => Some(error),
+            Self::Conflict { .. } => None,
+        }
+    }
+}
 
 impl SessionCore {
     /// Resolves any currently indexed attachment to its member.
@@ -384,19 +397,21 @@ impl SessionCore {
     /// Projects capacity under the protocol owner. Driver resource counts
     /// are supplied by the driver when publishing its public snapshot.
     #[cfg(all(any(feature = "tokio", feature = "blocking"), not(loom)))]
-    pub(crate) fn capacity_snapshot(
+    pub(crate) fn capacity_snapshot<M>(
         &self,
         authorizing_peer_joins: usize,
         local_carriers: usize,
-    ) -> CapacitySnapshot {
-        let policy = self.session_policy();
+        members: M,
+    ) -> CapacitySnapshot<M> {
+        let policy = &self.config.multipath;
         let (covered, stable) = self.coverage_except(&[]);
         CapacitySnapshot {
+            members,
             observed: 0,
             reserved_attachments: 0,
             policy_revision: policy.revision,
             auth_generation: self.auth_generation,
-            limits: policy.limits,
+            limits: policy.limits(),
             protocol_envelope: self.config.initial_capacity().envelope(),
             local_carrier_limit: self.local_carrier_limit(),
             local_attachments: self.unretired(true),
@@ -417,8 +432,8 @@ impl SessionCore {
     }
 
     /// The policy currently in force.
-    pub fn session_policy(&self) -> &SessionPolicy {
-        &self.config.session_policy
+    pub fn session_policy(&self) -> SessionPolicy {
+        self.config.multipath.policy()
     }
 
     /// The authorization generation owned by this session.
@@ -436,7 +451,7 @@ impl SessionCore {
     /// the local capacity exceeds the initial protocol envelope.
     pub fn set_session_policy(
         &mut self,
-        mut policy: SessionPolicy,
+        policy: SessionPolicy,
         now: Instant,
     ) -> Result<(), SessionPolicyError> {
         self.tick(now);
@@ -444,7 +459,7 @@ impl SessionCore {
         if let Some(error) = self.error() {
             return Err(SessionPolicyError::Closed(error.clone()));
         }
-        let current = self.session_policy();
+        let current = &self.config.multipath;
         if policy.revision <= current.revision {
             return Err(SessionPolicyError::Conflict {
                 revision: current.revision,
@@ -458,21 +473,19 @@ impl SessionCore {
         let initial_capacity = self.config.initial_capacity();
         if policy.limits.envelope() > initial_capacity.envelope() {
             return Err(SessionPolicyError::Capacity(InvalidConfig::new(
-                "CapacityLimits",
+                "multipath.join_headroom",
                 "above the initial protocol envelope",
             )));
         }
-        crate::util::checked_clock_deadline(now, policy.stability.hold_for, "stability.hold_for")
-            .map_err(SessionPolicyError::Capacity)?;
         let hold_changed = policy.stability.hold_for != current.stability.hold_for;
-        let revoke = std::mem::take(&mut policy.revoke_join_authorization);
+        let revoke = policy.revoke_join_authorization;
         let source_changed = policy.join_source_routes != current.join_source_routes;
         let topology_changed = policy.candidate_exclusions != current.candidate_exclusions;
         let config = Arc::make_mut(&mut self.config);
         config
             .initial_capacity
             .get_or_insert_with(|| Box::new(initial_capacity));
-        config.session_policy = policy;
+        config.multipath.install(policy);
         if revoke {
             self.auth_generation = self.auth_generation.wrapping_add(1);
         }
@@ -501,7 +514,7 @@ impl SessionCore {
     /// Effective local carrier budget. Its automatic default is pinned to
     /// the initial protocol envelope.
     pub fn local_carrier_limit(&self) -> usize {
-        self.session_policy().limits.local_carriers.map_or_else(
+        self.config.multipath.local_carriers.map_or_else(
             || 2 * self.config.initial_capacity().envelope(),
             NonZeroUsize::get,
         )
@@ -516,8 +529,11 @@ mod tests {
     #[test]
     fn limits_keep_the_initial_protocol_envelope_and_carrier_default() {
         let now = Instant::now();
-        let mut config = Config::multipath(crate::PipeAuth::psk([1; 32]));
-        config.session_policy.limits.steady_attachments = 32;
+        let mut config = Config::multipath(crate::PipeAuth {
+            psk: Some(crate::JoinSecret::new([1; 32])),
+            ..Default::default()
+        });
+        config.multipath.steady_attachments = 32;
         let mut core = SessionCore::new(config, Role::Client, None, now).unwrap();
         let initial = core.session_policy().limits;
         assert_eq!(initial.envelope(), 40);
@@ -546,5 +562,23 @@ mod tests {
         core.set_session_policy(next, now).unwrap();
         assert_eq!(core.cap(), 40);
         assert_eq!(core.session_policy().revision, 2);
+        let mut policy = core.session_policy();
+        assert!(policy.limits.local_carriers.is_none());
+        assert!(matches!(
+            core.set_session_policy(policy.clone(), now),
+            Err(SessionPolicyError::Conflict { .. })
+        ));
+        policy.revision += 1;
+        policy.revoke_join_authorization = true;
+        policy.stability.hold_for = std::time::Duration::MAX;
+        policy.limits.local_carriers = NonZeroUsize::new(3);
+        core.set_session_policy(policy, now).unwrap();
+        assert_eq!(core.stats().local_carrier_limit, 3);
+        let mut restored = core.session_policy();
+        assert!(!restored.revoke_join_authorization);
+        restored.revision += 1;
+        restored.limits.local_carriers = None;
+        core.set_session_policy(restored, now).unwrap();
+        assert_eq!(core.local_carrier_limit(), 80);
     }
 }

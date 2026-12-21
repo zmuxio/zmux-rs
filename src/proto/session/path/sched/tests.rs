@@ -40,14 +40,27 @@ fn eta_at_the_carrier_queue_limit_stays_large() {
 
 fn config(policy: Scheduler) -> Config {
     let mut c = Config {
-        session_policy: crate::SessionPolicy::with_steady_attachments(4),
-        pipe_auth: PipeAuth::psk(*b"0123456789abcdef0123456789abcdef").with_end_to_end(),
-        scheduler: policy,
-        max_idle_timeout: Some(Duration::from_secs(600)),
-        probation: None,
+        multipath: crate::MultipathConfig {
+            steady_attachments: 4,
+            pipe_auth: PipeAuth {
+                psk: Some(crate::JoinSecret::new(*b"0123456789abcdef0123456789abcdef")),
+                end_to_end: true,
+                ..Default::default()
+            },
+            ..Default::default()
+        },
+        scheduling: crate::SchedulingConfig {
+            scheduler: policy,
+            probation: None,
+            ..Default::default()
+        },
+        timeouts: crate::TimeoutsConfig {
+            max_idle_timeout: Some(Duration::from_secs(600)),
+            ..Default::default()
+        },
         ..Config::default()
     };
-    c.liveness.probe_jitter = 0.0;
+    c.scheduling.liveness.probe_jitter = 0.0;
     c
 }
 
@@ -57,7 +70,7 @@ fn join(a: &mut SessionCore, b: &mut SessionCore, l: &mut ListenerCore, id: Pipe
     a.join_prepare(id, now).unwrap().expect("not deferred");
     let plan = crate::shaping::UnitPlan::default();
     let hello = a.join_hello(id, (BS, 0), &plan, now).unwrap();
-    let c = l.open(None, BS, now);
+    let c = l.open(None, BS);
     let Classified::Join { hello, .. } = l.data(c, &hello, now) else {
         panic!("not a Hello");
     };
@@ -67,7 +80,7 @@ fn join(a: &mut SessionCore, b: &mut SessionCore, l: &mut ListenerCore, id: Pipe
     };
     let carrier = PeerCarrier {
         setup: None,
-        sources: crate::CarrierHalfSources::default(),
+        sources: crate::adapter::CarrierHalfSources::default(),
         inbound: Some(BS),
         outbound: Some(BS),
         looped: false,
@@ -82,7 +95,12 @@ fn join(a: &mut SessionCore, b: &mut SessionCore, l: &mut ListenerCore, id: Pipe
     };
     let confirm = a.join_finish(id, &plan, now).unwrap().confirm;
     assert!(peer.read_confirm(&confirm).unwrap().is_some());
-    let confirmed = b.confirm_join(*peer, &carrier, now);
+    let confirmed = b.confirm_join(
+        *peer,
+        &carrier,
+        &crate::proto::session::CarrierPayment::default(),
+        now,
+    );
     assert!(matches!(confirmed, ConfirmedJoin::Attached { pipe, .. } if pipe == id));
     l.done(c);
 }
@@ -227,11 +245,11 @@ fn a_joined_pipe_is_placed_as_fast_as_its_tier_for_four_round_trips() {
         Some(round)
     );
     std::sync::Arc::make_mut(&mut a.config)
-        .hooks
+        .test_hooks
         .no_placement_rate = true;
     assert!(!takes(&a, 2, k));
     std::sync::Arc::make_mut(&mut a.config)
-        .hooks
+        .test_hooks
         .no_placement_rate = false;
     // Three of its round trips later it still counts as fast, after the
     // fourth no longer.
@@ -313,7 +331,7 @@ fn more_streams(a: &mut SessionCore, n: usize, ready: usize) -> Vec<StreamKey> {
 }
 
 fn hooks(a: &mut SessionCore) -> &mut crate::proto::session::config::TestHooks {
-    &mut std::sync::Arc::make_mut(&mut a.config).hooks
+    &mut std::sync::Arc::make_mut(&mut a.config).test_hooks
 }
 
 /// ECF's backlog for an incremental direction is what the round robin of
@@ -427,9 +445,9 @@ fn t_suspect_includes_the_write_calls_in_progress_ahead() {
     assert_eq!(o.request_lane(), 1);
     assert!(o.lane_attached(1, BS));
     o.lanes_mut().unwrap().wrote_first(1, 23);
-    o.batch_sent(0, 50_000, 1, None);
+    o.batch_sent(0, 50_000, 1, None, 0);
     o.mp_batch_sent(0, false, None, now);
-    o.batch_sent(1, 1000, 1, Some(1000));
+    o.batch_sent(1, 1000, 1, Some(1000), 0);
     o.mp_batch_sent(1, true, None, now);
     let o = a.out_ref(2).unwrap();
     assert_eq!(o.oldest_eliciting_batch().unwrap().unsent_ahead, 50_000);
@@ -450,7 +468,7 @@ fn t_suspect_includes_the_write_calls_in_progress_ahead() {
 #[test]
 fn round_robin_turns_are_whole_chunks_however_short_the_writes() {
     let (mut a, k) = two_pipes(Scheduler::SpreadRoundRobin, Some(FAST), 1 << 20);
-    let chunk = a.config.spread_chunk as u64;
+    let chunk = a.config.scheduling.spread_chunk as u64;
     let mut out = TransmitBuf::default();
     let mut sent = [0u64; 2];
     // Credit comes as a chunk while pipe 0 has a write opportunity, then a
@@ -492,7 +510,7 @@ fn round_robin_turns_are_whole_chunks_however_short_the_writes() {
 #[test]
 fn round_robin_keeps_the_current_value_of_a_pipe_that_is_not_writable() {
     let (mut a, k) = two_pipes(Scheduler::SpreadRoundRobin, Some(FAST), 1 << 20);
-    let chunk = a.config.spread_chunk as u64;
+    let chunk = a.config.scheduling.spread_chunk as u64;
     let mut out = TransmitBuf::default();
     let now = a.now;
     let s = a.streams.send_mut(k).unwrap();
@@ -619,9 +637,7 @@ fn replacement_room_counts_the_steady_slots_the_drained_members_return() {
     let now = a.now;
     // One steady slot, which the live local joins fill; two more may
     // coexist beyond it.
-    let limits = &mut std::sync::Arc::make_mut(&mut a.config)
-        .session_policy
-        .limits;
+    let limits = &mut std::sync::Arc::make_mut(&mut a.config).multipath;
     limits.steady_attachments = 1;
     limits.join_headroom = 2;
     let own = a.member_for_pipe(PipeId(2)).unwrap();
@@ -645,8 +661,7 @@ fn replacement_room_counts_the_steady_slots_the_drained_members_return() {
     assert_eq!(a.replacement_join_room(now, &[theirs], 0), returned);
     // Without headroom the cap leaves nothing beyond the steady target.
     std::sync::Arc::make_mut(&mut a.config)
-        .session_policy
-        .limits
+        .multipath
         .join_headroom = 0;
     assert_eq!(a.replacement_join_room(now, &[own], 0), 0);
 }
@@ -658,9 +673,7 @@ fn replacement_room_counts_the_steady_slots_the_drained_members_return() {
 fn replacement_room_skips_failed_drained_attachments() {
     let (mut a, _) = two_pipes(Scheduler::SpreadEta, None, 0);
     let now = a.now;
-    let limits = &mut std::sync::Arc::make_mut(&mut a.config)
-        .session_policy
-        .limits;
+    let limits = &mut std::sync::Arc::make_mut(&mut a.config).multipath;
     limits.steady_attachments = 2;
     limits.join_headroom = 2;
     assert!(a.att(0).unwrap().joiner_local() && a.att(2).unwrap().joiner_local());
@@ -683,16 +696,38 @@ fn z19_class_activates_both_scopes_on_fast_arrival() {
     for scope in [None, Some(k)] {
         assert_eq!(a.autotune_rtt(scope), Some(110 * MS));
     }
-    a.set_pipe_receive_priority(PipeId(2), 5).unwrap();
+    a.update_pipe(
+        PipeId(2),
+        &crate::PipeUpdate {
+            receive_priority: crate::Change::Set(5),
+            ..Default::default()
+        },
+    )
+    .unwrap();
     assert_eq!(a.autotune_rtt(None), None);
     a.autotune_data(k, 2, a.now);
     assert_eq!(a.autotune_rtt(Some(k)), Some(10 * MS));
-    a.set_pipe_receive_status(PipeId(2), true, 0).unwrap();
+    a.update_pipe(
+        PipeId(2),
+        &crate::PipeUpdate {
+            receive_standby: crate::Change::Set(true),
+            receive_priority: crate::Change::Set(0),
+            ..Default::default()
+        },
+    )
+    .unwrap();
     a.set_pipe_carrier_rtt(PipeId(0), Some(Duration::ZERO));
     a.autotune_data(k, 3, a.now);
     assert_eq!(a.autotune_rtt(None), Some(Duration::ZERO));
     assert_eq!(a.class_rtt(2), Some(110 * MS));
-    a.set_pipe_receive_standby(PipeId(2), false).unwrap();
+    a.update_pipe(
+        PipeId(2),
+        &crate::PipeUpdate {
+            receive_standby: crate::Change::Set(false),
+            ..Default::default()
+        },
+    )
+    .unwrap();
     a.set_pipe_carrier_rtt(PipeId(2), Some(60 * MS));
     a.autotune_data(k, 4, a.now);
     assert_eq!(a.autotune_rtt(None), Some(60 * MS));
@@ -711,7 +746,7 @@ fn z19_s5_auto_reverse_probes_without_carrier_samples() {
         *out.est_mut() = Estimator::new(INITIAL_RTT, start);
         assert_eq!(out.min_rtt(), None);
         out.ping_written();
-        out.batch_sent(0, 10, 1, Some(10));
+        out.batch_sent(0, 10, 1, Some(10), 0);
         out.mp_batch_sent(0, true, None, start);
         let end = out.sent_on(0);
         receiver.rx = id;
@@ -842,10 +877,10 @@ fn z19_outstanding_age_ignores_control_and_individual_lane_acks() {
     assert!(o.lane_attached(1, BS));
     o.lanes_mut().unwrap().wrote_first(1, 23);
     o.ack_lane(1, 23, start);
-    o.batch_sent(0, 10, 1, Some(10));
+    o.batch_sent(0, 10, 1, Some(10), 0);
     o.mp_batch_sent(0, true, None, start);
     assert_eq!(o.outstanding_age(start + MS), Duration::ZERO);
-    o.batch_sent(1, 50, 1, Some(50));
+    o.batch_sent(1, 50, 1, Some(50), 0);
     o.mp_batch_sent(1, true, Some(proof), start + MS);
     let now = start + 50 * MS;
     assert_eq!(o.outstanding_age(now), 49 * MS);
@@ -967,7 +1002,7 @@ fn z19_s5_auto() {
                     let d = src.decision(id, src.gate());
                     let send = src.streams.send(k).unwrap();
                     if let (Some(p), Some(f)) = src.decision_etas(&d) {
-                        let chunk = src.config.spread_chunk as u64;
+                        let chunk = src.config.scheduling.spread_chunk as u64;
                         let room = send.max_data.saturating_sub(send.offset);
                         let (backlog, beta) = src.ecf_backlog(
                             &d,
@@ -1115,7 +1150,7 @@ fn blest_common_residual() {
     assert_eq!(empty.common.to_bits(), 0);
     assert_eq!(
         empty.budget.to_bits(),
-        f64_of(core.config.spread_chunk as u64).to_bits()
+        f64_of(core.config.scheduling.spread_chunk as u64).to_bits()
     );
 }
 
@@ -1123,17 +1158,40 @@ fn blest_common_residual() {
 fn blest_includes_ineligible_tiers_but_excludes_standby_and_penalized() {
     let (mut core, key) = common_residual_paths(true);
     let check = |core: &SessionCore, expected, case| check_blest(core, key, expected, case);
-    std::sync::Arc::make_mut(&mut core.config).overflow_delay = Duration::from_secs(1);
-    core.set_pipe_send_priority(PipeId(4), Some(1)).unwrap();
+    std::sync::Arc::make_mut(&mut core.config)
+        .scheduling
+        .overflow_delay = Duration::from_secs(1);
+    core.update_pipe(
+        PipeId(4),
+        &crate::PipeUpdate {
+            send_priority: crate::Change::Set(1),
+            ..Default::default()
+        },
+    )
+    .unwrap();
     measured_path(&mut core, 4, 17 * MS, Duration::ZERO, 1_000_000);
     let more = (4 << 20) - 16_384;
     assert_eq!(core.write(key, &vec![1; more]).unwrap(), more);
     assert_eq!(core.gate().unwrap().last(), 0);
     check(&core, false, "another tier has zero residual");
-    core.set_pipe_send_standby(PipeId(4), Some(true)).unwrap();
+    core.update_pipe(
+        PipeId(4),
+        &crate::PipeUpdate {
+            send_standby: crate::Change::Set(true),
+            ..Default::default()
+        },
+    )
+    .unwrap();
     check(&core, true, "standby");
-    core.set_pipe_send_standby(PipeId(4), Some(false)).unwrap();
-    core.out_mut(4).unwrap().batch_sent(0, 1, 1, None);
+    core.update_pipe(
+        PipeId(4),
+        &crate::PipeUpdate {
+            send_standby: crate::Change::Set(false),
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    core.out_mut(4).unwrap().batch_sent(0, 1, 1, None, 0);
     assert!(core.out_mut(4).unwrap().penalize().is_some());
     core.views_changed();
     check(&core, true, "penalized");
@@ -1178,7 +1236,7 @@ fn queue_floor_only_models_explicit_refusal() {
     pipe.set_paced(true, now);
     pipe.limiter_parts().unwrap().0.hold();
     assert_eq!(SessionCore::placement_queue(pipe), 0);
-    pipe.batch_sent(0, 1024, 1, None);
+    pipe.batch_sent(0, 1024, 1, None, 0);
     pipe.write_progress(&PipeWrite::started(now, 1024), false, false, now);
     assert_eq!(SessionCore::placement_queue(pipe), 1024);
     pipe.write_progress(
@@ -1208,8 +1266,17 @@ fn write_refusal_changes_placement_until_recovery_without_changing_tier_load() {
         let (mut core, key) = two_pipes(Scheduler::Affinity, Some(1_000_000), 0);
         let now = core.now;
         let id = PipeId(2);
-        core.set_pipe_send_priority(PipeId(0), Some(1)).unwrap();
-        std::sync::Arc::make_mut(&mut core.config).overflow_delay = 10 * MS;
+        core.update_pipe(
+            PipeId(0),
+            &crate::PipeUpdate {
+                send_priority: crate::Change::Set(1),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        std::sync::Arc::make_mut(&mut core.config)
+            .scheduling
+            .overflow_delay = 10 * MS;
         if low_water {
             slow_second(&mut core, 1_000_000, Duration::from_micros(524_288));
             core.set_pipe_low_water(id, true);
@@ -1219,7 +1286,7 @@ fn write_refusal_changes_placement_until_recovery_without_changing_tier_load() {
             core.set_pipe_unsent(id, n, now);
         }
         if batch > 0 {
-            core.out_mut(2).unwrap().batch_sent(0, batch, 1, None);
+            core.out_mut(2).unwrap().batch_sent(0, batch, 1, None, 0);
         }
         let actual = batch + unsent.unwrap_or(0);
         let tiers = |core: &SessionCore| {

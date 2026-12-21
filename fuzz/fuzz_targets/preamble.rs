@@ -6,8 +6,9 @@
 #![no_main]
 
 use libfuzzer_sys::fuzz_target;
-use zmux::proto::payload::{Flow, WirePreamble};
-use zmux::proto::{TransportErrorCode, oob};
+use zmux::__private::payload::{Flow, WirePreamble};
+use zmux::{TransportErrorCode};
+use zmux::__private::{oob};
 
 fuzz_target!(|data: &[u8]| {
     let [hi, lo, bytes @ ..] = data else {

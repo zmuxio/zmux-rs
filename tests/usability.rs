@@ -28,21 +28,30 @@ fn invalid(r: Result<Session, ConnectError>) -> String {
 }
 
 async fn connect_alone(pipe: PipeIo, mut c: Config) -> Result<Session, ConnectError> {
-    c.handshake_timeout = Some(Duration::from_millis(300));
-    tokio::time::timeout(Duration::from_secs(5), Session::connect(pipe, c))
-        .await
-        .expect("in time")
+    c.timeouts.handshake_timeout = Some(Duration::from_millis(300));
+    tokio::time::timeout(
+        Duration::from_secs(5),
+        Session::start(pipe, zmux::Role::Client, c),
+    )
+    .await
+    .expect("in time")
 }
 
 /// Multipath or resume without a secret source fails before a byte; `EndToEnd` is no source.
 #[tokio::test]
 async fn no_secret_source_is_a_configuration_error() {
-    for auth in [PipeAuth::none(), PipeAuth::none().with_end_to_end()] {
+    for auth in [
+        PipeAuth::default(),
+        PipeAuth {
+            end_to_end: true,
+            ..Default::default()
+        },
+    ] {
         let mut c = Config::multipath(auth.clone());
         let ((a, _), _b) = duplex(1 << 16);
         assert!(invalid(connect_alone(a, c.clone()).await).contains("secret source"));
-        c.session_policy.limits.steady_attachments = 1;
-        c.resume_timeout = Some(Duration::from_secs(5));
+        c.multipath.steady_attachments = 1;
+        c.multipath.resume_timeout = Some(Duration::from_secs(5));
         let ((a, _), _b) = duplex(1 << 16);
         assert!(invalid(connect_alone(a, c).await).contains("secret source"));
     }
@@ -53,16 +62,20 @@ async fn no_secret_source_is_a_configuration_error() {
 async fn bounds_are_errors() {
     type Case = (&'static str, fn(&mut Config));
     let cases: [Case; 4] = [
-        ("join_timeout", |c| c.join_timeout = Duration::ZERO),
+        ("join_timeout", |c| c.timeouts.join_timeout = Duration::ZERO),
         ("redial_backoff", |c| {
-            c.redial_backoff.min = c.redial_backoff.max + Duration::from_secs(1);
+            c.multipath.redial_backoff.min =
+                c.multipath.redial_backoff.max + Duration::from_secs(1);
         }),
         ("resume_timeout", |c| {
-            c.pipe_auth = PipeAuth::psk(PSK);
-            c.resume_timeout = Some(Duration::ZERO);
+            c.multipath.pipe_auth = PipeAuth {
+                psk: Some(zmux::JoinSecret::new(PSK)),
+                ..Default::default()
+            };
+            c.multipath.resume_timeout = Some(Duration::ZERO);
         }),
         ("steady_attachments", |c| {
-            c.session_policy.limits.steady_attachments = 0;
+            c.multipath.steady_attachments = 0;
         }),
     ];
     for (name, f) in cases {
@@ -87,11 +100,14 @@ async fn bounds_are_errors() {
 #[tokio::test]
 async fn resume_needs_a_listener_to_accept() {
     let mut c = Config::default();
-    c.pipe_auth = PipeAuth::psk(PSK);
-    c.resume_timeout = Some(Duration::from_secs(5));
+    c.multipath.pipe_auth = PipeAuth {
+        psk: Some(zmux::JoinSecret::new(PSK)),
+        ..Default::default()
+    };
+    c.multipath.resume_timeout = Some(Duration::from_secs(5));
     let ((a, _), (b, _)) = duplex(1 << 16);
-    invalid(Session::accept(a, c.clone()).await);
-    invalid(Session::peer(b, c).await);
+    invalid(Session::start(a, zmux::Role::Server, c.clone()).await);
+    invalid(Session::start(b, zmux::Role::Auto, c).await);
 }
 
 type Logs = Arc<Mutex<Vec<(LogLevel, String)>>>;
@@ -123,34 +139,49 @@ async fn a_suspension_without_a_redial_source_is_reported() {
             })
         };
         let mut server = Config::default();
-        server.pipe_auth = PipeAuth::psk(PSK).with_end_to_end();
-        server.resume_timeout = Some(Duration::from_secs(10));
+        server.multipath.pipe_auth = PipeAuth {
+            psk: Some(zmux::JoinSecret::new(PSK)),
+            end_to_end: true,
+            ..Default::default()
+        };
+        server.multipath.resume_timeout = Some(Duration::from_secs(10));
         let listener = Listener::new(server, ListenerConfig::default()).unwrap();
         let mut client = Config::default();
-        client.pipe_auth = PipeAuth::psk(PSK).with_end_to_end();
-        client.resume_timeout = Some(Duration::from_secs(10));
-        client.logger = Some(logger);
+        client.multipath.pipe_auth = PipeAuth {
+            psk: Some(zmux::JoinSecret::new(PSK)),
+            end_to_end: true,
+            ..Default::default()
+        };
+        client.multipath.resume_timeout = Some(Duration::from_secs(10));
+        client.hooks.logger = Some(logger);
         let ((a, ca), (b, _cb)) = duplex(1 << 16);
         let l = listener.clone();
         tokio::spawn(async move { l.handle_pipe(b, zmux::PipeHint::default()).await });
-        let c = Session::connect(a, client).await.unwrap();
+        let c = Session::start(a, zmux::Role::Client, client).await.unwrap();
         let _s = listener.accept().await.unwrap();
         let controller = if hooked {
             let l = listener.clone();
-            let carrier = zmux::Candidate::new(zmux::CarrierKind::Streaming, move || {
-                let l = l.clone();
-                async move {
-                    let ((a, _), (b, _)) = duplex(1 << 16);
-                    tokio::spawn(async move { l.handle_pipe(b, zmux::PipeHint::default()).await });
-                    Ok(a)
-                }
-            })
-            .with_identity("recovery", "recovery");
-            let options = zmux::ControllerOptions::new("usability-recovery", vec![carrier]);
-            let controller = zmux::SessionController::new(options).unwrap();
+            let carrier = zmux::control::Candidate::new(
+                "recovery",
+                zmux::CarrierKind::Streaming,
+                zmux::CarrierOpener::single(move |_| {
+                    let l = l.clone();
+                    async move {
+                        let ((a, _), (b, _)) = duplex(1 << 16);
+                        tokio::spawn(
+                            async move { l.handle_pipe(b, zmux::PipeHint::default()).await },
+                        );
+                        Ok(a)
+                    }
+                }),
+            )
+            .with_cache_key("recovery");
+            let options =
+                zmux::control::ControllerOptions::new("usability-recovery", vec![carrier]);
+            let controller = zmux::control::SessionController::new(options).unwrap();
             Some(
                 controller
-                    .manage(&c, zmux::SessionTarget::default())
+                    .manage(&c, zmux::control::SessionTarget::default(), None)
                     .unwrap(),
             )
         } else {
@@ -205,7 +236,7 @@ async fn a_suspension_without_a_redial_source_is_reported() {
             .filter(|(l, m)| *l == LogLevel::Warn && m.contains("redial"))
             .count();
         assert_eq!(warns, usize::from(!hooked));
-        c.close().await;
+        c.close(zmux::VarInt::ZERO, b"").await;
         if let Some(control) = controller {
             control.done().await;
         }
@@ -217,11 +248,14 @@ async fn a_suspension_without_a_redial_source_is_reported() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn removing_the_last_pipe_with_open_streams_is_logged() {
     let (logs, logger) = logged();
-    let mut c = Config::multipath(PipeAuth::psk(PSK));
-    c.logger = Some(logger);
+    let mut c = Config::multipath(PipeAuth {
+        psk: Some(zmux::JoinSecret::new(PSK)),
+        ..Default::default()
+    });
+    c.hooks.logger = Some(logger);
     let ((a, _), (b, _)) = duplex(1 << 16);
     let (client, _server) = connect(a, b, c.clone(), c).await;
-    let (_s, _r) = client.open_bi().await.unwrap();
+    let (_s, _r) = client.open_bi(None).await.unwrap();
     client.pipes()[0].abort().unwrap();
     assert!(
         logs.lock()
@@ -229,4 +263,28 @@ async fn removing_the_last_pipe_with_open_streams_is_logged() {
             .iter()
             .any(|(l, m)| *l == LogLevel::Warn && m.contains("streams are open"))
     );
+}
+
+#[test]
+fn session_views_are_copyable_borrows() {
+    fn check<V: Copy>() {
+        assert_eq!(size_of::<V>(), size_of::<&Session>());
+    }
+    check::<zmux::Membership<'_>>();
+    check::<zmux::Observation<'_>>();
+    check::<zmux::Security<'_>>();
+    check::<zmux::Shaping<'_>>();
+    check::<zmux::Tuning<'_>>();
+    check::<zmux::adapter::SessionAdapter<'_>>();
+    check::<zmux::adapter::PipeAdapter<'_>>();
+    #[cfg(feature = "blocking")]
+    {
+        check::<zmux::blocking::Membership<'_>>();
+        check::<zmux::blocking::Observation<'_>>();
+        check::<zmux::blocking::Security<'_>>();
+        check::<zmux::blocking::Shaping<'_>>();
+        check::<zmux::blocking::Tuning<'_>>();
+        check::<zmux::blocking::adapter::SessionAdapter<'_>>();
+        check::<zmux::blocking::adapter::PipeAdapter<'_>>();
+    }
 }

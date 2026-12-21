@@ -4,9 +4,9 @@
 //! a listener whose memory hook needs a runtime is refused
 //! outside one.
 
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
-use zmux::{Config, ListenerConfig, VarInt};
+use zmux::{Config, ListenerConfig};
 
 fn limits(max: usize) -> ListenerConfig {
     let mut l = ListenerConfig::default();
@@ -27,7 +27,7 @@ async fn tokio_refuses_sessions_beyond_the_backlog() {
         use std::task::{Context, Poll, ready};
         use tokio::io::{AsyncRead, ReadBuf};
         use tokio::sync::oneshot;
-        use zmux::proto::TransportErrorCode;
+        use zmux::TransportErrorCode;
         use zmux::{HandleError, Listener, PipeHint, PipeIo, Session, SessionError};
 
         struct HeldRead<R> {
@@ -52,7 +52,7 @@ async fn tokio_refuses_sessions_beyond_the_backlog() {
         async fn publish(listener: &Listener) -> Session {
             let (client, server) = tokio::io::duplex(65536);
             let (client, setup) = tokio::join!(
-                Session::connect(PipeIo::new(client), Config::default()),
+                Session::start(PipeIo::new(client), zmux::Role::Client, Config::default()),
                 listener.handle_pipe(PipeIo::new(server), PipeHint::default()),
             );
             setup.unwrap();
@@ -72,7 +72,7 @@ async fn tokio_refuses_sessions_beyond_the_backlog() {
         tokio::pin!(first_setup);
         // Presented parameters establish the client before the listener classifies it.
         let first = tokio::select! {
-            result = Session::connect(PipeIo::new(client), Config::default()) => result.unwrap(),
+            result = Session::start(PipeIo::new(client), zmux::Role::Client, Config::default()) => result.unwrap(),
             result = &mut first_setup => panic!("setup finished before classification: {result:?}"),
         };
         assert_eq!(listener.stats().sessions, 0);
@@ -111,8 +111,11 @@ fn a_budget_hook_does_not_require_a_runtime() {
 mod blocking {
     use std::net::{TcpListener, TcpStream};
     use std::thread;
+    use std::time::Instant;
+    use zmux::VarInt;
 
-    use zmux::blocking::{Listener, PipeHint, PipeIo, Session};
+    use zmux::blocking::adapter::PipeHint;
+    use zmux::blocking::{Listener, PipeIo, Session};
 
     use super::*;
 
@@ -132,8 +135,9 @@ mod blocking {
     }
 
     fn dial(addr: std::net::SocketAddr) -> Session {
-        Session::connect(
+        Session::start(
             PipeIo::from_tcp(TcpStream::connect(addr).unwrap()),
+            zmux::Role::Client,
             Config::default(),
         )
         .unwrap()
@@ -158,6 +162,39 @@ mod blocking {
 
     /// Every peer receives GOAWAY before any of the active streams can drain.
     #[test]
+    fn blocking_shutdown_timeout_falls_back_to_close() {
+        for _ in 0..200 {
+            let l = Listener::new(Config::default(), ListenerConfig::default(), None).unwrap();
+            let tcp = TcpListener::bind("127.0.0.1:0").unwrap();
+            let addr = tcp.local_addr().unwrap();
+            let listener = l.clone();
+            let handler = thread::spawn(move || {
+                let (s, peer) = tcp.accept().unwrap();
+                listener
+                    .handle_pipe(PipeIo::from_tcp(s), PipeHint { source: Some(peer) })
+                    .unwrap();
+            });
+            let client = dial(addr);
+            handler.join().unwrap();
+            let server = l.accept().unwrap();
+            let mut send = server.open_uni(None).unwrap();
+            std::io::Write::write_all(&mut send, b"x").unwrap();
+            let _held = client.accept_uni().unwrap();
+            assert!(matches!(
+                l.shutdown_timeout(VarInt::ZERO, b"", Duration::ZERO),
+                Err(zmux::blocking::WaitError::TimedOut)
+            ));
+            server.closed().unwrap();
+            assert!(matches!(
+                server.shutdown(VarInt::ZERO, b""),
+                Err(zmux::blocking::WaitError::Failed(
+                    zmux::SessionError::DrainIncomplete
+                ))
+            ));
+        }
+    }
+
+    #[test]
     fn blocking_shutdown_starts_every_session_before_waiting_for_drain() {
         let watchdog = Duration::from_secs(60);
         let l = Listener::new(Config::default(), ListenerConfig::default(), None).unwrap();
@@ -167,7 +204,7 @@ mod blocking {
         for _ in 0..8 {
             let c = dial(addr);
             let server = l.accept_timeout(watchdog).unwrap().unwrap();
-            let (mut s, r) = c.open_bi().unwrap();
+            let (mut s, r) = c.open_bi(None).unwrap();
             std::io::Write::write_all(&mut s, b"x").unwrap();
             let pair = server.accept_bi_timeout(watchdog).unwrap();
             held.push((s, r, server, pair));
@@ -175,7 +212,7 @@ mod blocking {
         }
         let (finished, result) = std::sync::mpsc::sync_channel(1);
         let shutdown = thread::spawn(move || {
-            l.shutdown(VarInt::ZERO, b"bye");
+            l.shutdown(VarInt::ZERO, b"bye").unwrap();
             finished.send(()).unwrap();
         });
         for client in &clients {
@@ -199,9 +236,11 @@ mod blocking {
 #[tokio::test(start_paused = true)]
 async fn full_queue_sends_parameters_before_connection_refused() {
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
-    use zmux::proto::frame::{Frame, FrameType};
-    use zmux::proto::record::{Event, RecordReader};
-    use zmux::proto::{Gates, TransportErrorCode, varint};
+    use zmux::__private::frame::Gates;
+    use zmux::__private::frame::{Frame, FrameType};
+    use zmux::__private::record::{Event, RecordReader};
+    use zmux::__private::varint;
+    use zmux::TransportErrorCode;
     use zmux::{Listener, PipeHint, PipeIo, TransportParameters};
 
     let listener = Listener::new(Config::default(), limits(0)).unwrap();

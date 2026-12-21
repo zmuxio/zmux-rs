@@ -105,6 +105,15 @@ type Close<C> = Box<dyn Fn(&C) + Send + Sync>;
 
 /// A Tokio pool of physical carrier connections shared by independent sessions.
 ///
+/// Give the pool a dialer, a close callback and per-connection limits.
+/// Take a lease with [`Self::get`], open a pipe on [`CarrierLease::connection`]
+/// and pass [`CarrierLease::bind`]'s result to the usual bootstrap or Join
+/// API. The lease stays with the pipe through teardown.
+///
+/// A connection policy can set a target count, retire specific fate groups
+/// and set liveness defaults for subsequent leases. Shrinking cancels
+/// excess growth dials from newest to oldest.
+///
 /// The dial future must release work when dropped. The close callback runs outside the
 /// pool lock and must return promptly. A retired connection supplies no further leases
 /// and closes after its last lease ends. Clones share one pool. Dropping the last pool

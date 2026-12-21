@@ -83,7 +83,7 @@ impl SessionCore {
         if self.state != State::Suspended {
             return;
         }
-        // A held pipe serves neither direction (MULTIPATH Section 8.5).
+        // A held pipe serves neither direction.
         let active_out = self.atts.iter().filter(|a| !a.held()).any(|a| {
             a.out().is_some_and(|o| {
                 o.state() == crate::proto::session::OutState::Active && !o.out_closed()

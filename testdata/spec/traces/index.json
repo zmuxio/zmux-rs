@@ -1117,18 +1117,18 @@
     {
       "id": "core.flow.stream_credit_after_release",
       "file": "fixtures/traces/core/flow/stream_credit_after_release.ndjson",
-      "title": "Stream credit returns only after the application releases streams",
+      "title": "Reading the end returns stream credit even with handles retained",
       "refs": [
         "SPEC.md#8.5"
       ],
       "findings": [],
       "profile": "zmux-small",
-      "steps": 22
+      "steps": 18
     },
     {
       "id": "core.flow.reset_before_accept_keeps_credit",
       "file": "fixtures/traces/core/flow/reset_before_accept_keeps_credit.ndjson",
-      "title": "A stream reset before accept keeps its credit until the application releases it",
+      "title": "A stream reset before accept keeps its credit until the application reads its reliable prefix and reset",
       "refs": [
         "SPEC.md#8.5"
       ],
@@ -4831,6 +4831,18 @@
       "id": "multipath.quality.entry_discard",
       "file": "fixtures/traces/multipath/quality/entry_discard.ndjson",
       "title": "Invalid entries leave the accompanying ACK and session usable",
+      "refs": [
+        "MULTIPATH.md#6.7",
+        "SPEC.md#4.1"
+      ],
+      "findings": [],
+      "profile": "zmux-mp",
+      "steps": 7
+    },
+    {
+      "id": "multipath.quality.loss_only",
+      "file": "fixtures/traces/multipath/quality/loss_only.ndjson",
+      "title": "A report can carry loss entries alone",
       "refs": [
         "MULTIPATH.md#6.7",
         "SPEC.md#4.1"

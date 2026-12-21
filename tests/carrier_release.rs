@@ -129,14 +129,15 @@ async fn carriers_go_with_the_session_task() {
     let live = Arc::new(AtomicUsize::new(0));
     let (a, b) = tokio::io::duplex(64 * 1024);
     let (a, b) = (Counted::new(a, &live), Counted::new(b, &live));
-    let server =
-        tokio::spawn(async move { Session::accept(PipeIo::new(b), Config::default()).await });
-    let client = Session::connect(PipeIo::new(a), Config::default())
+    let server = tokio::spawn(async move {
+        Session::start(PipeIo::new(b), zmux::Role::Server, Config::default()).await
+    });
+    let client = Session::start(PipeIo::new(a), zmux::Role::Client, Config::default())
         .await
         .unwrap();
     let server = server.await.unwrap().unwrap();
     // Read-through and write-through have used the sides.
-    let (mut send, mut recv) = client.open_bi().await.unwrap();
+    let (mut send, mut recv) = client.open_bi(None).await.unwrap();
     send.write_all(b"ping").await.unwrap();
     let (mut s2, mut r2) = server.accept_bi().await.unwrap();
     let mut buf = [0u8; 4];
@@ -144,7 +145,7 @@ async fn carriers_go_with_the_session_task() {
     s2.write_all(b"pong").await.unwrap();
     recv.read_exact(&mut buf).await.unwrap();
     // Every handle is kept; the sessions close.
-    client.close().await;
+    client.close(zmux::VarInt::ZERO, b"").await;
     client.closing().await;
     server.closing().await;
     let start = Instant::now();
@@ -166,8 +167,12 @@ async fn carriers_go_with_the_session_task() {
 async fn dropped_streams_are_released_after_pipe_0_went() {
     use zmux::{Listener, ListenerConfig, PipeAuth, PipeHint, PipeId, PipeOptions};
     let mut c = Config::default();
-    c.session_policy.limits.steady_attachments = 4;
-    c.pipe_auth = PipeAuth::psk(*b"carrier-release-0123456789abcdef").with_end_to_end();
+    c.multipath.steady_attachments = 4;
+    c.multipath.pipe_auth = PipeAuth {
+        psk: Some(zmux::JoinSecret::new(*b"carrier-release-0123456789abcdef")),
+        end_to_end: true,
+        ..Default::default()
+    };
     let listener = Listener::new(c.clone(), ListenerConfig::default()).unwrap();
     let gate = Arc::new(Gate::default());
     let carrier = || {
@@ -184,7 +189,9 @@ async fn dropped_streams_are_released_after_pipe_0_went() {
         });
         PipeIo::new(Gated(a, gate.clone()))
     };
-    let client = Session::connect(carrier(), c).await.unwrap();
+    let client = Session::start(carrier(), zmux::Role::Client, c)
+        .await
+        .unwrap();
     let server = listener.accept().await.unwrap();
     client
         .add_pipe(carrier(), PipeOptions::default())
@@ -193,7 +200,7 @@ async fn dropped_streams_are_released_after_pipe_0_went() {
     client.pipe(PipeId::new(0)).unwrap().abort().unwrap();
     let active = |s: &Session| s.stats().streams_active;
     for round in 0..4 {
-        let (mut w, r) = client.open_bi().await.unwrap();
+        let (mut w, r) = client.open_bi(None).await.unwrap();
         w.write_all(b"unfinished").await.unwrap();
         let (sw, mut sr) = server.accept_bi().await.unwrap();
         let mut buf = [0; 10];
@@ -224,6 +231,6 @@ async fn dropped_streams_are_released_after_pipe_0_went() {
             tokio::time::sleep(Duration::from_millis(2)).await;
         }
     }
-    client.close().await;
+    client.close(zmux::VarInt::ZERO, b"").await;
     listener.close();
 }

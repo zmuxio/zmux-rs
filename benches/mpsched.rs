@@ -25,7 +25,7 @@
 
 use std::collections::BTreeMap;
 use std::time::Duration;
-use zmux::proto::session::Scheduler;
+use zmux::__private::session::Scheduler;
 
 #[path = "common/mpsched.rs"]
 mod network;

@@ -72,7 +72,7 @@ pub enum CoreEvent {
     ChannelDatagrams,
     /// Observable cover acceptance, rejection or carrier completion.
     Shaping(Box<super::shaping::Event>),
-    /// [`super::SessionCore::path_datagram_size`] changed: the carrier's
+    /// [`super::SessionCore::datagram_path`] changed: the carrier's
     /// datagram size changed, another pipe carries the datagrams, or they
     /// moved between the carrier's datagrams and records.
     DatagramPathChanged {
@@ -149,8 +149,7 @@ pub enum CoreEvent {
         /// Where the priority comes from.
         source: PrioritySource,
     },
-    /// The effective hold of an attachment or its source set changed
-    /// (MULTIPATH Section 9.1).
+    /// The effective hold of an attachment or its source set changed.
     PipeHold {
         /// The attachment.
         pipe: PipeId,

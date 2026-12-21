@@ -1,14 +1,13 @@
 //! Read-driven connection statistics. Native queries never hold driver or cache locks.
 
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, OnceLock, PoisonError, Weak, mpsc};
 use std::time::{Duration, Instant};
 #[cfg(feature = "tokio")]
 use std::{any::TypeId, collections::HashMap};
 
 use crate::{
-    CarrierConnId, CarrierCounts, CarrierLoss, CarrierLossUnit, CarrierSample, CarrierSource,
-    PipeDirection,
+    CarrierConnId, CarrierCounts, CarrierLoss, CarrierSample, CarrierSource, PipeDirection,
 };
 
 enum Query {
@@ -134,6 +133,7 @@ impl Source {
             if state.provider.is_none() {
                 state.publish(now(), self.provider, None);
             }
+            cache.published();
         }
         // The first known source owns the cache for the connection's lifetime.
         drop(state);
@@ -225,7 +225,14 @@ impl Drop for Registration {
 }
 
 #[derive(Default)]
-pub(crate) struct Cache(Mutex<CacheState>);
+pub(crate) struct Cache {
+    state: Mutex<CacheState>,
+    /// Changes with every completed query and every change of the source.
+    publications: AtomicU32,
+}
+
+/// The shortest time between two queries of a connection's counters.
+const QUERY_GAP: Duration = Duration::from_secs(1);
 
 pub(super) const LOSS_VALIDITY: Duration = Duration::from_mins(1);
 
@@ -239,13 +246,48 @@ impl Cache {
             .cloned()
     }
 
-    pub(super) fn identity(&self) -> Option<CarrierConnId> {
+    /// The latest completed sample that carries counters.
+    pub(crate) fn counters(&self) -> Option<CarrierSample> {
+        self.lock()
+            .sample()
+            .filter(|sample| sample.counts.is_some())
+    }
+
+    /// A number that differs once [`counters`](Self::counters) may, read
+    /// without the cache lock.
+    pub(crate) fn publications(&self) -> u32 {
+        self.publications.load(Ordering::Acquire)
+    }
+
+    /// The state changed: called after the change, so that a reader of the new
+    /// number finds it.
+    fn published(&self) {
+        self.publications.fetch_add(1, Ordering::Release);
+    }
+
+    /// Refreshes the sample in the background when it is due. Returns how long
+    /// until asking again can help.
+    pub(crate) fn refresh(self: &Arc<Self>, now: Instant) -> Duration {
+        if let (_, Some(refresh)) = self.read(now) {
+            refresh.submit();
+            return QUERY_GAP;
+        }
+        let state = self.lock();
+        state
+            .queried_at
+            .filter(|_| !state.in_flight)
+            .map(|at| QUERY_GAP.saturating_sub(now.saturating_duration_since(at)))
+            .filter(|wait| !wait.is_zero())
+            .unwrap_or(QUERY_GAP)
+    }
+
+    pub(crate) fn identity(&self) -> Option<CarrierConnId> {
         let id = self.lock().carrier_id;
         (id != 0).then(|| CarrierConnId::from_sampled(id))
     }
 
     fn lock(&self) -> MutexGuard<'_, CacheState> {
-        self.0.lock().unwrap_or_else(PoisonError::into_inner)
+        self.state.lock().unwrap_or_else(PoisonError::into_inner)
     }
 
     pub(super) fn read(self: &Arc<Self>, now: Instant) -> (Option<CarrierSample>, Option<Refresh>) {
@@ -255,7 +297,7 @@ impl Cache {
             && !state.in_flight
             && state
                 .queried_at
-                .is_none_or(|at| now.saturating_duration_since(at) >= Duration::from_secs(1))
+                .is_none_or(|at| now.saturating_duration_since(at) >= QUERY_GAP)
             && let Some(provider) = state.live_provider()
         {
             state
@@ -278,7 +320,7 @@ impl Cache {
 pub(super) struct Refresh {
     cache: Arc<Cache>,
     provider: Arc<Query>,
-    epoch: u64,
+    epoch: u32,
     /// When the reader requested the counters, on the session's clock.
     now: Instant,
 }
@@ -325,6 +367,7 @@ impl Refresh {
         let mut state = self.cache.lock();
         if state.epoch == self.epoch {
             state.publish(self.now, source, counts);
+            self.cache.published();
         }
     }
 }
@@ -341,8 +384,8 @@ struct CacheState {
     #[cfg(feature = "tokio")]
     transport_providers: Vec<(CarrierConnId, CarrierSource, Arc<Query>)>,
     in_flight: bool,
-    users: usize,
-    epoch: u64,
+    users: u32,
+    epoch: u32,
     sampled_at: Option<Instant>,
     queried_at: Option<Instant>,
     carrier_id: u64,
@@ -422,8 +465,8 @@ impl CacheState {
             return;
         }
         if let (Some(before), Some(after)) = (self.last_known, counts) {
-            let (unit, sent, lost) = count_pair(after);
-            let (previous_unit, previous_sent, previous_lost) = count_pair(before);
+            let (unit, sent, lost) = after.pair();
+            let (previous_unit, previous_sent, previous_lost) = before.pair();
             if unit == previous_unit && sent == previous_sent {
                 if matches!(after, CarrierCounts::Quic { .. }) && lost < previous_lost {
                     // QUIC can retract its loss decision without sending another packet.
@@ -512,8 +555,8 @@ impl LossTracker {
             self.base = Some((now, counts));
             return;
         };
-        let (unit, sent, lost) = count_pair(counts);
-        let (previous_unit, previous_sent, previous_lost) = count_pair(before);
+        let (unit, sent, lost) = counts.pair();
+        let (previous_unit, previous_sent, previous_lost) = before.pair();
         if unit != previous_unit || (sent > previous_sent && lost < previous_lost) {
             self.base = Some((now, counts));
             self.withdraw();
@@ -531,27 +574,6 @@ impl LossTracker {
             });
             self.base = Some((now, counts));
         }
-    }
-}
-
-fn count_pair(counts: CarrierCounts) -> (CarrierLossUnit, u64, u64) {
-    match counts {
-        CarrierCounts::TcpSegments {
-            data_segs_out,
-            total_retrans,
-        } => (CarrierLossUnit::TcpSegments, data_segs_out, total_retrans),
-        CarrierCounts::TcpPackets {
-            packets_sent,
-            packets_retransmitted,
-        } => (
-            CarrierLossUnit::TcpPackets,
-            packets_sent,
-            packets_retransmitted,
-        ),
-        CarrierCounts::Quic {
-            packets_sent,
-            packets_lost,
-        } => (CarrierLossUnit::QuicPackets, packets_sent, packets_lost),
     }
 }
 
@@ -658,6 +680,57 @@ pub(crate) mod probe {
         pub fn requests(&self) -> u64 {
             self.requests
         }
+    }
+}
+
+/// A physical carrier whose counters a test sets.
+#[cfg(test)]
+pub(crate) struct TestCarrier {
+    registration: Registration,
+    counts: Arc<Mutex<Option<CarrierCounts>>>,
+}
+
+#[cfg(test)]
+impl TestCarrier {
+    pub(crate) fn new(provider: CarrierSource) -> Self {
+        let counts = Arc::new(Mutex::new(None));
+        let set = counts.clone();
+        Self {
+            counts,
+            ..Self::with_query(provider, move || *set.lock().unwrap())
+        }
+    }
+
+    /// A carrier whose samples call `query`.
+    pub(crate) fn with_query(
+        provider: CarrierSource,
+        query: impl Fn() -> Option<CarrierCounts> + Send + Sync + 'static,
+    ) -> Self {
+        let mut source = Source::new(provider, query);
+        source.dedicated = true;
+        Self {
+            registration: source.attach(Instant::now).unwrap(),
+            counts: Arc::default(),
+        }
+    }
+
+    pub(crate) fn cache(&self) -> &Arc<Cache> {
+        &self.registration.cache
+    }
+
+    /// Completes a sample taken at `now`.
+    pub(crate) fn publish(&self, sent: u64, lost: u64, now: Instant) {
+        *self.counts.lock().unwrap() = Some(match self.cache().lock().source {
+            Some(CarrierSource::Quinn) => CarrierCounts::Quic {
+                packets_sent: sent,
+                packets_lost: lost,
+            },
+            _ => CarrierCounts::TcpSegments {
+                data_segs_out: sent,
+                total_retrans: lost,
+            },
+        });
+        self.cache().read(now).1.expect("a sample is due").run();
     }
 }
 

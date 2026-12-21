@@ -14,19 +14,25 @@ use std::time::Duration;
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, DuplexStream};
 use tokio::sync::{Notify, watch};
 use tokio::time::{Instant, sleep_until};
+use zmux::control::{
+    Candidate, CarrierCache, CarrierCacheConfig, ControllerOptions, GroupTarget, MemberQuota,
+    RotationPolicy, SessionControl, SessionController, SessionTarget, TargetCandidate,
+};
 use zmux::{
-    AttachmentSpec, Backoff, Candidate, CarrierCache, CarrierCacheConfig, CarrierKind,
-    CarrierOpener, Config, ControllerOptions, Directions, GroupTarget, Listener, ListenerConfig,
-    MemberQuota, OutboundState, PipeAuth, PipeHint, PipeIo, PipeOptions, RotationPolicy, Session,
-    SessionControl, SessionController, SessionTarget, TargetCandidate,
+    AttachmentSpec, Backoff, CarrierKind, CarrierOpener, Config, Directions, Listener,
+    ListenerConfig, OutboundState, PipeAuth, PipeHint, PipeIo, PipeOptions, Session,
 };
 
 fn config(edit: impl FnOnce(&mut Config)) -> Config {
     let mut c = Config::default();
-    c.session_policy.limits.steady_attachments = 6;
-    c.pipe_auth = PipeAuth::psk(*b"fault-relay-psk-0123456789abcdef").with_end_to_end();
-    c.max_idle_timeout = None;
-    c.resume_timeout = Some(Duration::from_secs(120));
+    c.multipath.steady_attachments = 6;
+    c.multipath.pipe_auth = PipeAuth {
+        psk: Some(zmux::JoinSecret::new(*b"fault-relay-psk-0123456789abcdef")),
+        end_to_end: true,
+        ..Default::default()
+    };
+    c.timeouts.max_idle_timeout = None;
+    c.multipath.resume_timeout = Some(Duration::from_secs(120));
     edit(&mut c);
     c
 }
@@ -162,10 +168,12 @@ impl Relay {
             std::future::ready(zmux::OpenedCarriers::ready(vec![relayed.carrier()]))
         });
         let relay = self.clone();
-        let candidate = Candidate::new(CarrierKind::Streaming, move || {
-            std::future::ready(Ok(relay.carrier()))
-        })
-        .with_identity("relay", "relay")
+        let candidate = Candidate::new(
+            "relay",
+            CarrierKind::Streaming,
+            CarrierOpener::single(move |_| std::future::ready(Ok(relay.carrier()))),
+        )
+        .with_cache_key("relay")
         .with_join_opener(vec![AttachmentSpec::new(Directions::BOTH, options)], open);
         let mut options =
             ControllerOptions::new(format!("fault-relay-{:?}", session.id()), vec![candidate]);
@@ -177,6 +185,7 @@ impl Relay {
             .manage(
                 session,
                 SessionTarget {
+                    credential: None,
                     revision: 1,
                     groups: vec![GroupTarget {
                         max_replace_batch: None,
@@ -198,6 +207,7 @@ impl Relay {
                     }],
                     replace: Vec::new(),
                 },
+                None,
             )
             .unwrap()
     }
@@ -218,24 +228,27 @@ async fn direct(listener: &Listener, cfg: Config) -> (Session, Session) {
     tokio::spawn(async move {
         let _ = l.handle_pipe(PipeIo::new(b), Relay::hint()).await;
     });
-    let client = Session::connect(PipeIo::new(a), cfg).await.unwrap();
+    let client = Session::start(PipeIo::new(a), zmux::Role::Client, cfg)
+        .await
+        .unwrap();
     let server = listener.accept().await.unwrap();
     (client, server)
 }
 
 async fn observe<T>(session: &Session, mut predicate: impl FnMut() -> Option<T>) -> T {
     loop {
-        let observed = session.capacity().observed;
+        let observed = session.membership().capacity().observed;
         if let Some(value) = predicate() {
             return value;
         }
-        session.capacity_changed(observed).await;
+        session.membership().capacity_changed(observed).await;
     }
 }
 
 async fn joined_pipe(session: &Session, except: Option<zmux::PipeId>) -> zmux::PipeId {
     observe(session, || {
         session
+            .observation()
             .pipe_stats()
             .into_iter()
             .find(|pipe| {
@@ -252,6 +265,7 @@ async fn joined_pipe(session: &Session, except: Option<zmux::PipeId>) -> zmux::P
 async fn lost(session: &Session, pipe: zmux::PipeId) {
     observe(session, || {
         session
+            .observation()
             .pipe_stats()
             .into_iter()
             .find(|p| p.pipe == pipe)
@@ -275,8 +289,8 @@ const WATCHDOG: Duration = Duration::from_hours(1);
 async fn probes_keep_an_idle_relay_open() {
     tokio::time::timeout(WATCHDOG, async {
         let quiet = |config: &mut Config| {
-            config.liveness.probe_interval = Some(Duration::from_hours(1));
-            config.liveness.probe_jitter = 0.0;
+            config.scheduling.liveness.probe_interval = Some(Duration::from_hours(1));
+            config.scheduling.liveness.probe_jitter = 0.0;
         };
         let listener = Listener::new(config(quiet), ListenerConfig::default()).unwrap();
         let relay = Relay::new(
@@ -302,7 +316,7 @@ async fn probes_keep_an_idle_relay_open() {
         assert_eq!(relay.dial_count(), 1);
         control.release().unwrap();
         control.done().await;
-        client.close().await;
+        client.close(zmux::VarInt::ZERO, b"").await;
 
         let relay = Relay::new(
             &listener,
@@ -321,7 +335,7 @@ async fn probes_keep_an_idle_relay_open() {
         tokio::join!(joined_pipe(&client, Some(first)), lost(&client, first));
         control.release().unwrap();
         control.done().await;
-        client.close().await;
+        client.close(zmux::VarInt::ZERO, b"").await;
     })
     .await
     .unwrap();
@@ -342,7 +356,7 @@ async fn a_black_hole_is_found_by_the_probe() {
         lost(&client, pipe).await;
         control.release().unwrap();
         control.done().await;
-        client.close().await;
+        client.close(zmux::VarInt::ZERO, b"").await;
     })
     .await
     .unwrap();
@@ -376,17 +390,21 @@ async fn a_confirmed_recovery_releases_the_alternates_protocol_reservation() {
             }
         });
         let candidate = |id, tier, opener| {
-            Candidate::new(CarrierKind::Streaming, || async { unreachable!() })
-                .with_identity(id, id)
-                .with_tier(tier)
-                .join_only()
-                .with_join_opener(
-                    vec![AttachmentSpec::new(
-                        Directions::BOTH,
-                        PipeOptions::default(),
-                    )],
-                    opener,
-                )
+            Candidate::new(
+                id,
+                CarrierKind::Streaming,
+                CarrierOpener::single(|_| async { unreachable!() }),
+            )
+            .with_cache_key(id)
+            .with_tier(tier)
+            .join_only()
+            .with_join_opener(
+                vec![AttachmentSpec::new(
+                    Directions::BOTH,
+                    PipeOptions::default(),
+                )],
+                opener,
+            )
         };
         let controller = SessionController::new(ControllerOptions::new(
             "directional-recovery-alternatives",
@@ -397,6 +415,7 @@ async fn a_confirmed_recovery_releases_the_alternates_protocol_reservation() {
         ))
         .unwrap();
         let target = SessionTarget {
+            credential: None,
             groups: vec![GroupTarget {
                 max_replace_batch: None,
                 id: "recovery".into(),
@@ -419,13 +438,13 @@ async fn a_confirmed_recovery_releases_the_alternates_protocol_reservation() {
             }],
             ..SessionTarget::default()
         };
-        let control = controller.manage(&session, target).unwrap();
+        let control = controller.manage(&session, target, None).unwrap();
         session.pipe(zmux::PipeId::new(0)).unwrap().abort().unwrap();
         alternate_started.notified().await;
-        assert_eq!(session.capacity().reserved_attachments, 2);
+        assert_eq!(session.membership().capacity().reserved_attachments, 2);
         confirm_winner.notify_one();
         observe(&session, || {
-            let capacity = session.capacity();
+            let capacity = session.membership().capacity();
             (capacity.covered == Directions::BOTH && capacity.reserved_attachments == 0)
                 .then_some(())
         })
@@ -467,14 +486,18 @@ async fn directional_recovery_alternatives_share_the_batch_deadline() {
                     }
                 }
             });
-            let candidate = Candidate::new(CarrierKind::Streaming, || async { unreachable!() })
-                .with_identity(id, id)
-                .with_tier(tier)
-                .join_only()
-                .with_join_opener(
-                    vec![AttachmentSpec::new(directions, PipeOptions::default())],
-                    opener,
-                );
+            let candidate = Candidate::new(
+                id,
+                CarrierKind::Streaming,
+                CarrierOpener::single(|_| async { unreachable!() }),
+            )
+            .with_cache_key(id)
+            .with_tier(tier)
+            .join_only()
+            .with_join_opener(
+                vec![AttachmentSpec::new(directions, PipeOptions::default())],
+                opener,
+            );
             (candidate, released)
         };
         let (send, release_send) = candidate("send", 0, Directions::SEND);
@@ -485,7 +508,7 @@ async fn directional_recovery_alternatives_share_the_batch_deadline() {
         ))
         .unwrap();
         let control = controller
-            .manage(&session, SessionTarget::default())
+            .manage(&session, SessionTarget::default(), None)
             .unwrap();
         session.pipe(zmux::PipeId::new(0)).unwrap().abort().unwrap();
 
@@ -496,7 +519,7 @@ async fn directional_recovery_alternatives_share_the_batch_deadline() {
         assert_eq!(send.need, Directions::SEND);
         assert_eq!(duplex.need, Directions::BOTH);
         assert_eq!(duplex.deadline, send.deadline);
-        assert_eq!(session.capacity().reserved_attachments, 2);
+        assert_eq!(session.membership().capacity().reserved_attachments, 2);
 
         release_duplex.notify_one();
         let mut view = control.subscribe();
@@ -516,8 +539,8 @@ async fn directional_recovery_alternatives_share_the_batch_deadline() {
         })
         .await
         .unwrap();
-        assert_eq!(session.capacity().covered, Directions::BOTH);
-        assert_eq!(session.capacity().reserved_attachments, 0);
+        assert_eq!(session.membership().capacity().covered, Directions::BOTH);
+        assert_eq!(session.membership().capacity().reserved_attachments, 0);
         assert!(started.try_recv().is_err());
         release_send.notify_one();
         control.release().unwrap();
@@ -534,7 +557,7 @@ async fn an_open_keeps_its_pending_place_until_the_session_inherits_it() {
         let listener = Listener::new(config.clone(), ListenerConfig::default()).unwrap();
         let entered = Arc::new(Notify::new());
         let release = Arc::new(Notify::new());
-        let candidate = Candidate::new(CarrierKind::Streaming, {
+        let candidate = Candidate::new("bootstrap",CarrierKind::Streaming,CarrierOpener::single({let dial={
             let entered = entered.clone();
             let release = release.clone();
             let listener = listener.clone();
@@ -552,23 +575,22 @@ async fn an_open_keeps_its_pending_place_until_the_session_inherits_it() {
                     Ok(PipeIo::new(ours))
                 }
             }
-        }).with_identity("bootstrap", "bootstrap");
+        }; move |_|dial()})).with_cache_key("bootstrap");
         let mut options = ControllerOptions::new("bootstrap-pending-place", vec![candidate]);
         options.limits.pending_owners = std::num::NonZeroUsize::MIN;
         let controller = SessionController::new(options).unwrap();
-        let opening = controller.open(config.clone(), SessionTarget::default());
-        tokio::pin!(opening);
+        let mut opening = Box::pin(controller.open(config.clone(), SessionTarget::default()));
         tokio::select! {
             () = entered.notified() => {}
             result = &mut opening => panic!("open completed before its callback was released: {:?}", result.err()),
         }
-        assert!(matches!(controller.open(config, SessionTarget::default()).await, Err(zmux::ControllerError::QueueFull)));
+        assert!(matches!(controller.open(config, SessionTarget::default()).await, Err(zmux::control::ControllerError::QueueFull)));
         release.notify_one();
         let (session, control) = opening.await.unwrap();
         let control = control.unwrap();
         control.release().unwrap();
         control.done().await;
-        session.close().await;
+        session.close(zmux::VarInt::ZERO,b"").await;
     }).await.unwrap();
 }
 
@@ -578,10 +600,14 @@ async fn a_blocked_due_start_is_counted_once_across_controller_wakeups() {
         let config = config(|_| {});
         let listener = Listener::new(config.clone(), ListenerConfig::default()).unwrap();
         let (session, _peer) = direct(&listener, config).await;
-        let candidate = Candidate::new(CarrierKind::Streaming, || async {
-            std::future::pending::<std::io::Result<PipeIo>>().await
-        })
-        .with_identity("scheduled", "scheduled")
+        let candidate = Candidate::new(
+            "scheduled",
+            CarrierKind::Streaming,
+            CarrierOpener::single(|_| async {
+                std::future::pending::<std::io::Result<PipeIo>>().await
+            }),
+        )
+        .with_cache_key("scheduled")
         .join_only();
         let cache = CarrierCache::new(CarrierCacheConfig::default()).unwrap();
         let mut options = ControllerOptions::new("suppression-count", vec![candidate]);
@@ -592,7 +618,7 @@ async fn a_blocked_due_start_is_counted_once_across_controller_wakeups() {
             .insert("scheduled".into(), (at + Duration::from_secs(1)).into_std());
         let controller = SessionController::new(options).unwrap();
         let control = controller
-            .manage(&session, SessionTarget::default())
+            .manage(&session, SessionTarget::default(), None)
             .unwrap();
         session.pipe(zmux::PipeId::new(0)).unwrap().abort().unwrap();
 
@@ -612,7 +638,7 @@ async fn a_blocked_due_start_is_counted_once_across_controller_wakeups() {
                 cache
                     .retry_metrics("scheduled", CarrierKind::Streaming, "")
                     .suppressions
-                    .get(&zmux::ControllerBlock::DialAfter),
+                    .get(&zmux::control::ControllerBlock::DialAfter),
                 Some(&1)
             );
         }
@@ -632,30 +658,41 @@ async fn queued_sessions_rotate_before_the_next_ready_pool() {
         let (b, _peer_b) = direct(&listener, config.clone()).await;
         let busy_started = Arc::new(Notify::new());
         let release_busy = Arc::new(Notify::new());
-        let busy = Candidate::new(CarrierKind::Streaming, {
-            let busy_started = busy_started.clone();
-            let release_busy = release_busy.clone();
-            move || {
-                let busy_started = busy_started.clone();
-                let release_busy = release_busy.clone();
-                async move {
-                    busy_started.notify_one();
-                    release_busy.notified().await;
-                    Err(std::io::Error::other("release test opener"))
-                }
-            }
-        })
-        .with_identity("busy", "busy");
+        let busy = Candidate::new(
+            "busy",
+            CarrierKind::Streaming,
+            CarrierOpener::single({
+                let dial = {
+                    let busy_started = busy_started.clone();
+                    let release_busy = release_busy.clone();
+                    move || {
+                        let busy_started = busy_started.clone();
+                        let release_busy = release_busy.clone();
+                        async move {
+                            busy_started.notify_one();
+                            release_busy.notified().await;
+                            Err(std::io::Error::other("release test opener"))
+                        }
+                    }
+                };
+                move |_| dial()
+            }),
+        )
+        .with_cache_key("busy");
         let (starts, mut started) = tokio::sync::mpsc::unbounded_channel();
         let relay = Relay::new(&listener, Faults::default());
         let candidate = |id| {
             let relay = relay.clone();
             let starts = starts.clone();
-            Candidate::new(CarrierKind::Streaming, move || {
-                starts.send(id).unwrap();
-                std::future::ready(Ok(relay.carrier()))
-            })
-            .with_identity(id, id)
+            Candidate::new(
+                id,
+                CarrierKind::Streaming,
+                CarrierOpener::single(move |_| {
+                    starts.send(id).unwrap();
+                    std::future::ready(Ok(relay.carrier()))
+                }),
+            )
+            .with_cache_key(id)
             .join_only()
         };
         let mut options = ControllerOptions::new(
@@ -691,18 +728,22 @@ async fn queued_sessions_rotate_before_the_next_ready_pool() {
         let stalled = |control: &SessionControl| {
             let mut view = control.subscribe();
             async move {
-                view.wait_for(|state| state.blocked == Some(zmux::ControllerBlock::Execution))
-                    .await
-                    .unwrap();
+                view.wait_for(|state| {
+                    state.blocked == Some(zmux::control::ControllerBlock::Execution)
+                })
+                .await
+                .unwrap();
             }
         };
         let a = controller
             .manage(
                 &a,
                 SessionTarget {
+                    credential: None,
                     groups: vec![group("p", 2), group("q", 1)],
                     ..SessionTarget::default()
                 },
+                None,
             )
             .unwrap();
         stalled(&a).await;
@@ -710,9 +751,11 @@ async fn queued_sessions_rotate_before_the_next_ready_pool() {
             .manage(
                 &b,
                 SessionTarget {
+                    credential: None,
                     groups: vec![group("r", 1)],
                     ..SessionTarget::default()
                 },
+                None,
             )
             .unwrap();
         stalled(&b).await;
@@ -738,11 +781,15 @@ async fn a_single_recovery_candidate_retries_at_the_sampled_cadence() {
         let listener = Listener::new(config.clone(), ListenerConfig::default()).unwrap();
         let (session, _peer) = direct(&listener, config).await;
         let (starts, mut started) = tokio::sync::mpsc::unbounded_channel();
-        let candidate = Candidate::new(CarrierKind::Streaming, move || {
-            starts.send(Instant::now()).unwrap();
-            std::future::ready(Err(std::io::Error::other("test cooldown")))
-        })
-        .with_identity("only", "only")
+        let candidate = Candidate::new(
+            "only",
+            CarrierKind::Streaming,
+            CarrierOpener::single(move |_| {
+                starts.send(Instant::now()).unwrap();
+                std::future::ready(Err(std::io::Error::other("test cooldown")))
+            }),
+        )
+        .with_cache_key("only")
         .join_only();
         let mut cache = CarrierCacheConfig::default();
         cache.backoff = Backoff::new(Duration::from_secs(1), Duration::from_secs(1));
@@ -753,7 +800,7 @@ async fn a_single_recovery_candidate_retries_at_the_sampled_cadence() {
         options.cache = Some(CarrierCache::new(cache).unwrap());
         let controller = SessionController::new(options).unwrap();
         let control = controller
-            .manage(&session, SessionTarget::default())
+            .manage(&session, SessionTarget::default(), None)
             .unwrap();
         session.pipe(zmux::PipeId::new(0)).unwrap().abort().unwrap();
 
@@ -782,7 +829,7 @@ async fn suspended_recovery_deadline(
     grace: Duration,
     attempt_timeout: Duration,
 ) -> (Instant, std::time::Instant) {
-    let config = config(|config| config.resume_timeout = Some(grace));
+    let config = config(|config| config.multipath.resume_timeout = Some(grace));
     let listener = Listener::new(config.clone(), ListenerConfig::default()).unwrap();
     let (session, _peer) = direct(&listener, config).await;
     let (starts, mut started) = tokio::sync::mpsc::unbounded_channel();
@@ -790,21 +837,25 @@ async fn suspended_recovery_deadline(
         starts.send(request).unwrap();
         std::future::pending::<zmux::OpenedCarriers>()
     });
-    let candidate = Candidate::new(CarrierKind::Streaming, || async { unreachable!() })
-        .with_identity("recovery", "recovery")
-        .join_only()
-        .with_join_opener(
-            vec![AttachmentSpec::new(
-                Directions::BOTH,
-                PipeOptions::default(),
-            )],
-            opener,
-        );
+    let candidate = Candidate::new(
+        "recovery",
+        CarrierKind::Streaming,
+        CarrierOpener::single(|_| async { unreachable!() }),
+    )
+    .with_cache_key("recovery")
+    .join_only()
+    .with_join_opener(
+        vec![AttachmentSpec::new(
+            Directions::BOTH,
+            PipeOptions::default(),
+        )],
+        opener,
+    );
     let mut options = ControllerOptions::new(domain, vec![candidate]);
     options.limits.attempt_timeout = attempt_timeout;
     let controller = SessionController::new(options).unwrap();
     let control = controller
-        .manage(&session, SessionTarget::default())
+        .manage(&session, SessionTarget::default(), None)
         .unwrap();
     let suspended = Instant::now();
     session.pipe(zmux::PipeId::new(0)).unwrap().abort().unwrap();
@@ -845,14 +896,16 @@ async fn a_managed_ack_stall_preserves_coverage_and_waits_for_actual_opener_fail
     static CADENCE_SAMPLES: AtomicUsize = AtomicUsize::new(0);
     tokio::time::timeout(Duration::from_secs(20), async {
         let config = config(|cfg| {
-            cfg.liveness.probe_interval = Some(Duration::from_secs(1));
-            cfg.liveness.probe_jitter = 0.0;
+            cfg.scheduling.liveness.probe_interval = Some(Duration::from_secs(1));
+            cfg.scheduling.liveness.probe_jitter = 0.0;
             cfg.test_hooks().probe_seed = Some(1);
         });
         let listener = Listener::new(config.clone(), ListenerConfig::default()).unwrap();
         let primary = Relay::new(&listener, Faults::default());
         let alternate = Relay::new(&listener, Faults::default());
-        let session = Session::connect(primary.carrier(), config).await.unwrap();
+        let session = Session::start(primary.carrier(), zmux::Role::Client, config)
+            .await
+            .unwrap();
         let _peer = listener.accept().await.unwrap();
 
         let calls = Arc::new(AtomicUsize::new(0));
@@ -874,16 +927,20 @@ async fn a_managed_ack_stall_preserves_coverage_and_waits_for_actual_opener_fail
                 }
             }
         });
-        let candidate = Candidate::new(CarrierKind::Streaming, || async { unreachable!() })
-            .with_identity("alternate", "alternate")
-            .join_only()
-            .with_join_opener(
-                vec![AttachmentSpec::new(
-                    Directions::BOTH,
-                    PipeOptions::default(),
-                )],
-                open,
-            );
+        let candidate = Candidate::new(
+            "alternate",
+            CarrierKind::Streaming,
+            CarrierOpener::single(|_| async { unreachable!() }),
+        )
+        .with_cache_key("alternate")
+        .join_only()
+        .with_join_opener(
+            vec![AttachmentSpec::new(
+                Directions::BOTH,
+                PipeOptions::default(),
+            )],
+            open,
+        );
         let mut cache = CarrierCacheConfig::default();
         cache.recovery_sample = || {
             CADENCE_SAMPLES.fetch_add(1, Ordering::SeqCst);
@@ -896,6 +953,7 @@ async fn a_managed_ack_stall_preserves_coverage_and_waits_for_actual_opener_fail
             .manage(
                 &session,
                 SessionTarget {
+                    credential: None,
                     groups: vec![GroupTarget {
                         max_replace_batch: None,
                         id: "coverage".into(),
@@ -915,6 +973,7 @@ async fn a_managed_ack_stall_preserves_coverage_and_waits_for_actual_opener_fail
                     }],
                     ..SessionTarget::default()
                 },
+                None,
             )
             .unwrap();
         let q = joined_pipe(&session, None).await;
@@ -955,11 +1014,15 @@ async fn controller_empty_target_keeps_redundant_coverage() {
         let listener = Listener::new(cfg.clone(), ListenerConfig::default()).unwrap();
         let (session, _peer) = direct(&listener, cfg).await;
         let relay = Relay::new(&listener, Faults::default());
-        let candidate = Candidate::new(CarrierKind::Streaming, move || {
-            let carrier = relay.carrier();
-            async move { Ok(carrier) }
-        })
-        .with_identity("second", "second");
+        let candidate = Candidate::new(
+            "second",
+            CarrierKind::Streaming,
+            CarrierOpener::single(move |_| {
+                let carrier = relay.carrier();
+                async move { Ok(carrier) }
+            }),
+        )
+        .with_cache_key("second");
         let ctl = SessionController::new(ControllerOptions::new(
             "empty-target-keeps-coverage",
             vec![candidate],
@@ -969,6 +1032,7 @@ async fn controller_empty_target_keeps_redundant_coverage() {
             .manage(
                 &session,
                 SessionTarget {
+                    credential: None,
                     revision: 1,
                     groups: vec![GroupTarget {
                         max_replace_batch: None,
@@ -989,6 +1053,7 @@ async fn controller_empty_target_keeps_redundant_coverage() {
                     }],
                     ..Default::default()
                 },
+                None,
             )
             .unwrap();
         let mut view = control.subscribe();
@@ -997,6 +1062,7 @@ async fn controller_empty_target_keeps_redundant_coverage() {
             .unwrap();
         control
             .set_target(SessionTarget {
+                credential: None,
                 revision: 2,
                 ..Default::default()
             })
@@ -1004,7 +1070,7 @@ async fn controller_empty_target_keeps_redundant_coverage() {
         let result = view.wait_for(|s| s.revision == 2).await.unwrap();
         assert_eq!(result.members.len(), 2);
         assert!(result.members.iter().all(|m| m.complete));
-        assert_eq!(session.capacity().covered, Directions::BOTH);
+        assert_eq!(session.membership().capacity().covered, Directions::BOTH);
     })
     .await
     .unwrap();
@@ -1015,11 +1081,15 @@ async fn controller_plain_open_returns_no_binding() {
     tokio::time::timeout(Duration::from_secs(2), async {
         let listener = Listener::new(Config::default(), ListenerConfig::default()).unwrap();
         let relay = Relay::new(&listener, Faults::default());
-        let candidate = Candidate::new(CarrierKind::Streaming, move || {
-            let carrier = relay.carrier();
-            async move { Ok(carrier) }
-        })
-        .with_identity("plain", "plain");
+        let candidate = Candidate::new(
+            "plain",
+            CarrierKind::Streaming,
+            CarrierOpener::single(move |_| {
+                let carrier = relay.carrier();
+                async move { Ok(carrier) }
+            }),
+        )
+        .with_cache_key("plain");
         let ctl = SessionController::new(ControllerOptions::new(
             "plain-empty-target",
             vec![candidate],
@@ -1030,7 +1100,7 @@ async fn controller_plain_open_returns_no_binding() {
             .await
             .unwrap();
         let _peer = listener.accept().await.unwrap();
-        assert_ne!(session.multipath(), zmux::Multipath::InUse);
+        assert_ne!(session.info().multipath, zmux::Multipath::InUse);
         assert!(control.is_none());
         ctl.close();
         ctl.done().await;
@@ -1046,13 +1116,15 @@ async fn controller_bootstrap_attribution_checks_layout_not_key() {
         let listener = Listener::new(cfg.clone(), ListenerConfig::default()).unwrap();
         let relay = Relay::new(&listener, Faults::default());
         let io = relay.carrier().with_carrier(CarrierKind::Streaming);
-        let session = Session::connect(io, cfg).await.unwrap();
+        let session = Session::start(io, zmux::Role::Client, cfg).await.unwrap();
         let _peer = listener.accept().await.unwrap();
         let candidate = |key| {
-            Candidate::new(CarrierKind::Streaming, || async {
-                unreachable!("empty target must not dial")
-            })
-            .with_identity("first", key)
+            Candidate::new(
+                "first",
+                CarrierKind::Streaming,
+                CarrierOpener::single(|_| async { unreachable!("empty target must not dial") }),
+            )
+            .with_cache_key(key)
         };
         let opts = |name, candidates| {
             SessionController::new(ControllerOptions::new(name, candidates)).unwrap()
@@ -1066,21 +1138,29 @@ async fn controller_bootstrap_attribution_checks_layout_not_key() {
         );
         let ctl = opts("bootstrap-split-rejected", vec![split]);
         assert!(matches!(
-            ctl.manage_with_bootstrap(&session, SessionTarget::default(), Some(&"first".into())),
-            Err(zmux::ControllerError::Invalid(_))
+            ctl.manage(&session, SessionTarget::default(), Some(&"first".into())),
+            Err(zmux::control::ControllerError::Invalid(_))
         ));
         let ctl = opts("bootstrap-original", vec![candidate("original")]);
         let old = ctl
-            .manage_with_bootstrap(&session, SessionTarget::default(), Some(&"first".into()))
+            .manage(&session, SessionTarget::default(), Some(&"first".into()))
             .unwrap();
         let middle = opts("bootstrap-unknown", Vec::new());
-        let old = middle.take_over(&old, SessionTarget::default()).unwrap();
+        let old = middle
+            .take_over(&old, SessionTarget::default(), None)
+            .unwrap();
         // A new key only steers future decisions: the bootstrap member keeps
         // the key it was bound with, so a takeover under another key is valid.
         let changed = opts("bootstrap-changed", vec![candidate("different")]);
-        let old = changed.take_over(&old, SessionTarget::default()).unwrap();
+        let old = changed
+            .take_over(&old, SessionTarget::default(), None)
+            .unwrap();
         let matching = opts("bootstrap-matching", vec![candidate("original")]);
-        assert!(matching.take_over(&old, SessionTarget::default()).is_ok());
+        assert!(
+            matching
+                .take_over(&old, SessionTarget::default(), None)
+                .is_ok()
+        );
     })
     .await
     .unwrap();
@@ -1092,15 +1172,19 @@ async fn controller_panicking_opener_finishes_without_waiting_for_deadline() {
         let cfg = config(|_| {});
         let listener = Listener::new(cfg.clone(), ListenerConfig::default()).unwrap();
         let (session, _peer) = direct(&listener, cfg).await;
-        let candidate = Candidate::new(CarrierKind::Streaming, || async {
-            panic!("scripted opener panic")
-        })
-        .with_identity("panic", "panic");
+        let candidate = Candidate::new(
+            "panic",
+            CarrierKind::Streaming,
+            CarrierOpener::single(|_| async { panic!("scripted opener panic") }),
+        )
+        .with_cache_key("panic");
         let cache = CarrierCache::default();
         let mut options = ControllerOptions::new("opener-panic", vec![candidate]);
         options.cache = Some(cache.clone());
         let ctl = SessionController::new(options).unwrap();
-        let control = ctl.manage(&session, SessionTarget::default()).unwrap();
+        let control = ctl
+            .manage(&session, SessionTarget::default(), None)
+            .unwrap();
         session.pipe(zmux::PipeId::new(0)).unwrap().abort().unwrap();
         let mut view = control.subscribe();
         let view = view.wait_for(|s| s.last_attempt.is_some()).await.unwrap();
@@ -1114,7 +1198,7 @@ async fn controller_panicking_opener_finishes_without_waiting_for_deadline() {
                 .faults,
             0
         );
-        assert_eq!(session.capacity().reserved_attachments, 0);
+        assert_eq!(session.membership().capacity().reserved_attachments, 0);
     })
     .await
     .unwrap();
@@ -1152,14 +1236,20 @@ async fn controller_takeover_settles_before_a_reentrant_sampler_returns() {
         cache_opts.recovery_sample = sample;
         let cache = CarrierCache::new(cache_opts).unwrap();
         *SAMPLE.get_or_init(Mutex::default).lock().unwrap() = Some((cache.clone(), sampling, gate));
-        let candidate = Candidate::new(CarrierKind::Streaming, || async {
-            Err(std::io::Error::other("scripted dial failure"))
-        })
-        .with_identity("shared", "shared");
+        let candidate = Candidate::new(
+            "shared",
+            CarrierKind::Streaming,
+            CarrierOpener::single(|_| async {
+                Err(std::io::Error::other("scripted dial failure"))
+            }),
+        )
+        .with_cache_key("shared");
         let mut opts = ControllerOptions::new("sampler-predecessor", vec![candidate.clone()]);
         opts.cache = Some(cache.clone());
         let old = SessionController::new(opts).unwrap();
-        let binding = old.manage(&session, SessionTarget::default()).unwrap();
+        let binding = old
+            .manage(&session, SessionTarget::default(), None)
+            .unwrap();
         session.pipe(zmux::PipeId::new(0)).unwrap().abort().unwrap();
         entered.await.unwrap();
 
@@ -1170,8 +1260,10 @@ async fn controller_takeover_settles_before_a_reentrant_sampler_returns() {
             std::time::Instant::now() + Duration::from_secs(60),
         );
         let next = SessionController::new(opts).unwrap();
-        let successor = next.take_over(&binding, SessionTarget::default()).unwrap();
-        assert_eq!(session.capacity().reserved_attachments, 0);
+        let successor = next
+            .take_over(&binding, SessionTarget::default(), None)
+            .unwrap();
+        assert_eq!(session.membership().capacity().reserved_attachments, 0);
 
         let mut timeline = Vec::new();
         let mut batch = 0;
@@ -1238,14 +1330,20 @@ async fn controller_panicking_sampler_finishes_the_attempt_as_hook_failed() {
         let mut config = CarrierCacheConfig::default();
         config.recovery_sample = || panic!("scripted recovery sampler panic");
         let cache = CarrierCache::new(config).unwrap();
-        let candidate = Candidate::new(CarrierKind::Streaming, || async {
-            Err(std::io::Error::other("scripted dial failure"))
-        })
-        .with_identity("sampler", "sampler");
+        let candidate = Candidate::new(
+            "sampler",
+            CarrierKind::Streaming,
+            CarrierOpener::single(|_| async {
+                Err(std::io::Error::other("scripted dial failure"))
+            }),
+        )
+        .with_cache_key("sampler");
         let mut opts = ControllerOptions::new("sampler-panics", vec![candidate]);
         opts.cache = Some(cache.clone());
         let ctl = SessionController::new(opts).unwrap();
-        let ctl = ctl.manage(&session, SessionTarget::default()).unwrap();
+        let ctl = ctl
+            .manage(&session, SessionTarget::default(), None)
+            .unwrap();
         session.pipe(zmux::PipeId::new(0)).unwrap().abort().unwrap();
         let mut view = ctl.subscribe();
         let view = view.wait_for(|s| s.last_attempt.is_some()).await.unwrap();

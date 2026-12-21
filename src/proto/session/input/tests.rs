@@ -23,9 +23,18 @@ fn exhaust_budget(core: &mut SessionCore) {
 
 fn config() -> Config {
     Config {
-        session_policy: crate::SessionPolicy::with_steady_attachments(4),
-        pipe_auth: PipeAuth::psk(*b"0123456789abcdef0123456789abcdef"),
-        max_idle_timeout: Some(Duration::from_secs(600)),
+        multipath: crate::MultipathConfig {
+            steady_attachments: 4,
+            pipe_auth: PipeAuth {
+                psk: Some(crate::JoinSecret::new(*b"0123456789abcdef0123456789abcdef")),
+                ..Default::default()
+            },
+            ..Default::default()
+        },
+        timeouts: crate::TimeoutsConfig {
+            max_idle_timeout: Some(Duration::from_secs(600)),
+            ..Default::default()
+        },
         max_incoming_uni_streams: crate::proto::session::UniCredit::Limit(4),
         ..Config::default()
     }
@@ -71,6 +80,7 @@ fn pump(a: &mut SessionCore, b: &mut SessionCore, now: Instant) {
                 if out.is_empty() {
                     break;
                 }
+                from.pipe_written(PipeId(0), out.stream_len(), now);
                 wire.clear();
                 out.copy_to_vec(&mut wire);
                 if out.is_records() {
@@ -227,7 +237,7 @@ fn nested_record_keeps_the_outer_receive_backing() {
     append_stream_record(&mut outer_payload, &inner_payload);
     let mut wire = Vec::new();
     append_stream_record(&mut wire, &outer_payload);
-    let mut buffer = crate::ChunkBuffer::with_capacity(wire.capacity() * 2);
+    let mut buffer = crate::adapter::ChunkBuffer::with_capacity(wire.capacity() * 2);
     buffer.extend_from_slice(&wire);
     let wire = buffer.publish();
     let backing = wire.backing;
@@ -480,6 +490,7 @@ fn retired_read_buffers_stay_within_twice_the_referenced_bytes() {
             if out.is_empty() {
                 break;
             }
+            a.pipe_written(PipeId(0), out.stream_len(), now);
             out.copy_to_vec(&mut wire);
         }
         next += 1;
@@ -497,6 +508,7 @@ fn retired_read_buffers_stay_within_twice_the_referenced_bytes() {
             if out.is_empty() {
                 break;
             }
+            b.pipe_written(PipeId(0), out.stream_len(), now);
             out.copy_to_vec(&mut back);
         }
         a.receive(PipeId(0), &back, now);
@@ -539,8 +551,8 @@ fn retired_read_buffers_stay_within_twice_the_referenced_bytes() {
 fn fin_only_frames_go_without_credit() {
     let now = Instant::now();
     let mut small = config();
-    small.initial_stream_receive_window = 4096;
-    small.max_stream_receive_window = super::super::Cap::Fixed(4096);
+    small.windows.initial_stream_receive_window = 4096;
+    small.windows.max_stream_receive_window = super::super::Cap::Fixed(4096);
     let mut a = SessionCore::new(config(), Role::Client, None, now).unwrap();
     let mut b = SessionCore::new(small, Role::Server, None, now).unwrap();
     a.attach_pipe(PipeId(0), Framing::ByteStream, now);
@@ -579,8 +591,8 @@ fn fin_only_frames_go_without_credit() {
 fn fin_only_frames_go_without_session_credit() {
     let now = Instant::now();
     let mut small = config();
-    small.initial_connection_receive_window = 16 * 1024;
-    small.max_connection_receive_window = super::super::Cap::Fixed(16 * 1024);
+    small.windows.initial_connection_receive_window = 16 * 1024;
+    small.windows.max_connection_receive_window = super::super::Cap::Fixed(16 * 1024);
     let mut a = SessionCore::new(config(), Role::Client, None, now).unwrap();
     let mut b = SessionCore::new(small, Role::Server, None, now).unwrap();
     a.attach_pipe(PipeId(0), Framing::ByteStream, now);
@@ -596,6 +608,7 @@ fn fin_only_frames_go_without_session_credit() {
             if out.is_empty() {
                 break;
             }
+            a.pipe_written(PipeId(0), out.stream_len(), now);
             wire.clear();
             out.copy_to_vec(&mut wire);
             b.receive(PipeId(0), &wire, now);
@@ -669,6 +682,7 @@ fn sparse_retired_buffers_are_not_compacted_without_pressure() {
             if out.is_empty() {
                 break;
             }
+            a.pipe_written(PipeId(0), out.stream_len(), now);
             out.copy_to_vec(&mut wire);
         }
         let backing = Backing {
@@ -719,6 +733,7 @@ fn consumption_rechecks_the_read_buffer_bound() {
             if out.is_empty() {
                 break;
             }
+            a.pipe_written(PipeId(0), out.stream_len(), now);
             out.copy_to_vec(&mut wire);
         }
         let backing = Backing {
@@ -733,6 +748,7 @@ fn consumption_rechecks_the_read_buffer_bound() {
             if out.is_empty() {
                 break;
             }
+            b.pipe_written(PipeId(0), out.stream_len(), now);
             out.copy_to_vec(&mut back);
         }
         a.receive(PipeId(0), &back, now);
@@ -809,13 +825,24 @@ fn memory_demand_counts_only_bytes_of_a_blocked_writer() {
 fn memory_capsules_share_the_session_packet_count() {
     let mut cfg = config();
     cfg.enable_datagrams = true;
-    cfg.datagram_send_queue = 2;
-    cfg.datagram_send_bytes = std::num::NonZeroUsize::new(256).unwrap();
+    cfg.datagram.send_queue = 2;
+    cfg.datagram.send_bytes = std::num::NonZeroUsize::new(256).unwrap();
     let mut core = SessionCore::new(cfg, Role::Client, None, Instant::now()).unwrap();
     let key = core.open(Dir::Bidi).unwrap();
     let data = Bytes::from_static(&[1; 128]);
-    let enqueue =
-        |core: &mut SessionCore, blocking| core.queue_capsule(key, 0, &data, None, blocking, 128);
+    let enqueue = |core: &mut SessionCore, blocking| {
+        core.queue_capsule(
+            key,
+            0,
+            &data,
+            None,
+            (
+                128,
+                blocking,
+                &mut crate::proto::memory::WritePlan::default(),
+            ),
+        )
+    };
     enqueue(&mut core, true).unwrap();
     enqueue(&mut core, false).unwrap();
     assert!(!core.make_packet_room(None, 129, false));
@@ -842,7 +869,7 @@ fn memory_capsules_share_the_session_packet_count() {
 fn a_grant_evicted_during_limiter_work_is_refunded() {
     let now = Instant::now();
     let mut cfg = config();
-    cfg.datagram_receive_bytes = 10;
+    cfg.datagram.receive_bytes = 10;
     let mut c = SessionCore::new(cfg, Role::Server, None, now).unwrap();
     let d = c.dgram_mut();
     let order = d.index.push(super::Queue::Session, 10);
@@ -898,7 +925,7 @@ fn receive_total_bounds_all_unread_streams() {
 #[test]
 fn receive_total_breaks_ties_by_arrival_then_oldest_head() {
     let mut cfg = config();
-    cfg.datagram_receive_bytes = 10;
+    cfg.datagram.receive_bytes = 10;
     let mut c = SessionCore::new(cfg, Role::Server, None, Instant::now()).unwrap();
     let key = c
         .streams
@@ -917,7 +944,7 @@ fn receive_total_breaks_ties_by_arrival_then_oldest_head() {
 #[test]
 fn pipe_snapshot_keeps_epoch_and_distinguishes_missing_lane_positions() {
     let (mut a, _, now) = pair();
-    let period = a.config.epoch_policy.period.unwrap();
+    let period = a.config.security.epoch_policy.period.unwrap();
     let initial = a.pipe_info(PipeId(0)).unwrap();
     assert_eq!(initial.epoch, Some(0));
     assert_eq!(initial.replace_by, now.checked_add(period * 2));
@@ -960,7 +987,7 @@ fn pipe_snapshot_keeps_epoch_and_distinguishes_missing_lane_positions() {
 
     let outbound = a.out_mut(0).unwrap();
     let amount = 1 << 40;
-    outbound.batch_sent(sent_lane, amount, amount, None);
+    outbound.batch_sent(sent_lane, amount, amount, None, 0);
     let no_ack = super::super::lanes::lane_infos(Some(outbound), None, false);
     assert_eq!(no_ack[1].position_acked, None);
     let later = a.pipe_info(PipeId(0)).unwrap();
@@ -973,10 +1000,10 @@ fn pipe_snapshot_keeps_epoch_and_distinguishes_missing_lane_positions() {
 fn idle_timer_uses_the_configured_duration_and_never_fires_on_clock_overflow() {
     let now = Instant::now();
     let mut peer = config();
-    peer.max_idle_timeout = None;
+    peer.timeouts.max_idle_timeout = None;
     for idle in [Duration::from_micros(1001), Duration::MAX] {
         let mut local = config();
-        local.max_idle_timeout = Some(idle);
+        local.timeouts.max_idle_timeout = Some(idle);
         let mut a = SessionCore::new(local, Role::Client, None, now).unwrap();
         let mut b = SessionCore::new(peer.clone(), Role::Server, None, now).unwrap();
         a.attach_pipe(PipeId(0), Framing::ByteStream, now);
@@ -1189,7 +1216,10 @@ fn fragmented_receive_heap_stays_within_promised_positions() {
             &(fragments.clone(), fragments, 0..MIN_INITIAL, any::<bool>()),
             |(before, after, cut, stop_first)| {
                 let config = Config {
-                    initial_connection_receive_window: MIN_INITIAL,
+                    windows: crate::WindowsConfig {
+                        initial_connection_receive_window: MIN_INITIAL,
+                        ..Default::default()
+                    },
                     ..config()
                 };
                 let (_sender, mut recv, _) = pair_with_config(config, Framing::ByteStream, now);
@@ -1253,10 +1283,10 @@ fn fragmented_receive_heap_stays_within_promised_positions() {
 fn resume_grace_uses_the_configured_duration_before_the_peer_cap() {
     let now = Instant::now();
     let mut local = config();
-    local.resume_timeout = Some(Duration::from_micros(1001));
+    local.multipath.resume_timeout = Some(Duration::from_micros(1001));
     let mut peer = config();
     peer.locator = b"server".to_vec();
-    peer.resume_timeout = Some(Duration::MAX);
+    peer.multipath.resume_timeout = Some(Duration::MAX);
     let mut a = SessionCore::new(local, Role::Client, None, now).unwrap();
     let mut b = SessionCore::new(peer, Role::Server, None, now).unwrap();
     a.attach_pipe(PipeId(0), Framing::ByteStream, now);
@@ -1360,7 +1390,7 @@ fn z19_zero_room_one_byte_per_advertised_stream() {
 fn z19_zero_room_alternating_full_credit() {
     let mut cfg = config();
     cfg.max_incoming_uni_streams = Config::default().max_incoming_uni_streams;
-    let span = cfg.initial_stream_receive_window;
+    let span = cfg.windows.initial_stream_receive_window;
     let (_, mut recv, now) = pair_with_config(cfg, Framing::ByteStream, Instant::now());
     let limit = recv.streams.recv_flow().limit_sent;
     assert_eq!((limit, span), (1 << 20, 1 << 18));
@@ -1449,7 +1479,7 @@ fn z19_projection_preserves_one_root_across_sessions() {
 fn z19_receive_longest_queue_and_empty_packet_funding() {
     let mut cfg = config();
     cfg.enable_datagrams = true;
-    cfg.datagram_receive_bytes = 10;
+    cfg.datagram.receive_bytes = 10;
     let mut c = SessionCore::new(cfg, Role::Server, None, Instant::now()).unwrap();
     let a = c
         .streams
@@ -1563,4 +1593,23 @@ fn z19_materialized_credit_follows_roots_pages_and_loans() {
     );
     drop(recv);
     assert_eq!(budget.snapshot().unfulfilled_credit_reserve, 0);
+}
+
+#[test]
+fn draining_bulk_does_not_count_as_a_new_small_exchange() {
+    let mut cfg = config();
+    cfg.test_hooks.unpaced = true;
+    let (mut a, mut b, now) = pair_with_config(cfg, Framing::ByteStream, Instant::now());
+    let s = a.open(Dir::Bidi).unwrap();
+    a.write(s, b"x").unwrap();
+    pump(&mut a, &mut b, now);
+    let later = now + Duration::from_millis(2);
+    let data = vec![0; 96 * 1024];
+    assert_eq!(a.write(s, &data).unwrap(), data.len());
+    pump(&mut a, &mut b, later);
+    assert!(a.streams.send(s).unwrap().buf.is_empty());
+    assert_eq!(a.exchange_at, Some(now));
+    a.write(s, b"x").unwrap();
+    pump(&mut a, &mut b, later);
+    assert_eq!(a.exchange_at, Some(later));
 }

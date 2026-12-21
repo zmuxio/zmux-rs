@@ -18,9 +18,13 @@ use zmux::{Config, Listener, ListenerConfig, PipeAuth, PipeIo, PipeOptions, Sess
 
 fn config(policy: Scheduler) -> Config {
     let mut c = Config::default();
-    c.session_policy.limits.steady_attachments = 4;
-    c.pipe_auth = PipeAuth::psk(*b"driver-test-psk-0123456789abcdef").with_end_to_end();
-    c.scheduler = policy;
+    c.multipath.steady_attachments = 4;
+    c.multipath.pipe_auth = PipeAuth {
+        psk: Some(zmux::JoinSecret::new(*b"driver-test-psk-0123456789abcdef")),
+        end_to_end: true,
+        ..Default::default()
+    };
+    c.scheduling.scheduler = policy;
     c
 }
 
@@ -54,7 +58,7 @@ async fn server(policy: Scheduler) -> (std::net::SocketAddr, Listener) {
 }
 
 async fn echo(session: &Session, len: usize) {
-    let (mut send, mut recv) = session.open_bi().await.unwrap();
+    let (mut send, mut recv) = session.open_bi(None).await.unwrap();
     let data: Vec<u8> = (0..len).map(|i| (i % 251) as u8).collect();
     let writer = {
         let data = data.clone();
@@ -72,7 +76,7 @@ async fn echo(session: &Session, len: usize) {
 
 /// Every pipe has a handle at both ends, pipe 0 and
 /// the peer's joins included, all named by one `PipeId`; adding a pipe
-/// never waits and `joined` waits for the join or its failure.
+/// never waits and `wait_joined` waits for the join or its failure.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn every_pipe_has_a_handle_and_joins_are_awaited() {
     let tcp = TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -82,22 +86,26 @@ async fn every_pipe_has_a_handle_and_joins_are_awaited() {
     let l = listener.clone();
     let serving = tokio::spawn(async move { l.serve(tcp).await });
     let first = TcpStream::connect(addr).await.unwrap();
-    let client = Session::connect(PipeIo::from_tcp(first), config(Scheduler::Affinity))
-        .await
-        .unwrap();
+    let client = Session::start(
+        PipeIo::from_tcp(first),
+        zmux::Role::Client,
+        config(Scheduler::Affinity),
+    )
+    .await
+    .unwrap();
     let server = listener.accept().await.unwrap();
-    assert_eq!(client.multipath(), zmux::Multipath::InUse);
+    assert_eq!(client.info().multipath, zmux::Multipath::InUse);
     let second = TcpStream::connect(addr).await.unwrap();
     let pipe = client
         .test_begin_join(
             PipeIo::from_tcp(second),
-            PipeOptions::new()
+            &PipeOptions::new()
                 .with_send_priority(5)
                 .with_receive_priority(5)
                 .with_label("second"),
         )
         .unwrap();
-    tokio::time::timeout(Duration::from_secs(10), pipe.joined())
+    tokio::time::timeout(Duration::from_secs(10), pipe.wait_joined())
         .await
         .expect("joined in time")
         .unwrap();
@@ -128,9 +136,9 @@ async fn every_pipe_has_a_handle_and_joins_are_awaited() {
     let (dead, far) = tokio::io::duplex(1024);
     drop(far);
     let lost = client
-        .test_begin_join(PipeIo::new(dead), PipeOptions::new())
+        .test_begin_join(PipeIo::new(dead), &PipeOptions::new())
         .unwrap();
-    let e = tokio::time::timeout(Duration::from_secs(10), lost.joined())
+    let e = tokio::time::timeout(Duration::from_secs(10), lost.wait_joined())
         .await
         .expect("failed in time")
         .unwrap_err();
@@ -149,7 +157,7 @@ async fn every_pipe_has_a_handle_and_joins_are_awaited() {
         lost.closed().await,
         Err(zmux::PipeError::Failed(zmux::PipeFailure::Carrier(_))) | Ok(())
     ));
-    assert_eq!(pipe.session().stable_id(), client.stable_id());
+    assert_eq!(pipe.session().id(), client.id());
     let held = pipe.options();
     assert_eq!(held.label.as_deref(), Some("second"));
     pipe.close().unwrap();
@@ -168,7 +176,7 @@ async fn every_pipe_has_a_handle_and_joins_are_awaited() {
     assert_eq!(pipe.options().label.as_deref(), Some("second"));
     assert_eq!(pipe.clone().options(), held);
     let zero = client.pipe(zmux::PipeId::new(0)).unwrap();
-    client.close().await;
+    client.close(zmux::VarInt::ZERO, b"").await;
     let e = tokio::time::timeout(Duration::from_secs(10), zero.closed())
         .await
         .expect("pipe 0 ended with the session")
@@ -182,20 +190,24 @@ async fn every_pipe_has_a_handle_and_joins_are_awaited() {
 async fn two_pipes_spread() {
     let (addr, _l) = server(Scheduler::SpreadEta).await;
     let c = TcpStream::connect(addr).await.unwrap();
-    let s = Session::connect(PipeIo::from_tcp(c), config(Scheduler::SpreadEta))
-        .await
-        .unwrap();
-    assert_eq!(s.multipath(), zmux::Multipath::InUse);
+    let s = Session::start(
+        PipeIo::from_tcp(c),
+        zmux::Role::Client,
+        config(Scheduler::SpreadEta),
+    )
+    .await
+    .unwrap();
+    assert_eq!(s.info().multipath, zmux::Multipath::InUse);
     let c2 = TcpStream::connect(addr).await.unwrap();
     let pipe = s
-        .test_begin_join(PipeIo::from_tcp(c2), PipeOptions::default())
+        .test_begin_join(PipeIo::from_tcp(c2), &PipeOptions::default())
         .unwrap();
     echo(&s, 4 << 20).await;
     let info = s.pipes();
     assert_eq!(info.len(), 2, "{info:?}");
     let p = pipe.stats().unwrap();
     assert!(p.bytes_sent > 0, "{p:?}");
-    s.close().await;
+    s.close(zmux::VarInt::ZERO, b"").await;
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -203,11 +215,13 @@ async fn severed_pipe_fails_over() {
     let (addr, _l) = server(Scheduler::SpreadEta).await;
     let c = TcpStream::connect(addr).await.unwrap();
     let mut cfg = config(Scheduler::SpreadEta);
-    cfg.liveness.suspect_floor = Duration::from_millis(100);
-    let s = Session::connect(PipeIo::from_tcp(c), cfg).await.unwrap();
+    cfg.scheduling.liveness.suspect_floor = Duration::from_millis(100);
+    let s = Session::start(PipeIo::from_tcp(c), zmux::Role::Client, cfg)
+        .await
+        .unwrap();
     let (raddr, cut) = relay(addr).await;
     let c2 = TcpStream::connect(raddr).await.unwrap();
-    s.test_begin_join(PipeIo::from_tcp(c2), PipeOptions::default())
+    s.test_begin_join(PipeIo::from_tcp(c2), &PipeOptions::default())
         .unwrap();
     let s2 = s.clone();
     let job = tokio::spawn(async move { echo(&s2, 8 << 20).await });
@@ -218,7 +232,7 @@ async fn severed_pipe_fails_over() {
         tokio::spawn(async move {
             for _ in 0..40 {
                 tokio::time::sleep(Duration::from_millis(500)).await;
-                eprintln!("{:?} {:?}", s3.state(), s3.pipes());
+                eprintln!("{:?} {:?}", s3.info().state, s3.pipes());
                 eprintln!("  stats {:?}", s3.stats());
             }
         });
@@ -227,7 +241,7 @@ async fn severed_pipe_fails_over() {
         .await
         .expect("transfer finishes")
         .unwrap();
-    s.close().await;
+    s.close(zmux::VarInt::ZERO, b"").await;
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -238,16 +252,20 @@ async fn blocking_client_two_pipes() {
     let (done, finished) = tokio::sync::oneshot::channel();
     std::thread::spawn(move || {
         let c = std::net::TcpStream::connect(addr).unwrap();
-        let s = zmux::blocking::Session::connect(
+        let s = zmux::blocking::Session::start(
             zmux::blocking::PipeIo::from_tcp(c),
+            zmux::Role::Client,
             config(Scheduler::SpreadEta),
         )
         .unwrap();
-        assert_eq!(s.multipath(), zmux::Multipath::InUse);
+        assert_eq!(s.info().multipath, zmux::Multipath::InUse);
         let c2 = std::net::TcpStream::connect(addr).unwrap();
-        s.test_begin_join(zmux::blocking::PipeIo::from_tcp(c2), PipeOptions::default())
-            .unwrap();
-        let (mut send, mut recv) = s.open_bi().unwrap();
+        s.test_begin_join(
+            zmux::blocking::PipeIo::from_tcp(c2),
+            &PipeOptions::default(),
+        )
+        .unwrap();
+        let (mut send, mut recv) = s.open_bi(None).unwrap();
         let len = 2 << 20;
         let data: Vec<u8> = (0..len).map(|i| (i % 251) as u8).collect();
         let d2 = data.clone();
@@ -260,7 +278,7 @@ async fn blocking_client_two_pipes() {
         let _ = w.join();
         assert_eq!(got, data);
         assert_eq!(s.pipes().len(), 2);
-        s.close();
+        s.close(zmux::VarInt::ZERO, b"");
         let _ = done.send(());
     });
     finished.await.expect("the blocking client finished");
@@ -272,13 +290,17 @@ async fn blocking_client_two_pipes() {
 async fn an_adapters_unsent_count_is_the_pipes_queued_bytes() {
     let (addr, _l) = server(Scheduler::SpreadEta).await;
     let c = TcpStream::connect(addr).await.unwrap();
-    let s = Session::connect(PipeIo::from_tcp(c), config(Scheduler::SpreadEta))
-        .await
-        .unwrap();
+    let s = Session::start(
+        PipeIo::from_tcp(c),
+        zmux::Role::Client,
+        config(Scheduler::SpreadEta),
+    )
+    .await
+    .unwrap();
     let c2 = TcpStream::connect(addr).await.unwrap();
     let io = PipeIo::from_tcp(c2).with_unsent(|| Some(4321));
-    let pipe = s.test_begin_join(io, PipeOptions::default()).unwrap();
-    tokio::time::timeout(Duration::from_secs(10), pipe.joined())
+    let pipe = s.test_begin_join(io, &PipeOptions::default()).unwrap();
+    tokio::time::timeout(Duration::from_secs(10), pipe.wait_joined())
         .await
         .expect("joined in time")
         .unwrap();
@@ -289,7 +311,7 @@ async fn an_adapters_unsent_count_is_the_pipes_queued_bytes() {
     })
     .await
     .expect("the count reported");
-    s.close().await;
+    s.close(zmux::VarInt::ZERO, b"").await;
 }
 
 /// A pipe's end cause is stable: after a local `abort` a wait that was
@@ -307,8 +329,9 @@ async fn an_aborted_pipe_reports_the_same_end_to_every_wait() {
         .expect("valid listener configuration");
     let l = listener.clone();
     let serving = tokio::spawn(async move { l.serve(tcp).await });
-    let client = Session::connect(
+    let client = Session::start(
         PipeIo::from_tcp(TcpStream::connect(addr).await.unwrap()),
+        zmux::Role::Client,
         config(Scheduler::Affinity),
     )
     .await
@@ -320,9 +343,11 @@ async fn an_aborted_pipe_reports_the_same_end_to_every_wait() {
     for registered_first in [true, false] {
         let second = TcpStream::connect(addr).await.unwrap();
         let pipe = client
-            .test_begin_join(PipeIo::from_tcp(second), PipeOptions::new())
+            .test_begin_join(PipeIo::from_tcp(second), &PipeOptions::new())
             .unwrap();
-        common::watchdog(10, "joined", pipe.joined()).await.unwrap();
+        common::watchdog(10, "joined", pipe.wait_joined())
+            .await
+            .unwrap();
         let clone = pipe.clone();
         let mut early = pin!(clone.closed());
         if registered_first {
@@ -346,7 +371,7 @@ async fn an_aborted_pipe_reports_the_same_end_to_every_wait() {
         let again = common::watchdog(10, "a clone's wait", pipe.clone().closed()).await;
         assert!(is_aborted(again), "a clone's wait");
     }
-    client.close().await;
+    client.close(zmux::VarInt::ZERO, b"").await;
     listener.close();
     serving.await.unwrap();
 }
@@ -370,21 +395,25 @@ async fn an_application_close_delivers_the_tail_on_every_pipe() {
             recv.read_to_end(LEN + 1).await.map_or(0, |b| b.len())
         });
         let c = TcpStream::connect(addr).await.unwrap();
-        let s = Session::connect(PipeIo::from_tcp(c), config(Scheduler::SpreadEta))
-            .await
-            .unwrap();
+        let s = Session::start(
+            PipeIo::from_tcp(c),
+            zmux::Role::Client,
+            config(Scheduler::SpreadEta),
+        )
+        .await
+        .unwrap();
         let c2 = TcpStream::connect(addr).await.unwrap();
         let pipe = s
-            .test_begin_join(PipeIo::from_tcp(c2), PipeOptions::default())
+            .test_begin_join(PipeIo::from_tcp(c2), &PipeOptions::default())
             .unwrap();
-        pipe.joined().await.unwrap();
-        let mut send = s.open_uni().await.unwrap();
+        pipe.wait_joined().await.unwrap();
+        let mut send = s.open_uni(None).await.unwrap();
         let data: Vec<u8> = (0..LEN).map(|i| (i % 251) as u8).collect();
         send.write_all(&data).await.unwrap();
         send.finish().unwrap();
         tokio::time::timeout(
             Duration::from_secs(10),
-            s.close_with_error(zmux::VarInt::from_u32(0x10), b""),
+            s.close(zmux::VarInt::from_u32(0x10), b""),
         )
         .await
         .expect("the close completes");

@@ -66,11 +66,16 @@ async fn pair() -> (Session, Session, ChannelDemux) {
     let mut c = Config::default();
     c.enable_datagrams = true;
     let (x, y) = tokio::join!(
-        Session::connect(
+        Session::start(
             PipeIo::new(a).with_datagram_channel(Arc::new(ca)),
+            zmux::Role::Client,
             c.clone()
         ),
-        Session::accept(PipeIo::new(b).with_datagram_channel(Arc::new(cb)), c)
+        Session::start(
+            PipeIo::new(b).with_datagram_channel(Arc::new(cb)),
+            zmux::Role::Server,
+            c
+        )
     );
     (x.unwrap(), y.unwrap(), db)
 }
@@ -96,18 +101,27 @@ async fn datagrams_go_on_the_channel_both_ways() {
     tokio::time::timeout(Duration::from_secs(30), async {
         let (a, b, _) = pair().await;
         let (completed, mut results) = tokio::sync::mpsc::unbounded_channel();
-        a.set_shaper(
-            Some(Arc::new(move |_: &zmux::shaping::ShapedPipe| {
-                Some(Box::new(Completion(completed.clone())) as Box<dyn zmux::shaping::Shaper>)
-            })),
-            None,
-        )
-        .unwrap();
+        a.shaping()
+            .set_shaper(
+                Some(Arc::new(move |_: &zmux::shaping::ShapedPipe| {
+                    Some(Box::new(Completion(completed.clone())) as Box<dyn zmux::shaping::Shaper>)
+                })),
+                None,
+            )
+            .unwrap();
         for i in 0..10u8 {
-            a.send_datagram(Bytes::from(vec![i; 10])).unwrap();
-            assert_eq!(b.read_datagram().await.unwrap()[..], [i; 10]);
-            b.send_datagram(Bytes::from(vec![i; 20])).unwrap();
-            assert_eq!(a.read_datagram().await.unwrap()[..], [i; 20]);
+            a.try_send_datagram(
+                Bytes::from(vec![i; 10]),
+                zmux::DatagramSendOptions::default(),
+            )
+            .unwrap();
+            assert_eq!(b.receive_datagram().await.unwrap()[..], [i; 10]);
+            b.try_send_datagram(
+                Bytes::from(vec![i; 20]),
+                zmux::DatagramSendOptions::default(),
+            )
+            .unwrap();
+            assert_eq!(a.receive_datagram().await.unwrap()[..], [i; 20]);
         }
         for _ in 0..10 {
             results.recv().await.expect("native completion");
@@ -129,8 +143,8 @@ async fn a_burst_beyond_the_pipe_queue_is_dropped_and_counted() {
         // The current-thread executor cannot poll the receive task until
         // the full burst has been put into the inbox.
         for sequence in 0..1000 {
-            use zmux::proto::frame::{DatagramPrefix, channel};
-            use zmux::proto::payload::Flow;
+            use zmux::__private::frame::{DatagramPrefix, channel};
+            use zmux::__private::payload::Flow;
             let mut data = [0; 24];
             let n = DatagramPrefix::Sequenced {
                 sequence,
@@ -140,7 +154,7 @@ async fn a_burst_beyond_the_pipe_queue_is_dropped_and_counted() {
             .unwrap();
             assert!(db.deliver(Bytes::from(channel::encode(Some(0), &data[..n]))));
         }
-        let _ = b.read_datagram().await.unwrap();
+        let _ = b.receive_datagram().await.unwrap();
         let stats = b.stats();
         assert_eq!(stats.datagrams_received_channel, 256);
         assert_eq!(stats.datagrams_dropped_recv, 1000 - 128);
@@ -191,11 +205,16 @@ async fn scripted_pair(channel: ScriptedChannel) -> (Session, Session) {
     let mut config = Config::default();
     config.enable_datagrams = true;
     let (a, b) = tokio::join!(
-        Session::connect(
+        Session::start(
             PipeIo::new(a).with_datagram_channel(Arc::new(channel)),
+            zmux::Role::Client,
             config.clone()
         ),
-        Session::accept(PipeIo::new(b).with_datagram_channel(Arc::new(peer)), config)
+        Session::start(
+            PipeIo::new(b).with_datagram_channel(Arc::new(peer)),
+            zmux::Role::Server,
+            config
+        )
     );
     (a.unwrap(), b.unwrap())
 }
@@ -228,6 +247,7 @@ async fn g4_a_pending_native_receipt_does_not_hold_the_next_send() {
         })
         .await;
         client
+            .shaping()
             .set_shaper(
                 Some(Arc::new(move |_: &zmux::shaping::ShapedPipe| {
                     Some(Box::new(Completion(completed.clone())) as Box<dyn zmux::shaping::Shaper>)
@@ -235,14 +255,38 @@ async fn g4_a_pending_native_receipt_does_not_hold_the_next_send() {
                 None,
             )
             .unwrap();
-        client.send_datagram(Bytes::from_static(b"first")).unwrap();
+        client
+            .try_send_datagram(
+                Bytes::from_static(b"first"),
+                zmux::DatagramSendOptions::default(),
+            )
+            .unwrap();
         started.await.unwrap();
-        client.send_datagram(Bytes::from_static(b"second")).unwrap();
+        client
+            .try_send_datagram(
+                Bytes::from_static(b"second"),
+                zmux::DatagramSendOptions::default(),
+            )
+            .unwrap();
         results.recv().await.unwrap();
-        assert_eq!(client.datagram_stats().native.originals_accepted, 1);
+        assert_eq!(
+            client
+                .observation()
+                .datagram_stats()
+                .native
+                .originals_accepted,
+            1
+        );
         release.send(()).unwrap();
         results.recv().await.unwrap();
-        assert_eq!(client.datagram_stats().native.originals_accepted, 2);
+        assert_eq!(
+            client
+                .observation()
+                .datagram_stats()
+                .native
+                .originals_accepted,
+            2
+        );
     })
     .await
     .unwrap();
@@ -305,6 +349,7 @@ async fn g4_native_receipts_are_settled_on_adapter_failure_and_shutdown() {
             })
             .await;
             client
+                .shaping()
                 .set_shaper(
                     Some(Arc::new(|_: &zmux::shaping::ShapedPipe| {
                         Some(Box::new(NativePad) as Box<dyn zmux::shaping::Shaper>)
@@ -314,21 +359,25 @@ async fn g4_native_receipts_are_settled_on_adapter_failure_and_shutdown() {
                 .unwrap();
             let ongoing = |client: &Session| {
                 client
-                    .shaping_stats()
+                    .shaping()
+                    .stats()
                     .account("ongoing")
                     .cloned()
                     .expect("the built-in window")
             };
             let before = ongoing(&client);
             client
-                .send_datagram(Bytes::from_static(b"native receipt"))
+                .try_send_datagram(
+                    Bytes::from_static(b"native receipt"),
+                    zmux::DatagramSendOptions::default(),
+                )
                 .unwrap();
             submitted.await.unwrap();
             if matches!(end, End::Shutdown) {
                 client.abort(zmux::VarInt::ZERO, b"");
             }
             unregistered.await.unwrap();
-            let stats = client.datagram_stats().native;
+            let stats = client.observation().datagram_stats().native;
             let ledger = ongoing(&client);
             assert_eq!(stats.originals, 1);
             match end {

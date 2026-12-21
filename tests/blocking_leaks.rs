@@ -3,7 +3,7 @@
 //! kind of wait raced against close, reset, `STOP_SENDING`, GOAWAY,
 //! shutdown, deadline and carrier failure. Driver threads, sessions and
 //! the process's open file descriptors return to their baseline
-//! (`zmux::test_hooks`).
+//! (`zmux::__private::test_hooks`).
 //!
 //! The counts are process-wide: the tests of this binary run one at a
 //! time ([`serial`]). Each runs under a watchdog. `ZMUX_SOAK=<k>`
@@ -30,8 +30,8 @@ use std::time::{Duration, Instant};
 
 use basics::{Rng, open_fds, serial, small_windows, soak, tcp};
 use bytes::Bytes;
+use zmux::__private::test_hooks::{Resources, resources};
 use zmux::blocking::{PipeIo, RecvStream, SendStream, Session};
-use zmux::test_hooks::{Resources, resources};
 use zmux::{Config, ConnectError, SessionError, VarInt};
 
 // ---- harness -----------------------------------------------------------------------
@@ -82,15 +82,17 @@ fn settle(base: Snapshot, secs: u64, what: &str) {
 
 fn timeouts(mut c: Config) -> Config {
     // The idle timeout ends idle sessions only without keep-alive.
-    c.liveness.keep_alive_period = None;
-    c.max_idle_timeout = Some(Duration::from_millis(400));
-    c.handshake_timeout = Some(Duration::from_millis(300));
+    c.scheduling.liveness.keep_alive_period = None;
+    c.timeouts.max_idle_timeout = Some(Duration::from_millis(400));
+    c.timeouts.handshake_timeout = Some(Duration::from_millis(300));
     c
 }
 
 fn connect(a: TcpStream, b: TcpStream, client: Config, server: Config) -> (Session, Session) {
-    let server = thread::spawn(move || Session::accept(PipeIo::from_tcp(b), server).unwrap());
-    let client = Session::connect(PipeIo::from_tcp(a), client).unwrap();
+    let server = thread::spawn(move || {
+        Session::start(PipeIo::from_tcp(b), zmux::Role::Server, server).unwrap()
+    });
+    let client = Session::start(PipeIo::from_tcp(a), zmux::Role::Client, client).unwrap();
     (client, server.join().unwrap())
 }
 
@@ -172,7 +174,7 @@ fn serve(server: Session) -> thread::JoinHandle<()> {
 
 fn open_cmd(session: &Session, cmd: u8) -> Option<(SendStream, RecvStream)> {
     session
-        .open_bi_with(&zmux::Preamble::new().with_info(vec![cmd]))
+        .open_bi(Some(&zmux::Preamble::new().with_info(vec![cmd])))
         .ok()
 }
 
@@ -296,11 +298,11 @@ fn session_life(end: End) {
     let scfg = cfg.clone();
     let server = thread::spawn(move || {
         let (c, _) = l.accept().unwrap();
-        Session::accept(PipeIo::from_tcp(c), scfg).unwrap()
+        Session::start(PipeIo::from_tcp(c), zmux::Role::Server, scfg).unwrap()
     });
     let carrier = TcpStream::connect(relay.addr).unwrap();
     let control = carrier.try_clone().unwrap();
-    let client = Session::connect(PipeIo::from_tcp(carrier), cfg).unwrap();
+    let client = Session::start(PipeIo::from_tcp(carrier), zmux::Role::Client, cfg).unwrap();
     let server = server.join().unwrap();
     let served = serve(server.clone());
     let (mut send, mut recv) = open_cmd(&client, ECHO).unwrap();
@@ -367,7 +369,11 @@ fn session_life(end: End) {
 fn failed_handshakes() {
     // A silent peer.
     let (a, b) = tcp();
-    let r = Session::connect(PipeIo::from_tcp(a), timeouts(Config::default()));
+    let r = Session::start(
+        PipeIo::from_tcp(a),
+        zmux::Role::Client,
+        timeouts(Config::default()),
+    );
     assert!(
         matches!(
             r,
@@ -381,12 +387,20 @@ fn failed_handshakes() {
     // The peer's carrier ends.
     let (a, b) = tcp();
     drop(b);
-    let r = Session::accept(PipeIo::from_tcp(a), timeouts(Config::default()));
+    let r = Session::start(
+        PipeIo::from_tcp(a),
+        zmux::Role::Server,
+        timeouts(Config::default()),
+    );
     assert!(r.is_err(), "{r:?}");
     // Garbage.
     let (a, mut b) = tcp();
     b.write_all(&[0xff; 64]).unwrap();
-    let r = Session::accept(PipeIo::from_tcp(a), timeouts(Config::default()));
+    let r = Session::start(
+        PipeIo::from_tcp(a),
+        zmux::Role::Server,
+        timeouts(Config::default()),
+    );
     assert!(r.is_err(), "{r:?}");
     drop(b);
 }
@@ -433,18 +447,19 @@ fn stuck_carrier(how: Stuck) {
     let mut cfg = timeouts(Config::default());
     // Windows larger than the socket buffers: the writer thread blocks in
     // `write`, not on credit.
-    cfg.initial_stream_receive_window = 16 << 20;
-    cfg.max_stream_receive_window = zmux::Cap::Fixed(16 << 20);
-    cfg.initial_connection_receive_window = 16 << 20;
-    cfg.max_connection_receive_window = zmux::Cap::Fixed(32 << 20);
-    cfg.send_buffer = 16 << 20;
+    cfg.windows.initial_stream_receive_window = 16 << 20;
+    cfg.windows.max_stream_receive_window = zmux::Cap::Fixed(16 << 20);
+    cfg.windows.initial_connection_receive_window = 16 << 20;
+    cfg.windows.max_connection_receive_window = zmux::Cap::Fixed(32 << 20);
+    cfg.windows.send_buffer = 16 << 20;
     let scfg = cfg.clone();
     let start;
     if let Stuck::HandshakeTimeout = how {
         relay.stall.store(true, Ordering::SeqCst);
         let peer = thread::spawn(move || l.accept().map(|(c, _)| c));
-        let r = Session::connect(
+        let r = Session::start(
             PipeIo::from_tcp(TcpStream::connect(relay.addr).unwrap()),
+            zmux::Role::Client,
             cfg,
         );
         assert!(
@@ -461,16 +476,16 @@ fn stuck_carrier(how: Stuck) {
     } else {
         let server = thread::spawn(move || {
             let (c, _) = l.accept().unwrap();
-            Session::accept(PipeIo::from_tcp(c), scfg).unwrap()
+            Session::start(PipeIo::from_tcp(c), zmux::Role::Server, scfg).unwrap()
         });
         let carrier = TcpStream::connect(relay.addr).unwrap();
         let control = carrier.try_clone().unwrap();
-        let client = Session::connect(PipeIo::from_tcp(carrier), cfg).unwrap();
+        let client = Session::start(PipeIo::from_tcp(carrier), zmux::Role::Client, cfg).unwrap();
         let server = server.join().unwrap();
         relay.stall.store(true, Ordering::SeqCst);
         // Writes the relay never takes: the writer thread blocks in
         // `write` once the socket buffers are full.
-        let (mut send, _recv) = client.open_bi().unwrap();
+        let (mut send, _recv) = client.open_bi(None).unwrap();
         send.set_write_timeout(Some(Duration::from_millis(300)));
         let _ = send.write_all(&vec![5u8; 8 << 20]);
         start = Instant::now();
@@ -592,7 +607,7 @@ fn race_config() -> Config {
     c.enable_datagrams = true;
     c.max_incoming_streams = 4;
     c.max_incoming_uni_streams = zmux::UniCredit::Limit(1);
-    c.max_idle_timeout = Some(Duration::from_secs(5));
+    c.timeouts.max_idle_timeout = Some(Duration::from_secs(5));
     c
 }
 
@@ -603,7 +618,7 @@ fn race_once(kind: Kind, race: Race, seed: u64) {
     let (a, b) = tcp();
     let control = a.try_clone().unwrap();
     let (local, peer) = connect(a, b, race_config(), race_config());
-    let (mut l_send, mut l_recv) = local.open_bi().unwrap();
+    let (mut l_send, mut l_recv) = local.open_bi(None).unwrap();
     l_send.write_all(b"x").unwrap();
     let (mut p_send, mut p_recv) = peer.accept_bi().unwrap();
     let mut one = [0u8; 1];
@@ -628,19 +643,28 @@ fn race_once(kind: Kind, race: Race, seed: u64) {
             w.set_write_timeout(deadline);
             thread::spawn(move || format!("{:?}", w.write_all(&vec![1u8; 256 * 1024])))
         }
-        Kind::OpenBi => thread::spawn(move || format!("{:?}", s.open_bi().map(|_| ()))),
+        Kind::OpenBi => thread::spawn(move || format!("{:?}", s.open_bi(None).map(|_| ()))),
         Kind::AcceptBi => thread::spawn(move || format!("{:?}", s.accept_bi().map(|_| ()))),
         Kind::AcceptUni => thread::spawn(move || format!("{:?}", s.accept_uni().map(|_| ()))),
-        Kind::Datagram => thread::spawn(move || format!("{:?}", s.read_datagram())),
+        Kind::Datagram => thread::spawn(move || format!("{:?}", s.receive_datagram())),
         Kind::StreamDatagram => {
             let r = l_recv.take().unwrap();
-            thread::spawn(move || format!("{:?}", r.read_datagram()))
+            thread::spawn(move || format!("{:?}", r.receive_datagram()))
         }
         Kind::DatagramSpace => thread::spawn(move || {
             for _ in 0..2000 {
-                let _ = s.send_datagram(Bytes::from_static(b"d"));
+                let _ = s.try_send_datagram(
+                    Bytes::from_static(b"d"),
+                    zmux::DatagramSendOptions::default(),
+                );
             }
-            format!("{:?}", s.send_datagram_wait(Bytes::from_static(b"w")))
+            format!(
+                "{:?}",
+                s.send_datagram_wait(
+                    Bytes::from_static(b"w"),
+                    zmux::DatagramSendOptions::default()
+                )
+            )
         }),
         Kind::SessionEvent => thread::spawn(move || match deadline {
             Some(d) => format!("{:?}", s.next_event_timeout(d)),
@@ -712,8 +736,8 @@ fn race_once(kind: Kind, race: Race, seed: u64) {
     if let Err(e) = wait.join() {
         std::panic::resume_unwind(e);
     }
-    local.close();
-    peer.close();
+    local.close(VarInt::ZERO, b"");
+    peer.close(VarInt::ZERO, b"");
     local.closing().unwrap();
     peer.closing().unwrap();
     drop((l_send, l_recv, p_send, p_recv, control));

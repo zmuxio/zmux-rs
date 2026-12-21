@@ -17,7 +17,6 @@ mod streams;
 /// The main pipe runs in memory. Only the actual WebTransport lanes go
 /// through the relay, so withholding their ACK cannot block session close.
 #[tokio::test]
-// HS-51
 async fn closed_waits_for_the_webtransport_lane_ack() {
     let opts = common::adopted_options(Options::default());
     let mut wt = common::Wt::new(&opts);
@@ -63,15 +62,15 @@ async fn closed_waits_for_the_webtransport_lane_ack() {
             .with_carrier_conn(server.inner.id())
             .with_lanes(true);
         let (cs, ss) = tokio::join!(
-            Session::connect(a, Config::default()),
-            Session::accept(b, Config::default())
+            Session::start(a, zmux::Role::Client, Config::default()),
+            Session::start(b, zmux::Role::Server, Config::default())
         );
         let (cs, ss) = (cs.unwrap(), ss.unwrap());
         streams::transfer(&cs, &ss, 3, 512 << 10).await;
-        assert!(cs.pipe_stats()[0].lanes_out > 1);
+        assert!(cs.observation().pipe_stats()[0].lanes_out > 1);
         let pipe = cs.pipe(PipeId::new(0)).unwrap();
         gate.send(true).unwrap();
-        cs.close().await;
+        cs.close(zmux::VarInt::ZERO, b"").await;
         cs.closed().await;
         pending_ack.await.unwrap();
         let mut closed = std::pin::pin!(pipe.closed());

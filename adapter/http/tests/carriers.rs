@@ -25,7 +25,11 @@ async fn server_with(
     let listener = Listener::new(config, limits).expect("valid listener configuration");
     let tcp = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let addr = tcp.local_addr().unwrap().to_string();
-    tokio::spawn(zmux_http::serve(listener.clone(), tcp, options));
+    tokio::spawn(
+        zmux_http::Endpoint::new(listener.clone(), options)
+            .unwrap()
+            .serve(tcp),
+    );
     (addr, listener)
 }
 
@@ -39,11 +43,11 @@ async fn exchange(client: Session, server: Session) {
         server.closing().await
     });
     let data: Vec<u8> = (0..200_000u32).map(|i| (i % 251) as u8).collect();
-    let (mut s, mut r) = client.open_bi().await.unwrap();
+    let (mut s, mut r) = client.open_bi(None).await.unwrap();
     s.write_all(&data).await.unwrap();
     s.finish().unwrap();
     assert_eq!(r.read_to_end(1 << 20).await.unwrap(), data);
-    client.close().await;
+    client.close(zmux::VarInt::ZERO, b"").await;
     tokio::time::timeout(Duration::from_secs(5), echo)
         .await
         .unwrap()
@@ -70,12 +74,28 @@ fn split_bootstrap_over_http1_and_http2() {
             let limits = ListenerConfig::default();
             let client_opts = Options::default();
             let (addr, listener) = server_with(Config::default(), limits, Options::default()).await;
-            let client = zmux_http::connect_http1_split(&addr, &client_opts, Config::default())
-                .await
-                .unwrap();
+            let client = async {
+                let pipe = zmux_http::dial_http1_split(&addr, &client_opts)
+                    .await
+                    .map_err(|e| zmux::ConnectError::Io(Arc::new(e)))?;
+                Session::start(pipe, zmux::Role::Client, Config::default()).await
+            }
+            .await
+            .unwrap();
             exchange(client, listener.accept().await.unwrap()).await;
-            let h2 = Http2Connection::connect(&addr, client_opts).await.unwrap();
-            let client = h2.connect_split_session(Config::default()).await.unwrap();
+            let h2 = Http2Connection::dial(&addr, client_opts).await.unwrap();
+            let client = async {
+                Session::start(
+                    h2.open_split()
+                        .await
+                        .map_err(|e| zmux::ConnectError::Io(Arc::new(e)))?,
+                    zmux::Role::Client,
+                    Config::default(),
+                )
+                .await
+            }
+            .await
+            .unwrap();
             let server = listener.accept().await.unwrap();
             assert_kind([&client, &server], zmux::CarrierKind::Split);
             exchange(client, server).await;
@@ -96,9 +116,14 @@ fn split_bootstrap_with_another_pair_field() {
                 Options::default().with_pair_field(zmux_http::PairField::new("X-Tie").unwrap());
             let (addr, listener) =
                 server_with(Config::default(), ListenerConfig::default(), opts.clone()).await;
-            let client = zmux_http::connect_http1_split(&addr, &opts, Config::default())
-                .await
-                .unwrap();
+            let client = async {
+                let pipe = zmux_http::dial_http1_split(&addr, &opts)
+                    .await
+                    .map_err(|e| zmux::ConnectError::Io(Arc::new(e)))?;
+                Session::start(pipe, zmux::Role::Client, Config::default()).await
+            }
+            .await
+            .unwrap();
             exchange(client, listener.accept().await.unwrap()).await;
 
             let (addr, _listener) = server_with(
@@ -109,9 +134,14 @@ fn split_bootstrap_with_another_pair_field() {
             .await;
             let opts = opts.with_timeout(Duration::from_secs(2));
             assert!(
-                zmux_http::connect_http1_split(&addr, &opts, Config::default())
-                    .await
-                    .is_err()
+                async {
+                    let pipe = zmux_http::dial_http1_split(&addr, &opts)
+                        .await
+                        .map_err(|e| zmux::ConnectError::Io(Arc::new(e)))?;
+                    Session::start(pipe, zmux::Role::Client, Config::default()).await
+                }
+                .await
+                .is_err()
             );
         })
         .await
@@ -133,7 +163,13 @@ fn split_bootstrap_without_a_credential_is_refused() {
             )
             .await;
             let opts = Options::default().with_timeout(Duration::from_secs(2));
-            let r = zmux_http::connect_http1_split(&addr, &opts, Config::default()).await;
+            let r = async {
+                let pipe = zmux_http::dial_http1_split(&addr, &opts)
+                    .await
+                    .map_err(|e| zmux::ConnectError::Io(Arc::new(e)))?;
+                Session::start(pipe, zmux::Role::Client, Config::default()).await
+            }
+            .await;
             assert!(r.is_err());
             assert_eq!(listener.stats().sessions, 0);
         })
@@ -144,8 +180,12 @@ fn split_bootstrap_without_a_credential_is_refused() {
 
 fn multipath() -> Config {
     let mut c = Config::default();
-    c.session_policy.limits.steady_attachments = 4;
-    c.pipe_auth = PipeAuth::psk(*b"http-carriers-psk-0123456789abcd").with_end_to_end();
+    c.multipath.steady_attachments = 4;
+    c.multipath.pipe_auth = PipeAuth {
+        psk: Some(zmux::JoinSecret::new(*b"http-carriers-psk-0123456789abcd")),
+        end_to_end: true,
+        ..Default::default()
+    };
     c
 }
 
@@ -160,24 +200,39 @@ fn a_split_carrier_joins() {
                     server_with(multipath(), ListenerConfig::default(), Options::default()).await;
                 let opts = Options::default();
                 let h2 = if http2 {
-                    Some(Http2Connection::connect(&addr, opts.clone()).await.unwrap())
+                    Some(Http2Connection::dial(&addr, opts.clone()).await.unwrap())
                 } else {
                     None
                 };
                 let client = match &h2 {
-                    Some(h2) => h2.connect_session(multipath()).await.unwrap(),
-                    None => zmux_http::connect_http1(&addr, &opts, multipath())
+                    Some(h2) => async {
+                        Session::start(
+                            h2.open_pipe(&zmux::DialRequest::bidi())
+                                .await
+                                .map_err(|e| zmux::ConnectError::Io(Arc::new(e)))?,
+                            zmux::Role::Client,
+                            multipath(),
+                        )
                         .await
-                        .unwrap(),
+                    }
+                    .await
+                    .unwrap(),
+                    None => async {
+                        let pipe = zmux_http::dial_http1(&addr, &opts)
+                            .await
+                            .map_err(|e| zmux::ConnectError::Io(Arc::new(e)))?;
+                        Session::start(pipe, zmux::Role::Client, multipath()).await
+                    }
+                    .await
+                    .unwrap(),
                 };
                 let server = listener.accept().await.unwrap();
                 let joined = tokio::time::timeout(Duration::from_secs(5), async {
-                    if let Some(h2) = &h2 {
-                        h2.join_split(&client, PipeOptions::default()).await
+                    let candidate = if let Some(h2) = &h2 {
+                        h2.candidate_split()
                     } else {
                         let a = addr.clone();
-                        zmux_http::join_http1_split_with(
-                            &client,
+                        zmux_http::candidate_split(
                             move || {
                                 let a = a.clone();
                                 async move {
@@ -188,18 +243,34 @@ fn a_split_carrier_joins() {
                             },
                             &addr,
                             &opts,
-                            PipeOptions::default(),
                         )
-                        .await
-                    }
+                    };
+                    let mut request =
+                        zmux::ChangeRequest::new(&client.membership().capacity(), Duration::ZERO);
+                    request.add.push(zmux::MemberSpec {
+                        candidate: None,
+                        attachments: vec![zmux::AttachmentSpec::new(
+                            zmux::Directions::BOTH,
+                            PipeOptions::default(),
+                        )],
+                    });
+                    let change = client.membership().begin_change(request).unwrap();
+                    let result = change
+                        .start_member(0, candidate.opener())
+                        .unwrap()
+                        .wait()
+                        .await;
+                    assert_eq!(result.reason, zmux::AttemptReason::Confirmed);
+                    change.commit().unwrap();
+                    let [id] = result.pipes.as_slice() else {
+                        panic!("expected one split attachment")
+                    };
+                    client.pipe(*id).unwrap()
                 })
                 .await
                 .expect("joined in time");
-                let joined = joined.unwrap();
-                assert_eq!(client.pipes().len(), 2, "http2 {http2}");
-                let [join] = joined.as_slice() else {
-                    panic!("split Join produced {joined:?}");
-                };
+                assert_eq!(client.pipes().len(), 2);
+                let join = joined;
                 let peer_join = async {
                     loop {
                         if let Some(pipe) = server.pipe(join.id()) {
@@ -212,7 +283,7 @@ fn a_split_carrier_joins() {
                     }
                 }
                 .await;
-                peer_join.attached().await.unwrap();
+                peer_join.wait_attached().await.unwrap();
                 exchange(client, server).await;
                 assert_eq!(listener.stats().joins, 1);
             }

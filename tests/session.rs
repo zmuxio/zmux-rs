@@ -22,8 +22,8 @@ use zmux::{Config, OpenError, PipeIo, Session, SessionError, StreamError, VarInt
 
 async fn pair_with(client: Config, server: Config) -> (Session, Session) {
     let (a, b) = tokio::io::duplex(256 * 1024);
-    let server = tokio::spawn(Session::accept(PipeIo::new(b), server));
-    let client = Session::connect(PipeIo::new(a), client)
+    let server = tokio::spawn(Session::start(PipeIo::new(b), zmux::Role::Server, server));
+    let client = Session::start(PipeIo::new(a), zmux::Role::Client, client)
         .await
         .expect("connect");
     let server = server.await.unwrap().expect("accept");
@@ -51,7 +51,7 @@ async fn echo_over_memory() {
         send.stopped().await.unwrap();
         server
     });
-    let (mut send, mut recv) = client.open_bi().await.unwrap();
+    let (mut send, mut recv) = client.open_bi(None).await.unwrap();
     send.write_all(b"hello zmux").await.unwrap();
     send.finish().unwrap();
     let reply = recv.read_to_end(1 << 20).await.unwrap();
@@ -62,10 +62,10 @@ async fn echo_over_memory() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn bulk_transfer_with_flow_control() {
     let mut small = Config::default();
-    small.initial_stream_receive_window = 16 * 1024;
-    small.initial_connection_receive_window = 64 * 1024;
-    small.max_stream_receive_window = zmux::Cap::Fixed(64 * 1024);
-    small.max_connection_receive_window = zmux::Cap::Fixed(128 * 1024);
+    small.windows.initial_stream_receive_window = 16 * 1024;
+    small.windows.initial_connection_receive_window = 64 * 1024;
+    small.windows.max_stream_receive_window = zmux::Cap::Fixed(64 * 1024);
+    small.windows.max_connection_receive_window = zmux::Cap::Fixed(128 * 1024);
     let (client, server) = pair_with(small.clone(), small).await;
     const LEN: usize = 8 * 1024 * 1024;
     let reader = tokio::spawn(async move {
@@ -82,7 +82,7 @@ async fn bulk_transfer_with_flow_control() {
         }
         (total, sum, server)
     });
-    let mut send = client.open_uni().await.unwrap();
+    let mut send = client.open_uni(None).await.unwrap();
     let data: Vec<u8> = (0..LEN).map(|i| (i % 251) as u8).collect();
     let expected: u64 = data.iter().map(|&b| u64::from(b)).sum();
     for chunk in data.chunks(100_000) {
@@ -117,7 +117,7 @@ async fn many_concurrent_streams() {
     for i in 0..300u32 {
         let client = client.clone();
         tasks.push(tokio::spawn(async move {
-            let (mut send, mut recv) = client.open_bi().await.unwrap();
+            let (mut send, mut recv) = client.open_bi(None).await.unwrap();
             let msg = format!("stream {i}").repeat(100);
             send.write_all(msg.as_bytes()).await.unwrap();
             send.finish().unwrap();
@@ -133,7 +133,7 @@ async fn many_concurrent_streams() {
 #[tokio::test]
 async fn reset_and_stop_reach_the_peer() {
     let (client, server) = pair().await;
-    let (mut send, mut recv) = client.open_bi().await.unwrap();
+    let (mut send, mut recv) = client.open_bi(None).await.unwrap();
     send.write_all(b"x").await.unwrap();
     let (mut ssend, mut srecv) = server.accept_bi().await.unwrap();
     let mut b = [0u8; 1];
@@ -174,7 +174,7 @@ async fn preamble_and_priority_reach_the_peer() {
     for ty in [0x0fff, 0x4000, 0x101d] {
         assert_eq!(
             client
-                .open_bi_with(&pre.clone().with_tlv(ty, b""))
+                .open_bi(Some(&pre.clone().with_tlv(ty, b"")))
                 .await
                 .err(),
             Some(OpenError::InvalidArgument)
@@ -182,18 +182,18 @@ async fn preamble_and_priority_reach_the_peer() {
     }
     // PIPE_CARRIER only on a bidirectional stream.
     assert_eq!(
-        client.open_uni_with(&pre).await.err(),
+        client.open_uni(Some(&pre)).await.err(),
         Some(OpenError::InvalidArgument)
     );
     // Beyond the peer's Maximum Preamble Size (4096 at most).
     assert_eq!(
         client
-            .open_bi_with(&zmux::Preamble::new().with_info(vec![b'x'; 5000]))
+            .open_bi(Some(&zmux::Preamble::new().with_info(vec![b'x'; 5000])))
             .await
             .err(),
         Some(OpenError::PreambleTooLarge { max: 4096 })
     );
-    let (mut send, _recv) = client.open_bi_with(&pre).await.unwrap();
+    let (mut send, _recv) = client.open_bi(Some(&pre)).await.unwrap();
     // Reading the identifier pins the stream; the preamble was given at
     // opening, so nothing can come too late.
     send.pin_id().unwrap();
@@ -214,7 +214,7 @@ async fn preamble_and_priority_reach_the_peer() {
     // A relay forwards the whole preamble, one TLV adjusted.
     let mut next = got.clone();
     next.replace_tlv(0x1002, [6]);
-    let (mut fwd, _) = server.open_bi_with(&next).await.unwrap();
+    let (mut fwd, _) = server.open_bi(Some(&next)).await.unwrap();
     fwd.write_all(b"x").await.unwrap();
     let (_s2, back) = client.accept_bi().await.unwrap();
     let back = back.preamble();
@@ -231,32 +231,48 @@ async fn datagrams_both_ways() {
     let (client, server) = pair_with(datagram_config(), datagram_config()).await;
     // The datagram size limit: the peer's 65535-byte limits less the
     // frame type, Sequence and Flow 0, beyond this endpoint's 16 KiB records.
-    assert_eq!(client.max_datagram_size(), Some(65532));
+    assert_eq!(client.max_datagram_payload(), Some(65532));
     for len in [65532, 1500, 9000, 16380, 65532] {
         let packet = Bytes::from(vec![len as u8; len]);
-        client.send_datagram(packet.clone()).unwrap();
-        assert_eq!(server.read_datagram().await.unwrap(), packet);
+        client
+            .try_send_datagram(packet.clone(), zmux::DatagramSendOptions::default())
+            .unwrap();
+        assert_eq!(server.receive_datagram().await.unwrap(), packet);
     }
-    client.send_datagram(Bytes::from_static(b"ping")).unwrap();
+    client
+        .try_send_datagram(
+            Bytes::from_static(b"ping"),
+            zmux::DatagramSendOptions::default(),
+        )
+        .unwrap();
     assert_eq!(
-        server.read_datagram().await.unwrap(),
+        server.receive_datagram().await.unwrap(),
         Bytes::from_static(b"ping")
     );
-    server.send_datagram(Bytes::from_static(b"pong")).unwrap();
+    server
+        .try_send_datagram(
+            Bytes::from_static(b"pong"),
+            zmux::DatagramSendOptions::default(),
+        )
+        .unwrap();
     assert_eq!(
-        client.read_datagram().await.unwrap(),
+        client.receive_datagram().await.unwrap(),
         Bytes::from_static(b"pong")
     );
     // Stream datagrams.
-    let (mut send, _recv) = client.open_bi().await.unwrap();
+    let (mut send, _recv) = client.open_bi(None).await.unwrap();
     send.write_all(b"open").await.unwrap();
     // The peer accepting the stream confirms its Flow identifier.
     let (_ssend, srecv) = server.accept_bi().await.unwrap();
     assert!(send.id().is_some());
-    assert_eq!(send.max_datagram_size(5), Some(65531));
-    send.try_send_datagram(5, Bytes::from_static(b"on-stream"))
-        .unwrap();
-    let d = srecv.read_datagram().await.unwrap();
+    assert_eq!(send.max_datagram_payload(5), Some(65531));
+    send.try_send_datagram(
+        5,
+        Bytes::from_static(b"on-stream"),
+        zmux::DatagramSendOptions::default(),
+    )
+    .unwrap();
+    let d = srecv.receive_datagram().await.unwrap();
     assert_eq!(
         (d.context, d.payload),
         (5, Bytes::from_static(b"on-stream"))
@@ -289,7 +305,7 @@ async fn close_code_reaches_the_peer() {
 #[tokio::test]
 async fn graceful_shutdown_waits_for_streams() {
     let (client, server) = pair().await;
-    let (mut send, mut recv) = client.open_bi().await.unwrap();
+    let (mut send, mut recv) = client.open_bi(None).await.unwrap();
     send.write_all(b"req").await.unwrap();
     send.finish().unwrap();
     let srv = tokio::spawn(async move {
@@ -328,11 +344,19 @@ async fn shutdown_after_tcp_echo_drains_with_live_handles() {
         let mut config = Config::default();
         config.test_hooks().linger_timeout = Some(2 * watchdog);
         let (client, server) = tokio::join!(
-            Session::connect(PipeIo::from_tcp(client_socket.unwrap()), config.clone()),
-            Session::accept(PipeIo::from_tcp(server_socket.unwrap().0), config),
+            Session::start(
+                PipeIo::from_tcp(client_socket.unwrap()),
+                zmux::Role::Client,
+                config.clone()
+            ),
+            Session::start(
+                PipeIo::from_tcp(server_socket.unwrap().0),
+                zmux::Role::Server,
+                config
+            ),
         );
         let (client, server) = (client.unwrap(), server.unwrap());
-        let (mut send, mut recv) = client.open_bi().await.unwrap();
+        let (mut send, mut recv) = client.open_bi(None).await.unwrap();
         send.write_all(b"echo before close").await.unwrap();
         send.finish().unwrap();
         let (mut reply, mut input) = server.accept_bi().await.unwrap();
@@ -388,12 +412,12 @@ async fn ping_measures_rtt() {
     // In-memory pipes report no carrier RTT: the first record carried a
     // QX_PING request already; another one measures again, and concurrent
     // calls join the outstanding request.
-    let (a, b) = tokio::join!(client.ping(), client.ping());
+    let (a, b) = tokio::join!(client.observation().ping(), client.observation().ping());
     let (a, b) = (a.unwrap(), b.unwrap());
-    assert!(client.rtt().is_some());
+    assert!(client.info().rtt.is_some());
     assert!(a <= Duration::from_secs(1) && b <= Duration::from_secs(1));
-    client.close().await;
-    assert!(client.ping().await.is_err());
+    client.close(VarInt::ZERO, b"").await;
+    assert!(client.observation().ping().await.is_err());
 }
 
 #[tokio::test]
@@ -407,7 +431,7 @@ async fn async_read_write_traits() {
         s.shutdown().await.unwrap();
         server
     });
-    let (mut s, mut r) = client.open_bi().await.unwrap();
+    let (mut s, mut r) = client.open_bi(None).await.unwrap();
     AsyncWriteExt::write_all(&mut s, b"through traits")
         .await
         .unwrap();
@@ -424,7 +448,7 @@ async fn echo_over_tcp() {
     let addr = listener.local_addr().unwrap();
     let srv = tokio::spawn(async move {
         let (tcp, _) = listener.accept().await.unwrap();
-        let session = Session::accept(PipeIo::from_tcp(tcp), Config::default())
+        let session = Session::start(PipeIo::from_tcp(tcp), zmux::Role::Server, Config::default())
             .await
             .unwrap();
         let (mut s, mut r) = session.accept_bi().await.unwrap();
@@ -435,10 +459,10 @@ async fn echo_over_tcp() {
         session
     });
     let tcp = tokio::net::TcpStream::connect(addr).await.unwrap();
-    let client = Session::connect(PipeIo::from_tcp(tcp), Config::default())
+    let client = Session::start(PipeIo::from_tcp(tcp), zmux::Role::Client, Config::default())
         .await
         .unwrap();
-    let (mut s, mut r) = client.open_bi().await.unwrap();
+    let (mut s, mut r) = client.open_bi(None).await.unwrap();
     let data: Vec<u8> = (0..3_000_000u32).map(|i| i as u8).collect();
     s.write_chunk(zmux::Chunk::from(data.clone()))
         .await
@@ -456,8 +480,12 @@ fn blocking_echo_over_tcp() {
     let addr = listener.local_addr().unwrap();
     let srv = std::thread::spawn(move || {
         let (tcp, _) = listener.accept().unwrap();
-        let session =
-            blocking::Session::accept(blocking::PipeIo::from_tcp(tcp), Config::default()).unwrap();
+        let session = blocking::Session::start(
+            blocking::PipeIo::from_tcp(tcp),
+            zmux::Role::Server,
+            Config::default(),
+        )
+        .unwrap();
         let (mut s, mut r) = session.accept_bi().unwrap();
         let mut data = Vec::new();
         Read::read_to_end(&mut r, &mut data).unwrap();
@@ -467,9 +495,13 @@ fn blocking_echo_over_tcp() {
         session
     });
     let tcp = std::net::TcpStream::connect(addr).unwrap();
-    let client =
-        blocking::Session::connect(blocking::PipeIo::from_tcp(tcp), Config::default()).unwrap();
-    let (mut s, mut r) = client.open_bi().unwrap();
+    let client = blocking::Session::start(
+        blocking::PipeIo::from_tcp(tcp),
+        zmux::Role::Client,
+        Config::default(),
+    )
+    .unwrap();
+    let (mut s, mut r) = client.open_bi(None).unwrap();
     let data: Vec<u8> = (0..2_000_000u32).map(|i| (i * 7) as u8).collect();
     Write::write_all(&mut s, &data).unwrap();
     s.finish().unwrap();
@@ -491,13 +523,22 @@ fn blocking_read_timeout() {
     let addr = listener.local_addr().unwrap();
     let srv = std::thread::spawn(move || {
         let (tcp, _) = listener.accept().unwrap();
-        blocking::Session::accept(blocking::PipeIo::from_tcp(tcp), Config::default()).unwrap()
+        blocking::Session::start(
+            blocking::PipeIo::from_tcp(tcp),
+            zmux::Role::Server,
+            Config::default(),
+        )
+        .unwrap()
     });
     let tcp = std::net::TcpStream::connect(addr).unwrap();
-    let client =
-        blocking::Session::connect(blocking::PipeIo::from_tcp(tcp), Config::default()).unwrap();
+    let client = blocking::Session::start(
+        blocking::PipeIo::from_tcp(tcp),
+        zmux::Role::Client,
+        Config::default(),
+    )
+    .unwrap();
     let server = srv.join().unwrap();
-    let (mut s, _r) = client.open_bi().unwrap();
+    let (mut s, _r) = client.open_bi(None).unwrap();
     s.write_all(b"x").unwrap();
     let (_ss, mut sr) = server.accept_bi().unwrap();
     let mut b = [0u8; 4];
@@ -519,22 +560,22 @@ async fn ready_now<F: Future>(f: &mut std::pin::Pin<&mut F>) -> bool {
 async fn an_opened_stream_stays_invisible_until_its_first_frame() {
     let (client, server) = pair().await;
 
-    let (mut flushed, _r) = client.open_bi().await.unwrap();
-    client.ping().await.unwrap();
+    let (flushed, _r) = client.open_bi(None).await.unwrap();
+    client.observation().ping().await.unwrap();
     let mut accept = std::pin::pin!(server.accept_bi());
     assert!(
         !ready_now(&mut accept).await,
         "an unwritten stream is visible"
     );
     flushed.flush().await.unwrap();
-    client.ping().await.unwrap();
+    client.observation().ping().await.unwrap();
     assert!(
         ready_now(&mut accept).await,
         "a flushed stream is invisible"
     );
 
-    let (mut written, _r2) = client.open_bi().await.unwrap();
-    client.ping().await.unwrap();
+    let (mut written, _r2) = client.open_bi(None).await.unwrap();
+    client.observation().ping().await.unwrap();
     let mut accept = std::pin::pin!(server.accept_bi());
     assert!(
         !ready_now(&mut accept).await,
@@ -550,7 +591,7 @@ async fn an_opened_stream_stays_invisible_until_its_first_frame() {
 #[tokio::test]
 async fn chunked_io_and_received_reset() {
     let (client, server) = pair().await;
-    let (mut send, _recv) = client.open_bi().await.unwrap();
+    let (mut send, _recv) = client.open_bi(None).await.unwrap();
     let id = send.pin_id().unwrap();
     let mut chunks = [
         zmux::Chunk::from_static(b"one "),
@@ -570,7 +611,7 @@ async fn chunked_io_and_received_reset() {
     send.reset(VarInt::from_u32(3)).unwrap();
     assert_eq!(srecv.received_reset().await, Ok(Some(VarInt::from_u32(3))));
     // A finished stream reports no reset.
-    let (mut send2, _r2) = client.open_bi().await.unwrap();
+    let (mut send2, _r2) = client.open_bi(None).await.unwrap();
     send2.write_all(b"done").await.unwrap();
     send2.finish().unwrap();
     let (_s, mut r) = server.accept_bi().await.unwrap();
@@ -585,16 +626,19 @@ async fn chunked_io_and_received_reset() {
 #[tokio::test]
 async fn multipath_configuration_errors_are_reported() {
     let mut no_auth = Config::default();
-    no_auth.session_policy.limits.steady_attachments = 8;
+    no_auth.multipath.steady_attachments = 8;
     let (a, _b) = tokio::io::duplex(1024);
     assert!(matches!(
-        Session::connect(PipeIo::new(a), no_auth).await,
+        Session::start(PipeIo::new(a), zmux::Role::Client, no_auth).await,
         Err(zmux::ConnectError::InvalidConfig(_))
     ));
     let (_a, b) = tokio::io::duplex(1024);
-    let psk = zmux::PipeAuth::psk(*b"a pre-shared key of 32 bytes....");
+    let psk = zmux::PipeAuth {
+        psk: Some(zmux::JoinSecret::new(*b"a pre-shared key of 32 bytes....")),
+        ..Default::default()
+    };
     assert!(matches!(
-        Session::accept(PipeIo::new(b), Config::multipath(psk)).await,
+        Session::start(PipeIo::new(b), zmux::Role::Server, Config::multipath(psk)).await,
         Err(zmux::ConnectError::InvalidConfig(_))
     ));
 }
@@ -605,9 +649,15 @@ async fn multipath_configuration_errors_are_reported() {
 #[tokio::test]
 async fn secret_flags_that_differ_close_the_session() {
     let (a, b) = tokio::io::duplex(256 * 1024);
-    let psk = zmux::PipeAuth::psk(*b"a pre-shared key of 32 bytes....");
+    let psk = zmux::PipeAuth {
+        psk: Some(zmux::JoinSecret::new(*b"a pre-shared key of 32 bytes....")),
+        ..Default::default()
+    };
     let listener = zmux::Listener::new(
-        Config::multipath(zmux::PipeAuth::exporter()),
+        Config::multipath(zmux::PipeAuth {
+            exporter: true,
+            ..Default::default()
+        }),
         zmux::ListenerConfig::default(),
     )
     .expect("valid listener configuration");
@@ -622,7 +672,7 @@ async fn secret_flags_that_differ_close_the_session() {
         )
         .await
     });
-    let client = Session::connect(PipeIo::new(a), Config::multipath(psk)).await;
+    let client = Session::start(PipeIo::new(a), zmux::Role::Client, Config::multipath(psk)).await;
     if let Ok(client) = client {
         let e = tokio::time::timeout(Duration::from_secs(5), client.closing())
             .await
@@ -631,7 +681,7 @@ async fn secret_flags_that_differ_close_the_session() {
             matches!(
                 e,
                 SessionError::TransportClosed { code, .. }
-                    if code == zmux::proto::TransportErrorCode::TRANSPORT_PARAMETER_ERROR
+                    if code == zmux::TransportErrorCode::TRANSPORT_PARAMETER_ERROR
             ),
             "{e:?}"
         );
@@ -644,7 +694,7 @@ async fn secret_flags_that_differ_close_the_session() {
 #[tokio::test]
 async fn a_cancelled_shutdown_closes_at_once() {
     let (client, server) = pair().await;
-    let (mut send, _recv) = client.open_bi().await.unwrap();
+    let (mut send, _recv) = client.open_bi(None).await.unwrap();
     send.write_all(b"open").await.unwrap();
     let r = tokio::time::timeout(
         Duration::from_millis(50),
@@ -680,7 +730,7 @@ async fn the_tracer_sees_events_in_order_and_the_end_last() {
     }
     let log = std::sync::Arc::new(Log::default());
     let mut config = Config::default();
-    config.tracer = Some(log.clone());
+    config.hooks.tracer = Some(log.clone());
     let (client, server) = pair_with(config, Config::default()).await;
     server.shutdown(VarInt::ZERO, b"").await.unwrap();
     client.closing().await;
@@ -699,14 +749,14 @@ async fn the_tracer_sees_events_in_order_and_the_end_last() {
 #[tokio::test]
 async fn protocols_negotiate_the_accepting_sides_preference() {
     let mut client = Config::default();
-    client.protocols = Some(vec!["b".into(), "a".into()]);
+    client.runtime.protocols = Some(vec!["b".into(), "a".into()]);
     let mut server = Config::default();
-    server.protocols = Some(vec!["c".into(), "a".into(), "b".into()]);
+    server.runtime.protocols = Some(vec!["c".into(), "a".into(), "b".into()]);
     let (client, server) = pair_with(client, server).await;
-    assert_eq!(client.protocol().as_deref(), Some("a"));
-    assert_eq!(server.protocol().as_deref(), Some("a"));
+    assert_eq!(client.info().protocol.as_deref(), Some("a"));
+    assert_eq!(server.info().protocol.as_deref(), Some("a"));
     let (c, s) = pair().await;
-    assert_eq!((c.protocol(), s.protocol()), (None, None));
+    assert_eq!((c.info().protocol, s.info().protocol), (None, None));
 }
 
 #[tokio::test]
@@ -731,8 +781,11 @@ async fn a_shaper_pads_the_records_of_a_session() {
         }
     }
     let (client, server) = pair().await;
-    client.set_shaper(Some(Arc::new(F)), None).unwrap();
-    let (mut send, _recv) = client.open_bi().await.unwrap();
+    client
+        .shaping()
+        .set_shaper(Some(Arc::new(F)), None)
+        .unwrap();
+    let (mut send, _recv) = client.open_bi(None).await.unwrap();
     send.write_all(b"0123456789").await.unwrap();
     send.finish().unwrap();
     let (_s, mut recv) = server.accept_bi().await.unwrap();
@@ -740,8 +793,8 @@ async fn a_shaper_pads_the_records_of_a_session() {
     // The peer has received the FIN. Wait for the local writer to report
     // completion before reading the ledger, including when the carrier woke
     // the peer before returning from its write.
-    client.close().await;
-    let st = client.shaping_stats();
+    client.close(VarInt::ZERO, b"").await;
+    let st = client.shaping().stats();
     // The built-in budget has no cover account.
     assert!(st.account("cover").is_none(), "{st:?}");
     let ongoing = st.account("ongoing").expect("the built-in window");
@@ -778,12 +831,12 @@ fn first_delay(all: bool) -> std::sync::Arc<dyn zmux::shaping::Factory> {
 
 fn first_delay_config(all: bool) -> Config {
     let mut c = Config::default();
-    c.shaper = Some(first_delay(all));
+    c.shaping.shaper = Some(first_delay(all));
     c
 }
 
 /// A shaping delay of the first record of the bootstrap pipe, from the
-/// session's creation (`Config::shaper`), holds the transport parameters,
+/// session's creation (`ShapingConfig::shaper`), holds the transport parameters,
 /// which still lead the pipe once it ends: both ends establish and echo.
 #[tokio::test]
 async fn a_delayed_first_record_keeps_the_parameters_first() {
@@ -799,7 +852,7 @@ async fn a_delayed_first_record_keeps_the_parameters_first() {
                 send.stopped().await.unwrap();
                 server
             });
-            let (mut send, mut recv) = client.open_bi().await.unwrap();
+            let (mut send, mut recv) = client.open_bi(None).await.unwrap();
             send.write_all(b"hello").await.unwrap();
             send.finish().unwrap();
             assert_eq!(recv.read_to_end(1 << 20).await.unwrap(), b"hello");
@@ -822,9 +875,12 @@ fn blocking_a_delayed_first_record_keeps_the_parameters_first() {
         let addr = listener.local_addr().unwrap();
         let srv = std::thread::spawn(move || {
             let (tcp, _) = listener.accept().unwrap();
-            let session =
-                blocking::Session::accept(blocking::PipeIo::from_tcp(tcp), first_delay_config(all))
-                    .unwrap();
+            let session = blocking::Session::start(
+                blocking::PipeIo::from_tcp(tcp),
+                zmux::Role::Server,
+                first_delay_config(all),
+            )
+            .unwrap();
             let (mut s, mut r) = session.accept_bi().unwrap();
             let mut data = Vec::new();
             Read::read_to_end(&mut r, &mut data).unwrap();
@@ -835,10 +891,13 @@ fn blocking_a_delayed_first_record_keeps_the_parameters_first() {
         });
         let tcp = std::net::TcpStream::connect(addr).unwrap();
         tcp.set_read_timeout(Some(Duration::from_secs(10))).unwrap();
-        let client =
-            blocking::Session::connect(blocking::PipeIo::from_tcp(tcp), first_delay_config(all))
-                .unwrap();
-        let (mut s, mut r) = client.open_bi().unwrap();
+        let client = blocking::Session::start(
+            blocking::PipeIo::from_tcp(tcp),
+            zmux::Role::Client,
+            first_delay_config(all),
+        )
+        .unwrap();
+        let (mut s, mut r) = client.open_bi(None).unwrap();
         r.set_read_timeout(Some(Duration::from_secs(10)));
         Write::write_all(&mut s, b"hello").unwrap();
         s.finish().unwrap();
@@ -846,7 +905,7 @@ fn blocking_a_delayed_first_record_keeps_the_parameters_first() {
         Read::read_to_end(&mut r, &mut back).unwrap();
         assert_eq!(back, b"hello", "all={all}");
         let _session = srv.join().unwrap();
-        client.close();
+        client.close(VarInt::ZERO, b"");
     }
 }
 
@@ -855,13 +914,18 @@ fn blocking_a_delayed_first_record_keeps_the_parameters_first() {
 #[tokio::test]
 async fn session_stats_report_the_meter() {
     let (client, server) = pair_with(datagram_config(), datagram_config()).await;
-    let (mut send, _recv) = client.open_bi().await.unwrap();
+    let (mut send, _recv) = client.open_bi(None).await.unwrap();
     send.write_all(b"hello").await.unwrap();
     send.finish().unwrap();
     let (_s, mut r) = server.accept_bi().await.unwrap();
     assert_eq!(r.read_to_end(1 << 10).await.unwrap(), b"hello");
-    client.send_datagram(Bytes::from_static(b"dgram")).unwrap();
-    assert_eq!(server.read_datagram().await.unwrap(), &b"dgram"[..]);
+    client
+        .try_send_datagram(
+            Bytes::from_static(b"dgram"),
+            zmux::DatagramSendOptions::default(),
+        )
+        .unwrap();
+    assert_eq!(server.receive_datagram().await.unwrap(), &b"dgram"[..]);
     let (c, s) = (client.stats(), server.stats());
     assert_eq!((c.bytes_written, c.datagram_bytes_sent), (5, 5));
     assert_eq!((s.bytes_read, s.datagram_bytes_received), (5, 5));
@@ -885,7 +949,7 @@ async fn session_stats_report_the_meter() {
 #[tokio::test(start_paused = true)]
 async fn late_stream_meter_includes_prior_io_and_follows_both_parts() {
     let (client, server) = pair().await;
-    let (mut send, recv) = client.open_bi().await.unwrap();
+    let (mut send, recv) = client.open_bi(None).await.unwrap();
     send.write_all(b"first").await.unwrap();
     let (_, mut peer) = server.accept_bi().await.unwrap();
     peer.read_exact(&mut [0; 5]).await.unwrap();
@@ -906,7 +970,7 @@ async fn late_stream_meter_includes_prior_io_and_follows_both_parts() {
 #[tokio::test(start_paused = true)]
 async fn stream_stats_stay_after_release() {
     let (client, server) = pair().await;
-    let (mut send, _recv) = client.open_bi().await.unwrap();
+    let (mut send, _recv) = client.open_bi(None).await.unwrap();
     send.write_all(b"abc").await.unwrap();
     send.finish().unwrap();
     let (keep, recv) = server.accept_bi().await.unwrap();
@@ -931,12 +995,12 @@ async fn stream_stats_stay_after_release() {
 #[tokio::test]
 async fn pipe_stats_are_taken_at_the_current_time() {
     let (client, _server) = pair().await;
-    let (mut send, _recv) = client.open_bi().await.unwrap();
+    let (mut send, _recv) = client.open_bi(None).await.unwrap();
     send.write_all(b"x").await.unwrap();
     tokio::time::sleep(Duration::from_millis(1)).await;
     let wait = Duration::from_millis(200);
     tokio::time::sleep(wait).await;
-    let st = client.pipe_stats();
+    let st = client.observation().pipe_stats();
     let since = st[0].since_last_traffic.expect("a live pipe");
     assert!(since >= wait, "{since:?}");
     let one = client.pipes()[0].stats().unwrap();
@@ -951,11 +1015,11 @@ async fn opens_waiting_for_stream_credit_are_counted() {
     // No bidirectional credit: every bidirectional open waits.
     server.max_incoming_streams = 0;
     let (client, _srv) = pair_with(Config::default(), server).await;
-    client.open_uni().await.unwrap();
+    client.open_uni(None).await.unwrap();
     assert_eq!(client.stats().stream_credit_waits, 0);
     let waiting = {
         let c = client.clone();
-        tokio::spawn(async move { c.open_bi().await.map(|_| ()) })
+        tokio::spawn(async move { c.open_bi(None).await.map(|_| ()) })
     };
     tokio::time::timeout(Duration::from_secs(5), async {
         while client.stats().stream_credit_waits == 0 {
@@ -965,7 +1029,7 @@ async fn opens_waiting_for_stream_credit_are_counted() {
     .await
     .expect("the waiting open was not counted");
     // Woken again (another command), it is not counted twice.
-    client.open_uni().await.unwrap();
+    client.open_uni(None).await.unwrap();
     tokio::time::sleep(Duration::from_millis(50)).await;
     assert_eq!(client.stats().stream_credit_waits, 1);
     waiting.abort();
@@ -980,27 +1044,31 @@ async fn negotiation_results_are_reported() {
     let tls = zmux::TlsState::new(Some(b"app".to_vec()), Some("example.test".into()));
     let reported = tls.clone();
     let server_io = PipeIo::new(b).with_terminated_tls(move || Some(reported.clone()));
-    let server = tokio::spawn(Session::accept(server_io, datagram_config()));
-    let client = Session::connect(PipeIo::new(a), Config::default())
+    let server = tokio::spawn(Session::start(
+        server_io,
+        zmux::Role::Server,
+        datagram_config(),
+    ));
+    let client = Session::start(PipeIo::new(a), zmux::Role::Client, Config::default())
         .await
         .expect("connect");
     let server = server.await.unwrap().expect("accept");
     server.established().await.unwrap();
     for s in [&client, &server] {
-        assert!(s.is_established());
-        assert_eq!(s.qmux_version(), "draft-02");
-        let sup = s.reset_stream_at_support();
+        assert!(s.info().is_established);
+        assert_eq!(s.info().qmux_version, "draft-02");
+        let sup = s.info().reset_stream_at_support;
         assert_eq!((sup.local, sup.peer), (true, true));
         // Pipe acknowledgement is on by default; resume needs multipath.
-        assert!(s.pipe_ack_in_use());
-        assert!(!s.resume_in_use());
-        assert!(!s.is_plain_qmux_peer());
+        assert!(s.info().pipe_ack_in_use);
+        assert!(!s.info().resume_in_use);
+        assert!(!s.info().is_plain_qmux_peer);
     }
-    assert_eq!(server.tls(), Some(tls));
-    assert_eq!(client.tls(), None);
-    let sup = server.datagram_support();
+    assert_eq!(server.info().tls, Some(tls));
+    assert_eq!(client.info().tls, None);
+    let sup = server.info().datagram_support;
     assert_eq!((sup.local, sup.peer), (true, false));
-    let sup = client.datagram_support();
+    let sup = client.info().datagram_support;
     assert_eq!((sup.local, sup.peer), (false, true));
 }
 
@@ -1009,39 +1077,45 @@ async fn negotiation_results_are_reported() {
 async fn a_single_pipe_session_has_no_epoch() {
     let (client, server) = pair().await;
     client.established().await.unwrap();
-    assert_eq!(client.epoch(), None);
-    assert_eq!(server.epoch(), None);
+    assert_eq!(client.security().epoch(), None);
+    assert_eq!(server.security().epoch(), None);
 }
 
 #[tokio::test(start_paused = true)]
 async fn z19_prefix_uses_the_entire_logical_remainder() {
     use zmux::{Attribution::Core, ReserveError};
     let (client, _server) = pair().await;
-    let (send, _) = client.open_bi().await.unwrap();
+    let (send, _) = client.open_bi(None).await.unwrap();
     send.set_send_buffer(16_384).unwrap();
-    let hold = send.try_reserve(16_384 - 6, 0, Core).unwrap();
+    let hold = send
+        .try_reserve(16_384 - 6, 0, Core, &zmux::WriteOptions::default())
+        .unwrap();
     let before = client.stats().memory.reserved_uncommitted;
     for result in [
-        send.try_reserve(10, 0, Core),
-        send.try_reserve_prefix(10, 7, 0, Core),
+        send.try_reserve(10, 0, Core, &zmux::WriteOptions::default()),
+        send.try_reserve_prefix(10, 7, 0, Core, &zmux::WriteOptions::default()),
     ] {
         assert!(matches!(result, Err(ReserveError::Exhausted)));
     }
     assert!(matches!(
-        send.try_reserve_prefix(6, 7, 0, Core),
+        send.try_reserve_prefix(6, 7, 0, Core, &zmux::WriteOptions::default()),
         Err(ReserveError::Impossible)
     ));
     assert_eq!(client.stats().memory.reserved_uncommitted, before);
-    let grant = send.try_reserve_prefix(10, 1, 0, Core).unwrap();
+    let grant = send
+        .try_reserve_prefix(10, 1, 0, Core, &zmux::WriteOptions::default())
+        .unwrap();
     assert_eq!(grant.len(), 6);
     assert_eq!(client.stats().memory.reserved_uncommitted, before + 6);
     assert_eq!(client.stats().send_buffered, 0);
     assert!(matches!(
-        send.try_reserve_prefix(1, 0, 0, Core),
+        send.try_reserve_prefix(1, 0, 0, Core, &zmux::WriteOptions::default()),
         Err(ReserveError::Impossible)
     ));
     drop(grant);
-    let grant = send.try_reserve_prefix(usize::MAX, 6, 0, Core).unwrap();
+    let grant = send
+        .try_reserve_prefix(usize::MAX, 6, 0, Core, &zmux::WriteOptions::default())
+        .unwrap();
     assert_eq!(grant.commit_copy(b"0123456789"), 6);
     drop(hold);
     assert_eq!(client.stats().memory.reserved_uncommitted, 0);
@@ -1054,21 +1128,21 @@ async fn z19_prefix_funds_compact_payload_overhead_and_each_piece() {
     let mut cfg = Config::default();
     cfg.memory_budget = Some(budget.clone());
     let (client, _server) = pair_with(cfg, Config::default()).await;
-    let (send, _) = client.open_bi().await.unwrap();
+    let (send, _) = client.open_bi(None).await.unwrap();
     let options = WriteOptions { segments: 2 };
     // Measure the exact price of two compact pieces across a block boundary.
-    let exact = send.try_reserve_with(1025, 51, Asyncio, &options).unwrap();
+    let exact = send.try_reserve(1025, 51, Asyncio, &options).unwrap();
     let limit = budget.used();
     drop(exact);
     budget.set_limit(Some(limit)).unwrap();
     let before = budget.used();
     assert!(
-        send.try_reserve_prefix_with(2048, 1026, 51, Asyncio, &options)
+        send.try_reserve_prefix(2048, 1026, 51, Asyncio, &options)
             .is_err()
     );
     assert_eq!(budget.used(), before);
     let mut grant = send
-        .try_reserve_prefix_with(2048, 1, 51, Asyncio, &options)
+        .try_reserve_prefix(2048, 1, 51, Asyncio, &options)
         .unwrap();
     assert_eq!(grant.len(), 1025);
     assert_eq!(budget.used(), limit);
@@ -1088,23 +1162,36 @@ async fn z19_prefix_accounts_for_segment_directory_overlap() {
     let mut cfg = Config::default();
     cfg.memory_budget = Some(budget.clone());
     let (client, _server) = pair_with(cfg, Config::default()).await;
-    let (send, _) = client.open_bi().await.unwrap();
+    let (send, _) = client.open_bi(None).await.unwrap();
     let base = budget.used();
-    let _first = send.try_reserve(1, 0, Core).unwrap();
+    let _first = send
+        .try_reserve(1, 0, Core, &zmux::WriteOptions::default())
+        .unwrap();
     let first = budget.used();
-    let _second = send.try_reserve(1, 0, Core).unwrap();
+    let _second = send
+        .try_reserve(1, 0, Core, &zmux::WriteOptions::default())
+        .unwrap();
     let piece = budget.used() - first;
     let directory = first - base - piece;
-    let _third = send.try_reserve(1, 0, Core).unwrap();
-    let _fourth = send.try_reserve(1, 0, Core).unwrap();
+    let _third = send
+        .try_reserve(1, 0, Core, &zmux::WriteOptions::default())
+        .unwrap();
+    let _fourth = send
+        .try_reserve(1, 0, Core, &zmux::WriteOptions::default())
+        .unwrap();
     let used = budget.used();
     // A doubled directory must fit alongside its predecessor. After the
     // swap the old directory's space can fund the payload and its root.
     budget.set_limit(Some(used + 2 * directory - 1)).unwrap();
-    assert!(send.try_reserve_prefix(16_384, 1, 0, Core).is_err());
+    assert!(
+        send.try_reserve_prefix(16_384, 1, 0, Core, &zmux::WriteOptions::default())
+            .is_err()
+    );
     assert_eq!(budget.used(), used);
     budget.set_limit(Some(used + 2 * directory)).unwrap();
-    let grant = send.try_reserve_prefix(16_384, 1, 0, Core).unwrap();
+    let grant = send
+        .try_reserve_prefix(16_384, 1, 0, Core, &zmux::WriteOptions::default())
+        .unwrap();
     assert_eq!(grant.len() as u64, directory - (piece - 1));
     assert_eq!(budget.used(), used + 2 * directory);
 }
@@ -1116,14 +1203,21 @@ async fn z19_prefix_prices_copy_when_a_short_view_would_pin_an_unfunded_root() {
     let mut cfg = Config::default();
     cfg.memory_budget = Some(budget.clone());
     let (client, _server) = pair_with(cfg, Config::default()).await;
-    let (send, _) = client.open_bi().await.unwrap();
-    let exact = send.try_reserve(6, 0, Core).unwrap();
+    let (send, _) = client.open_bi(None).await.unwrap();
+    let exact = send
+        .try_reserve(6, 0, Core, &zmux::WriteOptions::default())
+        .unwrap();
     let limit = budget.used();
     drop(exact);
     budget.set_limit(Some(limit)).unwrap();
     let view = Chunk::from(vec![7; 8192]).slice(..10);
-    assert!(send.try_reserve_chunk_prefix(&view, 7, 0, Core).is_err());
-    let grant = send.try_reserve_chunk_prefix(&view, 1, 0, Core).unwrap();
+    assert!(
+        send.try_reserve_chunk_prefix(&view, 7, 0, Core, &zmux::WriteOptions::default())
+            .is_err()
+    );
+    let grant = send
+        .try_reserve_chunk_prefix(&view, 1, 0, Core, &zmux::WriteOptions::default())
+        .unwrap();
     assert_eq!(grant.len(), 6);
     assert_eq!(budget.used(), limit);
     assert_eq!(grant.commit_chunk(view.slice(..6)), 6);
@@ -1137,23 +1231,35 @@ async fn z19_prefix_charges_an_immutable_root_once_even_for_a_short_view() {
     let mut cfg = Config::default();
     cfg.memory_budget = Some(budget.clone());
     let (client, _server) = pair_with(cfg, Config::default()).await;
-    let (send, _) = client.open_bi().await.unwrap();
+    let (send, _) = client.open_bi(None).await.unwrap();
     send.set_send_buffer(16_384).unwrap();
     let _hold = send
-        .try_reserve(16_384 - 12, 0, zmux::Attribution::Core)
+        .try_reserve(
+            16_384 - 12,
+            0,
+            zmux::Attribution::Core,
+            &zmux::WriteOptions::default(),
+        )
         .unwrap();
     let view = Chunk::from(vec![7; 8192]).slice(..10);
     let base = budget.used();
     budget.set_limit(Some(base)).unwrap();
-    assert!(send.try_reserve_chunk_prefix(&view, 1, 0, Asyncio).is_err());
+    assert!(
+        send.try_reserve_chunk_prefix(&view, 1, 0, Asyncio, &zmux::WriteOptions::default())
+            .is_err()
+    );
     assert_eq!(budget.used(), base);
     budget.set_limit(None).unwrap();
-    let first = send.try_reserve_chunk_prefix(&view, 1, 0, Asyncio).unwrap();
+    let first = send
+        .try_reserve_chunk_prefix(&view, 1, 0, Asyncio, &zmux::WriteOptions::default())
+        .unwrap();
     assert_eq!(first.len(), 10);
     let used = budget.used();
     assert_eq!(budget.snapshot().asyncio_committed, 8192);
     budget.set_limit(Some(used)).unwrap();
-    let second = send.try_reserve_chunk_prefix(&view, 1, 0, Asyncio).unwrap();
+    let second = send
+        .try_reserve_chunk_prefix(&view, 1, 0, Asyncio, &zmux::WriteOptions::default())
+        .unwrap();
     assert_eq!(second.len(), 2);
     assert_eq!(budget.used(), used);
     drop(first);
@@ -1171,11 +1277,11 @@ async fn z19_writer_handoff_preserves_one_logical_charge_at_every_cut() {
     cfg.memory_budget = Some(budget.clone());
     cfg.test_hooks().disable_write_through = true;
     let (client, _server) = pair_with(cfg, Config::default()).await;
-    let (send, _) = client.open_bi().await.unwrap();
+    let (send, _) = client.open_bi(None).await.unwrap();
     const N: usize = 16_384;
     send.set_send_buffer(N as u64).unwrap();
     let mut grant = send
-        .try_reserve_prefix_with(
+        .try_reserve_prefix(
             N * 2,
             1,
             0,
@@ -1208,7 +1314,10 @@ async fn z19_writer_handoff_preserves_one_logical_charge_at_every_cut() {
         }
     });
     assert_eq!(budget.snapshot().send_buffered, N as u64);
-    assert!(send.try_reserve_prefix(1, 1, 0, Attribution::Core).is_err());
+    assert!(
+        send.try_reserve_prefix(1, 1, 0, Attribution::Core, &WriteOptions::default())
+            .is_err()
+    );
 }
 
 #[tokio::test(start_paused = true)]
@@ -1218,11 +1327,11 @@ async fn z19_reservation_split_commit_and_refund() {
     let mut config = Config::default();
     config.memory_budget = Some(budget.clone());
     let (client, server) = pair_with(config, Config::default()).await;
-    let (mut send, _) = client.open_bi().await.unwrap();
+    let (mut send, _) = client.open_bi(None).await.unwrap();
     send.set_send_buffer(16384).unwrap();
     let overhead = 128;
     let mut lease = send
-        .try_reserve_with(
+        .try_reserve(
             16384,
             overhead,
             Attribution::Asyncio,
@@ -1241,7 +1350,7 @@ async fn z19_reservation_split_commit_and_refund() {
     assert_eq!(budget.snapshot().asyncio_queued, 16384);
     assert_eq!(client.stats().send_buffered, 0);
     assert!(matches!(
-        send.try_reserve(1, 0, Attribution::Core),
+        send.try_reserve(1, 0, Attribution::Core, &zmux::WriteOptions::default()),
         Err(ReserveError::Exhausted)
     ));
     let mut prefix = lease.split_to(8);
@@ -1270,12 +1379,16 @@ async fn z19_reservation_split_commit_and_refund() {
     assert_eq!(client.stats().memory.asyncio_queued, 16);
     drop(last);
     assert_eq!(budget.snapshot().asyncio_committed, 0);
-    let core = send.reserve(4, 0, Attribution::Core).await.unwrap();
+    let options = zmux::WriteOptions::default();
+    let core = send
+        .reserve(4, 0, Attribution::Core, &options)
+        .await
+        .unwrap();
     assert_eq!(budget.snapshot().reserved_uncommitted, 4);
     assert_eq!(client.stats().memory.reserved_uncommitted, 4);
     drop(core);
     assert_eq!(client.stats().memory.reserved_uncommitted, 0);
-    assert_eq!(send.write_prefix(b"d").await.unwrap(), 1);
+    assert_eq!(send.write(b"d").await.unwrap(), 1);
     send.finish().unwrap();
     let (_, mut recv) = server.accept_bi().await.unwrap();
     assert_eq!(recv.read_to_end(4).await.unwrap(), b"abcd");
@@ -1289,9 +1402,9 @@ async fn z19_close_races_write_commit() {
     cfg.memory_budget = Some(budget.clone());
     let (client, _peer) = pair_with(cfg, Config::default()).await;
     for close_first in [false, true] {
-        let (mut send, _read) = client.open_bi().await.unwrap();
+        let (mut send, _read) = client.open_bi(None).await.unwrap();
         let mut lease = send
-            .try_reserve_with(
+            .try_reserve(
                 64,
                 128,
                 Attribution::Asyncio,
@@ -1334,39 +1447,51 @@ async fn z19_datagram_reservation() {
     let mut cfg = datagram_config();
     cfg.memory_budget = Some(budget.clone());
     let (client, server) = pair_with(cfg, datagram_config()).await;
-    let (send, _read) = client.open_bi().await.unwrap();
+    let (send, _read) = client.open_bi(None).await.unwrap();
     send.pin_id().unwrap();
     let (_write, recv) = server.accept_bi().await.unwrap();
     let before = budget.snapshot().committed;
-    let held = send.try_reserve_datagram(0, 512).unwrap();
+    let held = send
+        .try_reserve_datagram(0, 512, zmux::DatagramSendOptions::default())
+        .unwrap();
     budget.set_limit(Some(budget.used())).unwrap();
     assert!(matches!(
-        send.try_reserve_datagram(1, 3),
+        send.try_reserve_datagram(1, 3, zmux::DatagramSendOptions::default()),
         Err(zmux::PacketError::ResourceExhausted)
     ));
-    let mut wait = Box::pin(client.send_datagram_wait(Bytes::from_static(b"abc")));
+    let mut wait = Box::pin(client.send_datagram_wait(
+        Bytes::from_static(b"abc"),
+        zmux::DatagramSendOptions::default(),
+    ));
     assert!(
-        std::future::poll_fn(|cx| std::task::Poll::Ready(std::future::Future::poll(
-            wait.as_mut(),
-            cx
-        )))
-        .await
-        .is_pending()
+        std::future::poll_fn(|cx| std::task::Poll::Ready(Future::poll(wait.as_mut(), cx)))
+            .await
+            .is_pending()
     );
     drop(wait);
     assert_eq!(client.stats().packet_resource_refusals, 1);
     assert_eq!(client.stats().datagrams_dropped_send, 0);
     drop(held);
     budget.set_limit(Some(24 << 20)).unwrap();
-    let p = send.try_reserve_datagram(1, 3).unwrap();
+    let p = send
+        .try_reserve_datagram(1, 3, zmux::DatagramSendOptions::default())
+        .unwrap();
     assert!(budget.snapshot().committed >= before + 3);
     drop(p);
     assert_eq!(budget.snapshot().committed, before);
-    let permit = send.reserve_datagram(5, 3).await.unwrap();
+    let permit = send
+        .reserve_datagram(
+            5,
+            3,
+            zmux::DatagramSendOptions::default(),
+            zmux::DatagramWait::MemoryOnly,
+        )
+        .await
+        .unwrap();
     budget.set_limit(Some(budget.used())).unwrap();
     permit.commit_copy(b"abc").unwrap();
     budget.set_limit(Some(24 << 20)).unwrap();
-    let got = recv.read_datagram().await.unwrap();
+    let got = recv.receive_datagram().await.unwrap();
     assert_eq!(got.context, 5);
     assert_eq!(got.payload.as_ref(), b"abc");
     #[cfg(feature = "test-hooks")]
@@ -1400,32 +1525,36 @@ async fn z19_datagram_authorizes_context_slot_and_token_once() {
     }
     let limiter = Arc::new(Tokens(AtomicU64::new(0)));
     let mut cfg = datagram_config();
-    cfg.datagram_limiter.send = Some(limiter.clone());
-    cfg.datagram_send_queue = 1;
+    cfg.datagram.limiter.send = Some(limiter.clone());
+    cfg.datagram.send_queue = 1;
     let (client, server) = pair_with(cfg, datagram_config()).await;
-    let (send, _read) = client.open_bi().await.unwrap();
+    let (send, _read) = client.open_bi(None).await.unwrap();
     send.pin_id().unwrap();
     let (_write, recv) = server.accept_bi().await.unwrap();
-    let small = send.max_datagram_size(63).unwrap();
-    let wide = send.max_datagram_size(64).unwrap();
+    let small = send.max_datagram_payload(63).unwrap();
+    let wide = send.max_datagram_payload(64).unwrap();
     assert_eq!(small, wide + 1);
     assert!(
-        matches!(send.try_reserve_datagram(64, small), Err(zmux::PacketError::TooLarge {max}) if max == wide)
+        matches!(send.try_reserve_datagram(64, small, zmux::DatagramSendOptions::default()), Err(zmux::PacketError::TooLarge {max}) if max == wide)
     );
     assert_eq!(limiter.0.load(SeqCst), 0);
-    let held = send.try_reserve_datagram(63, small).unwrap();
+    let held = send
+        .try_reserve_datagram(63, small, zmux::DatagramSendOptions::default())
+        .unwrap();
     assert_eq!(limiter.0.load(SeqCst), small as u64);
     assert!(matches!(
-        send.try_reserve_datagram(0, 1),
+        send.try_reserve_datagram(0, 1, zmux::DatagramSendOptions::default()),
         Err(zmux::PacketError::QueueOverflow)
     ));
     assert_eq!(limiter.0.load(SeqCst), small as u64);
     drop(held);
     assert_eq!(limiter.0.load(SeqCst), 0);
-    let permit = send.try_reserve_datagram(64, 2).unwrap();
+    let permit = send
+        .try_reserve_datagram(64, 2, zmux::DatagramSendOptions::default())
+        .unwrap();
     permit.commit_bytes(Bytes::from_static(b"ok")).unwrap();
     assert_eq!(limiter.0.load(SeqCst), 2);
-    let got = recv.read_datagram().await.unwrap();
+    let got = recv.receive_datagram().await.unwrap();
     assert_eq!((got.context, got.payload.as_ref()), (64, &b"ok"[..]));
 }
 
@@ -1433,25 +1562,27 @@ async fn z19_datagram_authorizes_context_slot_and_token_once() {
 async fn z19_async_lease_waits_and_refunds_batch_once() {
     use zmux::Attribution;
     let (client, _peer) = pair().await;
-    let (send, _read) = client.open_bi().await.unwrap();
+    let (send, _read) = client.open_bi(None).await.unwrap();
     send.set_send_buffer(16384).unwrap();
     let overhead = 192;
     let hold = send
-        .try_reserve(send.send_buffer(), 0, Attribution::Core)
+        .try_reserve(
+            send.send_buffer(),
+            0,
+            Attribution::Core,
+            &zmux::WriteOptions::default(),
+        )
         .unwrap();
-    let mut pending = Box::pin(send.reserve_with(
+    let mut pending = Box::pin(send.reserve(
         64,
         overhead,
         Attribution::Asyncio,
         &zmux::WriteOptions { segments: 2 },
     ));
     assert!(
-        std::future::poll_fn(|cx| std::task::Poll::Ready(std::future::Future::poll(
-            pending.as_mut(),
-            cx
-        )))
-        .await
-        .is_pending()
+        std::future::poll_fn(|cx| std::task::Poll::Ready(Future::poll(pending.as_mut(), cx)))
+            .await
+            .is_pending()
     );
     drop(hold);
     let mut permit = pending.await.unwrap();
@@ -1475,14 +1606,14 @@ async fn z19_interleaved_prepaid_segments() {
     let mut cfg = Config::default();
     cfg.memory_budget = Some(budget.clone());
     let (client, server) = pair_with(cfg, Config::default()).await;
-    let (mut send, _) = client.open_bi().await.unwrap();
+    let (mut send, _) = client.open_bi(None).await.unwrap();
     let before = budget.snapshot().metadata_reserve;
     let options = WriteOptions { segments: 32 };
     let mut a = send
-        .try_reserve_with(32, 0, Attribution::Core, &options)
+        .try_reserve(32, 0, Attribution::Core, &options)
         .unwrap();
     let mut b = send
-        .reserve_with(32, 51, Attribution::Asyncio, &options)
+        .reserve(32, 51, Attribution::Asyncio, &options)
         .await
         .unwrap();
     b.mark_queued();
@@ -1519,14 +1650,30 @@ async fn z19_session_packet_options_before_copy() {
         urgent: Some(true),
         ..Default::default()
     };
-    drop(client.try_reserve_datagram(1).unwrap());
-    drop(client.reserve_datagram(1).await.unwrap());
-    drop(client.try_reserve_datagram_with(2, opts).unwrap());
-    let held = client.reserve_datagram_with(3, opts).await.unwrap();
+    drop(
+        client
+            .try_reserve_datagram(1, zmux::DatagramSendOptions::default())
+            .unwrap(),
+    );
+    drop(
+        client
+            .reserve_datagram(
+                1,
+                zmux::DatagramSendOptions::default(),
+                zmux::DatagramWait::MemoryOnly,
+            )
+            .await
+            .unwrap(),
+    );
+    drop(client.try_reserve_datagram(2, opts).unwrap());
+    let held = client
+        .reserve_datagram(3, opts, zmux::DatagramWait::MemoryOnly)
+        .await
+        .unwrap();
     budget.set_limit(Some(budget.used())).unwrap();
     held.commit_copy(b"abc").unwrap();
     budget.set_limit(None).unwrap();
-    assert_eq!(&server.read_datagram().await.unwrap()[..], b"abc");
+    assert_eq!(&server.receive_datagram().await.unwrap()[..], b"abc");
 }
 
 #[tokio::test(start_paused = true)]
@@ -1536,16 +1683,23 @@ async fn z19_concurrent_writer_cancel_before_claim() {
     let mut cfg = Config::default();
     cfg.memory_budget = Some(budget.clone());
     let (client, _server) = pair_with(cfg, Config::default()).await;
-    let (send, _) = client.open_bi().await.unwrap();
-    let hold = send.try_reserve(4096, 0, Core).unwrap();
+    let (send, _) = client.open_bi(None).await.unwrap();
+    let hold = send
+        .try_reserve(4096, 0, Core, &zmux::WriteOptions::default())
+        .unwrap();
     budget.set_limit(Some(budget.used())).unwrap();
-    let mut first = Box::pin(send.reserve(4096, 0, Core));
-    let mut next = Box::pin(send.reserve(4096, 0, Core));
+    let options = zmux::WriteOptions::default();
+    let mut first = Box::pin(send.reserve(4096, 0, Core, &options));
+    let options = zmux::WriteOptions::default();
+    let mut next = Box::pin(send.reserve(4096, 0, Core, &options));
     let mut cx = std::task::Context::from_waker(std::task::Waker::noop());
     assert!(first.as_mut().poll(&mut cx).is_pending());
     assert!(next.as_mut().poll(&mut cx).is_pending());
     drop(hold);
-    assert!(send.try_reserve(4096, 0, Core).is_err());
+    assert!(
+        send.try_reserve(4096, 0, Core, &zmux::WriteOptions::default())
+            .is_err()
+    );
     assert!(next.as_mut().poll(&mut cx).is_pending());
     drop(first);
     let std::task::Poll::Ready(Ok(grant)) = next.as_mut().poll(&mut cx) else {
@@ -1567,9 +1721,11 @@ async fn z19_filled_grants_and_owned_bytes() {
         cfg.test_hooks().disable_write_through = true;
     }
     let (client, server) = pair_with(cfg, datagram_config()).await;
-    let (mut send, _) = client.open_bi().await.unwrap();
+    let (mut send, _) = client.open_bi(None).await.unwrap();
     let handle = send.handle();
-    let grant = send.try_reserve(3, 0, Core).unwrap();
+    let grant = send
+        .try_reserve(3, 0, Core, &zmux::WriteOptions::default())
+        .unwrap();
     assert_eq!(
         grant.commit_with(|b| {
             b[0] = 1;
@@ -1579,7 +1735,9 @@ async fn z19_filled_grants_and_owned_bytes() {
     );
     assert_eq!(handle.stats().bytes_written, 0);
     let before = budget.snapshot();
-    let grant = client.try_reserve_datagram(3).unwrap();
+    let grant = client
+        .try_reserve_datagram(3, zmux::DatagramSendOptions::default())
+        .unwrap();
     let reserved = budget.snapshot();
     assert!(reserved.datagram_metadata > before.datagram_metadata);
     assert_eq!(reserved.datagram_backing - before.datagram_backing, 3);
@@ -1593,7 +1751,9 @@ async fn z19_filled_grants_and_owned_bytes() {
         before.datagram_metadata
     );
     for capped in [false, true] {
-        let grant = send.try_reserve(3, 0, Core).unwrap();
+        let grant = send
+            .try_reserve(3, 0, Core, &zmux::WriteOptions::default())
+            .unwrap();
         let mut data = Vec::with_capacity(8192);
         data.extend_from_slice(b"abc");
         let before = budget.used();
@@ -1604,7 +1764,9 @@ async fn z19_filled_grants_and_owned_bytes() {
         #[cfg(feature = "test-hooks")]
         assert_eq!(budget.used(), before + if capped { 0 } else { 8189 });
         budget.set_limit(None).unwrap();
-        let dg = client.try_reserve_datagram(2).unwrap();
+        let dg = client
+            .try_reserve_datagram(2, zmux::DatagramSendOptions::default())
+            .unwrap();
         let mut packet = Vec::with_capacity(8192);
         packet.extend_from_slice(b"ok");
         let before = budget.snapshot();
@@ -1619,17 +1781,19 @@ async fn z19_filled_grants_and_owned_bytes() {
         budget.set_limit(None).unwrap();
     }
     assert_eq!(
-        send.try_reserve(3, 0, Core).unwrap().commit_with(|dst| {
-            dst.copy_from_slice(b"xyz");
-            Ok::<_, ()>(())
-        }),
+        send.try_reserve(3, 0, Core, &zmux::WriteOptions::default())
+            .unwrap()
+            .commit_with(|dst| {
+                dst.copy_from_slice(b"xyz");
+                Ok::<_, ()>(())
+            }),
         Ok(3)
     );
     send.finish().unwrap();
     let (_, mut recv) = server.accept_bi().await.unwrap();
     assert_eq!(recv.read_to_end(9).await.unwrap(), b"abcabcxyz");
     for _ in 0..2 {
-        assert_eq!(server.read_datagram().await.unwrap(), b"ok"[..]);
+        assert_eq!(server.receive_datagram().await.unwrap(), b"ok"[..]);
     }
     drop(send);
     assert_eq!(handle.meter().bytes_written(), 9);
@@ -1641,14 +1805,19 @@ async fn z19_writer_offer_follows_its_ticket() {
     let mut cfg = Config::default();
     cfg.memory_budget = Some(budget.clone());
     let (client, _peer) = pair_with(cfg, Config::default()).await;
-    let (send, _) = client.open_bi().await.unwrap();
-    let (other, _) = client.open_bi().await.unwrap();
+    let (send, _) = client.open_bi(None).await.unwrap();
+    let (other, _) = client.open_bi(None).await.unwrap();
     let hold = other
-        .try_reserve(65536, 0, zmux::Attribution::Core)
+        .try_reserve(
+            65536,
+            0,
+            zmux::Attribution::Core,
+            &zmux::WriteOptions::default(),
+        )
         .unwrap();
     budget.set_limit(Some(budget.used())).unwrap();
-    let mut a = Box::pin(send.write_prefix(b"a"));
-    let mut b = Box::pin(send.write_prefix(b"b"));
+    let mut a = Box::pin(send.write(b"a"));
+    let mut b = Box::pin(send.write(b"b"));
     let mut cx = std::task::Context::from_waker(std::task::Waker::noop());
     assert!(a.as_mut().poll(&mut cx).is_pending());
     assert!(b.as_mut().poll(&mut cx).is_pending());
@@ -1665,9 +1834,10 @@ async fn z19_writer_offer_follows_its_ticket() {
 #[tokio::test(start_paused = true)]
 async fn z19_reservation_cannot_wait_for_its_own_handoff() {
     let (client, _peer) = pair().await;
-    let (send, _) = client.open_bi().await.unwrap();
+    let (send, _) = client.open_bi(None).await.unwrap();
     send.set_send_buffer(16384).unwrap();
-    let mut f = Box::pin(send.reserve(16385, 0, zmux::Attribution::Core));
+    let options = zmux::WriteOptions::default();
+    let mut f = Box::pin(send.reserve(16385, 0, zmux::Attribution::Core, &options));
     let mut cx = std::task::Context::from_waker(std::task::Waker::noop());
     assert!(matches!(
         f.as_mut().poll(&mut cx),
@@ -1675,7 +1845,12 @@ async fn z19_reservation_cannot_wait_for_its_own_handoff() {
     ));
     assert_eq!(client.stats().memory.reserved_uncommitted, 0);
     assert!(matches!(
-        send.try_reserve(1, 1, zmux::Attribution::Core),
+        send.try_reserve(
+            1,
+            1,
+            zmux::Attribution::Core,
+            &zmux::WriteOptions::default()
+        ),
         Err(zmux::ReserveError::Impossible)
     ));
 }
@@ -1688,19 +1863,34 @@ async fn z19_open_offer_is_exclusive_and_cancel_safe() {
     cfg.memory_budget = Some(budget.clone());
     let (client, _server) = pair_with(cfg, Config::default()).await;
     let fixed = budget.used();
-    let (send, _recv) = client.open_bi().await.unwrap();
+    let (send, _recv) = client.open_bi(None).await.unwrap();
     let slot = usize::try_from(budget.used() - fixed).unwrap();
-    let hold = send.try_reserve(slot, 0, zmux::Attribution::Core).unwrap();
+    let hold = send
+        .try_reserve(
+            slot,
+            0,
+            zmux::Attribution::Core,
+            &zmux::WriteOptions::default(),
+        )
+        .unwrap();
     let limit = budget.used();
     budget.set_limit(Some(limit)).unwrap();
-    let mut first = Box::pin(client.open_bi());
-    let mut next = Box::pin(client.open_bi());
+    let mut first = Box::pin(client.open_bi(None));
+    let mut next = Box::pin(client.open_bi(None));
     let mut cx = Context::from_waker(Waker::noop());
     assert!(first.as_mut().poll(&mut cx).is_pending());
     assert!(next.as_mut().poll(&mut cx).is_pending());
     drop(hold);
     // The first opener holds the released direction metadata.
-    assert!(send.try_reserve(slot, 0, zmux::Attribution::Core).is_err());
+    assert!(
+        send.try_reserve(
+            slot,
+            0,
+            zmux::Attribution::Core,
+            &zmux::WriteOptions::default()
+        )
+        .is_err()
+    );
     drop(first);
     assert!(matches!(
         next.as_mut().poll(&mut cx),
@@ -1714,7 +1904,8 @@ async fn z19_open_offer_is_exclusive_and_cancel_safe() {
 async fn z19_owner_views_share_stream_and_datagram_payment() {
     use std::sync::Arc;
     use std::sync::atomic::{AtomicUsize, Ordering};
-    use zmux::{Attribution::Core, Chunk, ChunkOwner};
+    use zmux::adapter::ChunkOwner;
+    use zmux::{Attribution::Core, Chunk};
     struct Foreign([u8; 6], Arc<AtomicUsize>);
     impl ChunkOwner for Foreign {
         fn as_bytes(&self) -> &[u8] {
@@ -1734,17 +1925,25 @@ async fn z19_owner_views_share_stream_and_datagram_payment() {
     cfg.memory_budget = Some(budget.clone());
     cfg.test_hooks().disable_write_through = true;
     let (client, server) = pair_with(cfg, datagram_config()).await;
-    let (mut send, _) = client.open_bi().await.unwrap();
+    let (mut send, _) = client.open_bi(None).await.unwrap();
     let dropped = Arc::new(AtomicUsize::new(0));
     let root = Chunk::from_owner(Foreign(*b"abcdef", dropped.clone()));
     assert_eq!(root.backing_capacity(), 8192);
-    let first = send.try_reserve(3, 0, Core).unwrap();
+    let first = send
+        .try_reserve(3, 0, Core, &zmux::WriteOptions::default())
+        .unwrap();
     let before = budget.used();
     assert_eq!(first.commit_chunk(root.slice(..3)), 3);
     assert_eq!(budget.used() - before, 8189);
-    let second = send.try_reserve(3, 0, Core).unwrap();
-    let p = client.try_reserve_datagram(3).unwrap();
-    let q = client.try_reserve_datagram(3).unwrap();
+    let second = send
+        .try_reserve(3, 0, Core, &zmux::WriteOptions::default())
+        .unwrap();
+    let p = client
+        .try_reserve_datagram(3, zmux::DatagramSendOptions::default())
+        .unwrap();
+    let q = client
+        .try_reserve_datagram(3, zmux::DatagramSendOptions::default())
+        .unwrap();
     budget.set_limit(Some(budget.used())).unwrap();
     assert_eq!(second.commit_chunk(root.slice(3..)), 3);
     p.commit_chunk(root.slice(..3)).unwrap();
@@ -1757,11 +1956,15 @@ async fn z19_owner_views_share_stream_and_datagram_payment() {
         let data = Chunk::from_owner(Foreign(*b"abcdef", dropped.clone())).slice(..3);
         let drops = dropped.load(Ordering::SeqCst);
         if packet {
-            let grant = client.try_reserve_datagram(3).unwrap();
+            let grant = client
+                .try_reserve_datagram(3, zmux::DatagramSendOptions::default())
+                .unwrap();
             budget.set_limit(Some(budget.used())).unwrap();
             grant.commit_chunk(data).unwrap();
         } else {
-            let grant = send.try_reserve(3, 0, Core).unwrap();
+            let grant = send
+                .try_reserve(3, 0, Core, &zmux::WriteOptions::default())
+                .unwrap();
             budget.set_limit(Some(budget.used())).unwrap();
             assert_eq!(grant.commit_chunk(data), 3);
         }
@@ -1772,7 +1975,7 @@ async fn z19_owner_views_share_stream_and_datagram_payment() {
     let (_, mut recv) = server.accept_bi().await.unwrap();
     assert_eq!(recv.read_to_end(9).await.unwrap(), b"abcdefabc");
     for data in [b"abc", b"def", b"abc"] {
-        assert_eq!(&server.read_datagram().await.unwrap()[..], data);
+        assert_eq!(&server.receive_datagram().await.unwrap()[..], data);
     }
     assert_eq!(dropped.load(Ordering::SeqCst), 3);
     assert_eq!(budget.snapshot().datagram_backing, 0);
@@ -1781,18 +1984,21 @@ async fn z19_owner_views_share_stream_and_datagram_payment() {
 #[cfg(feature = "test-hooks")]
 #[tokio::test(start_paused = true)]
 async fn z19_one_payload_for_both_commit_paths() {
-    use zmux::{Attribution::Asyncio, test_hooks::driver_work};
+    use zmux::__private::test_hooks::driver_work;
+    use zmux::Attribution::Asyncio;
     let budget = zmux::MemoryBudget::new(None);
     let mut cfg = Config::default();
     cfg.memory_budget = Some(budget.clone());
     cfg.test_hooks().disable_write_through = true;
     let (client, server) = pair_with(cfg, Config::default()).await;
-    let (mut send, _read) = client.open_bi().await.unwrap();
+    let (mut send, _read) = client.open_bi(None).await.unwrap();
     let _ = driver_work(&client);
     const N: usize = 16384;
     for copied in [false, true] {
         let before = budget.snapshot();
-        let mut grant = send.try_reserve(N, 51, Asyncio).unwrap();
+        let mut grant = send
+            .try_reserve(N, 51, Asyncio, &zmux::WriteOptions::default())
+            .unwrap();
         grant.mark_queued();
         let peak = budget.snapshot();
         let metadata = peak.metadata_reserve - before.metadata_reserve;
@@ -1831,7 +2037,8 @@ async fn z19_one_payload_for_both_commit_paths() {
 #[cfg(feature = "test-hooks")]
 #[tokio::test(start_paused = true)]
 async fn z19_weak_owner_broadcast_refunds_after_last_view() {
-    use zmux::{Attribution::Core, Chunk, ChunkOwner, WeakChunk};
+    use zmux::adapter::{ChunkOwner, WeakChunk};
+    use zmux::{Attribution::Core, Chunk};
     struct Message;
     impl ChunkOwner for Message {
         fn as_bytes(&self) -> &[u8] {
@@ -1849,7 +2056,7 @@ async fn z19_weak_owner_broadcast_refunds_after_last_view() {
     // Match the final cut: settle the handshake's delayed PIPE_ACK
     // before measuring storage attributable to the views.
     tokio::time::sleep(Duration::from_millis(
-        zmux::proto::params::DEFAULT_MAX_ACK_DELAY_MS,
+        zmux::__private::params::DEFAULT_MAX_ACK_DELAY_MS,
     ))
     .await;
     tokio::join!(a.wait_quiescent(), b.wait_quiescent());
@@ -1859,14 +2066,18 @@ async fn z19_weak_owner_broadcast_refunds_after_last_view() {
     let before = budget.snapshot().live_unique_backing;
     let mut directories = 0;
     for _ in 0..16 {
-        let (send, recv) = a.open_bi().await.unwrap();
+        let (send, recv) = a.open_bi(None).await.unwrap();
         // The first reservation also prepays the native directory.
         // The second needs only a root and payload, so the difference
         // is exactly the directory converted to live on submission.
         let start = budget.used();
-        let grant = send.try_reserve(9, 0, Core).unwrap();
+        let grant = send
+            .try_reserve(9, 0, Core, &zmux::WriteOptions::default())
+            .unwrap();
         let first = budget.used();
-        let extra = send.try_reserve(9, 0, Core).unwrap();
+        let extra = send
+            .try_reserve(9, 0, Core, &zmux::WriteOptions::default())
+            .unwrap();
         let directory = (first - start) - (budget.used() - first);
         assert!(directory > 0);
         drop(extra);
@@ -1892,7 +2103,7 @@ async fn z19_weak_owner_broadcast_refunds_after_last_view() {
     assert_eq!(&index.upgrade().unwrap()[..], b"multicast");
     // Quiesce the peer's delayed PIPE_ACK before measuring the last root.
     tokio::time::sleep(Duration::from_millis(
-        zmux::proto::params::DEFAULT_MAX_ACK_DELAY_MS,
+        zmux::__private::params::DEFAULT_MAX_ACK_DELAY_MS,
     ))
     .await;
     tokio::join!(a.wait_quiescent(), b.wait_quiescent());
@@ -1910,24 +2121,25 @@ async fn z19_unfunded_local_stream_is_rejected_before_publication() {
     cfg.memory_budget = Some(budget.clone());
     let (client, _server) = pair_with(cfg, Config::default()).await;
     let base = budget.used();
-    let _first = client.open_uni().await.unwrap();
+    let _first = client.open_uni(None).await.unwrap();
     let slot = budget.used() - base;
     let used = budget.used();
     budget.set_limit(Some(used + slot - 1)).unwrap();
     assert!(matches!(
-        client.try_open_uni(),
-        Err(zmux::OpenError::MemoryBudget)
+        client.try_open_uni(None),
+        Err(OpenError::MemoryBudget)
     ));
     assert_eq!(budget.used(), used);
     budget.set_limit(Some(used + slot)).unwrap();
-    let _next = client.try_open_uni().unwrap();
+    let _next = client.try_open_uni(None).unwrap();
     assert_eq!(budget.used(), used + slot);
 }
 
 #[cfg(feature = "test-hooks")]
 #[tokio::test(start_paused = true)]
 async fn z19_broadcast_admits_one_root_before_any_commit() {
-    use zmux::{Attribution::Asyncio, Chunk, ChunkOwner};
+    use zmux::adapter::ChunkOwner;
+    use zmux::{Attribution::Asyncio, Chunk};
     const COUNT: usize = 1000;
     const MIB: usize = 1 << 20;
     struct Message(Vec<u8>);
@@ -1945,8 +2157,8 @@ async fn z19_broadcast_admits_one_root_before_any_commit() {
     // the logical room allowed for all aliases.
     cfg.max_incoming_streams = 0;
     cfg.max_incoming_uni_streams = zmux::UniCredit::Limit(0);
-    cfg.initial_connection_receive_window = 16 * 1024;
-    cfg.send_buffer = (MIB * COUNT) as u64;
+    cfg.windows.initial_connection_receive_window = 16 * 1024;
+    cfg.windows.send_buffer = (MIB * COUNT) as u64;
     cfg.memory_budget = Some(budget.clone());
     cfg.test_hooks().disable_write_through = true;
     let mut peer = datagram_config();
@@ -1958,10 +2170,10 @@ async fn z19_broadcast_admits_one_root_before_any_commit() {
     let mut slot = None;
     for _ in 0..COUNT {
         let base = budget.snapshot().metadata_reserve;
-        let mut send = a.open_uni().await.unwrap();
+        let mut send = a.open_uni(None).await.unwrap();
         let charge = budget.snapshot().metadata_reserve - base;
         assert_eq!(charge, *slot.get_or_insert(charge));
-        tokio::io::AsyncWriteExt::flush(&mut send).await.unwrap();
+        AsyncWriteExt::flush(&mut send).await.unwrap();
         readers.push(b.accept_uni().await.unwrap());
         sends.push(send);
     }
@@ -1974,9 +2186,13 @@ async fn z19_broadcast_admits_one_root_before_any_commit() {
     let fixed = before.committed - slots;
     // Quote two views, then cancel them before measuring. The first
     // includes the shared root and its owner, the second only a directory.
-    let first = sends[0].try_reserve_chunk(&root, 0, Asyncio).unwrap();
+    let first = sends[0]
+        .try_reserve_chunk(&root, 0, Asyncio, &zmux::WriteOptions::default())
+        .unwrap();
     let one = budget.used();
-    let alias = sends[1].try_reserve_chunk(&root, 0, Asyncio).unwrap();
+    let alias = sends[1]
+        .try_reserve_chunk(&root, 0, Asyncio, &zmux::WriteOptions::default())
+        .unwrap();
     let directory = budget.used() - one;
     let owner = one - before.committed - directory - MIB as u64;
     drop((alias, first));
@@ -1987,14 +2203,19 @@ async fn z19_broadcast_admits_one_root_before_any_commit() {
     let mut grants = Vec::new();
     for s in &sends {
         let mut grant = s
-            .try_reserve_chunk(&index.upgrade().unwrap(), 0, Asyncio)
+            .try_reserve_chunk(
+                &index.upgrade().unwrap(),
+                0,
+                Asyncio,
+                &zmux::WriteOptions::default(),
+            )
             .unwrap();
         grant.mark_queued();
         grants.push(grant);
         if grants.len() == 1 {
             assert!(
                 sends[1]
-                    .try_reserve_chunk(&independent, 0, Asyncio)
+                    .try_reserve_chunk(&independent, 0, Asyncio, &zmux::WriteOptions::default())
                     .is_err()
             );
         }
@@ -2032,23 +2253,310 @@ async fn z19_bound_packets_and_cancelled_reservations() {
     cfg.memory_budget = Some(budget.clone());
     cfg.test_hooks().disable_write_through = true;
     let (client, server) = pair_with(cfg, datagram_config()).await;
-    let (send, _) = client.open_bi().await.unwrap();
+    let (send, _) = client.open_bi(None).await.unwrap();
     let input = Chunk::from(vec![42; 8192]).slice(0..3);
-    let grant = send.reserve_chunk(&input, 123, Asyncio).await.unwrap();
+    let grant = send
+        .reserve_chunk(&input, 123, Asyncio, &zmux::WriteOptions::default())
+        .await
+        .unwrap();
     assert_eq!(budget.snapshot().asyncio_committed, 8192 + 123);
     drop(grant);
     assert_eq!(budget.snapshot().asyncio_committed, 0);
-    let packet = client.reserve_datagram_chunk(&input).await.unwrap();
+    let packet = client
+        .reserve_datagram_chunk(
+            &input,
+            zmux::DatagramSendOptions::default(),
+            zmux::DatagramWait::MemoryOnly,
+        )
+        .await
+        .unwrap();
     let before = budget.used();
     budget.set_limit(Some(before + 1024)).unwrap();
-    let other = client.try_reserve_datagram_chunk(&input).unwrap();
+    let other = client
+        .try_reserve_datagram_chunk(&input, zmux::DatagramSendOptions::default())
+        .unwrap();
     assert!(budget.used() - before < 1024);
     budget.set_limit(Some(budget.used())).unwrap();
     packet.commit_chunk(input.clone()).unwrap();
     other.commit_chunk(input).unwrap();
     assert_eq!(budget.snapshot().datagram_backing, 8192);
     for _ in 0..2 {
-        assert_eq!(&server.read_datagram().await.unwrap()[..], &[42; 3]);
+        assert_eq!(&server.receive_datagram().await.unwrap()[..], &[42; 3]);
     }
     assert_eq!(budget.snapshot().datagram_backing, 0);
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_blocked_writer_gets_released_workspace() {
+    released_workspace(false).await;
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_handle_observes_released_workspace() {
+    released_workspace(true).await;
+}
+
+async fn released_workspace(by_handle: bool) {
+    let budget = zmux::MemoryBudget::new(None);
+    let mut config = Config::default();
+    config.memory_budget = Some(budget.clone());
+    let (a, b) = pair_with(config, Config::default()).await;
+    let (send, _) = a.open_bi(None).await.unwrap();
+    let mut feed = b.open_uni(None).await.unwrap();
+    feed.write_all(&[1; 1]).await.unwrap();
+    let mut recv = a.accept_uni().await.unwrap();
+    let mut data = vec![0; 1 << 16];
+    recv.read_exact(&mut data[..1]).await.unwrap();
+    feed.write_all(&data).await.unwrap();
+    recv.read_exact(&mut data).await.unwrap();
+    assert_eq!(budget.snapshot().workspace_in_use, 0);
+    let hold = send
+        .reserve(
+            8192,
+            0,
+            zmux::Attribution::Core,
+            &zmux::WriteOptions::default(),
+        )
+        .await
+        .unwrap();
+    budget.set_limit(Some(budget.used() + 100)).unwrap();
+    let wait = async {
+        if by_handle {
+            assert!(send.handle().wait_writable().await.unwrap() > 0);
+        } else {
+            let options = zmux::WriteOptions::default();
+            let grant = send.reserve(4096, 0, zmux::Attribution::Core, &options);
+            assert_eq!(grant.await.unwrap().len(), 4096);
+        }
+    };
+    let mut wait = std::pin::pin!(wait);
+    let mut cx = std::task::Context::from_waker(std::task::Waker::noop());
+    assert!(wait.as_mut().poll(&mut cx).is_pending());
+    drop(hold);
+    assert_eq!(budget.snapshot().offered_bytes == 0, by_handle);
+    assert!(wait.as_mut().poll(&mut cx).is_ready());
+}
+
+#[tokio::test(start_paused = true)]
+async fn datagram_deadline_refunds_an_offer_before_the_next_poll() {
+    use zmux::{DatagramDeadline, DatagramDrop, DatagramError, DatagramSendOptions, PacketError};
+    let budget = zmux::MemoryBudget::new(None);
+    let mut cfg = datagram_config();
+    cfg.memory_budget = Some(budget.clone());
+    let (client, _server) = pair_with(cfg, datagram_config()).await;
+    let hold = client
+        .try_reserve_datagram(1024, DatagramSendOptions::default())
+        .unwrap();
+    budget.set_limit(Some(budget.used())).unwrap();
+    let options = DatagramSendOptions {
+        deadline: Some(DatagramDeadline::After(Duration::from_secs(1))),
+        ..DatagramSendOptions::default()
+    };
+    let mut wait = Box::pin(client.reserve_datagram(64, options, zmux::DatagramWait::MemoryOnly));
+    let mut cx = std::task::Context::from_waker(std::task::Waker::noop());
+    assert!(wait.as_mut().poll(&mut cx).is_pending());
+    drop(hold);
+    assert!(budget.snapshot().offered_bytes > 0);
+    tokio::time::advance(Duration::from_secs(1)).await;
+    assert!(matches!(
+        wait.await,
+        Err(PacketError::Datagram(DatagramError::Dropped(
+            DatagramDrop::Deadline
+        )))
+    ));
+    assert_eq!(budget.snapshot().offered_bytes, 0);
+}
+
+#[tokio::test(start_paused = true)]
+async fn packet_grants_replace_only_on_commit() {
+    use zmux::DatagramWait::{MemoryOnly, QueueAndMemory};
+    let mut cfg = datagram_config();
+    cfg.datagram.send_queue = 1;
+    let (client, server) = pair_with(cfg, datagram_config()).await;
+    let (send, _rx) = client.open_bi(None).await.unwrap();
+    send.pin_id().unwrap();
+    let (_tx, recv) = server.accept_bi().await.unwrap();
+    let old = Bytes::from_static(b"old");
+    let chunk = zmux::Chunk::from(b"new".to_vec());
+    // Nothing can dequeue on this runtime until the test yields.
+    client
+        .try_send_datagram(old.clone(), zmux::DatagramSendOptions::default())
+        .unwrap();
+    {
+        let mut waiting = Box::pin(send.reserve_datagram_chunk(
+            3,
+            &chunk,
+            zmux::DatagramSendOptions::default(),
+            QueueAndMemory,
+        ));
+        let mut cx = std::task::Context::from_waker(std::task::Waker::noop());
+        assert!(waiting.as_mut().poll(&mut cx).is_pending());
+        let mut sending =
+            Box::pin(client.send_datagram_wait(old.clone(), zmux::DatagramSendOptions::default()));
+        assert!(sending.as_mut().poll(&mut cx).is_pending());
+    }
+    let grant = client
+        .try_reserve_datagram(3, zmux::DatagramSendOptions::default())
+        .unwrap();
+    assert_eq!(grant.commit_with(|_| Err(())), Err(()));
+    drop(
+        send.reserve_datagram_chunk(3, &chunk, zmux::DatagramSendOptions::default(), MemoryOnly)
+            .await
+            .unwrap(),
+    );
+    assert_eq!(server.receive_datagram().await.unwrap(), old);
+    client
+        .try_send_datagram(old.clone(), zmux::DatagramSendOptions::default())
+        .unwrap();
+    send.try_reserve_datagram_chunk(3, &chunk, zmux::DatagramSendOptions::default())
+        .unwrap()
+        .commit_chunk(chunk)
+        .unwrap();
+    client
+        .send_datagram_wait(
+            Bytes::from_static(b"last"),
+            zmux::DatagramSendOptions::default(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(
+        recv.receive_datagram().await.unwrap().payload.as_ref(),
+        b"new"
+    );
+    assert_eq!(server.receive_datagram().await.unwrap().as_ref(), b"last");
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_commit_does_not_evict_for_another_pending_grant() {
+    let mut cfg = datagram_config();
+    cfg.datagram.send_queue = 2;
+    let (client, server) = pair_with(cfg, datagram_config()).await;
+    let options = zmux::DatagramSendOptions::default();
+    client
+        .try_send_datagram(Bytes::from_static(b"one"), options)
+        .unwrap();
+    client
+        .try_send_datagram(Bytes::from_static(b"two"), options)
+        .unwrap();
+    let pending = client.try_reserve_datagram(3, options).unwrap();
+    client
+        .try_reserve_datagram(3, options)
+        .unwrap()
+        .commit_copy(b"new")
+        .unwrap();
+    drop(pending);
+    assert_eq!(server.receive_datagram().await.unwrap().as_ref(), b"two");
+    assert_eq!(server.receive_datagram().await.unwrap().as_ref(), b"new");
+}
+
+#[tokio::test]
+async fn peer_close_after_the_reply_preserves_the_local_drain() {
+    for _ in 0..200 {
+        let (client, server) = pair().await;
+        let (mut request, mut response) = client.open_bi(None).await.unwrap();
+        request.write_all(b"request").await.unwrap();
+        request.finish().unwrap();
+        let (mut reply, mut input) = server.accept_bi().await.unwrap();
+        assert_eq!(input.read_to_end(16).await.unwrap(), b"request");
+        reply.write_all(b"reply").await.unwrap();
+        reply.finish().unwrap();
+        assert_eq!(response.read_to_end(16).await.unwrap(), b"reply");
+        client.close(VarInt::ZERO, b"").await;
+        server.closing().await;
+        server.shutdown(VarInt::ZERO, b"").await.unwrap();
+        server.closed().await;
+        server.shutdown(VarInt::ZERO, b"").await.unwrap();
+        client.shutdown(VarInt::ZERO, b"").await.unwrap();
+        for end in [&client, &server] {
+            assert_eq!(end.stats().drain_outcome, zmux::DrainOutcome::HandedOff);
+        }
+    }
+}
+
+#[tokio::test]
+async fn simultaneous_shutdown_preserves_both_finishes() {
+    for _ in 0..200 {
+        let (client, server) = pair().await;
+        let (mut request, mut response) = client.open_bi(None).await.unwrap();
+        request.write_all(b"x").await.unwrap();
+        request.finish().unwrap();
+        let (mut reply, mut input) = server.accept_bi().await.unwrap();
+        input.read_to_end(2).await.unwrap();
+        reply.write_all(b"y").await.unwrap();
+        reply.finish().unwrap();
+        let (a, b) = tokio::join!(
+            async {
+                assert_eq!(response.read_to_end(2).await.unwrap(), b"y");
+                client.shutdown(VarInt::ZERO, b"").await
+            },
+            server.shutdown(VarInt::ZERO, b"")
+        );
+        a.unwrap();
+        b.unwrap();
+    }
+}
+
+#[tokio::test]
+async fn nonzero_peer_close_preserves_the_original_error() {
+    for _ in 0..200 {
+        let (client, server) = pair().await;
+        client.close(VarInt::from_u32(42), b"bye").await;
+        let cause = server.closed().await;
+        assert!(
+            matches!(&cause,SessionError::ApplicationClosed {code, remote:true,..} if *code==VarInt::from_u32(42))
+        );
+        assert_eq!(server.shutdown(VarInt::ZERO, b"").await, Err(cause));
+        assert_eq!(server.stats().drain_outcome, zmux::DrainOutcome::HandedOff);
+    }
+}
+
+#[tokio::test]
+async fn peer_close_cannot_finish_an_open_sender() {
+    for _ in 0..200 {
+        let (client, server) = pair().await;
+        let mut send = server.open_uni(None).await.unwrap();
+        send.write_all(b"not finished").await.unwrap();
+        client.close(VarInt::ZERO, b"").await;
+        server.closed().await;
+        assert_eq!(
+            server.shutdown(VarInt::ZERO, b"").await,
+            Err(SessionError::DrainIncomplete)
+        );
+        assert_eq!(server.stats().drain_outcome, zmux::DrainOutcome::Incomplete);
+    }
+}
+
+#[tokio::test]
+async fn peer_close_with_flow_control_blocked_output_keeps_the_drain_failure() {
+    for _ in 0..200 {
+        let mut config = Config::default();
+        config.windows.initial_stream_receive_window = 64;
+        config.windows.max_stream_receive_window = zmux::Cap::Fixed(64);
+        let (client, server) = pair_with(config, Config::default()).await;
+        let mut send = server.open_uni(None).await.unwrap();
+        send.write_all(&[1; 4096]).await.unwrap();
+        send.finish().unwrap();
+        let _unread = client.accept_uni().await.unwrap();
+        client.close(VarInt::ZERO, b"").await;
+        server.closed().await;
+        assert_eq!(
+            server.shutdown(VarInt::ZERO, b"").await,
+            Err(SessionError::DrainIncomplete)
+        );
+        assert_eq!(server.stats().drain_outcome, zmux::DrainOutcome::Incomplete);
+    }
+}
+
+#[tokio::test]
+async fn failed_drain_keeps_the_peer_failure_as_its_source() {
+    for _ in 0..200 {
+        let (client, server) = pair().await;
+        let _open = server.open_uni(None).await.unwrap();
+        client.close(VarInt::from_u32(8), b"rejected").await;
+        let cause = server.closed().await;
+        assert_eq!(
+            server.shutdown(VarInt::ZERO, b"").await,
+            Err(SessionError::WithDrainIncomplete(Box::new(cause)))
+        );
+    }
 }

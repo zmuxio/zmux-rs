@@ -2,7 +2,7 @@
 //! authentication it gives.
 
 use libcrux_ml_dsa::ml_dsa_44;
-use zmux::proto::seal::{Error, Proof, fill_random};
+use zmux::__private::seal::{Error, Proof, fill_random};
 
 use crate::keyalg::{KEYALG_MLDSA44, KeyAlg, KeyId, KeyUse, key_id};
 

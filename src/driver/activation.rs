@@ -19,14 +19,14 @@ use crate::proto::Decision;
 use crate::proto::admission::AdmittedValue;
 use crate::proto::session::{PipeId, SessionId};
 
-/// Default [`Config::before_active_timeout`](crate::Config::before_active_timeout).
+/// Default `HooksConfig::before_active_timeout`.
 pub const DEFAULT_BEFORE_ACTIVE_TIMEOUT: Duration = Duration::from_secs(10);
 
 /// A host error returned by an activation hook.
 pub type ActivationError = Box<dyn std::error::Error + Send + Sync>;
 
 /// Signals that an activation hook should return: the session ended, or
-/// [`Config::before_active_timeout`](crate::Config::before_active_timeout)
+/// `HooksConfig::before_active_timeout`
 /// passed. The engine still waits for the hook's return and writes nothing
 /// before it.
 #[derive(Debug, Clone)]
@@ -65,7 +65,7 @@ pub struct ActivePoint {
 
 type ActivateFn = dyn Fn(ActivePoint) -> Decision<Result<(), ActivationError>> + Send + Sync;
 
-/// The host's activation hook ([`Config::before_active`](crate::Config::before_active)).
+/// The host's activation hook (`HooksConfig::before_active`).
 ///
 /// It writes the host's own bytes below the carrier the engine sees and
 /// returns; it must not wait for this session's sends. Returning an error
@@ -111,7 +111,7 @@ pub struct InboundJoin {
 }
 
 /// Receives one [`InboundJoin`] per authorized inbound Join
-/// ([`Config::inbound_join`](crate::Config::inbound_join)). Called outside
+/// (`HooksConfig::inbound_join`). Called outside
 /// the session's locks, after the release for a success.
 #[derive(Clone)]
 pub struct InboundJoinHook(Arc<dyn Fn(InboundJoin) + Send + Sync>);
@@ -233,9 +233,9 @@ pub(crate) fn activate<D: Driver>(
         let st = session.lock();
         let config = st.core.config();
         (
-            config.before_active.clone(),
-            config.before_active_timeout,
-            config.clock_domain.clone(),
+            config.hooks.before_active.clone(),
+            config.hooks.before_active_timeout,
+            config.runtime.clock_domain.clone(),
             st.session_id(),
         )
     };

@@ -43,10 +43,15 @@ pub(crate) enum BootHold {
 
 impl SessionCore {
     /// The responder's bootstrap pipe stops after its transport parameters
-    /// until [`Self::release_active`]. Before any I/O.
+    /// until [`Self::release_active`]. Before any I/O, or behind parameters
+    /// that were written already.
     #[cfg(all(feature = "tokio", not(loom)))]
     pub(crate) fn arm_bootstrap_hold(&mut self) {
-        self.boot_hold = Some(BootHold::Armed);
+        self.boot_hold = Some(if self.params_written {
+            BootHold::Written
+        } else {
+            BootHold::Armed
+        });
     }
 
     /// The confirmed Join pipe waits for [`Self::release_active`].
@@ -171,7 +176,7 @@ impl SessionCore {
 mod tests {
     use std::time::Instant;
 
-    use super::super::{Config, PipeId, Role, SessionCore, TransmitBuf};
+    use super::super::{Config, PipeId, Role, SessionCore, SessionError, State, TransmitBuf};
     use crate::VarInt;
     use crate::proto::record::Framing;
 
@@ -229,77 +234,95 @@ mod tests {
         assert!(!out.is_empty(), "the close follows the parameters");
     }
 
-    /// Gate.Commit: a presented session's handshake timeout starts
-    /// at the commit point, not when its core was made for message 2.
+    /// The session is established once the local parameters were written
+    /// and the peer's processed, and the handshake timeout runs until then:
+    /// the peer's parameters alone let output go, and end nothing.
     #[test]
-    fn the_handshake_timeout_starts_at_the_commit_point() {
-        let now = Instant::now();
-        let config = Config {
-            handshake_timeout: Some(std::time::Duration::from_secs(5)),
-            ..Config::default()
-        };
-        let mut server = SessionCore::new(config, Role::Server, None, now).unwrap();
-        server.attach_pipe(PipeId(0), Framing::ByteStream, now);
-        assert_eq!(
-            server.poll_timeout(),
-            Some(now + std::time::Duration::from_secs(5))
-        );
-        let committed = now + std::time::Duration::from_secs(3);
-        server.start_handshake_timeout(committed);
-        assert_eq!(
-            server.poll_timeout(),
-            Some(committed + std::time::Duration::from_secs(5))
-        );
-    }
-
-    /// SPEC.md Section 6.1 step 3: the handshake is done once the local
-    /// parameters were written and the peer's processed, and the timeout
-    /// runs until then. The peer's parameters alone do not end it: a record
-    /// the carrier never takes leaves the session without a bound.
-    #[test]
-    fn the_handshake_timeout_runs_until_the_local_parameters_are_written() {
+    fn establishment_waits_for_the_local_parameters_to_be_written() {
         use std::time::Duration;
 
         let wait = Duration::from_secs(5);
         let config = Config {
-            handshake_timeout: Some(wait),
+            timeouts: crate::TimeoutsConfig {
+                handshake_timeout: Some(wait),
+                ..Default::default()
+            },
             ..Config::default()
         };
         for written in [false, true] {
-            let now = Instant::now();
-            let mut client = SessionCore::new(config.clone(), Role::Client, None, now).unwrap();
-            let mut server = SessionCore::new(config.clone(), Role::Server, None, now).unwrap();
-            client.attach_pipe(PipeId(0), Framing::ByteStream, now);
-            server.attach_pipe(PipeId(0), Framing::ByteStream, now);
-
-            // The server's parameters reach the client at once.
-            let mut out = TransmitBuf::default();
-            server.poll_transmit(PipeId(0), now, &mut out);
-            let mut wire = Vec::new();
-            out.copy_to_vec(&mut wire);
-            server.pipe_written(PipeId(0), wire.len() as u64, now);
-
-            // The client built its own, and its carrier takes none of it.
-            let mut mine = TransmitBuf::default();
-            client.poll_transmit(PipeId(0), now, &mut mine);
-            let batch = mine.len() as u64;
-            assert!(batch > 0);
-
-            client.receive(PipeId(0), &wire, now);
-            assert!(client.was_established());
+            let (mut client, batch, now) = half_open(config.clone());
+            assert!(!client.was_established() && client.peer_ready());
+            assert_eq!(client.session_binding(), None);
             if written {
                 client.pipe_written(PipeId(0), batch, now);
+                assert!(client.was_established());
             }
-
             client.handle_timeout(now + wait + Duration::from_millis(1));
             if written {
                 assert!(client.error().is_none());
             } else {
                 assert!(matches!(
                     client.error(),
-                    Some(crate::proto::session::SessionError::HandshakeTimeout)
+                    Some(SessionError::HandshakeTimeout)
                 ));
             }
         }
+    }
+
+    /// A write that completes at the deadline establishes nothing.
+    #[test]
+    fn the_handshake_deadline_wins_over_completion() {
+        let config = Config {
+            timeouts: crate::TimeoutsConfig {
+                handshake_timeout: Some(std::time::Duration::from_secs(5)),
+                ..Default::default()
+            },
+            ..Config::default()
+        };
+        let (mut client, batch, now) = half_open(config);
+        client.pipe_written(PipeId(0), batch, now + std::time::Duration::from_secs(5));
+        assert!(!client.was_established());
+        assert!(matches!(
+            client.error(),
+            Some(SessionError::HandshakeTimeout)
+        ));
+    }
+
+    /// A session whose only carrier fails before establishment ends: it has
+    /// nothing to suspend.
+    #[test]
+    fn a_carrier_lost_before_establishment_ends_a_resumable_session() {
+        let mut config = Config::multipath(crate::proto::session::PipeAuth {
+            psk: Some(crate::JoinSecret::new([7; 32])),
+            ..Default::default()
+        });
+        config.multipath.resume_timeout = Some(std::time::Duration::from_secs(60));
+        let (mut client, _, now) = half_open(config);
+        client.write_failed(PipeId(0), std::io::ErrorKind::BrokenPipe, now);
+        assert_eq!(client.state(), State::Closed);
+        assert!(matches!(
+            client.error(),
+            Some(SessionError::PipesLost { .. })
+        ));
+    }
+
+    /// A client that processed the server's parameters while its carrier
+    /// took none of its own batch, whose length it returns.
+    fn half_open(config: Config) -> (SessionCore, u64, Instant) {
+        let now = Instant::now();
+        let mut client = SessionCore::new(config.clone(), Role::Client, None, now).unwrap();
+        let mut server = SessionCore::new(config, Role::Server, None, now).unwrap();
+        client.attach_pipe(PipeId(0), Framing::ByteStream, now);
+        server.attach_pipe(PipeId(0), Framing::ByteStream, now);
+        let mut out = TransmitBuf::default();
+        server.poll_transmit(PipeId(0), now, &mut out);
+        let mut wire = Vec::new();
+        out.copy_to_vec(&mut wire);
+        let mut mine = TransmitBuf::default();
+        client.poll_transmit(PipeId(0), now, &mut mine);
+        let batch = mine.len() as u64;
+        assert!(batch > 0);
+        client.receive(PipeId(0), &wire, now);
+        (client, batch, now)
     }
 }

@@ -7,8 +7,7 @@ use crate::proto::error::EncodeError;
 use crate::proto::params::TransportParameters;
 use crate::proto::varint::len as vlen;
 
-/// `QX_TRANSPORT_PARAMETERS` (0x3f5153300d0a0d0a in QMux-02,
-/// [`crate::proto::draft`]), carrying an encoded
+/// `QX_TRANSPORT_PARAMETERS` (0x3f5153300d0a0d0a in QMux-02), carrying an encoded
 /// transport-parameter block.
 ///
 /// Decoding retains the validated parameters alongside their wire bytes.
@@ -71,7 +70,7 @@ impl<'a> QxTransportParameters<'a> {
 }
 
 /// `QX_PING` (0x348c67529ef8c7bd request, 0x348c67529ef8c7be response in
-/// QMux-02, [`crate::proto::draft`]).
+/// QMux-02).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct QxPing {
     /// Whether this is a response.

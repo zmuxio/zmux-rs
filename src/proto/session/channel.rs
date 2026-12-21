@@ -30,7 +30,9 @@ use crate::proto::payload::Flow;
 /// A handoff to a native datagram channel and its accounting token.
 #[derive(Debug)]
 pub struct NativeDatagram {
+    /// Encoded native datagram.
     pub bytes: Bytes,
+    /// Final disposition of the submission.
     pub outcome: NativeDatagramOutcome,
 }
 
@@ -62,6 +64,7 @@ pub struct NativeDatagramOutcome {
     observation: Option<super::shape::ObservationDispatch>,
     replica: bool,
     generation: Option<u64>,
+    /// Deadline for submission when one applies.
     pub expiry: Option<Instant>,
     #[cfg(all(feature = "tokio", not(loom)))]
     handoff: Option<super::splice_handoff::HandoffSpan>,
@@ -345,7 +348,7 @@ impl SessionCore {
         let Some((pad, payment)) = self.native_padding(pipe, ch, key, base, expiry, prior) else {
             return;
         };
-        self.dgram_mut().send.protect(stream, len);
+        self.dgram_mut().send.protect(stream, len, false);
         let packet = self.take_send_datagram(i).expect("selected flow head");
         let generation = self.shape_instance(pipe.0);
         let mut datagram = NativeDatagram::new(
@@ -656,7 +659,9 @@ impl SessionCore {
                 Flow::Session => None,
                 Flow::Stream { stream_id, .. } => Some(stream_id),
             };
-            self.dgram_mut().send.unprotect(stream, outcome.queue_bytes);
+            self.dgram_mut()
+                .send
+                .unprotect(stream, outcome.queue_bytes, false);
         }
         self.datagram_room_returned(was_full);
         self.channel_kick();
@@ -746,7 +751,7 @@ impl SessionCore {
             .att(pipe.0)
             .and_then(|a| a.inp())
             .is_some_and(|p| p.state() == InState::Open);
-        if !open || !self.is_established() || !self.features.carrier_datagrams {
+        if !open || !self.peer_ready() || !self.features.carrier_datagrams {
             self.count_dropped(1);
             return;
         }
@@ -786,11 +791,6 @@ impl SessionCore {
         self.path_capacities(None)
     }
 
-    /// Largest payload supported by any eligible path for a session datagram.
-    pub fn path_datagram_size(&self) -> Option<usize> {
-        self.datagram_path().payload
-    }
-
     /// Current payload capacity of eligible outgoing paths for a stream.
     pub fn stream_datagram_path(&self, key: StreamKey, context: u64) -> super::DatagramPath {
         let Ok(flow) = self.stream_datagram_candidate(key, context) else {
@@ -799,12 +799,7 @@ impl SessionCore {
         self.path_capacities(Some(flow))
     }
 
-    /// Largest payload supported by any eligible path for this stream datagram.
-    pub fn path_stream_datagram_size(&self, key: StreamKey, context: u64) -> Option<usize> {
-        self.stream_datagram_path(key, context).payload
-    }
-
-    /// Reports a change of [`SessionCore::path_datagram_size`]
+    /// Reports a change of [`SessionCore::datagram_path`]
     /// ([`CoreEvent::DatagramPathChanged`]).
     pub(super) fn note_datagram_path(&mut self) {
         if !self.is_established() {

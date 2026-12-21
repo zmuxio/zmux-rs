@@ -793,7 +793,7 @@ impl GateBounds {
             let Action::Rate { rate, burst } = action else {
                 continue;
             };
-            let default_burst = zmux::proto::record::ZMUX_MAX_RECORD_SIZE;
+            let default_burst = zmux::__private::record::ZMUX_MAX_RECORD_SIZE;
             let burst = burst.as_ref().map_or(default_burst, |burst| {
                 burst
                     .reachable()

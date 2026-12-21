@@ -3,11 +3,17 @@
 //!
 //! **Fair sharing** (by water-filling). The
 //! session `send_buffer` shares unsent bytes across directions. A direction
-//! within that floor and with no write waiting keeps what it holds; the
+//! within that floor keeps what it holds; the
 //! other n directions share the rest: each may hold max(64 KiB,
 //! (`send_buffer` - the small holdings) / n). A message of up to 64 KiB is
 //! eligible before bulk traffic within its physical grant, and a small message
 //! stream does not halve a bulk stream's share.
+//!
+//! **Reservations in order.** Only a reservation larger than the room it
+//! has queues for room, in arrival order, so smaller requests cannot keep
+//! taking the room it waits for. A plain write needs one byte, which the
+//! floor and the fair share already guarantee: it never queues, and
+//! queuing it would hold the other bulk writers to their floor.
 //!
 //! **Waiting data** (the age test of tier
 //! saturation). Each sending part keeps write marks (end offset, time),
@@ -122,12 +128,114 @@ impl SendPart {
     }
 }
 
+#[derive(Debug)]
+pub(super) struct RoomRequest {
+    key: StreamKey,
+    minimum: u64,
+    bypassed: bool,
+}
+
 impl Streams {
+    #[cfg(all(any(feature = "tokio", feature = "blocking"), not(loom)))]
+    pub(in super::super) fn queue_room(&mut self, key: StreamKey, minimum: u64) {
+        let requests = &mut self.index.get_or_insert_default().room;
+        if let Some(r) = requests.iter_mut().find(|r| r.key == key) {
+            r.minimum = minimum;
+        } else {
+            requests.push(RoomRequest {
+                key,
+                minimum,
+                bypassed: false,
+            });
+        }
+    }
+
+    fn room_order(&self, buffer: u64) -> Option<(&RoomRequest, Option<StreamKey>)> {
+        let mut head = None;
+        for r in &self.index.as_ref()?.room {
+            let Some(s) = self.send(r.key) else { continue };
+            let occupied = s.buf.len() + s.cold().reserved;
+            if s.outcome.is_some()
+                || s.cold()
+                    .send_limit
+                    .unwrap_or(buffer)
+                    .saturating_sub(occupied)
+                    < r.minimum
+            {
+                continue;
+            }
+            head.get_or_insert(r);
+            if self.direction_room(r.key, buffer) >= r.minimum {
+                return Some((head?, Some(r.key)));
+            }
+            if r.bypassed {
+                break;
+            }
+        }
+        Some((head?, None))
+    }
+
+    pub(in super::super) fn end_room(&mut self, key: StreamKey) -> bool {
+        let Some(index) = &mut self.index else {
+            return false;
+        };
+        let Some(i) = index.room.iter().position(|r| r.key == key) else {
+            return false;
+        };
+        index.room.remove(i);
+        true
+    }
+
+    // Independent floor use never spends a shared turn.
+    #[inline]
+    pub(in super::super) fn used_room(&mut self, key: StreamKey, buffer: u64) {
+        if self.index.as_ref().is_none_or(|i| i.room.is_empty()) {
+            return;
+        }
+        self.consume_turn(key, buffer);
+    }
+
+    #[cold]
+    fn consume_turn(&mut self, key: StreamKey, buffer: u64) {
+        let Some(s) = self.send(key) else { return };
+        if s.buf.len() + s.cold().reserved > SHARE_FLOOR
+            && let Some((head, _)) = self.room_order(buffer)
+            && head.key != key
+        {
+            let first = head.key;
+            if let Some(r) = self
+                .index
+                .as_mut()
+                .and_then(|i| i.room.iter_mut().find(|r| r.key == first))
+            {
+                r.bypassed = true;
+            }
+        }
+        self.end_room(key);
+    }
+
     // ---- fair sharing --------------------------------------------------------
 
     /// Room for new data on a stream direction, within its own limit, its
     /// fair share and the session buffer (with the 64 KiB floor).
     pub(in super::super) fn send_room(&self, key: StreamKey, buffer: u64) -> u64 {
+        let room = self.direction_room(key, buffer);
+        if room == 0 || self.index.as_ref().is_none_or(|i| i.room.is_empty()) {
+            return room;
+        }
+        let s = self.send(key).unwrap();
+        let floor = SHARE_FLOOR.saturating_sub(s.buf.len() + s.cold().reserved);
+        if room > floor
+            && let Some((head, ready)) = self.room_order(buffer)
+            && ready != Some(key)
+            && (ready.is_some() || (head.bypassed && head.key != key))
+        {
+            return floor;
+        }
+        room
+    }
+
+    fn direction_room(&self, key: StreamKey, buffer: u64) -> u64 {
         #[cfg(debug_assertions)]
         if self.slab.len() <= 64 {
             self.check_holders();
@@ -171,22 +279,20 @@ impl Streams {
     }
 
     /// Updates whether a direction counts in the fair share: it holds
-    /// more unsent bytes than its floor, or has a write
-    /// waiting. `true` when it left the fair share: a larger share for the
+    /// more bytes than its floor. `true` when it left the fair share: a larger share for the
     /// others, whose writers are to be woken.
     pub(in super::super) fn sync_holder(&mut self, key: StreamKey) -> bool {
         let Some(send) = self.send(key) else {
             return false;
         };
         // A direction within its 64 KiB floor takes nothing from the shared
-        // part (the floor is on top of it), so only one holding more, or
-        // whose writer waits, counts in n.
+        // part (the floor is on top of it), so only one holding more counts in n.
         let held = if send.state.is_terminal() {
             0
         } else {
             send.buf.len() + send.cold().reserved
         };
-        let holding = held > SHARE_FLOOR || (send.waits.waiting && !send.state.is_terminal());
+        let holding = held > SHARE_FLOOR;
         let small = if holding { 0 } else { held };
         if (holding, small) == (send.waits.holding, send.waits.small) {
             return false;
@@ -394,6 +500,9 @@ impl Streams {
         let Some(send) = self.slab.get_mut(key).and_then(|s| s.send.as_mut()) else {
             return;
         };
+        if n > 0 {
+            send.waits.bulk = send.buf.len() + send.cold().reserved > SHARE_FLOOR;
+        }
         let send_was_waiting = send.waits.waiting;
         let started = waiting && !send.waits.waiting;
         let ended = !waiting && send.waits.waiting;

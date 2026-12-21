@@ -13,7 +13,7 @@ use std::time::Duration;
 use zmux::shaping::{HandshakeShaper, Limits, UnitPlan};
 
 use tokio::io::duplex;
-use zmux::proto::seal::{Framing, RecordMode, cut_unit};
+use zmux::__private::seal::{Framing, RecordMode, cut_unit};
 use zmux::{
     AdmittedValue, Config, Listener, ListenerConfig, PipeAuth, PipeIo, PipeOptions, Session,
 };
@@ -48,7 +48,7 @@ impl Gate for TestGate {
         &'a self,
         _: Admission<'a>,
         _: Option<SocketAddr>,
-    ) -> BoxFuture<'a, Result<AdmittedValue, VerifyError>> {
+    ) -> BoxFuture<'a, Result<AdmittedValue, zmux::RefusalError>> {
         Box::pin(async { Ok(Arc::new("client 1") as AdmittedValue) })
     }
 }
@@ -83,8 +83,8 @@ fn listener_with_session_config(
 
 fn config() -> Config {
     let mut c = Config::default();
-    c.session_policy.limits.steady_attachments = 4;
-    c.pipe_auth = PipeAuth::none();
+    c.multipath.steady_attachments = 4;
+    c.multipath.pipe_auth = PipeAuth::default();
     c
 }
 
@@ -146,19 +146,39 @@ async fn a_wrong_key_is_refused_without_an_answer() {
 /// join, even with different sources configured for unmanaged carriers.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_session_joins_a_sealed_pipe() {
-    for (profile, client_auth) in [(1, PipeAuth::exporter()), (3, PipeAuth::deferred_psk())] {
+    for (profile, client_auth) in [
+        (
+            1,
+            PipeAuth {
+                exporter: true,
+                ..Default::default()
+            },
+        ),
+        (
+            3,
+            PipeAuth {
+                deferred_psk: true,
+                ..Default::default()
+            },
+        ),
+    ] {
         let mut server_config = config();
-        server_config.pipe_auth = PipeAuth::psk([42; 32]);
+        server_config.multipath.pipe_auth = PipeAuth {
+            psk: Some(zmux::JoinSecret::new([42; 32])),
+            ..Default::default()
+        };
         let l = listener_with_session_config(None, keys().psk.to_vec(), server_config);
         let mut cfg = client(Arc::new(PinVerifier::new(key_id(1, &node_public()))));
         cfg.allowed_profiles = vec![profile];
         let (p, _) = run(&l, &cfg).await.unwrap();
         let mut client_config = config();
-        client_config.pipe_auth = client_auth;
-        let c = Session::connect(p, client_config).await.unwrap();
+        client_config.multipath.pipe_auth = client_auth;
+        let c = Session::start(p, zmux::Role::Client, client_config)
+            .await
+            .unwrap();
         let s = l.accept().await.unwrap();
         c.established().await.unwrap();
-        assert_eq!(c.weakest_record_mode(), RecordMode::Sealed);
+        assert_eq!(c.info().weakest_record_mode, RecordMode::Sealed);
         let admitted = s.admitted().expect("the gate's value");
         assert_eq!(admitted.downcast_ref::<&str>(), Some(&"client 1"));
         let (a, b) = duplex(1 << 20);
@@ -170,14 +190,14 @@ async fn a_session_joins_a_sealed_pipe() {
         let pipe = c
             .test_begin_join(
                 PipeIo::new(a),
-                PipeOptions::new().with_record_mode(RecordMode::Sealed),
+                &PipeOptions::new().with_record_mode(RecordMode::Sealed),
             )
             .unwrap();
-        tokio::time::timeout(Duration::from_secs(5), pipe.joined())
+        tokio::time::timeout(Duration::from_secs(5), pipe.wait_joined())
             .await
             .unwrap()
             .unwrap();
-        c.close().await;
+        c.close(zmux::VarInt::ZERO, b"").await;
     }
 }
 
@@ -186,7 +206,11 @@ async fn a_session_joins_a_sealed_pipe() {
 #[tokio::test]
 async fn the_source_goes_with_the_carrier() {
     let (a, _b) = duplex(1024);
-    assert!(Session::connect(PipeIo::new(a), config()).await.is_err());
+    assert!(
+        Session::start(PipeIo::new(a), zmux::Role::Client, config())
+            .await
+            .is_err()
+    );
 }
 
 const PAIR: &str = "AAECAwQFBgcICQoLDA0ODw";
@@ -229,7 +253,7 @@ fn hand_over(l: &Listener, half: PipeIo) -> tokio::task::JoinHandle<Result<(), z
 }
 
 async fn echo_once(c: &Session, s: &Session) {
-    let (mut w, mut r) = c.open_bi().await.unwrap();
+    let (mut w, mut r) = c.open_bi(None).await.unwrap();
     w.write_all(b"over the pair").await.unwrap();
     w.finish().unwrap();
     let (mut sw, mut sr) = s.accept_bi().await.unwrap();
@@ -263,12 +287,14 @@ async fn a_split_carrier_is_established_after_pairing() {
             .unwrap()
             .unwrap();
         assert_eq!(peer.record_mode, RecordMode::Sealed);
-        let c = Session::connect(p, config()).await.unwrap();
+        let c = Session::start(p, zmux::Role::Client, config())
+            .await
+            .unwrap();
         let s = l.accept().await.unwrap();
-        assert_eq!(s.weakest_record_mode(), RecordMode::Sealed);
+        assert_eq!(s.info().weakest_record_mode, RecordMode::Sealed);
         assert!(s.admitted().is_some(), "the gate decided on the pair");
         echo_once(&c, &s).await;
-        c.close().await;
+        c.close(zmux::VarInt::ZERO, b"").await;
         s.closing().await;
         let _ = tokio::time::timeout(Duration::from_secs(5), first)
             .await
@@ -280,10 +306,10 @@ async fn a_split_carrier_is_established_after_pairing() {
     }
 }
 
-/// The session configuration of a split carrier sees the PSK identity of the Establish
-/// that ran once its halves were paired.
+/// The parameters of a split carrier are offered in the Establish that runs once its
+/// halves are paired: the hook sees that handshake's Handle.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn a_split_carrier_gives_the_hook_its_psk_identity() {
+async fn a_split_carrier_gives_the_offer_hook_its_handle() {
     let server = ServerConfig::new(
         Arc::new(TestGate {
             psk: keys().psk.to_vec(),
@@ -297,8 +323,9 @@ async fn a_split_carrier_gives_the_hook_its_psk_identity() {
     let s = seen.clone();
     let mut lc = ListenerConfig::default();
     lc.inbound_transform = Some(server.transform());
-    lc.session_config = Some(zmux::SessionConfigFn::new(move |carrier| {
-        s.lock().unwrap().push(carrier.psk_identity.clone());
+    lc.offer_config = Some(zmux::OfferConfigFn::new(move |request| {
+        let handle = request.layer.as_ref().map(|layer| layer.handle.clone());
+        s.lock().unwrap().push(handle);
         Ok(None)
     }));
     let l = Listener::new(config(), lc).expect("valid listener configuration");
@@ -310,10 +337,12 @@ async fn a_split_carrier_gives_the_hook_its_psk_identity() {
         .await
         .unwrap()
         .unwrap();
-    let c = Session::connect(p, config()).await.unwrap();
+    let c = Session::start(p, zmux::Role::Client, config())
+        .await
+        .unwrap();
     let s = l.accept().await.unwrap();
     assert_eq!(*seen.lock().unwrap(), vec![Some(keys().handle)]);
-    c.close().await;
+    c.close(zmux::VarInt::ZERO, b"").await;
     s.closing().await;
     let _ = tokio::time::timeout(Duration::from_secs(5), first)
         .await
@@ -350,8 +379,12 @@ async fn a_split_carrier_without_establish_starts_no_session() {
     let first = hand_over(&l, up);
     let second = hand_over(&l, down);
     let mut plain = Config::default();
-    plain.handshake_timeout = Some(Duration::from_millis(500));
-    let dial = tokio::spawn(async move { Session::connect(client_pipe, plain).await.map(drop) });
+    plain.timeouts.handshake_timeout = Some(Duration::from_millis(500));
+    let dial = tokio::spawn(async move {
+        Session::start(client_pipe, zmux::Role::Client, plain)
+            .await
+            .map(drop)
+    });
     assert_eq!(
         tokio::time::timeout(Duration::from_secs(5), first)
             .await
@@ -410,11 +443,13 @@ async fn bound_on_a_split_carrier_binds_both_halves() {
         .unwrap()
         .unwrap();
     assert_eq!(peer.record_mode, RecordMode::Bound);
-    let c = Session::connect(p, config()).await.unwrap();
+    let c = Session::start(p, zmux::Role::Client, config())
+        .await
+        .unwrap();
     let s = l.accept().await.unwrap();
-    assert_eq!(s.weakest_record_mode(), RecordMode::Bound);
+    assert_eq!(s.info().weakest_record_mode, RecordMode::Bound);
     echo_once(&c, &s).await;
-    c.close().await;
+    c.close(zmux::VarInt::ZERO, b"").await;
     // The server's halves swapped by a relay: a third party, and auth.
     let l = bound_listener();
     let (mine, up, down) = {
@@ -541,15 +576,17 @@ async fn the_handshake_shaper_plans_each_message() {
             .await
             .unwrap()
             .unwrap();
-        let c = Session::connect(p, config()).await.unwrap();
-        let stats = c.shaping_stats();
+        let c = Session::start(p, zmux::Role::Client, config())
+            .await
+            .unwrap();
+        let stats = c.shaping().stats();
         assert_eq!(stats.max_added_delay, Duration::from_micros(2000));
         assert_eq!(stats.stall_spent, Duration::from_micros(4000));
         assert_eq!(consumed(&stats, "cover"), 0);
         assert_eq!(consumed(&stats, "handshake") == 0, no_padding);
         let s = l.accept().await.unwrap();
         echo_once(&c, &s).await;
-        c.close().await;
+        c.close(zmux::VarInt::ZERO, b"").await;
         assert_eq!(*client_log.lock().unwrap(), ["hello", "finish"]);
         assert_eq!(*server_log.lock().unwrap(), ["reply"]);
         let unit_len =
@@ -627,7 +664,7 @@ async fn a_join_is_shaped_by_the_handshake_shaper() {
     for (plan, fail) in [(Some(plan), false), (None, false), (Some(plan), true)] {
         let (client_log, server_log): (Log, Log) = Default::default();
         let mut server_config = config();
-        server_config.handshake_shaper = Some(hook(server_log.clone(), plan, fail));
+        server_config.shaping.handshake_shaper = Some(hook(server_log.clone(), plan, fail));
         let server = ServerConfig::new(
             Arc::new(TestGate {
                 psk: keys().psk.to_vec(),
@@ -648,8 +685,10 @@ async fn a_join_is_shaped_by_the_handshake_shaper() {
         let cfg = client(Arc::new(PinVerifier::new(key_id(1, &node_public()))));
         let (p, _) = run(&l, &cfg).await.unwrap();
         let mut client_config = config();
-        client_config.handshake_shaper = Some(hook(client_log.clone(), plan, fail));
-        let c = Session::connect(p, client_config).await.unwrap();
+        client_config.shaping.handshake_shaper = Some(hook(client_log.clone(), plan, fail));
+        let c = Session::start(p, zmux::Role::Client, client_config)
+            .await
+            .unwrap();
         let s = l.accept().await.unwrap();
         c.established().await.unwrap();
         let (a, b) = duplex(1 << 20);
@@ -661,23 +700,23 @@ async fn a_join_is_shaped_by_the_handshake_shaper() {
         let pipe = c
             .test_begin_join(
                 PipeIo::new(a),
-                PipeOptions::new().with_record_mode(RecordMode::Sealed),
+                &PipeOptions::new().with_record_mode(RecordMode::Sealed),
             )
             .unwrap();
-        tokio::time::timeout(Duration::from_secs(5), pipe.joined())
+        tokio::time::timeout(Duration::from_secs(5), pipe.wait_joined())
             .await
             .unwrap()
             .unwrap();
         assert_eq!(*client_log.lock().unwrap(), ["hello", "confirm"]);
         assert_eq!(*server_log.lock().unwrap(), ["reply"]);
-        let st = c.shaping_stats();
+        let st = c.shaping().stats();
         match (plan, fail) {
             (Some(_), false) => assert!(consumed(&st, "handshake") > 500, "{st:?}"),
             (None, _) => assert_eq!(st.handshake_unplanned, 2, "{st:?}"),
             (Some(_), true) => assert_eq!(st.faults, 2, "{st:?}"),
         }
         echo_once(&c, &s).await;
-        c.close().await;
+        c.close(zmux::VarInt::ZERO, b"").await;
     }
 }
 
@@ -687,8 +726,12 @@ async fn a_join_is_shaped_by_the_handshake_shaper() {
 async fn an_establish_on_a_stream_carrier_keeps_its_exporter() {
     tokio::time::timeout(Duration::from_secs(20), async {
         let (a, b) = duplex(1 << 20);
-        let outer_server = tokio::spawn(Session::accept(PipeIo::new(b), Config::default()));
-        let outer = Session::connect(PipeIo::new(a), Config::default())
+        let outer_server = tokio::spawn(Session::start(
+            PipeIo::new(b),
+            zmux::Role::Server,
+            Config::default(),
+        ));
+        let outer = Session::start(PipeIo::new(a), zmux::Role::Client, Config::default())
             .await
             .unwrap();
         let outer_server = outer_server.await.unwrap().unwrap();
@@ -697,7 +740,7 @@ async fn an_establish_on_a_stream_carrier_keeps_its_exporter() {
         tokio::spawn(async move {
             let (send, recv) = outer_server.accept_bi().await.unwrap();
             let _ = ll
-                .handle_pipe(PipeIo::from_stream(send, recv), zmux::PipeHint::default())
+                .handle_pipe(zmux::stream_pipe(send, recv), zmux::PipeHint::default())
                 .await;
             outer_server
         });
@@ -707,10 +750,20 @@ async fn an_establish_on_a_stream_carrier_keeps_its_exporter() {
             .unwrap();
         let cfg = client(Arc::new(PinVerifier::new(key_id(1, &node_public()))));
         let (p, _) = establish(pipe, &cfg).await.unwrap();
-        let c = Session::connect(p, config()).await.unwrap();
+        let c = Session::start(p, zmux::Role::Client, config())
+            .await
+            .unwrap();
         let s = l.accept().await.unwrap();
-        let there = s.export_keying_material("test", b"", 32).unwrap();
-        assert_eq!(c.export_keying_material("test", b"", 32).unwrap(), there);
+        let there = s
+            .security()
+            .export_keying_material("test", b"", 32)
+            .unwrap();
+        assert_eq!(
+            c.security()
+                .export_keying_material("test", b"", 32)
+                .unwrap(),
+            there
+        );
     })
     .await
     .unwrap();
@@ -762,7 +815,7 @@ fn a_server_configuration_is_checked_when_it_is_made() {
 async fn a_client_configuration_names_its_mistake() {
     let l = listener(None, keys().psk.to_vec());
     let mut cfg = client(Arc::new(PinVerifier::new(key_id(1, &node_public()))));
-    cfg.psk = zmux::proto::seal::Secret::default();
+    cfg.psk = zmux::__private::seal::Secret::default();
     let e = run(&l, &cfg).await.unwrap_err();
     assert!(
         e.to_string()
@@ -954,7 +1007,7 @@ async fn application_data_in_messages_1_2_and_3() {
             &'a self,
             a: Admission<'a>,
             _: Option<SocketAddr>,
-        ) -> BoxFuture<'a, Result<AdmittedValue, VerifyError>> {
+        ) -> BoxFuture<'a, Result<AdmittedValue, zmux::RefusalError>> {
             *self.0.lock().unwrap() = a.peer.app_data.clone();
             Box::pin(async { Ok(Arc::new(()) as AdmittedValue) })
         }
@@ -1065,11 +1118,11 @@ async fn panicking_client_verifier_rejects() {
         let reasons = Arc::new(std::sync::Mutex::new(Vec::new()));
         let mut lc = ListenerConfig::default();
         lc.inbound_transform = Some(server.transform());
-        lc.on_reject = Some(zmux::proto::listener::OnReject::new({
+        lc.on_reject = Some(zmux::__private::listener::OnReject::new({
             let reasons = reasons.clone();
             move |i| {
                 reasons.lock().unwrap().push(i.reason);
-                zmux::proto::listener::RejectAction::Close
+                zmux::__private::listener::RejectAction::Close
             }
         }));
         let l = Listener::new(config(), lc).expect("valid listener configuration");
@@ -1289,7 +1342,7 @@ async fn server_credential_decisions_name_their_reason() {
         let reasons = Arc::new(std::sync::Mutex::new(Vec::new()));
         let mut lc = ListenerConfig::default();
         lc.inbound_transform = Some(server.transform());
-        lc.on_reject = Some(zmux::proto::listener::OnReject::new({
+        lc.on_reject = Some(zmux::__private::listener::OnReject::new({
             let reasons = reasons.clone();
             move |i| {
                 use std::error::Error as _;
@@ -1308,7 +1361,7 @@ async fn server_credential_decisions_name_their_reason() {
                     _ => panic!("unexpected credential failure"),
                 }
                 reasons.lock().unwrap().push(detail.reason);
-                zmux::proto::listener::RejectAction::Close
+                zmux::__private::listener::RejectAction::Close
             }
         }));
         let l = Listener::new(config(), lc).expect("valid listener configuration");
@@ -1394,6 +1447,68 @@ fn the_public_key_of_a_static_key() {
     );
 }
 
+/// A Gate that takes `0` to commit.
+struct SlowGate(Duration);
+
+impl Gate for SlowGate {
+    fn resolve<'a>(
+        &'a self,
+        _: &'a [u8],
+        _: Option<SocketAddr>,
+    ) -> BoxFuture<'a, Result<Resolution, VerifyError>> {
+        Box::pin(async { Ok(keys().psk.to_vec().into()) })
+    }
+    fn credential<'a>(
+        &'a self,
+        _: &'a [u8],
+        _profile: Profile,
+        _: &'a [u8],
+        _: Option<SocketAddr>,
+        _: KeyId,
+    ) -> BoxFuture<'a, Result<Option<Credential>, VerifyError>> {
+        Box::pin(async { Ok(None) })
+    }
+    fn commit<'a>(
+        &'a self,
+        _: Admission<'a>,
+        _: Option<SocketAddr>,
+    ) -> BoxFuture<'a, Result<AdmittedValue, zmux::RefusalError>> {
+        Box::pin(async {
+            tokio::time::sleep(self.0).await;
+            Ok(Arc::new("client 1") as AdmittedValue)
+        })
+    }
+}
+
+/// The client is accepted once its commit began: neither the handshake nor
+/// the first-record timeout counts the host's commit.
+#[tokio::test(start_paused = true)]
+async fn a_commit_outlasts_the_setup_timeouts() {
+    let server = ServerConfig::new(
+        Arc::new(SlowGate(Duration::from_millis(1100))),
+        StaticKey::from_scalar(NODE),
+        ServerOptions::default(),
+    )
+    .expect("valid server configuration");
+    let mut lc = ListenerConfig::default();
+    lc.inbound_transform = Some(server.transform());
+    lc.limits.handshake_timeout = Some(Duration::from_millis(500));
+    lc.limits.first_record_timeout = Duration::from_millis(250);
+    let l = Listener::new(config(), lc).expect("valid listener configuration");
+    let pin = client(Arc::new(PinVerifier::new(key_id(1, &node_public()))));
+    let (p, _) = run(&l, &pin).await.unwrap();
+    let c = Session::start(p, zmux::Role::Client, config())
+        .await
+        .unwrap();
+    let s = tokio::time::timeout(Duration::from_secs(5), l.accept())
+        .await
+        .expect("in time")
+        .unwrap();
+    assert_eq!(l.stats().sessions, 1);
+    c.close(zmux::VarInt::ZERO, b"").await;
+    drop(s);
+}
+
 /// The refusals a reject policy saw: reason and record mode.
 type Seen = Arc<std::sync::Mutex<Vec<(&'static str, Option<RecordMode>)>>>;
 
@@ -1414,7 +1529,7 @@ fn mismatch_listener(action: Option<zmux::RejectAction>, seen: Seen) -> Listener
     .expect("valid server configuration");
     let mut lc = ListenerConfig::default();
     lc.inbound_transform = Some(server.transform());
-    lc.handshake_timeout = Duration::from_millis(1500);
+    lc.limits.handshake_timeout = Some(Duration::from_millis(1500));
     lc.on_reject = Some(zmux::OnReject::new(move |i| {
         seen.lock().unwrap().push((i.reason, i.record_mode));
         action.unwrap_or_else(|| zmux::RejectAction::default_for(i))
@@ -1559,9 +1674,11 @@ async fn a_sealed_close_without_half_close_keeps_its_code() {
             });
             let (p, peer) = establish(PipeIo::new(NoHalfClose(a)), &cfg).await.unwrap();
             assert_eq!(peer.record_mode, RecordMode::Sealed);
-            let c = Session::connect(p, config()).await.unwrap();
+            let c = Session::start(p, zmux::Role::Client, config())
+                .await
+                .unwrap();
             let s = l.accept().await.unwrap();
-            let (mut w, mut r) = c.open_bi().await.unwrap();
+            let (mut w, mut r) = c.open_bi(None).await.unwrap();
             w.write_all(b"request").await.unwrap();
             tokio::io::AsyncWriteExt::flush(&mut w).await.unwrap();
             let (_sw, mut sr) = s.accept_bi().await.unwrap();
@@ -1572,8 +1689,7 @@ async fn a_sealed_close_without_half_close_keeps_its_code() {
             // The close's wait for the hand-off runs on: without a half-close neither side
             // sees the other end its carrier before the linger.
             tokio::spawn(async move {
-                s.close_with_error(zmux::VarInt::from_u32(42), b"done")
-                    .await;
+                s.close(zmux::VarInt::from_u32(42), b"done").await;
             });
             let e = r.read_to_end(1 << 10).await.unwrap_err();
             let _ = w.finish();
@@ -1713,10 +1829,10 @@ async fn g4_establish_uses_the_sampled_session_profile_before_writing() {
     let counted_profile = |delay| {
         let samples = Arc::new(AtomicUsize::new(0));
         let mut config = config();
-        config.shaper = Some(Arc::new(|_: &ShapedPipe| {
+        config.shaping.shaper = Some(Arc::new(|_: &ShapedPipe| {
             Some(Box::new(Noop) as Box<dyn Shaper>)
         }));
-        config.shaping_budget = Some(ShapingBudget::new({
+        config.shaping.budget = Some(ShapingBudget::new({
             let samples = samples.clone();
             move || {
                 samples.fetch_add(1, Ordering::Relaxed);
@@ -1760,13 +1876,15 @@ async fn g4_establish_uses_the_sampled_session_profile_before_writing() {
         listener.inbound_transform = Some(server.transform());
         let listener = Listener::new(server_session, listener).unwrap();
         let (carrier, _) = run(&listener, &client_opts).await.unwrap();
-        let client = Session::connect(carrier, client_session).await.unwrap();
+        let client = Session::start(carrier, zmux::Role::Client, client_session)
+            .await
+            .unwrap();
         let server = listener.accept().await.unwrap();
 
-        assert_eq!(client.shaping_stats().stall_spent, 2 * client_delay);
-        assert_eq!(client.shaping_stats().max_added_delay, client_delay);
-        assert_eq!(server.shaping_stats().stall_spent, server_delay);
-        assert_eq!(server.shaping_stats().max_added_delay, server_delay);
+        assert_eq!(client.shaping().stats().stall_spent, 2 * client_delay);
+        assert_eq!(client.shaping().stats().max_added_delay, client_delay);
+        assert_eq!(server.shaping().stats().stall_spent, server_delay);
+        assert_eq!(server.shaping().stats().max_added_delay, server_delay);
         assert_eq!(client_samples.load(Ordering::Relaxed), 1);
         assert_eq!(server_samples.load(Ordering::Relaxed), 1);
     })
@@ -1779,11 +1897,13 @@ async fn secure_bootstrap_handle_waits_for_protocol_rtt() {
     let listener = listener(None, keys().psk.to_vec());
     let config = client(Arc::new(PinVerifier::new(key_id(1, &node_public()))));
     let (pipe_io, _) = run(&listener, &config).await.unwrap();
-    let client = Session::connect(pipe_io, self::config()).await.unwrap();
+    let client = Session::start(pipe_io, zmux::Role::Client, self::config())
+        .await
+        .unwrap();
     let _server = listener.accept().await.unwrap();
     let pipe = client.pipe(zmux::PipeId::new(0)).unwrap();
     assert_eq!(pipe.session().id(), client.id());
-    let (mut send, _recv) = client.open_bi().await.unwrap();
+    let (mut send, _recv) = client.open_bi(None).await.unwrap();
     send.write_all(b"sample the sealed bootstrap")
         .await
         .unwrap();

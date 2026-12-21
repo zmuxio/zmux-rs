@@ -6,7 +6,7 @@
 //! - `splice` forwards two streams into each other, how a relay connects
 //!   them (tokio driver);
 //! - `PacketStream` carries packets over a stream, as datagrams or
-//!   capsules (EXTENSIONS.md Section 12), and `splice_packets` relays two
+//!   capsules, and `splice_packets` relays two
 //!   of them (tokio driver);
 //! - `resolve_duplicate` keeps one of two sessions that connect the same
 //!   two endpoints (tokio here, `zmux::blocking::helpers::resolve_duplicate` for the
@@ -24,9 +24,6 @@ pub use crate::driver::packet::{
     DEFAULT_MAX_PACKET, Packet, PacketOptions, PacketReceiver, PacketSender, PacketStats,
     PacketStream, SendPolicy, Sent,
 };
-/// What a host-contract fixture reads of a running direction.
-#[cfg(all(feature = "tokio", feature = "test-hooks"))]
-pub use crate::driver::splice::SpliceFixtureView;
 /// Splicing lives in the driver: it moves the shared chunks of two streams
 /// with the drivers' own low-level stream operations.
 #[cfg(feature = "tokio")]
@@ -37,8 +34,8 @@ pub use crate::driver::splice::{
     SpliceHooks, SpliceInjection, SpliceInjectionStatus, SpliceKind, SpliceLimits, SpliceMeta,
     SpliceMirror, SpliceMirrorMode, SpliceMirrorReceiver, SpliceOptions, SplicePause,
     SplicePayloads, SpliceProgress, SpliceProgressSink, SpliceReceipt, SpliceResult, SpliceRoute,
-    SpliceSample, SpliceSignal, SpliceUnit, SpliceWait, controlled_splice,
-    controlled_splice_packets, splice, splice_packets,
+    SpliceSample, SpliceSignal, SpliceUnit, SpliceWait, splice, splice_packets, start_splice,
+    start_splice_packets,
 };
 pub(crate) use duplicate::duplicate_api;
 pub use duplicate::{DuplicateError, DuplicateRule};

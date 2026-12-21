@@ -1,4 +1,4 @@
-//! Held attachments (MULTIPATH Section 9.1): the frame-class send gate,
+//! Held attachments: the frame-class send gate,
 //! the host's hold and release, the peer's hold, the frames a held
 //! outbound direction carries, and the re-evaluation of session liveness
 //! a hold change triggers.
@@ -27,7 +27,7 @@ pub(in crate::proto::session) enum SendClass {
     /// What a held outbound direction may carry: `PIPE_PING`, the
     /// `PIPE_ACK` answering this attachment's `PIPE_PING`, this
     /// attachment's `PIPE_STATUS` and `PIPE_ABANDON`, `CONNECTION_CLOSE`
-    /// (SPEC Section 6.5) and PADDING.
+    /// and PADDING.
     HeldAllowed,
 }
 
@@ -48,8 +48,8 @@ impl SendClass {
     }
 }
 
-/// The send gate (rule S1a): whether a frame of `class` may go on an
-/// outbound direction, `held` or not. The S1 row of the pipe's state is
+/// The send gate: whether a frame of `class` may go on an
+/// outbound direction, `held` or not. The pipe's state is
 /// checked by the caller; on a held direction only
 /// [`SendClass::HeldAllowed`] passes.
 #[inline]
@@ -89,30 +89,10 @@ impl SessionCore {
         Some(HoldSource { local, peer })
     }
 
-    /// Holds or releases attachment `pipe` for the local host (MULTIPATH
-    /// Section 9.1). A hold or release is sent as `PIPE_STATUS` (Status 2,
-    /// or the underlying request on release); repeating the current value
-    /// changes nothing. Only the peer releases its own hold.
-    ///
-    /// Holding the last serving attachment is accepted: the session then
-    /// suspends when resume is in use, and otherwise closes with
-    /// `NO_VIABLE_PATH`.
-    ///
-    /// # Errors
-    ///
-    /// [`PipeError::NotNegotiated`] when multipath is not in use (nothing
-    /// changes), [`PipeError::UnknownPipe`] for an unknown pipe.
-    pub fn set_pipe_hold(&mut self, pipe: PipeId, hold: bool) -> Result<(), PipeError> {
-        if !self.features.multipath {
-            return Err(PipeError::NotNegotiated);
-        }
-        let i = self
-            .att_index(pipe.0)
-            .filter(|&i| !self.atts.at(i).unattached())
-            .ok_or(PipeError::UnknownPipe)?;
+    pub(super) fn apply_hold(&mut self, i: usize, hold: bool) -> bool {
         let before = self.atts.at(i).tier().hold_sources();
         if !self.atts.at_mut(i).tier_mut().set_hold_local(hold) {
-            return Ok(());
+            return false;
         }
         // A join not sent yet carries the hold in its Hello; otherwise a
         // PIPE_STATUS does, when the peer has an outbound direction.
@@ -126,7 +106,7 @@ impl SessionCore {
             self.unsettle_hold(i);
         }
         self.hold_changed(i, before);
-        Ok(())
+        requested
     }
 
     // ---- settled holds -----------------------------------------------------

@@ -6,12 +6,12 @@ mod core_pair;
 use std::time::Duration;
 
 use core_pair::{CorePair, P0};
-use zmux::proto::frame::Dir;
+use zmux::__private::frame::Dir;
 use zmux::{Config, EarlyData};
 
 fn held() -> Config {
     let mut config = Config::default();
-    config.early_data = EarlyData::default().with_hold_first_flight(true);
+    config.security.early_data = EarlyData::default().with_hold_first_flight(true);
     config
 }
 
@@ -39,7 +39,7 @@ fn release_sends_parameters_then_application_waits_for_the_peer() {
 fn the_handshake_timeout_releases_the_first_flight() {
     let mut config = held();
     let wait = Duration::from_secs(5);
-    config.handshake_timeout = Some(wait);
+    config.timeouts.handshake_timeout = Some(wait);
     let mut pair = CorePair::attached(config, Config::default());
     pair.a
         .handle_timeout(pair.now + wait.saturating_sub(Duration::from_nanos(1)));

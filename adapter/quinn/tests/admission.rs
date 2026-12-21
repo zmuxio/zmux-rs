@@ -45,8 +45,12 @@ impl Server {
         );
         let addr = endpoint.local_addr().unwrap();
         let mut c = Config::default();
-        c.session_policy.limits.steady_attachments = 4;
-        c.pipe_auth = PipeAuth::exporter().with_end_to_end();
+        c.multipath.steady_attachments = 4;
+        c.multipath.pipe_auth = PipeAuth {
+            exporter: true,
+            end_to_end: true,
+            ..Default::default()
+        };
         let mut lc = ListenerConfig::default();
         lc.admission = Some(admission);
         lc.fallback = fallback;
@@ -128,30 +132,42 @@ async fn a_bound_token_is_accepted_and_the_connection_carries_further_pipes() {
 async fn bound_token(server: Server) {
     let conn = server.connect().await;
     let carrier = Carrier::new(conn.clone(), &common::adopted_options(Options::default())).unwrap();
-    let pipe = carrier.open_pipe_with_prefix(&token(&conn)).await.unwrap();
+    let pipe = carrier.open_pipe(&token(&conn)).await.unwrap();
     let mut config = Config::default();
-    config.session_policy.limits.steady_attachments = 4;
-    config.pipe_auth = PipeAuth::exporter().with_end_to_end();
-    let client = Session::connect(pipe, config).await.unwrap();
+    config.multipath.steady_attachments = 4;
+    config.multipath.pipe_auth = PipeAuth {
+        exporter: true,
+        end_to_end: true,
+        ..Default::default()
+    };
+    let client = Session::start(pipe, zmux::Role::Client, config)
+        .await
+        .unwrap();
     let accepted = tokio::time::timeout(LIMIT, server.listener.accept())
         .await
         .unwrap()
         .unwrap();
-    assert_eq!(accepted.protocol().as_deref(), Some("qmux-02"));
-    assert_eq!(accepted.bound_prefix_principal(), Some(ticket::ID));
+    assert_eq!(accepted.info().protocol.as_deref(), Some("qmux-02"));
+    assert_eq!(
+        accepted.security().bound_prefix_principal(),
+        Some(ticket::ID)
+    );
     transfer(&client, &accepted, 8, 1 << 20).await;
     transfer(&accepted, &client, 2, 1 << 16).await;
     // A further pipe on the same connection joins without a token.
     let joined = client
-        .test_begin_join(carrier.open_pipe().await.unwrap(), PipeOptions::default())
+        .test_begin_join(
+            carrier.open_pipe(&[]).await.unwrap(),
+            &PipeOptions::default(),
+        )
         .unwrap();
-    tokio::time::timeout(LIMIT, joined.joined())
+    tokio::time::timeout(LIMIT, joined.wait_joined())
         .await
         .unwrap()
         .unwrap();
     transfer(&client, &accepted, 4, 1 << 18).await;
     assert_eq!(server.listener.stats().setup_failures, 0);
-    client.close().await;
+    client.close(zmux::VarInt::ZERO, b"").await;
     server.stop().await;
 }
 
@@ -299,10 +315,14 @@ async fn streams_reach_the_listener_only_after_the_first_is_accepted() {
     // A session started on stream 4, and a unidirectional stream.
     let carrier = Carrier::new(conn.clone(), &common::adopted_options(Options::default())).unwrap();
     let mut config = Config::default();
-    config.session_policy.limits.steady_attachments = 4;
-    config.pipe_auth = PipeAuth::exporter().with_end_to_end();
-    let pipe = carrier.open_pipe().await.unwrap();
-    let connecting = tokio::spawn(Session::connect(pipe, config));
+    config.multipath.steady_attachments = 4;
+    config.multipath.pipe_auth = PipeAuth {
+        exporter: true,
+        end_to_end: true,
+        ..Default::default()
+    };
+    let pipe = carrier.open_pipe(&[]).await.unwrap();
+    let connecting = tokio::spawn(Session::start(pipe, zmux::Role::Client, config));
     let mut uni = conn.open_uni().await.unwrap();
     uni.write_all(b"not a lane").await.unwrap();
     {
@@ -325,24 +345,29 @@ async fn streams_reach_the_listener_only_after_the_first_is_accepted() {
         .unwrap();
     let client = connecting.await.unwrap().unwrap();
     transfer(&client, &accepted, 2, 1 << 16).await;
-    client.close().await;
+    client.close(zmux::VarInt::ZERO, b"").await;
     server.stop().await;
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_credential_writes_a_bound_token_on_the_first_stream() {
     let server = Server::new(admission(), None);
-    let options = Options::default().with_carrier_credential(Arc::new(auth()));
+    let options = Options::default().with_credential(Arc::new(auth()));
     let mut config = Config::default();
-    config.pipe_auth = PipeAuth::exporter().with_end_to_end();
-    let client = zmux_quinn::connect(&server.client, server.addr, "localhost", &options, config)
-        .await
-        .unwrap();
+    config.multipath.pipe_auth = PipeAuth {
+        exporter: true,
+        end_to_end: true,
+        ..Default::default()
+    };
+    let (client, _) =
+        zmux_quinn::connect(&server.client, server.addr, "localhost", &options, config)
+            .await
+            .unwrap();
     let accepted = tokio::time::timeout(LIMIT, server.listener.accept())
         .await
         .unwrap()
         .unwrap();
     transfer(&client, &accepted, 2, 1 << 16).await;
-    client.close().await;
+    client.close(zmux::VarInt::ZERO, b"").await;
     server.stop().await;
 }

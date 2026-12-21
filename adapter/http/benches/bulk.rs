@@ -27,7 +27,7 @@ async fn bulk(name: &str, client: Session, server: Session) {
         }
         (n, server)
     });
-    let mut s = client.open_uni().await.unwrap();
+    let mut s = client.open_uni(None).await.unwrap();
     let chunk = Chunk::from(vec![1u8; 64 * 1024]);
     let (mut sent, mut t) = (0u64, Instant::now());
     while sent < total + warm {
@@ -58,11 +58,30 @@ fn main() {
                 .expect("valid listener configuration");
             let tcp = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
             let addr = tcp.local_addr().unwrap().to_string();
-            tokio::spawn(zmux_http::serve(listener.clone(), tcp, Options::default()));
+            tokio::spawn(
+                zmux_http::Endpoint::new(listener.clone(), Options::default())
+                    .unwrap()
+                    .serve(tcp),
+            );
             let c = if h2 {
-                zmux_http::connect_http2(&addr, &Options::default(), Config::default()).await
+                async {
+                    let pipe = zmux_http::Http2Connection::dial(&addr, Options::default())
+                        .await
+                        .map_err(|e| zmux::ConnectError::Io(std::sync::Arc::new(e)))?
+                        .open_pipe(&zmux::DialRequest::bidi())
+                        .await
+                        .map_err(|e| zmux::ConnectError::Io(std::sync::Arc::new(e)))?;
+                    Session::start(pipe, zmux::Role::Client, Config::default()).await
+                }
+                .await
             } else {
-                zmux_http::connect_http1(&addr, &Options::default(), Config::default()).await
+                async {
+                    let pipe = zmux_http::dial_http1(&addr, &Options::default())
+                        .await
+                        .map_err(|e| zmux::ConnectError::Io(std::sync::Arc::new(e)))?;
+                    Session::start(pipe, zmux::Role::Client, Config::default()).await
+                }
+                .await
             }
             .unwrap();
             let s = listener.accept().await.unwrap();

@@ -4,7 +4,7 @@
 //! resumed (pipe tasks, listener tables), listener shutdown, and carriers
 //! stuck in a blocked write. Each phase ends with every count back at its
 //! baseline: live sessions, session tasks, pipes, listeners and their
-//! tasks (`zmux::test_hooks`), open file descriptors, test carriers and
+//! tasks (`zmux::__private::test_hooks`), open file descriptors, test carriers and
 //! runtime tasks alive.
 //!
 //! The counts are process-wide: the tests of this binary run one at a
@@ -34,7 +34,7 @@ use std::time::Duration;
 use common::*;
 use tokio::io::AsyncWriteExt;
 use tokio::time::Instant;
-use zmux::test_hooks::{Tables, resources};
+use zmux::__private::test_hooks::{Tables, resources};
 use zmux::{
     Config, ConnectError, Listener, ListenerConfig, PipeAuth, PipeHint, PipeIo, PipeOptions,
     RecvStream, SendStream, Session, SessionError, VarInt,
@@ -112,7 +112,7 @@ fn serve(server: Session) -> tokio::task::JoinHandle<()> {
 
 async fn open_cmd(session: &Session, cmd: u8) -> Option<(SendStream, RecvStream)> {
     session
-        .open_bi_with(&zmux::Preamble::new().with_info(vec![cmd]))
+        .open_bi(Some(&zmux::Preamble::new().with_info(vec![cmd])))
         .await
         .ok()
 }
@@ -147,7 +147,7 @@ async fn stream_op(session: &Session, rng: &mut Rng) {
         }
         // Dropped without finish, data in flight.
         3 => {
-            let Some((mut send, recv)) = open_cmd(session, ECHO).await else {
+            let Some((send, recv)) = open_cmd(session, ECHO).await else {
                 return;
             };
             let _ = send.write(&data).await;
@@ -195,7 +195,7 @@ async fn stream_op(session: &Session, rng: &mut Rng) {
         }
         // A read cancelled mid-wait.
         8 => {
-            let Some((mut send, mut recv)) = open_cmd(session, HOLD).await else {
+            let Some((send, mut recv)) = open_cmd(session, HOLD).await else {
                 return;
             };
             let _ = send.write(&data[..len.min(100)]).await;
@@ -214,7 +214,7 @@ async fn stream_op(session: &Session, rng: &mut Rng) {
         }
         // A unidirectional stream, finished or dropped.
         _ => {
-            let Ok(mut send) = session.open_uni().await else {
+            let Ok(mut send) = session.open_uni(None).await else {
                 return;
             };
             let _ = send.write_all(&data).await;
@@ -231,9 +231,9 @@ async fn cancelled_opens(session: &Session, rng: &mut Rng) {
     // Use up the credit (the server allows 8 bidirectional streams).
     let hold = zmux::Preamble::new().with_info(&[HOLD][..]);
     while let Ok(Ok(s)) =
-        tokio::time::timeout(Duration::from_millis(20), session.open_bi_with(&hold)).await
+        tokio::time::timeout(Duration::from_millis(20), session.open_bi(Some(&hold))).await
     {
-        let (mut send, recv) = s;
+        let (send, recv) = s;
         let _ = send.write(b"x").await;
         held.push((send, recv));
         if held.len() > 64 {
@@ -245,7 +245,7 @@ async fn cancelled_opens(session: &Session, rng: &mut Rng) {
         let s = session.clone();
         let t = Duration::from_micros(rng.below(5000));
         tasks.push(tokio::spawn(async move {
-            let _ = tokio::time::timeout(t, s.open_bi()).await;
+            let _ = tokio::time::timeout(t, s.open_bi(None)).await;
         }));
     }
     for t in tasks {
@@ -302,9 +302,9 @@ async fn stream_churn(tcp_carrier: bool, seed: u64) {
     let base = snapshot();
     let mut server_cfg = small_windows(Config::default());
     server_cfg.max_incoming_streams = 8;
-    server_cfg.send_buffer = SEND_BUFFER;
+    server_cfg.windows.send_buffer = SEND_BUFFER;
     let mut client_cfg = small_windows(Config::default());
-    client_cfg.send_buffer = SEND_BUFFER;
+    client_cfg.windows.send_buffer = SEND_BUFFER;
     let (client, server, _ctl) = pair(tcp_carrier, client_cfg, server_cfg).await;
     let served = serve(server.clone());
     let mut rng = Rng::new(seed);
@@ -348,7 +348,7 @@ async fn stream_churn(tcp_carrier: bool, seed: u64) {
             );
         }
     }
-    client.close().await;
+    client.close(VarInt::ZERO, b"").await;
     drop(client);
     drop(server);
     watchdog(10, "server loop", served).await.unwrap();
@@ -392,9 +392,9 @@ const ENDS: [End; 7] = [
 
 fn timeouts(mut c: Config) -> Config {
     // The idle timeout ends idle sessions only without keep-alive.
-    c.liveness.keep_alive_period = None;
-    c.max_idle_timeout = Some(Duration::from_millis(400));
-    c.handshake_timeout = Some(Duration::from_millis(300));
+    c.scheduling.liveness.keep_alive_period = None;
+    c.timeouts.max_idle_timeout = Some(Duration::from_millis(400));
+    c.timeouts.handshake_timeout = Some(Duration::from_millis(300));
     c
 }
 
@@ -477,7 +477,7 @@ async fn failed_handshakes() {
     let r = watchdog(
         10,
         "silent peer",
-        Session::connect(a, timeouts(Config::default())),
+        Session::start(a, zmux::Role::Client, timeouts(Config::default())),
     )
     .await;
     assert!(
@@ -494,7 +494,7 @@ async fn failed_handshakes() {
     let r = watchdog(
         10,
         "ended peer",
-        Session::accept(a, timeouts(Config::default())),
+        Session::start(a, zmux::Role::Server, timeouts(Config::default())),
     )
     .await;
     assert!(r.is_err(), "{r:?}");
@@ -505,7 +505,11 @@ async fn failed_handshakes() {
     let r = watchdog(
         10,
         "garbage",
-        Session::accept(PipeIo::new(a), timeouts(Config::default())),
+        Session::start(
+            PipeIo::new(a),
+            zmux::Role::Server,
+            timeouts(Config::default()),
+        ),
     )
     .await;
     assert!(r.is_err(), "{r:?}");
@@ -533,10 +537,14 @@ fn session_churn_returns_to_baseline() {
 
 fn mp_config() -> Config {
     let mut c = Config::default();
-    c.session_policy.limits.steady_attachments = 4;
-    c.pipe_auth = PipeAuth::psk(*b"leak-test-psk-0123456789abcdef!!").with_end_to_end();
-    c.liveness.suspect_floor = Duration::from_millis(100);
-    c.resume_timeout = Some(Duration::from_secs(5));
+    c.multipath.steady_attachments = 4;
+    c.multipath.pipe_auth = PipeAuth {
+        psk: Some(zmux::JoinSecret::new(*b"leak-test-psk-0123456789abcdef!!")),
+        end_to_end: true,
+        ..Default::default()
+    };
+    c.scheduling.liveness.suspect_floor = Duration::from_millis(100);
+    c.multipath.resume_timeout = Some(Duration::from_secs(5));
     c
 }
 
@@ -607,9 +615,11 @@ async fn mp_churn() {
     let base = snapshot();
     let (listener, mut sessions) = mp_listener();
     let (a, bootstrap) = dial(&listener, PipeHint::default());
-    let client = Session::connect(a, mp_config()).await.expect("connect");
+    let client = Session::start(a, zmux::Role::Client, mp_config())
+        .await
+        .expect("connect");
     let server = sessions.recv().await.expect("server session");
-    assert_eq!(client.multipath(), zmux::Multipath::InUse);
+    assert_eq!(client.info().multipath, zmux::Multipath::InUse);
     let served = serve(server.clone());
     let opts = PipeOptions::default();
 
@@ -618,7 +628,7 @@ async fn mp_churn() {
     let mut pipes = Vec::new();
     for _ in 0..3 {
         let (io, _) = dial(&listener, PipeHint::default());
-        pipes.push(client.test_begin_join(io, opts.clone()).expect("add"));
+        pipes.push(client.test_begin_join(io, &opts.clone()).expect("add"));
     }
     echo(&client, 256 * 1024).await;
     expect_pipes(&client, &server, 4, "joined").await;
@@ -631,9 +641,9 @@ async fn mp_churn() {
     progress("A failed carrier ");
     // A failed carrier and an aborted pipe.
     let (io, ctl) = dial(&listener, PipeHint::default());
-    let failing = client.test_begin_join(io, opts.clone()).expect("add");
+    let failing = client.test_begin_join(io, &opts.clone()).expect("add");
     let (io, _) = dial(&listener, PipeHint::default());
-    let aborted = client.test_begin_join(io, opts.clone()).expect("add");
+    let aborted = client.test_begin_join(io, &opts.clone()).expect("add");
     echo(&client, 128 * 1024).await;
     ctl.fail();
     echo(&client, 128 * 1024).await;
@@ -647,11 +657,11 @@ async fn mp_churn() {
     // listener.
     let (stranger, _none) = mp_listener();
     let (io, _) = dial(&stranger, PipeHint::default());
-    let rejected = client.test_begin_join(io, opts.clone()).expect("add");
+    let rejected = client.test_begin_join(io, &opts.clone()).expect("add");
     let (closed, _none2) = mp_listener();
     closed.close();
     let (io, _) = dial(&closed, PipeHint::default());
-    let refused = client.test_begin_join(io, opts.clone()).expect("add");
+    let refused = client.test_begin_join(io, &opts.clone()).expect("add");
     echo(&client, 64 * 1024).await;
     stranger.close();
     drop((rejected, refused, stranger, closed));
@@ -660,18 +670,18 @@ async fn mp_churn() {
     progress("Every pipe lost");
     // Every pipe lost: suspended, then resumed on a new pipe.
     let (io, ctl) = dial(&listener, PipeHint::default());
-    let p = client.test_begin_join(io, opts.clone()).expect("add");
+    let p = client.test_begin_join(io, &opts.clone()).expect("add");
     echo(&client, 16 * 1024).await;
     ctl.fail();
     bootstrap.fail();
     eventually(30, "suspended", || {
-        client.state() == zmux::SessionState::Suspended
+        client.info().state == zmux::SessionState::Suspended
     })
     .await;
     let (io, resumed_ctl) = dial(&listener, PipeHint::default());
-    let resumed = client.test_begin_join(io, opts.clone()).expect("resume");
+    let resumed = client.test_begin_join(io, &opts.clone()).expect("resume");
     eventually(30, "resumed", || {
-        client.state() == zmux::SessionState::Active
+        client.info().state == zmux::SessionState::Active
     })
     .await;
     echo(&client, 128 * 1024).await;
@@ -681,7 +691,7 @@ async fn mp_churn() {
     progress("Lost again and ne");
     // Lost again and never resumed: the resume timeout ends both ends.
     let (io, ctl) = dial(&listener, PipeHint::default());
-    let extra = client.test_begin_join(io, opts.clone()).expect("add");
+    let extra = client.test_begin_join(io, &opts.clone()).expect("add");
     echo(&client, 16 * 1024).await;
     ctl.fail();
     resumed_ctl.fail();
@@ -743,7 +753,7 @@ async fn listener_shutdown(accept_some: bool) {
     for _ in 0..2 {
         let a = dial(&listener);
         clients.push(
-            Session::connect(a, Config::default())
+            Session::start(a, zmux::Role::Client, Config::default())
                 .await
                 .expect("connect"),
         );
@@ -758,7 +768,7 @@ async fn listener_shutdown(accept_some: bool) {
     let late = dial(&listener);
     listener.close();
     assert!(listener.accept().await.is_none(), "accept after close");
-    let late = tokio::spawn(Session::connect(late, Config::default()));
+    let late = tokio::spawn(Session::start(late, zmux::Role::Client, Config::default()));
     drop(listener);
     // Every handler ends: refused or closed.
     for h in handlers {
@@ -818,7 +828,7 @@ async fn stuck_carrier(how: Stuck) {
     if let Stuck::HandshakeTimeout = how {
         // The client's very first write blocks.
         ca.stall(true);
-        let r = Session::connect(a, cfg).await;
+        let r = Session::start(a, zmux::Role::Client, cfg).await;
         assert!(
             matches!(
                 r,
@@ -832,7 +842,7 @@ async fn stuck_carrier(how: Stuck) {
         let (client, server) = connect(a, b, cfg.clone(), cfg).await;
         // A write the carrier never takes.
         ca.stall(true);
-        let (mut send, _recv) = client.open_bi().await.unwrap();
+        let (mut send, _recv) = client.open_bi(None).await.unwrap();
         let _ = tokio::time::timeout(Duration::from_millis(1), send.write_all(&[5u8; 128 * 1024]))
             .await;
         start = Instant::now();

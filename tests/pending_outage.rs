@@ -8,20 +8,27 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use tokio::time::Instant;
+use zmux::control::{
+    Candidate, ControllerBlock, ControllerOptions, GroupTarget, MemberQuota, ReplaceIntent,
+    SessionControl, SessionController, SessionTarget, TargetCandidate,
+};
 use zmux::{
-    AttachmentSpec, AttemptCause, AttemptId, Candidate, CarrierKind, CarrierOpener, Config,
-    ControllerBlock, ControllerOptions, Directions, GroupTarget, Listener, ListenerConfig,
-    MemberQuota, OpenRequest, PipeAuth, PipeHint, PipeIo, PipeOptions, ReplaceIntent, Session,
-    SessionControl, SessionController, SessionEvent, SessionTarget, TargetCandidate,
+    AttachmentSpec, AttemptCause, AttemptId, CarrierKind, CarrierOpener, Config, Directions,
+    Listener, ListenerConfig, OpenRequest, PipeAuth, PipeHint, PipeIo, PipeOptions, Session,
+    SessionEvent,
 };
 
 fn config(hold: Duration) -> Config {
     let mut c = Config::default();
-    c.session_policy.limits.steady_attachments = 6;
-    c.pipe_auth = PipeAuth::psk(*b"pending-outage-psk-0123456789abc").with_end_to_end();
-    c.max_idle_timeout = None;
-    c.resume_timeout = Some(Duration::from_hours(1));
-    c.session_policy.stability.hold_for = hold;
+    c.multipath.steady_attachments = 6;
+    c.multipath.pipe_auth = PipeAuth {
+        psk: Some(zmux::JoinSecret::new(*b"pending-outage-psk-0123456789abc")),
+        end_to_end: true,
+        ..Default::default()
+    };
+    c.timeouts.max_idle_timeout = None;
+    c.multipath.resume_timeout = Some(Duration::from_hours(1));
+    c.multipath.stability.hold_for = hold;
     c
 }
 
@@ -39,7 +46,9 @@ fn carrier(listener: &Listener) -> PipeIo {
 }
 
 async fn direct(listener: &Listener, cfg: Config) -> (Session, Session) {
-    let client = Session::connect(carrier(listener), cfg).await.unwrap();
+    let client = Session::start(carrier(listener), zmux::Role::Client, cfg)
+        .await
+        .unwrap();
     let server = listener.accept().await.unwrap();
     (client, server)
 }
@@ -65,10 +74,12 @@ fn candidate(id: &str, listener: &Listener, layout: &[Directions], dials: &Dials
         std::future::ready(zmux::OpenedCarriers::ready(carriers))
     });
     let l = listener.clone();
-    Candidate::new(CarrierKind::Streaming, move || {
-        std::future::ready(Ok(carrier(&l)))
-    })
-    .with_identity(id, id)
+    Candidate::new(
+        id,
+        CarrierKind::Streaming,
+        CarrierOpener::single(move |_| std::future::ready(Ok(carrier(&l)))),
+    )
+    .with_cache_key(id)
     .with_join_opener(
         layout
             .iter()
@@ -95,12 +106,13 @@ fn quota(id: &str, candidate: &str) -> MemberQuota {
 
 fn target(quotas: Vec<MemberQuota>, replace: Vec<ReplaceIntent>) -> SessionTarget {
     SessionTarget {
+        credential: None,
         revision: 1,
         groups: vec![GroupTarget {
             max_replace_batch: None,
             id: "main".into(),
             quotas,
-            rotation: zmux::RotationPolicy::default(),
+            rotation: zmux::control::RotationPolicy::default(),
         }],
         replace,
     }
@@ -109,7 +121,7 @@ fn target(quotas: Vec<MemberQuota>, replace: Vec<ReplaceIntent>) -> SessionTarge
 /// Aborts every pipe of `session` and returns the instant of the outage.
 fn abort_all(session: &Session) -> Instant {
     let at = Instant::now();
-    zmux::test_hooks::abort_all_pipes(session);
+    zmux::__private::test_hooks::abort_all_pipes(session);
     at
 }
 
@@ -210,7 +222,7 @@ async fn confirmed_batch_outage(growth: bool) {
         let listener = Listener::new(cfg.clone(), ListenerConfig::default()).unwrap();
         let (session, _peer) = direct(&listener, cfg).await;
         let dials = Dials::default();
-        let base = session.members()[0].id;
+        let base = session.membership().capacity().members[0].id;
         let layout: &[Directions] = if growth {
             &[Directions::SEND, Directions::RECEIVE]
         } else {
@@ -247,7 +259,7 @@ async fn confirmed_batch_outage(growth: bool) {
             )
         };
         let control = controller
-            .manage_with_bootstrap(&session, target, Some(&"base".into()))
+            .manage(&session, target, Some(&"base".into()))
             .unwrap();
         let mut events = Events::default();
         let start = if growth {

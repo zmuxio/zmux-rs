@@ -7,6 +7,8 @@
 
 #![cfg(any(feature = "rustls-ring", feature = "rustls-aws-lc-rs"))]
 
+#[path = "../../test-support/memory.rs"]
+mod memory;
 #[path = "../../test-support/ticket.rs"]
 mod ticket;
 
@@ -97,20 +99,19 @@ use streams::transfer;
 async fn connect_and_serve() {
     let opts = Options::default();
     let h3 = H3::new(Config::default(), &opts);
-    let client = zmux_h3::connect(
-        &h3.client,
-        h3.addr,
-        h3.uri.clone(),
-        &opts,
-        Config::default(),
-    )
+    let client = async {
+        let pipe = zmux_h3::dial(&h3.client, h3.addr, h3.uri.clone(), &opts)
+            .await
+            .map_err(|e| zmux::ConnectError::Io(Arc::new(e)))?;
+        Session::start(pipe, zmux::Role::Client, Config::default()).await
+    }
     .await
     .unwrap();
     let server = h3.listener.accept().await.unwrap();
     assert_kind([&client, &server], zmux::CarrierKind::Http3);
     transfer(&client, &server, 2, 256 << 10).await;
     transfer(&server, &client, 2, 256 << 10).await;
-    client.close().await;
+    client.close(zmux::VarInt::ZERO, b"").await;
     let e = tokio::time::timeout(Duration::from_secs(10), server.closing())
         .await
         .expect("closed");
@@ -128,28 +129,48 @@ async fn connect_and_serve() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn client_lanes_and_a_second_pipe_on_further_requests() {
     let opts = Options::default();
-    let config =
-        Config::multipath(PipeAuth::psk(*b"zmux-h3-adapter-test-psk-0123456").with_end_to_end());
+    let config = Config::multipath(PipeAuth {
+        psk: Some(zmux::JoinSecret::new(*b"zmux-h3-adapter-test-psk-0123456")),
+        end_to_end: true,
+        ..Default::default()
+    });
     let h3 = H3::new(config.clone(), &opts);
     let client = h3.h3_client(&opts).await;
-    let cs = Session::connect(client.open_pipe().await.unwrap(), config)
-        .await
-        .unwrap();
+    let cs = Session::start(
+        client.open_pipe(&zmux::DialRequest::bidi()).await.unwrap(),
+        zmux::Role::Client,
+        config,
+    )
+    .await
+    .unwrap();
     let ss = h3.listener.accept().await.unwrap();
-    assert_eq!(cs.multipath(), zmux::Multipath::InUse);
+    assert_eq!(cs.info().multipath, zmux::Multipath::InUse);
     transfer(&cs, &ss, 8, 1 << 20).await;
-    assert!(cs.pipe_stats()[0].lanes_out > 1, "no lane was opened");
-    assert!(ss.pipe_stats()[0].lanes_in > 1, "no lane was accepted");
-    assert_eq!(ss.pipe_stats()[0].lanes_out, 1, "a server opens no lanes");
+    assert!(
+        cs.observation().pipe_stats()[0].lanes_out > 1,
+        "no lane was opened"
+    );
+    assert!(
+        ss.observation().pipe_stats()[0].lanes_in > 1,
+        "no lane was accepted"
+    );
+    assert_eq!(
+        ss.observation().pipe_stats()[0].lanes_out,
+        1,
+        "a server opens no lanes"
+    );
     let pipe = cs
-        .test_begin_join(client.open_pipe().await.unwrap(), PipeOptions::new())
+        .test_begin_join(
+            client.open_pipe(&zmux::DialRequest::bidi()).await.unwrap(),
+            &PipeOptions::new(),
+        )
         .unwrap();
-    tokio::time::timeout(Duration::from_secs(10), pipe.joined())
+    tokio::time::timeout(Duration::from_secs(10), pipe.wait_joined())
         .await
         .expect("joined in time")
         .unwrap();
     transfer(&ss, &cs, 4, 256 << 10).await;
-    cs.close().await;
+    cs.close(zmux::VarInt::ZERO, b"").await;
     h3.stop().await;
 }
 
@@ -158,29 +179,37 @@ async fn client_lanes_and_a_second_pipe_on_further_requests() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_bound_join_on_a_further_request() {
     let opts = Options::default();
-    let mut config = Config::multipath(PipeAuth::exporter().with_end_to_end());
+    let mut config = Config::multipath(PipeAuth {
+        exporter: true,
+        end_to_end: true,
+        ..Default::default()
+    });
     // Bound joins only when the carrier says it is secure.
-    config.allow_record_mode = Some(zmux::AllowRecordMode::new(|c, mode, _| {
+    config.security.allow_record_mode = Some(zmux::AllowRecordMode::new(|c, mode, _| {
         mode != zmux::RecordMode::Bound || c.secure
     }));
     let h3 = H3::new(config.clone(), &opts);
     let client = h3.h3_client(&opts).await;
-    let cs = Session::connect(client.open_pipe().await.unwrap(), config)
-        .await
-        .unwrap();
+    let cs = Session::start(
+        client.open_pipe(&zmux::DialRequest::bidi()).await.unwrap(),
+        zmux::Role::Client,
+        config,
+    )
+    .await
+    .unwrap();
     let ss = h3.listener.accept().await.unwrap();
     let pipe = cs
         .test_begin_join(
-            client.open_pipe().await.unwrap(),
-            PipeOptions::new().with_record_mode(zmux::RecordMode::Bound),
+            client.open_pipe(&zmux::DialRequest::bidi()).await.unwrap(),
+            &PipeOptions::new().with_record_mode(zmux::RecordMode::Bound),
         )
         .unwrap();
-    tokio::time::timeout(Duration::from_secs(10), pipe.joined())
+    tokio::time::timeout(Duration::from_secs(10), pipe.wait_joined())
         .await
         .expect("joined in time")
         .unwrap();
     transfer(&ss, &cs, 4, 256 << 10).await;
-    cs.close().await;
+    cs.close(zmux::VarInt::ZERO, b"").await;
     h3.stop().await;
 }
 
@@ -190,7 +219,7 @@ mod resource_wait;
 async fn exporter_goes_away(session: &Session) {
     resource_wait::wait_for_resources(
         "the exporter kept the connection",
-        || session.export_keying_material("app", b"", 16),
+        || session.security().export_keying_material("app", b"", 16),
         |value| *value == Err(zmux::ExportError::Unavailable),
     )
     .await;
@@ -201,19 +230,31 @@ async fn exporter_goes_away(session: &Session) {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn the_exporter_does_not_keep_the_connection() {
     let opts = Options::default();
-    let config = Config::multipath(PipeAuth::exporter().with_end_to_end());
+    let config = Config::multipath(PipeAuth {
+        exporter: true,
+        end_to_end: true,
+        ..Default::default()
+    });
     let h3 = H3::new(config.clone(), &opts);
     let client = h3.h3_client(&opts).await;
-    let cs = Session::connect(client.open_pipe().await.unwrap(), config)
-        .await
-        .unwrap();
+    let cs = Session::start(
+        client.open_pipe(&zmux::DialRequest::bidi()).await.unwrap(),
+        zmux::Role::Client,
+        config,
+    )
+    .await
+    .unwrap();
     let ss = h3.listener.accept().await.unwrap();
     assert_eq!(
-        cs.export_keying_material("app", b"", 16).unwrap(),
-        ss.export_keying_material("app", b"", 16).unwrap()
+        cs.security()
+            .export_keying_material("app", b"", 16)
+            .unwrap(),
+        ss.security()
+            .export_keying_material("app", b"", 16)
+            .unwrap()
     );
     drop(client);
-    cs.close().await;
+    cs.close(zmux::VarInt::ZERO, b"").await;
     exporter_goes_away(&cs).await;
     exporter_goes_away(&ss).await;
     h3.stop().await;
@@ -226,9 +267,13 @@ async fn a_lost_connection_is_a_failure_not_a_clean_end() {
     let opts = Options::default();
     let h3 = H3::new(Config::default(), &opts);
     let client = h3.h3_client(&opts).await;
-    let cs = Session::connect(client.open_pipe().await.unwrap(), Config::default())
-        .await
-        .unwrap();
+    let cs = Session::start(
+        client.open_pipe(&zmux::DialRequest::bidi()).await.unwrap(),
+        zmux::Role::Client,
+        Config::default(),
+    )
+    .await
+    .unwrap();
     let ss = h3.listener.accept().await.unwrap();
     transfer(&cs, &ss, 2, 64 << 10).await;
     client.connection().close(7u32.into(), b"gone");
@@ -312,23 +357,33 @@ async fn raw_request_with(
 /// pipe's and its lanes', and both are accepted.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn admitted_requests_with_tokens_on_pipes_and_lanes() {
-    let config =
-        Config::multipath(PipeAuth::psk(*b"zmux-h3-adapter-test-psk-0123456").with_end_to_end());
+    let config = Config::multipath(PipeAuth {
+        psk: Some(zmux::JoinSecret::new(*b"zmux-h3-adapter-test-psk-0123456")),
+        end_to_end: true,
+        ..Default::default()
+    });
     let h3 = H3::admitted(config.clone(), admission(), &Options::default());
     let client = h3
-        .h3_client(&Options::default().with_carrier_credential(Arc::new(auth())))
+        .h3_client(&Options::default().with_credential(Arc::new(auth())))
         .await;
-    let cs = Session::connect(client.open_pipe().await.unwrap(), config)
-        .await
-        .unwrap();
+    let cs = Session::start(
+        client.open_pipe(&zmux::DialRequest::bidi()).await.unwrap(),
+        zmux::Role::Client,
+        config,
+    )
+    .await
+    .unwrap();
     let ss = tokio::time::timeout(Duration::from_secs(10), h3.listener.accept())
         .await
         .unwrap()
         .unwrap();
     transfer(&cs, &ss, 8, 1 << 20).await;
-    assert!(ss.pipe_stats()[0].lanes_in > 1, "no lane was accepted");
+    assert!(
+        ss.observation().pipe_stats()[0].lanes_in > 1,
+        "no lane was accepted"
+    );
     transfer(&ss, &cs, 2, 64 << 10).await;
-    cs.close().await;
+    cs.close(zmux::VarInt::ZERO, b"").await;
     h3.stop().await;
 }
 
@@ -360,7 +415,6 @@ async fn a_request_without_a_token_goes_to_the_fallback_with_its_bytes() {
     h3.stop().await;
 }
 
-// HS-14
 #[tokio::test]
 async fn closing_listener_ends_only_the_fallback_request_body() {
     let entered = Arc::new(tokio::sync::Notify::new());
@@ -388,7 +442,7 @@ async fn closing_listener_ends_only_the_fallback_request_body() {
         }
     }));
     let mut limits = ListenerConfig::default();
-    limits.handshake_timeout = Duration::MAX;
+    limits.limits.handshake_timeout = None;
     limits.admission = Some(Admission::new(0, |_, _| AdmissionVerdict::fallback()));
     let h3 = H3::with_listener(Config::default(), limits, &opts);
     tokio::time::timeout(Duration::from_secs(5), async {
@@ -485,12 +539,12 @@ mod test_clock;
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_request_head_and_the_first_request_are_bounded_in_time() {
     let mut lc = ListenerConfig::default();
-    lc.handshake_timeout = Duration::from_millis(300);
+    lc.limits.handshake_timeout = Some(Duration::from_millis(300));
     let (clock, domain) = test_clock::ManualClock::domain(Duration::ZERO);
     let mut timers = clock.registrations();
     let mut config = Config::default();
-    config.clock_domain = domain.clone();
-    let wait = lc.handshake_timeout;
+    config.runtime.clock_domain = domain.clone();
+    let wait = lc.limits.handshake_timeout.unwrap();
     let options = adopted_options(Options::default());
     let (server, client, addr) = endpoints(&options);
     let listener = Listener::new(config, lc).unwrap();
@@ -498,8 +552,10 @@ async fn a_request_head_and_the_first_request_are_bounded_in_time() {
         async { client.connect(addr, "127.0.0.1").unwrap().await.unwrap() },
         async { server.accept().await.unwrap().await.unwrap() },
     );
-    let serving =
-        tokio::spawn(async move { zmux_h3::serve_connection(&listener, peer, &options).await });
+    let serving = {
+        let listener = listener.clone();
+        tokio::spawn(async move { zmux_h3::serve_connection(&listener, peer, &options).await })
+    };
     assert_eq!(timers.recv().await.unwrap(), domain.now() + wait);
     clock.advance(wait / 2);
     let (mut send, _recv) = conn.open_bi().await.unwrap();
@@ -515,6 +571,7 @@ async fn a_request_head_and_the_first_request_are_bounded_in_time() {
         "{closed:?}"
     );
     let _ = serving.await.unwrap();
+    assert_eq!(listener.stats().timed_out, 1);
 }
 
 /// A request forwarded from TLS early data is answered 425 and counted as
@@ -581,8 +638,10 @@ async fn host_connections_bind_request_identity_across_reuse_and_migration() {
         let attach = |carrier: Carrier| {
             let listener = listener.clone();
             async move {
-                let pipe = carrier.open_pipe().await.unwrap();
-                let session = Session::connect(pipe, Config::default()).await.unwrap();
+                let pipe = carrier.open_pipe(&zmux::DialRequest::bidi()).await.unwrap();
+                let session = Session::start(pipe, zmux::Role::Client, Config::default())
+                    .await
+                    .unwrap();
                 let accepted = listener.accept().await.unwrap();
                 (session, accepted)
             }
@@ -622,13 +681,13 @@ async fn host_connections_bind_request_identity_across_reuse_and_migration() {
             remote_sample.carrier_id
         );
 
-        first.close().await;
+        first.close(zmux::VarInt::ZERO, b"").await;
         let _ = first.closed().await;
         drop(one);
         assert!(host.close_reason().is_none());
         transfer(&second, &second_remote, 1, 128).await;
-        second.close().await;
-        third.close().await;
+        second.close(zmux::VarInt::ZERO, b"").await;
+        third.close(zmux::VarInt::ZERO, b"").await;
         let _ = tokio::join!(second.closed(), third.closed());
         drop((two, other));
         assert!(host.close_reason().is_none());
@@ -644,6 +703,7 @@ async fn host_connections_bind_request_identity_across_reuse_and_migration() {
 async fn carrier_sample(session: &Session) -> zmux::CarrierSample {
     loop {
         if let Some(sample) = session
+            .observation()
             .pipe_stats()
             .into_iter()
             .find_map(|stats| stats.carrier_sample)
@@ -668,9 +728,13 @@ async fn datagrams_ride_records_of_the_request_despite_http_datagram_settings() 
         let opts = Options::default();
         let h3 = H3::new(config.clone(), &opts);
         let carrier = h3.h3_client(&opts).await;
-        let client = Session::connect(carrier.open_pipe().await.unwrap(), config)
-            .await
-            .unwrap();
+        let client = Session::start(
+            carrier.open_pipe(&zmux::DialRequest::bidi()).await.unwrap(),
+            zmux::Role::Client,
+            config,
+        )
+        .await
+        .unwrap();
         let server = h3.listener.accept().await.unwrap();
         while !carrier.http_datagrams() {
             tokio::task::yield_now().await;
@@ -679,13 +743,19 @@ async fn datagrams_ride_records_of_the_request_despite_http_datagram_settings() 
         let before_native = carrier.connection().stats();
         for i in 0..20u8 {
             client
-                .send_datagram(bytes::Bytes::from(vec![i; 300]))
+                .try_send_datagram(
+                    bytes::Bytes::from(vec![i; 300]),
+                    zmux::DatagramSendOptions::default(),
+                )
                 .unwrap();
-            assert_eq!(server.read_datagram().await.unwrap()[..], [i; 300]);
+            assert_eq!(server.receive_datagram().await.unwrap()[..], [i; 300]);
             server
-                .send_datagram(bytes::Bytes::from(vec![i; 30]))
+                .try_send_datagram(
+                    bytes::Bytes::from(vec![i; 30]),
+                    zmux::DatagramSendOptions::default(),
+                )
                 .unwrap();
-            assert_eq!(client.read_datagram().await.unwrap()[..], [i; 30]);
+            assert_eq!(client.receive_datagram().await.unwrap()[..], [i; 30]);
         }
         let (c, s) = (client.stats(), server.stats());
         let native = carrier.connection().stats();
@@ -703,7 +773,7 @@ async fn datagrams_ride_records_of_the_request_despite_http_datagram_settings() 
             native.frame_rx.datagram - before_native.frame_rx.datagram,
             0
         );
-        client.close().await;
+        client.close(zmux::VarInt::ZERO, b"").await;
         let _ = server.closing().await;
         h3.stop().await;
     })
@@ -788,8 +858,8 @@ async fn serve_connection_reports_only_the_connection_end() {
         // A request the listener answers by itself while it is closed does
         // not end the call.
         listener.close();
-        let pipe = carrier.open_pipe().await.unwrap();
-        let _ = Session::connect(pipe, Config::default()).await;
+        let pipe = carrier.open_pipe(&zmux::DialRequest::bidi()).await.unwrap();
+        let _ = Session::start(pipe, zmux::Role::Client, Config::default()).await;
         assert!(!serving.is_finished(), "a closed listener ends no call");
         carrier.connection().close(code.into(), b"done");
         let r = tokio::time::timeout(Duration::from_secs(10), serving)
@@ -956,7 +1026,6 @@ async fn an_undetached_request_carrier_is_reset_when_the_fallback_returns() {
 }
 
 #[tokio::test]
-// HS-05
 async fn request_cancellation_releases_an_admitted_setup() {
     for stop_response in [true, false] {
         for admission in [false, true] {
@@ -969,7 +1038,7 @@ async fn cancelled_setup(stop_response: bool, admission: bool) {
     let mut limits = ListenerConfig::default();
     limits.admission = Some(Admission::new(0, |_, _| AdmissionVerdict::accept(0)));
     limits.limits.max_pending = Some(1);
-    limits.handshake_timeout = Duration::from_secs(60);
+    limits.limits.handshake_timeout = Some(Duration::from_secs(60));
     let entered = Arc::new(tokio::sync::Notify::new());
     let started = entered.clone();
     let (held, dropped) = tokio::sync::oneshot::channel::<()>();
@@ -1045,7 +1114,6 @@ async fn cancelled_setup(stop_response: bool, admission: bool) {
 /// Read only one byte of the response HEADERS frame, then withhold the
 /// remaining stream credit. The accepted head still belongs to setup.
 #[tokio::test]
-// HS-15, HS-16
 async fn a_flow_controlled_response_head_ends_with_setup() {
     for takeover in [false, true] {
         for stop in [false, true] {
@@ -1054,11 +1122,11 @@ async fn a_flow_controlled_response_head_ends_with_setup() {
                     .with_windows(zmux_h3::LaneWindows::new().with_stream_window(1));
                 let (clock, domain) = test_clock::ManualClock::domain(Duration::ZERO);
                 let mut session = Config::default();
-                session.clock_domain = domain;
+                session.runtime.clock_domain = domain;
                 let handshake = Duration::from_secs(3);
                 let peek = Duration::from_secs(2);
                 let mut config = ListenerConfig::default();
-                config.handshake_timeout = handshake;
+                config.limits.handshake_timeout = Some(handshake);
                 config.limits.max_pending = Some(1);
                 config.admission = Some(
                     Admission::new(0, move |_, _| {
@@ -1134,4 +1202,167 @@ async fn a_flow_controlled_response_head_ends_with_setup() {
             .unwrap();
         }
     }
+}
+
+/// The server name of the connection's handshake is what the admission and
+/// the selection of a session see.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn admission_and_selection_see_the_server_name() {
+    for admit in [false, true] {
+        let options = adopted_options(Options::default());
+        let (server, client, addr) = net::endpoints_for(&options, "localhost", Vec::new());
+        let seen = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let mut limits = ListenerConfig::default();
+        if admit {
+            let s = seen.clone();
+            limits.admission = Some(Admission::new(
+                0,
+                move |info: zmux::CarrierInfo, _: &[u8]| {
+                    s.lock().unwrap().push((info.alpn, info.server_name));
+                    AdmissionVerdict::accept(0)
+                },
+            ));
+        }
+        let s = seen.clone();
+        limits.session_config = Some(zmux::SessionConfigFn::new(move |request| {
+            let info = request.carrier.info.clone();
+            s.lock().unwrap().push((info.alpn, info.server_name));
+            Ok(None)
+        }));
+        let listener = Listener::new(Config::default(), limits).unwrap();
+        let serving = tokio::spawn(zmux_h3::serve(listener.clone(), server, options.clone()));
+        let conn = client.connect(addr, "localhost").unwrap().await.unwrap();
+        let uri = format!("https://localhost:{}/zmux", addr.port())
+            .parse()
+            .unwrap();
+        let carrier = Carrier::new(conn, uri, &options).await.unwrap();
+        let session = Session::start(
+            carrier.open_pipe(&zmux::DialRequest::bidi()).await.unwrap(),
+            zmux::Role::Client,
+            Config::default(),
+        )
+        .await
+        .unwrap();
+        listener.accept().await.unwrap();
+        let expected = (Some(Arc::from(&b"h3"[..])), Some(Arc::from("localhost")));
+        assert_eq!(
+            *seen.lock().unwrap(),
+            vec![expected; 1 + usize::from(admit)]
+        );
+        session.close(zmux::VarInt::ZERO, b"").await;
+        listener.close();
+        serving.await.unwrap();
+    }
+}
+
+/// A connection its client closes before the first request counts once; one
+/// that carried a request is its requests'.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_connection_without_a_request_counts_once() {
+    for admit in [false, true] {
+        let options = adopted_options(Options::default());
+        let mut limits = ListenerConfig::default();
+        if admit {
+            limits.admission = Some(Admission::new(0, |_, _| AdmissionVerdict::accept(0)));
+        }
+        let (server, client, addr) = endpoints(&options);
+        let listener = Listener::new(Config::default(), limits).unwrap();
+        let counted = || {
+            let s = listener.stats();
+            (s.setup_failures, s.admission.handshake_failed)
+        };
+        let uri: http::Uri = format!("https://127.0.0.1:{}/zmux", addr.port())
+            .parse()
+            .unwrap();
+        for used in [true, false] {
+            let (conn, peer) = tokio::join!(
+                async { client.connect(addr, "127.0.0.1").unwrap().await.unwrap() },
+                async { server.accept().await.unwrap().await.unwrap() },
+            );
+            let serving = {
+                let (listener, options) = (listener.clone(), options.clone());
+                tokio::spawn(
+                    async move { zmux_h3::serve_connection(&listener, peer, &options).await },
+                )
+            };
+            let carrier = if used {
+                let carrier = Carrier::new(conn.clone(), uri.clone(), &options)
+                    .await
+                    .unwrap();
+                let pipe = carrier.open_pipe(&zmux::DialRequest::bidi()).await.unwrap();
+                let session = Session::start(pipe, zmux::Role::Client, Config::default())
+                    .await
+                    .unwrap();
+                listener.accept().await.unwrap();
+                Some((carrier, session))
+            } else {
+                None
+            };
+            conn.close(0x0100u32.into(), b"");
+            let _ = serving.await.unwrap();
+            drop(carrier);
+            if used {
+                assert_eq!(counted(), (0, 0));
+            }
+        }
+        let expected = if admit { (0, 1) } else { (1, 0) };
+        tokio::time::timeout(Duration::from_secs(10), async {
+            while counted() != expected {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .expect("counted");
+        listener.close();
+    }
+}
+
+/// A connection the listener has no memory for is refused at a limit,
+/// accepted by [`zmux_h3::serve`] or by the host, with an admission or
+/// without.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_connection_without_memory_is_refused() {
+    for listener in memory::exhausted() {
+        let options = adopted_options(Options::default());
+        let (server, client, addr) = endpoints(&options);
+        let (conn, peer) = tokio::join!(
+            async { client.connect(addr, "127.0.0.1").unwrap().await.unwrap() },
+            async { server.accept().await.unwrap().await.unwrap() },
+        );
+        let refused = zmux_h3::serve_connection(&listener, peer, &options).await;
+        assert!(refused.is_err());
+        conn.closed().await;
+        memory::refused(&listener, 1).await;
+
+        let serving = tokio::spawn(zmux_h3::serve(listener.clone(), server, options));
+        let connecting = client.connect(addr, "127.0.0.1").unwrap();
+        assert!(connecting.await.is_err());
+        memory::refused(&listener, 2).await;
+        listener.close();
+        serving.await.unwrap();
+    }
+}
+
+#[path = "../../test-support/request_credential.rs"]
+mod request_credential;
+
+#[tokio::test]
+async fn leased_request_credentials() {
+    let h3 = H3::new(Config::default(), &Options::default());
+    for configured in [false, true] {
+        let mut opts = Options::default();
+        opts.credential = configured.then(request_credential::configured);
+        let carrier = h3.h3_client(&opts).await;
+        let pipe = request_credential::exercise(configured, async |request| {
+            carrier.open_pipe(&request).await
+        })
+        .await;
+        let client = Session::start(pipe, zmux::Role::Client, Config::default())
+            .await
+            .unwrap();
+        let server = h3.listener.accept().await.unwrap();
+        transfer(&client, &server, 1, 1024).await;
+        client.close(zmux::VarInt::ZERO, b"").await;
+    }
+    h3.stop().await;
 }

@@ -15,7 +15,7 @@
 //!
 //! This is the crate's only unsafe code: `getsockopt` into a buffer the
 //! kernel may fill only up to the length passed, `setsockopt` of one
-//! integer, and `WSAIoctl(SIO_TCP_INFO)` into a `TCP_INFO_v0`. The sans-IO
+//! integer, socket queue queries, a nonblocking read and `TCP_INFO`. The sans-IO
 //! core stays free of unsafe code.
 #![allow(unsafe_code)]
 
@@ -58,6 +58,56 @@ impl TcpSocket {
         Some(Self {
             socket: std::sync::Arc::new(socket.into()),
         })
+    }
+
+    /// Tokio sockets are nonblocking. Reading the descriptor directly on
+    /// a deadline also sees bytes the reactor has yet to report.
+    #[cfg(all(feature = "tokio", unix))]
+    pub(crate) fn read_now(
+        socket: &impl std::os::fd::AsRawFd,
+        buf: &mut [u8],
+    ) -> std::io::Result<usize> {
+        // SAFETY: the live socket writes at most buf.len() bytes into buf.
+        let n = unsafe {
+            libc::recv(
+                socket.as_raw_fd(),
+                buf.as_mut_ptr().cast(),
+                buf.len(),
+                libc::MSG_DONTWAIT,
+            )
+        };
+        usize::try_from(n).map_err(|_| std::io::Error::last_os_error())
+    }
+
+    #[cfg(all(feature = "tokio", windows))]
+    pub(crate) fn read_now(
+        socket: &impl std::os::windows::io::AsSocket,
+        buf: &mut [u8],
+    ) -> std::io::Result<usize> {
+        let tcp = Self::new(socket).ok_or(std::io::ErrorKind::WouldBlock)?;
+        std::io::Read::read(&mut &*tcp.socket, buf)
+    }
+
+    /// Bytes the blocking reader can consume without another send.
+    #[cfg(feature = "blocking")]
+    pub(crate) fn queued(&self) -> usize {
+        #[cfg(unix)]
+        {
+            use std::os::fd::AsRawFd;
+            let mut n: libc::c_int = 0;
+            // SAFETY: the socket stays open and FIONREAD writes one int.
+            let rc = unsafe { libc::ioctl(self.socket.as_raw_fd(), libc::FIONREAD, &raw mut n) };
+            if rc == 0 {
+                return usize::try_from(n).unwrap_or_default();
+            }
+        }
+        #[cfg(windows)]
+        {
+            use std::os::windows::io::AsRawSocket;
+            windows::queued(self.socket.as_raw_socket())
+        }
+        #[cfg(not(windows))]
+        0
     }
 
     /// A socket shared with its carrier (no duplicate).
@@ -475,6 +525,30 @@ mod windows {
         ) -> i32;
     }
 
+    #[cfg(feature = "blocking")]
+    pub(super) fn queued(socket: std::os::windows::io::RawSocket) -> usize {
+        let Ok(s) = usize::try_from(socket) else {
+            return 0;
+        };
+        let mut out = 0u32;
+        let mut returned = 0;
+        // SAFETY: synchronous FIONREAD writes a u_long and the returned length.
+        let rc = unsafe {
+            WSAIoctl(
+                s,
+                0x4004_667f,
+                std::ptr::null(),
+                0,
+                (&raw mut out).cast(),
+                4,
+                &raw mut returned,
+                std::ptr::null_mut(),
+                std::ptr::null_mut(),
+            )
+        };
+        if rc == 0 { out as usize } else { 0 }
+    }
+
     pub(super) fn info(socket: std::os::windows::io::RawSocket) -> TcpInfo {
         let Some((out, returned)) = query(socket) else {
             return TcpInfo::default();
@@ -496,7 +570,7 @@ mod windows {
         let version: u32 = 0;
         let mut out = TcpInfoV0::default();
         let mut returned: u32 = 0;
-        let out_len = u32::try_from(std::mem::size_of::<TcpInfoV0>()).ok()?;
+        let out_len = u32::try_from(size_of::<TcpInfoV0>()).ok()?;
         // SAFETY: the input is a valid u32 of 4 bytes that the call only
         // reads; the output is a valid, writable `TCP_INFO_v0` of `out_len`
         // bytes (every bit pattern is valid for its integer fields), which
@@ -526,7 +600,7 @@ mod windows {
         assert_eq!(std::mem::offset_of!(TcpInfoV0, min_rtt_us), 24);
         assert_eq!(std::mem::offset_of!(TcpInfoV0, bytes_out), 48);
         assert_eq!(std::mem::offset_of!(TcpInfoV0, bytes_retrans), 68);
-        assert_eq!(std::mem::size_of::<TcpInfoV0>(), 88);
+        assert_eq!(size_of::<TcpInfoV0>(), 88);
     }
 }
 
@@ -555,7 +629,10 @@ mod tests {
     #[test]
     fn queries_a_connected_socket() {
         let (a, _b) = pair();
+        #[cfg(feature = "tokio")]
         let s = TcpSocket::new(&a).expect("descriptor");
+        #[cfg(not(feature = "tokio"))]
+        let s = TcpSocket::shared(std::sync::Arc::new(a));
         let info = s.info();
         if cfg!(any(target_os = "linux", target_os = "android", windows)) {
             let rtt = info.min_rtt.expect("a minimum RTT after traffic");
@@ -664,7 +741,10 @@ mod tests {
     #[test]
     fn probe_applies_capped_by_the_send_buffer() {
         let (a, _b) = pair();
+        #[cfg(feature = "tokio")]
         let s = TcpSocket::new(&a).expect("descriptor");
+        #[cfg(not(feature = "tokio"))]
+        let s = TcpSocket::shared(std::sync::Arc::new(a));
         let supported = s.set_notsent_lowat(128 * 1024);
         let now = Instant::now();
         let mut p = Probe::new(s, 128 * 1024, now);

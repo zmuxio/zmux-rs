@@ -3,8 +3,9 @@
 use std::net::SocketAddr;
 
 use http::{Extensions, HeaderMap, Method, Version};
+use zmux::__private::{RequestFallback, TrackRequestFallback};
 use zmux::Listener;
-use zmux::adapter::{Entry, RequestFallback, TrackRequestFallback};
+use zmux::adapter::Entry;
 
 /// How far a candidate WebSocket request satisfies the opening handshake.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -104,6 +105,29 @@ pub fn finish_fallback(extensions: &mut Extensions, dispatched: bool) {
     extensions.remove::<TrackRequestFallback>();
     if let Some(outcome) = extensions.remove::<RequestFallback>() {
         outcome.complete(dispatched);
+    }
+}
+
+/// The shared HTTP driver's bounded input poll, forwarded on message heads.
+#[doc(hidden)]
+#[derive(Clone)]
+pub struct InputCheck(std::sync::Arc<dyn Fn() -> bool + Send + Sync>);
+
+impl InputCheck {
+    pub fn new(check: impl Fn() -> bool + Send + Sync + 'static) -> Self {
+        Self(std::sync::Arc::new(check))
+    }
+    pub fn poll<T>(
+        check: Option<&Self>,
+        mut poll: impl FnMut() -> std::task::Poll<T>,
+    ) -> std::task::Poll<T> {
+        let result = poll();
+        if result.is_pending()
+            && check.is_some_and(|check| zmux::__private::checking_input() && check.0())
+        {
+            return poll();
+        }
+        result
     }
 }
 

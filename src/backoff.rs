@@ -46,8 +46,7 @@ impl Backoff {
     }
 
     /// Whether the bounds are valid: `min` not zero and not above `max`,
-    /// and the jitter in \[0, 1\]. The owner validates the largest wait
-    /// against its monotonic clock when admitting a configuration.
+    /// and the jitter in \[0, 1\]. Waits beyond the clock range never expire.
     ///
     /// # Errors
     ///
@@ -55,22 +54,29 @@ impl Backoff {
     /// violates these bounds.
     pub fn validate(&self) -> Result<(), crate::InvalidConfig> {
         if self.min.is_zero() {
-            return Err(crate::InvalidConfig::new("Backoff::min", "zero"));
+            return Err(
+                crate::InvalidConfig::new("Backoff::min", "set a positive duration")
+                    .with_duration(self.min),
+            );
         }
         if self.min > self.max {
-            return Err(crate::InvalidConfig::new("Backoff::min", "above max"));
+            return Err(
+                crate::InvalidConfig::new("Backoff::min", "reduce to at most max")
+                    .with_duration(self.min),
+            );
         }
         if !(0.0..=1.0).contains(&self.jitter) {
-            return Err(crate::InvalidConfig::new(
-                "Backoff::jitter",
-                "outside [0, 1]",
-            ));
+            return Err(
+                crate::InvalidConfig::new("Backoff::jitter", "set a fraction in [0, 1]")
+                    .with_float(self.jitter),
+            );
         }
         if !(0.0..=1.0).contains(&self.jitter_up) {
             return Err(crate::InvalidConfig::new(
                 "Backoff::jitter_up",
-                "outside [0, 1]",
-            ));
+                "set a fraction in [0, 1]",
+            )
+            .with_float(self.jitter_up));
         }
         Ok(())
     }
@@ -103,6 +109,7 @@ impl Backoff {
         jittered(nominal, self.jitter, self.jitter_up, sample)
     }
 
+    #[cfg(all(any(feature = "tokio", feature = "blocking"), not(loom)))]
     pub(crate) fn wait_upper(&self) -> Duration {
         scale_nanos(self.max, 1.0 + self.jitter_up)
     }
@@ -146,7 +153,11 @@ pub(crate) fn scale_nanos(nominal: Duration, factor: f64) -> Duration {
 
 /// A uniform value in [0, 1].
 pub(crate) fn random_fraction() -> f64 {
-    #[cfg(all(feature = "test-hooks", feature = "tokio", not(loom)))]
+    #[cfg(all(
+        feature = "test-hooks",
+        any(feature = "tokio", feature = "blocking"),
+        not(loom)
+    ))]
     if let Some(sample) = FIXTURE_SAMPLE.with(|slot| {
         let (sample, count) = slot.get()?;
         slot.set(Some((sample, count + 1)));
@@ -160,12 +171,20 @@ pub(crate) fn random_fraction() -> f64 {
     crate::util::f64_of(r) / crate::util::f64_of((1u64 << 53) - 1)
 }
 
-#[cfg(all(feature = "test-hooks", feature = "tokio", not(loom)))]
+#[cfg(all(
+    feature = "test-hooks",
+    any(feature = "tokio", feature = "blocking"),
+    not(loom)
+))]
 thread_local! {
     static FIXTURE_SAMPLE: std::cell::Cell<Option<(f64, u64)>> = const { std::cell::Cell::new(None) };
 }
 
-#[cfg(all(feature = "test-hooks", feature = "tokio", not(loom)))]
+#[cfg(all(
+    feature = "test-hooks",
+    any(feature = "tokio", feature = "blocking"),
+    not(loom)
+))]
 pub(crate) fn with_fixture_sample<T>(sample: f64, apply: impl FnOnce() -> T) -> (T, u64) {
     struct Restore(Option<(f64, u64)>);
     impl Drop for Restore {
@@ -218,7 +237,11 @@ mod tests {
         }
     }
 
-    #[cfg(all(feature = "test-hooks", feature = "tokio", not(loom)))]
+    #[cfg(all(
+        feature = "test-hooks",
+        any(feature = "tokio", feature = "blocking"),
+        not(loom)
+    ))]
     #[test]
     fn ordinary_backoff_default_and_full_jitter() {
         let mut options = Backoff::default();

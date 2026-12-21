@@ -38,7 +38,7 @@ fn pair(hook: Option<Hook>) -> (Session, Session) {
     let addr = l.local_addr().unwrap();
     let server = std::thread::spawn(move || {
         let (c, _) = l.accept().unwrap();
-        Session::accept(PipeIo::from_tcp(c), Config::default()).unwrap()
+        Session::start(PipeIo::from_tcp(c), zmux::Role::Server, Config::default()).unwrap()
     });
     let c = TcpStream::connect(addr).unwrap();
     let pipe = match hook {
@@ -51,13 +51,13 @@ fn pair(hook: Option<Hook>) -> (Session, Session) {
         ),
         None => PipeIo::from_tcp(c),
     };
-    let client = Session::connect(pipe, Config::default()).unwrap();
+    let client = Session::start(pipe, zmux::Role::Client, Config::default()).unwrap();
     (client, server.join().unwrap())
 }
 
 /// The session still carries a stream both ways.
 fn still_works(client: &Session, server: &Session) {
-    let (mut send, mut recv) = client.open_bi().unwrap();
+    let (mut send, mut recv) = client.open_bi(None).unwrap();
     send.write_all(b"ping").unwrap();
     send.finish().unwrap();
     let (mut s2, mut r2) = server.accept_bi().unwrap();
@@ -71,16 +71,16 @@ fn still_works(client: &Session, server: &Session) {
 fn blocking_calls_on_a_reader_thread_fail_at_once() {
     let hook: Hook = Arc::default();
     let (client, server) = pair(Some(hook.clone()));
-    let (mut send, mut recv) = client.open_bi().unwrap();
+    let (mut send, mut recv) = client.open_bi(None).unwrap();
     let (tx, rx) = mpsc::channel();
     let c = client.clone();
     *hook.lock().unwrap() = Some(Box::new(move || {
         let mut buf = [0u8; 16];
         let r = (
-            c.open_bi().err(),
+            c.open_bi(None).err(),
             c.accept_bi().err(),
             c.accept_uni().err(),
-            c.read_datagram().err(),
+            c.receive_datagram().err(),
             recv.read(&mut buf).err(),
             send.write(b"x").err(),
             send.write_all(b"x").err(),
@@ -96,10 +96,10 @@ fn blocking_calls_on_a_reader_thread_fail_at_once() {
                 c.next_event_timeout(Duration::ZERO),
                 Ok(_) | Err(zmux::blocking::WaitError::TimedOut)
             ),
-            c.try_open_bi().is_ok(),
+            c.try_open_bi(None).is_ok(),
             c.test_begin_join(
                 PipeIo::from_halves(io::empty(), io::sink()),
-                zmux::PipeOptions::default(),
+                &zmux::PipeOptions::default(),
             )
             .is_err(),
             {
@@ -110,7 +110,7 @@ fn blocking_calls_on_a_reader_thread_fail_at_once() {
         tx.send((r, nonblocking)).unwrap();
     }));
     // The server's ping makes the client's reader thread read again.
-    server.ping().unwrap();
+    server.observation().ping().unwrap();
     let (r, nonblocking) = rx
         .recv_timeout(Duration::from_secs(10))
         .expect("the hook ran");
@@ -133,7 +133,7 @@ fn blocking_calls_on_a_reader_thread_fail_at_once() {
         io::Error::from(zmux::blocking::WaitError::<StreamError>::OnDriverThread).kind(),
         io::ErrorKind::Deadlock
     );
-    client.close();
+    client.close(zmux::VarInt::ZERO, b"");
     server.closing().unwrap();
 }
 
@@ -151,10 +151,10 @@ fn blocking_calls_inside_a_tokio_runtime_fail_at_once() {
     let spare_addr = spare.local_addr().unwrap();
     let c = client.clone();
     let check = move || {
-        let (mut send, mut recv) = c.try_open_bi().unwrap();
+        let (send, mut recv) = c.try_open_bi(None).unwrap();
         let mut buf = [0u8; 4];
         assert_eq!(
-            c.open_uni().err(),
+            c.open_uni(None).err(),
             Some(zmux::blocking::WaitError::OnDriverThread)
         );
         assert_eq!(
@@ -176,7 +176,7 @@ fn blocking_calls_inside_a_tokio_runtime_fail_at_once() {
         );
         let tcp = TcpStream::connect(spare_addr).unwrap();
         assert!(matches!(
-            Session::connect(PipeIo::from_tcp(tcp), Config::default()),
+            Session::start(PipeIo::from_tcp(tcp), zmux::Role::Client, Config::default()),
             Err(zmux::blocking::WaitError::OnDriverThread)
         ));
     };
@@ -196,7 +196,7 @@ fn blocking_calls_inside_a_tokio_runtime_fail_at_once() {
     drop(rt);
     drop(spare);
     still_works(&client, &server);
-    client.close();
+    client.close(zmux::VarInt::ZERO, b"");
 }
 
 /// `wait_readable` waits until the next read would not wait: it fails only
@@ -205,7 +205,7 @@ fn blocking_calls_inside_a_tokio_runtime_fail_at_once() {
 fn wait_readable_is_ok_at_the_end_and_fails_only_by_its_timeout() {
     use zmux::blocking::WaitError;
     let (client, server) = pair(None);
-    let (mut send, _r) = client.open_bi().unwrap();
+    let (mut send, _r) = client.open_bi(None).unwrap();
     send.write_all(b"a").unwrap();
     let (_s, mut recv) = server.accept_bi().unwrap();
     recv.set_read_timeout(Some(Duration::from_secs(5)));
@@ -221,7 +221,7 @@ fn wait_readable_is_ok_at_the_end_and_fails_only_by_its_timeout() {
     recv.wait_readable().unwrap();
     assert_eq!(recv.read(&mut b).unwrap(), None);
     // A stop by this endpoint is an end too: ready, the read fails.
-    let (mut send2, _r2) = client.open_bi().unwrap();
+    let (mut send2, _r2) = client.open_bi(None).unwrap();
     send2.write_all(b"a").unwrap();
     let (_s2, mut recv2) = server.accept_bi().unwrap();
     recv2.stop(zmux::VarInt::from_u32(0)).unwrap();

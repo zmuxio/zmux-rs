@@ -33,39 +33,40 @@
 
 #![forbid(unsafe_code)]
 
-pub mod admission;
+pub(crate) mod admission;
 pub(crate) mod decision;
 pub use decision::{Decision, LaterFuture};
 #[cfg(all(feature = "tokio", not(loom)))]
 pub(crate) mod capsule;
 mod codec;
-pub mod draft;
+pub(crate) mod draft;
 pub mod error;
-pub mod exporter;
+pub(crate) mod exporter;
 pub mod frame;
-pub mod host_events;
+pub(crate) mod host_events;
 pub mod ident;
 pub mod keys;
 pub mod limit;
 pub mod listener;
 pub(crate) mod memory;
-pub mod meter;
+pub(crate) mod meter;
 pub mod oob;
 pub mod params;
 pub mod payload;
 pub mod prefix_auth;
 pub(crate) mod receive;
 pub mod record;
-pub mod replay;
+pub(crate) mod replay;
 pub mod seal;
-pub mod trusted;
+#[cfg(all(not(loom), any(feature = "tokio", feature = "blocking")))]
+pub(crate) mod setup;
+pub(crate) mod trusted;
 pub mod varint;
 
 pub mod session;
 
-pub use error::{ApplicationErrorCode, DetailKey, EncodeError, Error, TransportErrorCode};
-pub use frame::{Frame, FrameType, Frames, Gates};
-pub use params::TransportParameters;
+pub use error::{ApplicationErrorCode, DetailKey, Error, TransportErrorCode};
+pub(crate) use frame::Gates;
 pub use receive::ReceivedRecord;
-pub use record::{Event, RecordReader};
+pub(crate) use record::RecordReader;
 pub use varint::VarInt;

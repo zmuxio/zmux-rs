@@ -146,7 +146,7 @@ impl SessionCore {
             .min(send.offset)
             .min(reliable)
             .min(x.saturating_add(
-                (self.config.spread_chunk as u64).max(send.base.saturating_sub(x)),
+                (self.config.scheduling.spread_chunk as u64).max(send.base.saturating_sub(x)),
             ));
         if end <= x {
             return None;

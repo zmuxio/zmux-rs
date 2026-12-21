@@ -11,7 +11,7 @@
     reason = "short conventional names in scenario code"
 )]
 
-use zmux::proto::seal::*;
+use zmux::__private::seal::*;
 
 fn ciphers() -> Vec<&'static Cipher> {
     vec![aes_256_gcm(), chacha20_poly1305()]
@@ -100,7 +100,7 @@ fn in_place_failures_match() {
 /// A key of the wrong length fails, it does not panic.
 #[test]
 fn a_wrong_key_length_is_an_error() {
-    use zmux::proto::seal::{Error, Sealer, aes_256_gcm};
+    use zmux::__private::seal::{Error, Sealer, aes_256_gcm};
     assert_eq!(
         aes_256_gcm().seal(&[1; 7], 0, b"", b"x"),
         Err(Error::InvalidConfig)

@@ -28,7 +28,7 @@ use zmux::helpers::{
     ControlledSpliceOptions, SpliceAbort, SpliceEnd, SpliceError, SpliceOptions, SpliceResult,
     splice,
 };
-use zmux::proto::{ApplicationErrorCode, TransportParameters};
+use zmux::{ApplicationErrorCode, TransportParameters};
 use zmux::{Cap, Config, Limiter, RecvStream, SendStream, Session, StreamError, VarInt};
 
 fn carrier_failed() -> VarInt {
@@ -82,7 +82,7 @@ impl Hop {
         let (ra, rb) = (self.ra.clone(), self.rb.clone());
         tokio::spawn(async move {
             let (s_in, r_in) = ra.accept_bi().await.unwrap();
-            let (s_out, r_out) = rb.open_bi_with(&r_in.preamble()).await.unwrap();
+            let (s_out, r_out) = rb.open_bi(Some(&r_in.preamble())).await.unwrap();
             splice((s_in, r_in), (s_out, r_out), opts).await
         })
     }
@@ -90,15 +90,15 @@ impl Hop {
     /// A stream from A to B through the relay; B's side once it arrived
     /// (A writes `first` to open it).
     async fn stream(&self, first: &[u8]) -> ((SendStream, RecvStream), (SendStream, RecvStream)) {
-        let (mut s, r) = self.a.open_bi().await.unwrap();
+        let (mut s, r) = self.a.open_bi(None).await.unwrap();
         s.write_all(first).await.unwrap();
         let far = self.b.accept_bi().await.unwrap();
         ((s, r), far)
     }
 
     fn close(&self) {
-        drop(self.a.close());
-        drop(self.b.close());
+        drop(self.a.close(VarInt::ZERO, b""));
+        drop(self.b.close(VarInt::ZERO, b""));
     }
 }
 
@@ -184,8 +184,8 @@ fn both_directions_are_forwarded_and_finish() {
 /// ahead of B's reads.
 fn small() -> Config {
     let mut c = Config::default();
-    c.initial_stream_receive_window = 64 * 1024;
-    c.max_stream_receive_window = Cap::Fixed(64 * 1024);
+    c.windows.initial_stream_receive_window = 64 * 1024;
+    c.windows.max_stream_receive_window = Cap::Fixed(64 * 1024);
     c
 }
 
@@ -240,7 +240,7 @@ fn a_reset_towards_a_peer_without_reset_stream_at_follows_the_forwarded_bytes() 
                 ..TransportParameters::default()
             });
             let hop = Hop::new(Config::default(), Config::default(), qmux).await;
-            assert!(hop.rb.is_plain_qmux_peer());
+            assert!(hop.rb.info().is_plain_qmux_peer);
             let relay = hop.relay(SpliceOptions::default());
             let data = pattern(512 << 10, 4);
             let ((mut s, _r), (mut fs, mut fr)) = hop.stream(&data[..1]).await;
@@ -431,8 +431,8 @@ fn an_aborted_splice_ends_both_streams_with_the_code() {
 fn a_direction_into_its_own_stream_is_refused() {
     multi_thread(async {
         let hop = Hop::default().await;
-        let (s1, r1) = hop.a.open_bi().await.unwrap();
-        let (s2, r2) = hop.a.open_bi().await.unwrap();
+        let (s1, r1) = hop.a.open_bi(None).await.unwrap();
+        let (s2, r2) = hop.a.open_bi(None).await.unwrap();
         // a = (s1, r2) and b = (s2, r1): b's sending part takes what a's
         // receiving part reads, from the same stream.
         let r = splice((s1, r2), (s2, r1), SpliceOptions::default()).await;
@@ -545,9 +545,15 @@ fn limiters_are_charged_exactly_what_was_forwarded_and_datagrams_follow() {
             let relay = hop.relay(opts);
             let ((mut s, mut r), (mut fs, mut fr)) = hop.stream(b"x").await;
             // Stream datagrams go to the other stream with their context.
-            s.try_send_datagram(3, Bytes::from_static(b"datagram"))
+            s.try_send_datagram(
+                3,
+                Bytes::from_static(b"datagram"),
+                zmux::DatagramSendOptions::default(),
+            )
+            .unwrap();
+            let d = watchdog(10, "datagram", fr.receive_datagram())
+                .await
                 .unwrap();
-            let d = watchdog(10, "datagram", fr.read_datagram()).await.unwrap();
             assert_eq!((d.context, &d.payload[..]), (3, &b"datagram"[..]));
             // From B: the budget allows 16 KiB; a datagram larger than
             // what is left is dropped, the stream data waits for more.
@@ -561,7 +567,12 @@ fn limiters_are_charged_exactly_what_was_forwarded_and_datagrams_follow() {
             )
             .await;
             assert_eq!(budget.charged.load(Ordering::Relaxed), 16 * 1024);
-            fs.try_send_datagram(1, Bytes::from_static(b"x")).unwrap();
+            fs.try_send_datagram(
+                1,
+                Bytes::from_static(b"x"),
+                zmux::DatagramSendOptions::default(),
+            )
+            .unwrap();
             watchdog(30, "datagram refused", budget.refused.notified()).await;
             budget.add(64 << 10);
             let back = watchdog(10, "A reads", read_all(&mut r, 64 << 10))
@@ -612,7 +623,7 @@ fn a_splice_cancelled_in_a_limiter_wait_leaves_nothing_behind() {
             let mut opts = SpliceOptions::default();
             opts.a_to_b = Some(budget.clone());
             let relay = hop.relay(opts);
-            let (mut s, mut r) = hop.a.open_bi().await.unwrap();
+            let (mut s, mut r) = hop.a.open_bi(None).await.unwrap();
             s.write_all(b"x").await.unwrap();
             // The byte cannot pass: the splice waits in the limiter,
             // holding nothing; the outbound stream sent nothing yet.
@@ -647,11 +658,11 @@ fn a_window_remainder_below_the_step_is_forwarded_without_new_credit() {
         let base = snapshot();
         {
             let mut b = Config::default();
-            b.initial_stream_receive_window = 16 * 1024;
-            b.max_stream_receive_window = Cap::Fixed(16 * 1024);
+            b.windows.initial_stream_receive_window = 16 * 1024;
+            b.windows.max_stream_receive_window = Cap::Fixed(16 * 1024);
             // A slow carrier: what the relay writes stays unsent a while.
             let hop = Hop::with_carrier(Config::default(), Config::default(), b, 512).await;
-            let (mut s, r) = hop.a.open_bi().await.unwrap();
+            let (mut s, r) = hop.a.open_bi(None).await.unwrap();
             s.write_all(&[7u8; 32 * 1024]).await.unwrap();
             let inbound = hop.ra.accept_bi().await.unwrap();
             // Everything A sent is at the relay before the splice starts.
@@ -659,7 +670,7 @@ fn a_window_remainder_below_the_step_is_forwarded_without_new_credit() {
             eventually(5, "A's data at the relay", || readable() == 32 * 1024).await;
             // The outbound stream reaches B, which finishes its side at
             // once: B is quiet from then on and sends no credit.
-            let (mut out_s, mut out_r) = hop.rb.open_bi().await.unwrap();
+            let (mut out_s, mut out_r) = hop.rb.open_bi(None).await.unwrap();
             out_s.write_all(b"o").await.unwrap();
             let (mut fs, fr) = hop.b.accept_bi().await.unwrap();
             fs.finish().unwrap();
@@ -806,7 +817,7 @@ fn a_limiter_error_ends_the_direction() {
         let mut opts = SpliceOptions::default();
         opts.a_to_b = Some(rec.clone());
         let relay = hop.relay(opts);
-        let (mut s, _r) = hop.a.open_bi().await.unwrap();
+        let (mut s, _r) = hop.a.open_bi(None).await.unwrap();
         s.write_all(b"x").await.unwrap();
         let stopped = watchdog(30, "stopped", s.stopped()).await.unwrap();
         let cancelled = VarInt::from_u32(0x5a4d_0001);
@@ -829,7 +840,7 @@ fn a_limiter_error_on_a_never_flushed_downstream_ends_the_splice() {
         let mut opts = SpliceOptions::default();
         opts.a_to_b = Some(rec.clone());
         let relay = hop.relay(opts);
-        let (mut s, mut r) = hop.a.open_bi().await.unwrap();
+        let (mut s, mut r) = hop.a.open_bi(None).await.unwrap();
         s.write_all(b"x").await.unwrap();
         let done = watchdog(10, "splice", relay).await.unwrap().unwrap();
         assert_eq!(done.a_to_b.end, SpliceEnd::LimiterFailed);
@@ -851,10 +862,10 @@ type Leg = (SendStream, RecvStream);
 
 /// Both streams have identifiers before the test starts driving the splice.
 async fn prepared_hop(hop: &Hop) -> (Leg, Leg, Leg, Leg) {
-    let a = hop.a.open_bi().await.unwrap();
+    let a = hop.a.open_bi(None).await.unwrap();
     a.0.pin_id().unwrap();
     let ra = hop.ra.accept_bi().await.unwrap();
-    let rb = hop.rb.open_bi().await.unwrap();
+    let rb = hop.rb.open_bi(None).await.unwrap();
     rb.0.pin_id().unwrap();
     let b = hop.b.accept_bi().await.unwrap();
     (a, ra, rb, b)
@@ -872,17 +883,17 @@ async fn controlled_hop(
 ) {
     let (a, ra, rb, b) = prepared_hop(hop).await;
     let (control, relay) = if packets {
-        let (control, run) = zmux::helpers::controlled_splice_packets(ra, rb, opts).unwrap();
+        let (control, run) = zmux::helpers::start_splice_packets(ra, rb, opts).unwrap();
         (control, tokio::spawn(run))
     } else {
-        let (control, run) = zmux::helpers::controlled_splice(ra, rb, opts).unwrap();
+        let (control, run) = zmux::helpers::start_splice(ra, rb, opts).unwrap();
         (control, tokio::spawn(run))
     };
     (control, relay, a, b)
 }
 
 #[test]
-fn controlled_splice_detaches_without_redeciding_delayed_output() {
+fn start_splice_detaches_without_redeciding_delayed_output() {
     use zmux::helpers::{SpliceDecision, SpliceHooks, SpliceMirror, SpliceSignal, SpliceWait};
 
     common::paused(async {
@@ -933,7 +944,7 @@ fn controlled_splice_detaches_without_redeciding_delayed_output() {
 }
 
 #[test]
-fn controlled_splice_admits_injection_after_resume_and_stop_ends_pause() {
+fn start_splice_admits_injection_after_resume_and_stop_ends_pause() {
     use zmux::helpers::{SpliceCommandError, SpliceInjection, SpliceKind};
 
     common::paused(async {
@@ -1015,13 +1026,13 @@ fn a_datagram_with_later_admission_overtakes_an_earlier_delayed_group() {
         assert_eq!(decision.recv().await, Some(true));
         let second = control.a_to_b.inject(inject(1, b"second")).await.unwrap();
         assert_eq!(decision.recv().await, Some(false));
-        let next = watchdog(60, "overtaking datagram", read.read_datagram())
+        let next = watchdog(60, "overtaking datagram", read.receive_datagram())
             .await
             .unwrap();
         assert_eq!(&next.payload[..], b"second");
         assert_eq!(second.disposition().await.unwrap().enqueued_items, 1);
         tokio::time::advance(Duration::from_secs(5)).await;
-        let next = watchdog(60, "released datagram", read.read_datagram())
+        let next = watchdog(60, "released datagram", read.receive_datagram())
             .await
             .unwrap();
         assert_eq!(&next.payload[..], b"first");
@@ -1248,7 +1259,7 @@ fn a_waiting_datagram_and_an_injected_stream_share_the_queue_limit() {
             Err(SpliceCommandError::SpliceBudget)
         ));
         resume.resume();
-        let got = watchdog(60, "released datagram", read.read_datagram())
+        let got = watchdog(60, "released datagram", read.receive_datagram())
             .await
             .unwrap();
         assert_eq!(got.payload, payload);
@@ -1274,3 +1285,69 @@ fn a_waiting_datagram_and_an_injected_stream_share_the_queue_limit() {
 mod fixture;
 #[path = "splice/regressions.rs"]
 mod contracts;
+
+#[test]
+fn stalled_target_accepts_only_one_bounded_transform_group() {
+    use zmux::helpers::{SpliceDecision, SpliceMirror, SpliceWait};
+    common::paused(async {
+        for packets in [false, true] {
+            let hop = Hop::new(small(), small(), small()).await;
+            let ((mut source, _), inbound, mut outbound, (_back, mut target)) =
+                prepared_hop(&hop).await;
+            // Fill the entire target window before giving the writer to the relay.
+            let window = 64 * 1024;
+            outbound.0.write_all(&vec![0; window]).await.unwrap();
+            eventually(10, "target window exhausted", || {
+                target.stats().bytes_received == window as u64
+            })
+            .await;
+            let mut opts = ControlledSpliceOptions::default();
+            let (mirror, _samples) = SpliceMirror::channel(1, 1).unwrap();
+            opts.a_to_b_mirror = Some(mirror);
+            opts.limits.group_backing_bytes = Some(1 << 20);
+            let hooks = &mut opts.a_to_b_hooks;
+            let chain = if packets {
+                &mut hooks.capsule
+            } else {
+                &mut hooks.stream
+            };
+            chain.push(Arc::new(|unit| {
+                unit.write(1, |out| out[0] = 42)?;
+                Ok(SpliceDecision::Replace(SpliceWait::default()))
+            }));
+            let (control, relay) = if packets {
+                let (ctl, run) =
+                    zmux::helpers::start_splice_packets(inbound, outbound, opts).unwrap();
+                (ctl, tokio::spawn(run))
+            } else {
+                let (ctl, run) = zmux::helpers::start_splice(inbound, outbound, opts).unwrap();
+                (ctl, tokio::spawn(run))
+            };
+            let piece: &[u8] = if packets { &[5, 1, 9] } else { &[9] };
+            source.write_all(piece).await.unwrap();
+            eventually(10, "first group held", || {
+                let v = control.a_to_b.fixture_view();
+                v.hook_calls == 1 && v.live_group_roots != 0
+            })
+            .await;
+            source.write_all(&piece.repeat(4096)).await.unwrap();
+            eventually(10, "next group remains upstream", || {
+                hop.ra.debug_tables().held_bytes >= 4096
+            })
+            .await;
+            let view = control.a_to_b.fixture_view();
+            assert_eq!(view.hook_calls, 1);
+            assert!((1..=1 << 20).contains(&view.group_peak_root_bytes));
+            assert_eq!(target.stats().bytes_received, window as u64);
+            assert_eq!(read_n(&mut target, window).await, vec![0; window]);
+            let expected: &[u8] = if packets { &[5, 1, 42] } else { &[42] };
+            assert_eq!(
+                read_n(&mut target, expected.len() * 2).await,
+                expected.repeat(2)
+            );
+            control.abort(VarInt::ZERO);
+            watchdog(10, "relay cleanup", relay).await.unwrap();
+            hop.close();
+        }
+    });
+}

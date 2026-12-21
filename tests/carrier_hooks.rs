@@ -17,16 +17,15 @@ mod core_pair;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::Duration;
-use tokio::io::AsyncWriteExt as _;
 
 use common::{duplex, multi_thread, watchdog};
+use zmux::__private::record::Framing;
 use zmux::adapter::{FirstBytes, classify_first_bytes};
-use zmux::proto::record::Framing;
+use zmux::control::CarrierCache;
 use zmux::shaping::{AccountKind, Balance};
 use zmux::{
-    Admission, AdmissionVerdict, CarrierCache, CarrierKind, Config, ExportError, Listener,
-    ListenerConfig, Liveness, PipeAuth, PipeError, PipeIo, ReplayFilter, ReplayVerdict, Session,
-    SessionError,
+    Admission, AdmissionVerdict, CarrierKind, Config, ExportError, Listener, ListenerConfig,
+    Liveness, PipeAuth, PipeError, PipeIo, ReplayFilter, ReplayVerdict, Session, SessionError,
 };
 
 fn exported(p: PipeIo, reads: Option<Arc<AtomicUsize>>) -> PipeIo {
@@ -54,7 +53,7 @@ fn connected(
             (a, b)
         };
         let server = tokio::spawn(common::accept(b, server));
-        let client = watchdog(5, "connect", Session::connect(a, client))
+        let client = watchdog(5, "connect", Session::start(a, zmux::Role::Client, client))
             .await
             .unwrap();
         let server = watchdog(5, "accept", server).await.unwrap().unwrap();
@@ -70,10 +69,15 @@ fn the_exporter_is_read_when_the_parameters_arrive_and_exports_for_the_host() {
         let ((a, _), (b, _)) = duplex(1 << 20);
         let reads = Arc::new(AtomicUsize::new(0));
         let a = exported(a, Some(reads.clone()));
-        let c = Config::multipath(PipeAuth::exporter());
+        let c = Config::multipath(PipeAuth {
+            exporter: true,
+            ..Default::default()
+        });
         let client = Box::pin(watchdog(5, "connect", async {
             let server = tokio::spawn(common::accept(exported(b, None), c.clone()));
-            let client = Session::connect(a, c.clone()).await.unwrap();
+            let client = Session::start(a, zmux::Role::Client, c.clone())
+                .await
+                .unwrap();
             (client, server.await.unwrap().unwrap())
         }))
         .await;
@@ -82,16 +86,27 @@ fn the_exporter_is_read_when_the_parameters_arrive_and_exports_for_the_host() {
         watchdog(5, "s", server.established()).await.unwrap();
         assert_eq!(reads.load(Ordering::SeqCst), 1);
         assert_eq!(
-            client.export_keying_material("app", b"x", 16).unwrap(),
-            server.export_keying_material("app", b"x", 16).unwrap()
+            client
+                .security()
+                .export_keying_material("app", b"x", 16)
+                .unwrap(),
+            server
+                .security()
+                .export_keying_material("app", b"x", 16)
+                .unwrap()
         );
         assert_eq!(
-            client.export_keying_material("EXPORTER-zmux-pipe", b"", 32),
+            client
+                .security()
+                .export_keying_material("EXPORTER-zmux-pipe", b"", 32),
             Err(ExportError::ReservedLabel)
         );
         // A public value, the same at both ends.
-        assert!(client.session_binding().is_some());
-        assert_eq!(client.session_binding(), server.session_binding());
+        assert!(client.security().session_binding().is_some());
+        assert_eq!(
+            client.security().session_binding(),
+            server.security().session_binding()
+        );
     });
 }
 
@@ -100,35 +115,39 @@ fn no_exporter_and_no_multipath_answer_as_such() {
     multi_thread(async {
         let (client, _server) = connected(Config::default(), Config::default(), false).await;
         assert_eq!(
-            client.export_keying_material("app", b"", 8),
+            client.security().export_keying_material("app", b"", 8),
             Err(ExportError::NoExporter)
         );
-        assert_eq!(client.session_binding(), None);
+        assert_eq!(client.security().session_binding(), None);
     });
 }
 
 #[test]
 fn a_deferred_join_secret_holds_joins_until_it_is_given() {
     multi_thread(async {
-        let c = Config::multipath(PipeAuth::deferred_psk().with_end_to_end());
+        let c = Config::multipath(PipeAuth {
+            deferred_psk: true,
+            end_to_end: true,
+            ..Default::default()
+        });
         let (client, server) = connected(c.clone(), c, false).await;
-        assert!(client.join_pending());
+        assert!(client.info().join_pending);
         let ((extra, _), _other) = duplex(1 << 16);
         assert!(matches!(
-            client.test_begin_join(extra, zmux::PipeOptions::default()),
+            client.test_begin_join(extra, &zmux::PipeOptions::default()),
             Err(PipeError::JoinPending(zmux::JoinMissing::DeferredPsk))
         ));
         assert!(!client.adapter().join_ready());
         let key = [7u8; 32];
         assert!(matches!(
-            client.set_join_secret(&key[..8]),
+            client.security().set_join_secret(&key[..8]),
             Err(PipeError::InvalidArgument)
         ));
-        client.set_join_secret(&key).unwrap();
-        server.set_join_secret(&key).unwrap();
-        assert!(!client.join_pending());
+        client.security().set_join_secret(&key).unwrap();
+        server.security().set_join_secret(&key).unwrap();
+        assert!(!client.info().join_pending);
         assert!(matches!(
-            client.set_join_secret(&key),
+            client.security().set_join_secret(&key),
             Err(PipeError::JoinSecretSet)
         ));
         assert!(client.adapter().join_ready());
@@ -141,22 +160,30 @@ fn a_deferred_join_secret_holds_joins_until_it_is_given() {
 fn a_held_join_counts_once_and_wakes_with_the_key() {
     multi_thread(async {
         let listener = Listener::new(
-            Config::multipath(PipeAuth::deferred_psk().with_end_to_end()),
+            Config::multipath(PipeAuth {
+                deferred_psk: true,
+                end_to_end: true,
+                ..Default::default()
+            }),
             ListenerConfig::default(),
         )
         .expect("valid listener configuration");
-        let c = Config::multipath(PipeAuth::deferred_psk().with_end_to_end());
+        let c = Config::multipath(PipeAuth {
+            deferred_psk: true,
+            end_to_end: true,
+            ..Default::default()
+        });
         let ((a, _), (b, _)) = duplex(1 << 20);
         let serving = listener.clone();
         tokio::spawn(async move { serving.handle_pipe(b, zmux::PipeHint::default()).await });
-        let client = watchdog(5, "connect", Session::connect(a, c))
+        let client = watchdog(5, "connect", Session::start(a, zmux::Role::Client, c))
             .await
             .unwrap();
         let server = watchdog(5, "accept", listener.accept()).await.unwrap();
         watchdog(5, "est", client.established()).await.unwrap();
         watchdog(5, "est", server.established()).await.unwrap();
         let key = [7u8; 32];
-        client.set_join_secret(&key).unwrap();
+        client.security().set_join_secret(&key).unwrap();
         let ((extra_a, _), (extra_b, _)) = duplex(1 << 20);
         let serving = listener.clone();
         let joined = tokio::spawn(async move {
@@ -165,7 +192,7 @@ fn a_held_join_counts_once_and_wakes_with_the_key() {
                 .await
         });
         let pipe = client
-            .test_begin_join(extra_a, zmux::PipeOptions::default())
+            .test_begin_join(extra_a, &zmux::PipeOptions::default())
             .unwrap();
         watchdog(60, "held", async {
             while server.stats().join_pending == 0 {
@@ -173,14 +200,20 @@ fn a_held_join_counts_once_and_wakes_with_the_key() {
             }
         })
         .await;
-        watchdog(60, "bootstrap ping while the Join is held", client.ping())
+        watchdog(
+            60,
+            "bootstrap ping while the Join is held",
+            client.observation().ping(),
+        )
+        .await
+        .unwrap();
+        assert_eq!(server.stats().join_pending, 1);
+        server.security().set_join_secret(&key).unwrap();
+        watchdog(60, "joined", joined).await.unwrap().unwrap();
+        watchdog(60, "confirmed", pipe.wait_attached())
             .await
             .unwrap();
-        assert_eq!(server.stats().join_pending, 1);
-        server.set_join_secret(&key).unwrap();
-        watchdog(60, "joined", joined).await.unwrap().unwrap();
-        watchdog(60, "confirmed", pipe.attached()).await.unwrap();
-        assert_eq!(server.pipe_stats().len(), 2);
+        assert_eq!(server.observation().pipe_stats().len(), 2);
         assert_eq!(server.stats().join_pending, 1);
         assert_eq!(listener.stats().joins, 1);
     });
@@ -194,14 +227,14 @@ fn dropping_a_stream_while_unwinding_leaves_the_session_alive() {
         let (client, server) = connected(Config::default(), Config::default(), false).await;
         watchdog(5, "c", client.established()).await.unwrap();
         watchdog(5, "s", server.established()).await.unwrap();
-        let held = client.open_bi().await.unwrap();
+        let held = client.open_bi(None).await.unwrap();
         let r = std::panic::catch_unwind(std::panic::AssertUnwindSafe(move || {
             let _held = held;
             panic!("application panic, unrelated to the session");
         }));
         assert!(r.is_err());
         watchdog(60, "another stream crosses the session", async {
-            let (mut send, _recv) = client.open_bi().await.unwrap();
+            let (mut send, _recv) = client.open_bi(None).await.unwrap();
             send.write_all(b"x").await.unwrap();
             send.flush().await.unwrap();
             let (_reply, mut recv) = server.accept_bi().await.unwrap();
@@ -220,11 +253,11 @@ fn flush_after_finish_and_reset_returns() {
         let (client, server) = connected(Config::default(), Config::default(), false).await;
         watchdog(5, "c", client.established()).await.unwrap();
         watchdog(5, "s", server.established()).await.unwrap();
-        let (mut send, _r1) = client.open_bi().await.unwrap();
+        let (mut send, _r1) = client.open_bi(None).await.unwrap();
         send.write_all(b"x").await.unwrap();
         send.finish().unwrap();
         watchdog(5, "finished", send.flush()).await.unwrap();
-        let (mut send, _r2) = client.open_bi().await.unwrap();
+        let (mut send, _r2) = client.open_bi(None).await.unwrap();
         send.write_all(b"y").await.unwrap();
         send.reset(zmux::VarInt::ZERO).unwrap();
         watchdog(5, "reset", send.flush()).await.unwrap();
@@ -236,7 +269,15 @@ fn an_exporter_config_needs_an_exporter_on_the_carrier() {
     multi_thread(async {
         let ((a, _), _b) = duplex(1 << 16);
         assert!(matches!(
-            Session::connect(a, Config::multipath(PipeAuth::exporter())).await,
+            Session::start(
+                a,
+                zmux::Role::Client,
+                Config::multipath(PipeAuth {
+                    exporter: true,
+                    ..Default::default()
+                })
+            )
+            .await,
             Err(zmux::ConnectError::InvalidConfig(_))
         ));
     });
@@ -245,22 +286,26 @@ fn an_exporter_config_needs_an_exporter_on_the_carrier() {
 #[test]
 fn a_secret_the_negotiation_did_not_select_is_dropped() {
     multi_thread(async {
-        let c = Config::multipath(PipeAuth::deferred_psk().with_end_to_end());
+        let c = Config::multipath(PipeAuth {
+            deferred_psk: true,
+            end_to_end: true,
+            ..Default::default()
+        });
         // The other end offers no multipath.
         let ((a, _), (b, _)) = duplex(1 << 20);
         // The server session is kept: dropping it would close the session,
         // and the client would see the close instead of the negotiation.
         let (client, _server) = Box::pin(watchdog(5, "connect", async {
-            let server = tokio::spawn(Session::accept(b, Config::default()));
-            let client = Session::connect(a, c).await.unwrap();
+            let server = tokio::spawn(Session::start(b, zmux::Role::Server, Config::default()));
+            let client = Session::start(a, zmux::Role::Client, c).await.unwrap();
             (client, server.await.unwrap().unwrap())
         }))
         .await;
-        client.set_join_secret(&[7; 32]).ok();
+        client.security().set_join_secret(&[7; 32]).ok();
         watchdog(5, "est", client.established()).await.unwrap();
-        assert!(!client.join_pending());
+        assert!(!client.info().join_pending);
         assert!(matches!(
-            client.set_join_secret(&[7; 32]),
+            client.security().set_join_secret(&[7; 32]),
             Err(PipeError::NotNegotiated)
         ));
     });
@@ -272,32 +317,37 @@ fn liveness_and_limits_change_while_the_session_runs() {
         let mut inbound = Config::default();
         inbound.max_incoming_streams = 0;
         let (client, server) = connected(Config::default(), inbound, false).await;
-        let mut l = client.liveness();
+        let mut l = client.tuning().liveness();
         l.keep_alive_period = Some(Duration::from_millis(10));
-        assert!(client.set_liveness(&l).is_err(), "below 1 s");
+        assert!(client.tuning().set_liveness(&l).is_err(), "below 1 s");
         l.keep_alive_period = None;
-        client.set_liveness(&l).unwrap();
-        assert_eq!(client.liveness().keep_alive_period, None);
+        client.tuning().set_liveness(&l).unwrap();
+        assert_eq!(client.tuning().liveness().keep_alive_period, None);
         assert_ne!(Liveness::default().keep_alive_period, None);
 
-        let mut limits = client.shaping_limits();
+        let mut limits = client.shaping().limits();
         let mut over = limits.clone();
         budgets::local_cover(&mut over, Balance::new((1 << 53) + 1, 0));
-        assert!(client.set_shaping_limits(over).is_err());
+        assert!(client.shaping().set_limits(over).is_err());
         budgets::local_cover(&mut limits, Balance::new(500, 500));
-        client.set_shaping_limits(limits).unwrap();
+        client.shaping().set_limits(limits).unwrap();
         assert_eq!(
-            client.shaping_limits().accounts[0].kind,
+            client.shaping().limits().accounts[0].kind,
             AccountKind::Balance(Balance::new(500, 500))
         );
 
-        assert!(server.raise_incoming_streams((1 << 60) + 1, 0).is_err());
+        assert!(
+            server
+                .tuning()
+                .raise_incoming_streams((1 << 60) + 1, 0)
+                .is_err()
+        );
         assert!(matches!(
-            client.try_open_bi(),
+            client.try_open_bi(None),
             Err(zmux::OpenError::Blocked)
         ));
-        server.raise_incoming_streams(1000, 0).unwrap();
-        watchdog(60, "credit", client.open_bi()).await.unwrap();
+        server.tuning().raise_incoming_streams(1000, 0).unwrap();
+        watchdog(60, "credit", client.open_bi(None)).await.unwrap();
     });
 }
 
@@ -305,7 +355,7 @@ fn liveness_and_limits_change_while_the_session_runs() {
 fn flush_opens_a_stream_with_nothing_written_and_data_goes_with_it() {
     multi_thread(async {
         let (client, server) = connected(Config::default(), Config::default(), false).await;
-        let (mut send, _r) = client.open_bi().await.unwrap();
+        let (send, _r) = client.open_bi(None).await.unwrap();
         assert_eq!(send.id(), None);
         watchdog(5, "flush", send.flush()).await.unwrap();
         assert!(send.id().is_some());
@@ -313,7 +363,7 @@ fn flush_opens_a_stream_with_nothing_written_and_data_goes_with_it() {
         assert_eq!(back.id(), send.id());
         back.write_all(b"banner").await.unwrap();
 
-        let (mut with_data, _r) = client.open_bi().await.unwrap();
+        let (mut with_data, _r) = client.open_bi(None).await.unwrap();
         with_data.write_all(b"hello").await.unwrap();
         watchdog(5, "flush", with_data.flush()).await.unwrap();
         let (_s, mut r) = watchdog(5, "accept", server.accept_bi()).await.unwrap();
@@ -423,7 +473,8 @@ fn replay_filter_follows_the_shared_vectors() {
 async fn the_cache_takes_reports_per_variant() {
     use std::sync::atomic::AtomicU64;
     use std::time::SystemTime;
-    use zmux::{CarrierCacheConfig, CooldownReason, RetryAdmission};
+    use zmux::RetryAdmission;
+    use zmux::control::{CarrierCacheConfig, CooldownReason};
 
     let wall = Arc::new(AtomicU64::new(1_700_000_000));
     let config = CarrierCacheConfig::default().with_wall_clock({
@@ -431,18 +482,36 @@ async fn the_cache_takes_reports_per_variant() {
         move || SystemTime::UNIX_EPOCH + Duration::from_secs(wall.load(Ordering::Relaxed))
     });
     let cache = CarrierCache::new(config.clone()).unwrap();
-    let candidate = zmux::Candidate::new(CarrierKind::Split, || async {
-        Err(std::io::Error::from(std::io::ErrorKind::ConnectionRefused))
-    })
-    .with_identity("candidate-x", "k")
+    let candidate = zmux::control::Candidate::new(
+        "candidate-x",
+        CarrierKind::Split,
+        zmux::CarrierOpener::single(|_| async {
+            Err(std::io::Error::from(std::io::ErrorKind::ConnectionRefused))
+        }),
+    )
+    .with_cache_key("k")
     .with_variant("x");
-    let mut options = zmux::ControllerOptions::new("variant-cache", vec![candidate]);
+    let mut options = zmux::control::ControllerOptions::new("variant-cache", vec![candidate]);
     options.cache = Some(cache.clone());
-    let controller = zmux::SessionController::new(options).unwrap();
+    let controller = zmux::control::SessionController::new(options).unwrap();
+    let mut session = Config::default();
+    session.timeouts.handshake_timeout = None;
     let refused = controller
-        .open(Config::default(), zmux::SessionTarget::default())
-        .await;
-    assert!(matches!(refused, Err(zmux::ControllerError::Bootstrap(_))));
+        .open(session, zmux::control::SessionTarget::default())
+        .await
+        .unwrap_err();
+    assert!(matches!(
+        refused,
+        zmux::control::ControllerError::Bootstrap(_)
+    ));
+    let bootstrap = std::error::Error::source(&refused).unwrap();
+    let connect = bootstrap.source().unwrap();
+    let io = connect
+        .source()
+        .unwrap()
+        .downcast_ref::<std::io::Error>()
+        .unwrap();
+    assert_eq!(io.kind(), std::io::ErrorKind::ConnectionRefused);
 
     assert_eq!(cache.score("k", CarrierKind::Split, "").cooldown, None);
     let score = cache.score("k", CarrierKind::Split, "x");
@@ -498,9 +567,12 @@ async fn the_cache_takes_reports_per_variant() {
     tokio::time::advance(remaining).await;
     assert_eq!(cache.retry_admission("k", CarrierKind::Split, "x"), Ok(()));
     let refused = controller
-        .open(Config::default(), zmux::SessionTarget::default())
+        .open(Config::default(), zmux::control::SessionTarget::default())
         .await;
-    assert!(matches!(refused, Err(zmux::ControllerError::Bootstrap(_))));
+    assert!(matches!(
+        refused,
+        Err(zmux::control::ControllerError::Bootstrap(_))
+    ));
     let doubled = cache.score("k", CarrierKind::Split, "x");
     assert_eq!(doubled.cooldown_level, 2);
     let second = doubled.cooldown.unwrap();
@@ -511,33 +583,36 @@ async fn the_cache_takes_reports_per_variant() {
 #[tokio::test(start_paused = true)]
 async fn controller_bootstrap_waits_for_dial_after_and_records_authenticated_refusal_as_a_failure()
 {
-    use zmux::{
-        CarrierRetryAfter, ClockDomain, ControllerError, CooldownEvent, CooldownReason,
-        RetryAdmission,
-    };
+    use zmux::control::{CarrierRetryAfter, ControllerError, CooldownEvent, CooldownReason};
+    use zmux::{ClockDomain, RetryAdmission};
 
     let cache = CarrierCache::default();
     let mut events = cache.subscribe_cooldown();
     let clock = ClockDomain::default();
     let init = clock.now();
     let after = init + Duration::from_secs(5);
-    let candidate = zmux::Candidate::new(CarrierKind::Split, move || {
-        let at = ClockDomain::default().now();
-        async move {
-            assert!(at >= after);
-            let authenticated: std::io::Error =
-                CarrierRetryAfter::new(Duration::from_mins(2)).into();
-            Err(std::io::Error::other(authenticated))
-        }
-    })
-    .with_identity("dial-after", "retry-key");
-    let mut options = zmux::ControllerOptions::new("bootstrap-dial-after", vec![candidate.clone()]);
+    let candidate = zmux::control::Candidate::new(
+        "dial-after",
+        CarrierKind::Split,
+        zmux::CarrierOpener::single(move |_| {
+            let at = ClockDomain::default().now();
+            async move {
+                assert!(at >= after);
+                let authenticated: std::io::Error =
+                    CarrierRetryAfter::new(Duration::from_mins(2)).into();
+                Err(std::io::Error::other(authenticated))
+            }
+        }),
+    )
+    .with_cache_key("retry-key");
+    let mut options =
+        zmux::control::ControllerOptions::new("bootstrap-dial-after", vec![candidate.clone()]);
     options.cache = Some(cache.clone());
     options.dial_after.insert("dial-after".into(), after);
-    let controller = zmux::SessionController::new(options).unwrap();
+    let controller = zmux::control::SessionController::new(options).unwrap();
     assert!(matches!(
         controller
-            .open(Config::default(), zmux::SessionTarget::default())
+            .open(Config::default(), zmux::control::SessionTarget::default())
             .await,
         Err(ControllerError::Bootstrap(_))
     ));
@@ -553,7 +628,7 @@ async fn controller_bootstrap_waits_for_dial_after_and_records_authenticated_ref
     assert_eq!(reason, CooldownReason::Attempt);
     assert_eq!(
         nominal_wait,
-        zmux::CarrierCacheConfig::default().backoff.min
+        zmux::control::CarrierCacheConfig::default().backoff.min
     );
     assert!(started_at >= after);
     // Ordinary cooldown is the earlier gate; the peer retry outlasts it.
@@ -573,36 +648,45 @@ async fn controller_bootstrap_waits_for_dial_after_and_records_authenticated_ref
     );
 
     let mut options =
-        zmux::ControllerOptions::new("bootstrap-dial-after-deadline", vec![candidate]);
+        zmux::control::ControllerOptions::new("bootstrap-dial-after-deadline", vec![candidate]);
     let after = clock.now() + Duration::from_hours(1);
     options.dial_after.insert("dial-after".into(), after);
-    let controller = zmux::SessionController::new(options).unwrap();
+    let controller = zmux::control::SessionController::new(options).unwrap();
     assert!(
-        matches!(controller.open(Config::default(), zmux::SessionTarget::default()).await,
+        matches!(controller.open(Config::default(), zmux::control::SessionTarget::default()).await,
         Err(ControllerError::DialAfter(next)) if next == after)
     );
 }
 
 #[tokio::test(start_paused = true)]
 async fn managed_dial_after_publishes_next_time_and_follows_binding_updates() {
-    use zmux::{
-        ClockDomain, ControllerBlock, ControllerOptions, Directions, GroupTarget, MemberQuota,
-        SessionController, SessionTarget, TargetCandidate,
+    use zmux::control::{
+        ControllerBlock, ControllerOptions, GroupTarget, MemberQuota, SessionController,
+        SessionTarget, TargetCandidate,
     };
-    let mut config = Config::multipath(PipeAuth::exporter());
-    config.session_policy.limits.steady_attachments = 4;
+    use zmux::{ClockDomain, Directions};
+    let mut config = Config::multipath(PipeAuth {
+        exporter: true,
+        ..Default::default()
+    });
+    config.multipath.steady_attachments = 4;
     let (client, _server) = connected(config.clone(), config, true).await;
     let clock = ClockDomain::default();
     let initial = clock.now() + Duration::from_secs(5);
     let updated = clock.now() + Duration::from_secs(7);
-    let candidate = zmux::Candidate::new(CarrierKind::Split, || async {
-        Err(std::io::Error::from(std::io::ErrorKind::ConnectionRefused))
-    })
-    .with_identity("managed", "managed-key");
+    let candidate = zmux::control::Candidate::new(
+        "managed",
+        CarrierKind::Split,
+        zmux::CarrierOpener::single(|_| async {
+            Err(std::io::Error::from(std::io::ErrorKind::ConnectionRefused))
+        }),
+    )
+    .with_cache_key("managed-key");
     let mut options = ControllerOptions::new("managed-dial-after", vec![candidate]);
     options.dial_after.insert("managed".into(), initial);
     let controller = SessionController::new(options).unwrap();
     let target = SessionTarget {
+        credential: None,
         revision: 1,
         groups: vec![GroupTarget {
             max_replace_batch: None,
@@ -620,11 +704,11 @@ async fn managed_dial_after_publishes_next_time_and_follows_binding_updates() {
                 }],
             }],
 
-            rotation: zmux::RotationPolicy::default(),
+            rotation: zmux::control::RotationPolicy::default(),
         }],
         replace: Vec::new(),
     };
-    let control = controller.manage(&client, target).unwrap();
+    let control = controller.manage(&client, target, None).unwrap();
     let mut states = control.subscribe();
     let first = watchdog(
         2,
@@ -713,7 +797,7 @@ fn a_panic_under_the_lock_closes_with_internal_error() {
             matches!(
                 &e,
                 SessionError::TransportClosed { code, remote: true, .. }
-                    if *code == zmux::proto::TransportErrorCode::INTERNAL_ERROR
+                    if *code == zmux::TransportErrorCode::INTERNAL_ERROR
             ),
             "{e:?}"
         );
@@ -723,13 +807,15 @@ fn a_panic_under_the_lock_closes_with_internal_error() {
 /// With no handshake timeout, a join still ends at the 10 s default, and establishment waits.
 #[test]
 fn a_join_has_a_deadline_without_a_handshake_timeout() {
-    use zmux::proto::record::Framing;
-    use zmux::proto::seal::RecordMode;
-    use zmux::proto::session::{Config as CoreConfig, PipeFailure, PipeOptions};
-    let mut c = CoreConfig::multipath(
-        PipeAuth::psk(*b"a pre-shared key of 32 bytes....").with_end_to_end(),
-    );
-    c.handshake_timeout = None;
+    use zmux::__private::record::Framing;
+    use zmux::__private::seal::RecordMode;
+    use zmux::__private::session::{Config as CoreConfig, PipeFailure, PipeOptions};
+    let mut c = CoreConfig::multipath(PipeAuth {
+        psk: Some(zmux::JoinSecret::new(*b"a pre-shared key of 32 bytes....")),
+        end_to_end: true,
+        ..Default::default()
+    });
+    c.timeouts.handshake_timeout = None;
     let mut b = c.clone();
     b.test_hooks().locator = b"server".to_vec();
     let mut p = core_pair::CorePair::new(c, b);

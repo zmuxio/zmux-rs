@@ -32,21 +32,21 @@ pub(crate) async fn close_delivery(
             server.closing().await
         })
     };
-    let (mut w, _r) = client.open_bi().await.unwrap();
+    let (mut w, _r) = client.open_bi(None).await.unwrap();
     w.write_all(&data).await.unwrap();
     w.finish().unwrap();
     tokio::time::timeout(Duration::from_secs(60), peer_has_stream)
         .await
         .expect("the peer did not accept the stream")
         .unwrap();
-    let (mut open, _r2) = client.open_bi().await.unwrap();
+    let (mut open, _r2) = client.open_bi(None).await.unwrap();
     open.write_all(b"left open").await.unwrap();
     let code = zmux::VarInt::from_u32(code);
     tokio::time::timeout(Duration::from_secs(60), async {
         if code == zmux::VarInt::ZERO && reason.is_empty() {
-            client.close().await;
+            client.close(zmux::VarInt::ZERO, b"").await;
         } else {
-            client.close_with_error(code, reason).await;
+            client.close(code, reason).await;
         }
     })
     .await

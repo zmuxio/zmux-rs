@@ -7,16 +7,20 @@ use std::time::Duration;
 mod mp_net;
 
 use mp_net::{A, B, MpNet};
-use zmux::proto::frame::Dir;
-use zmux::proto::session::{Config, PipeAuth, PipeId};
+use zmux::__private::frame::Dir;
+use zmux::__private::session::{Config, PipeAuth, PipeId};
 
 type Net = MpNet<(), ()>;
 
 fn config() -> Config {
     let mut c = Config::default();
-    c.session_policy.limits.steady_attachments = 4;
-    c.pipe_auth = PipeAuth::psk(*b"0123456789abcdef0123456789abcdef").with_end_to_end();
-    c.max_idle_timeout = None;
+    c.multipath.steady_attachments = 4;
+    c.multipath.pipe_auth = PipeAuth {
+        psk: Some(zmux::JoinSecret::new(*b"0123456789abcdef0123456789abcdef")),
+        end_to_end: true,
+        ..Default::default()
+    };
+    c.timeouts.max_idle_timeout = None;
     c
 }
 
@@ -28,8 +32,8 @@ fn rtt_evidence_lasts_30_s_and_the_minimum_300_s() {
 #[test]
 fn rtt_evidence_uses_configured_validity() {
     let mut c = config();
-    c.rtt_evidence_validity = Some(Duration::from_secs(2));
-    c.min_rtt_evidence_validity = Some(Duration::from_secs(4));
+    c.scheduling.rtt_evidence_validity = Some(Duration::from_secs(2));
+    c.scheduling.min_rtt_evidence_validity = Some(Duration::from_secs(4));
     assert_rtt_evidence_expiry(c, 2, 4);
 }
 

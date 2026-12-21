@@ -186,11 +186,13 @@ async fn run(sc: &Scenario) {
     let (pc, ps) = pipes(sc.rate_bps, sc.rtt, sc.queue_bdp * bdp);
     let mut config = Config::default();
     if let Some((stream, session)) = sc.caps {
-        config.max_stream_receive_window = zmux::Cap::Fixed(stream);
-        config.max_connection_receive_window = zmux::Cap::Fixed(session);
+        config.windows.max_stream_receive_window = zmux::Cap::Fixed(stream);
+        config.windows.max_connection_receive_window = zmux::Cap::Fixed(session);
     }
-    let server = tokio::spawn(Session::accept(ps, config.clone()));
-    let client = Session::connect(pc, config).await.unwrap();
+    let server = tokio::spawn(Session::start(ps, zmux::Role::Server, config.clone()));
+    let client = Session::start(pc, zmux::Role::Client, config)
+        .await
+        .unwrap();
     let server = server.await.unwrap().unwrap();
     let counters: Arc<Vec<AtomicU64>> =
         Arc::new((0..sc.streams).map(|_| AtomicU64::new(0)).collect());
@@ -223,7 +225,7 @@ async fn run(sc: &Scenario) {
     }
     // Writers: the first byte names the stream.
     for s in 0..sc.streams {
-        let (mut w, r) = client.open_bi().await.unwrap();
+        let (mut w, r) = client.open_bi(None).await.unwrap();
         let chunk = zmux::Chunk::from(vec![s as u8; 64 * 1024]);
         tokio::spawn(async move {
             let _keep = r;
@@ -269,10 +271,10 @@ async fn run(sc: &Scenario) {
         first_at(0.8),
         first_at(0.9),
         jain,
-        client.rtt().map(|r| r.as_micros()),
+        client.info().rtt.map(|r| r.as_micros()),
         stats.bytes_sent as f64 / 1e6,
     );
-    client.close().await;
+    client.close(zmux::VarInt::ZERO, b"").await;
 }
 
 fn main() {

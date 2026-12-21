@@ -26,16 +26,16 @@ proxies and load balancers that forward HTTP/3 requests.
   `Takeover` writes the accepted response head and hands both directions
   to `ListenerConfig::fallback`, replaying any request prefix. It stalls
   when there is no byte-stream target.
-- `Options::carrier_credential` makes the client write the prefix of a
+- `Options::credential` makes the client write the prefix of a
   `zmux::CarrierCredential`, such as a `zmux::PrefixAuth` token, first on every
   request body, its pipes' and its lanes', given the QUIC connection's
   exporter for bound tokens.
-- `connect(&endpoint, addr, uri, &options, config)` establishes a session
-  over a new connection; `candidate(endpoint, addr, uri, &options)` is a
-  `zmux::Candidate` for carrier modes.
+- `dial(&endpoint, addr, uri, &options)` opens a pipe on a new connection
+  for `Session::start`. `candidate(endpoint, addr, uri, &options)` is a
+  `zmux::control::Candidate` for carrier modes.
 
 The carriers wire the TLS 1.3 exporter of the QUIC connection (for
-`PipeAuth::exporter()` and Bound joins, declared secure with a Binding of the
+`config.multipath.pipe_auth` with `exporter: true` and Bound joins, declared secure with a Binding of the
 connection, not the request; behind a front end that
 terminates TLS, use a PSK), a connection receive window sized for the lanes
 and charged to the memory budget, and failure signalling: a sent body dropped
@@ -52,8 +52,8 @@ connection's configured receive window with `LaneWindows::with_established_recei
 let uri: http::Uri = "https://example.com/zmux".parse()?;
 let addr = "192.0.2.1:443".parse()?;
 let options = zmux_h3::Options::default();
-let session =
-    zmux_h3::connect(&endpoint, addr, uri, &options, zmux::Config::default()).await?;
+let pipe = zmux_h3::dial(&endpoint, addr, uri, &options).await?;
+let session = zmux::Session::start(pipe, zmux::Role::Client, zmux::Config::default()).await?;
 # drop(session);
 # Ok(())
 # }

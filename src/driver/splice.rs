@@ -63,7 +63,7 @@ pub use mirror::{SpliceMirror, SpliceMirrorMode, SpliceMirrorReceiver, SpliceSam
 pub use probe::SpliceFixtureView;
 use progress::Progress;
 pub use progress::{SpliceProgress, SpliceProgressSink};
-pub use relay::{controlled_splice, controlled_splice_packets};
+pub use relay::{start_splice, start_splice_packets};
 
 /// The most a direction waits to take at once before it forwards less.
 const STEP: usize = 16 * 1024;
@@ -259,7 +259,35 @@ pub enum SpliceEnd {
     WaitTimeout,
 }
 
+fn reset_needs_flush(w: &SendStream, through: Option<u64>) -> bool {
+    let _ = w.set_reliable_boundary_shared(through);
+    through != Some(0) && !w.peer_accepts_reset_stream_at()
+}
+
 impl SpliceEnd {
+    // Both loops finish their own buffered work before applying this transition.
+    fn terminate(self, r: &RecvStream, w: &SendStream, code: VarInt) -> Self {
+        match self {
+            Self::Finished => {}
+            Self::Reset(_) | Self::UpstreamLost(_) => {
+                let _ = w.reset_shared(code);
+            }
+            Self::Stopped(_) | Self::DownstreamLost(_) => {
+                let _ = r.stop_shared(code);
+            }
+            Self::Cancelled(_)
+            | Self::HookReset(_)
+            | Self::LimiterFailed
+            | Self::HookFailed
+            | Self::PacketError
+            | Self::WaitTimeout => {
+                let _ = r.stop_shared(code);
+                let _ = w.reset_shared(code);
+            }
+        }
+        self
+    }
+
     /// The stable end reason used in comparable observations.
     #[must_use]
     pub const fn as_str(self) -> &'static str {
@@ -538,11 +566,11 @@ impl std::error::Error for SpliceError {}
 /// each independently, as half-closes do. Each stream is given as its
 /// sending and receiving part.
 ///
-/// Use [`controlled_splice`] to install a transformation chain or control
+/// Use [`start_splice`] to install a transformation chain or control
 /// admissions at runtime.
 ///
 /// The application opens the outbound stream with the inbound stream's
-/// preamble ([`RecvStream::preamble`](RecvStream#method.preamble), [`Session::open_bi_with`](crate::Session#method.open_bi_with)),
+/// preamble ([`RecvStream::preamble`](RecvStream#method.preamble), [`Session::open_bi`](crate::Session#method.open_bi)),
 /// adjusted as its conventions say (`PIPE_CARRIER` and the application TLVs
 /// come with it). Ends and errors propagate per direction, codes
 /// unchanged:
@@ -588,7 +616,7 @@ pub async fn splice(
     splice_transparent(a, b, opts).await
 }
 
-/// [`splice`] for two packet streams (EXTENSIONS.md Section 12): the
+/// [`splice`] for two packet streams: the
 /// relay of [`PacketStream`](crate::helpers::PacketStream)s. Ends,
 /// limiters and results are those of [`splice`]; what differs is how
 /// packets cross:
@@ -716,6 +744,59 @@ async fn splice_transparent(
     })
 }
 
+#[derive(Default)]
+struct Counts {
+    input_units: u64,
+    input_bytes: u64,
+    enqueued_items: u64,
+    replacements: u64,
+    mirror_misses: u64,
+    wait_us: u64,
+    /// Bytes the target accepted, capsule headers included: what
+    /// `complete_output` advances by (the result's `bytes` and
+    /// `datagram_bytes` are the progress accumulator's).
+    output: u64,
+    drops: SpliceDrops,
+    converted: u64,
+    capsules: u64,
+    accepted_bytes: u64,
+    payload_copy_bytes: u64,
+    encode_bytes: u64,
+    mirror_copy_bytes: u64,
+}
+
+impl Counts {
+    fn result(
+        &self,
+        progress: &Progress<'_>,
+        end: SpliceEnd,
+        handoffs: Option<SpliceHandoffs>,
+        cause: Option<SpliceBudget>,
+        pre_admission_refunded_bytes: u64,
+    ) -> SpliceDirection {
+        SpliceDirection {
+            bytes: progress.bytes(),
+            datagram_bytes: progress.datagram_bytes(),
+            datagrams_as_capsules: self.converted,
+            input_units: self.input_units,
+            input_bytes: self.input_bytes,
+            enqueued_items: self.enqueued_items,
+            replacements: self.replacements,
+            drops: self.drops,
+            mirror_misses: self.mirror_misses,
+            wait_us: self.wait_us,
+            capsule_count: self.capsules,
+            accepted_bytes: self.accepted_bytes,
+            handoffs,
+            end,
+            cause,
+            payload_copy_bytes: self.payload_copy_bytes,
+            encode_bytes: self.encode_bytes,
+            mirror_copy_bytes: self.mirror_copy_bytes,
+            pre_admission_refunded_bytes,
+        }
+    }
+}
 /// The datagram drops of one direction.
 #[derive(Default)]
 struct Datagrams {
@@ -729,30 +810,12 @@ impl Datagrams {
         end: SpliceEnd,
         handoffs: Option<SpliceHandoffs>,
     ) -> SpliceDirection {
-        let (bytes, datagram_bytes) = (progress.bytes(), progress.datagram_bytes());
-        SpliceDirection {
-            bytes,
-            datagram_bytes,
-            // Only those dropped for their size: a capsule that could not be
-            // written for another reason is only dropped.
-            datagrams_as_capsules: 0,
-            input_units: 0,
-            input_bytes: 0,
-            enqueued_items: 0,
-            replacements: 0,
+        Counts {
             drops: self.drops,
-            mirror_misses: 0,
-            wait_us: 0,
-            capsule_count: 0,
-            accepted_bytes: bytes + datagram_bytes,
-            handoffs,
-            end,
-            cause: None,
-            payload_copy_bytes: 0,
-            encode_bytes: 0,
-            mirror_copy_bytes: 0,
-            pre_admission_refunded_bytes: 0,
+            accepted_bytes: progress.bytes() + progress.datagram_bytes(),
+            ..Counts::default()
         }
+        .result(progress, end, handoffs, None, 0)
     }
 }
 
@@ -765,7 +828,7 @@ async fn forward_datagrams(
     max_packet_payload: usize,
     (count, progress): (&mut Datagrams, &Progress<'_>),
 ) {
-    while let Ok(crate::StreamDatagram { context, payload }) = r.read_datagram().await {
+    while let Ok(crate::StreamDatagram { context, payload }) = r.receive_datagram().await {
         if payload.len() > max_packet_payload {
             count.drops.count(SpliceDropReason::TooLarge);
             continue;
@@ -774,7 +837,7 @@ async fn forward_datagrams(
         let result = if let Some((limiter, handoffs)) = prepaid {
             forward_prepaid_datagram(w, limiter, handoffs, context, &payload, options)
         } else {
-            w.send_datagram_with(context, payload, options)
+            w.try_send_datagram(context, payload, options)
         };
         match result {
             Ok(()) => progress.add_datagram(len),
@@ -791,7 +854,7 @@ fn forward_prepaid_datagram(
     payload: &bytes::Bytes,
     options: crate::DatagramSendOptions,
 ) -> Result<(), crate::DatagramError> {
-    let options = w.resolve_splice_datagram_options(options, w.packet_clock().now())?;
+    let options = w.resolve_splice_datagram_options(options, w.packet_clock().now());
     let len = payload.len() as u64;
     let mut grant = Permit::try_acquire(&**limiter, len, len);
     let refused = crate::DatagramError::Dropped(crate::DatagramDrop::Limiter);
@@ -851,6 +914,7 @@ struct Direction<'a> {
     chunk: usize,
     /// A chunk read from `r` that `w` has not taken whole.
     held: Option<crate::Chunk>,
+    offset: u64,
     pending_grant: Option<Permit<'a>>,
     /// Bytes `w` took: the direction's completion accumulator.
     progress: &'a Progress<'a>,
@@ -874,6 +938,7 @@ impl<'a> Direction<'a> {
             handoffs,
             chunk,
             held: None,
+            offset: 0,
             pending_grant: None,
             progress,
             phase: Phase::Run,
@@ -965,9 +1030,10 @@ impl<'a> Direction<'a> {
             .map_or(max, |p| usize::try_from(p.len()).unwrap_or(usize::MAX));
         let taken = self
             .r
-            .poll_take_chunk(waker, &mut self.r_wait.ticket, allowed);
+            .poll_pin_read(waker, &mut self.r_wait.ticket, allowed);
         match taken {
-            Poll::Ready(Ok(Some(chunk))) => {
+            Poll::Ready(Ok(Some((offset, chunk)))) => {
+                self.offset = offset;
                 self.held = Some(chunk);
                 self.pending_grant = permit;
                 self.write_held(waker)
@@ -1004,8 +1070,14 @@ impl<'a> Direction<'a> {
         );
         match output {
             Poll::Ready(Ok(n)) => {
-                self.progress
-                    .add_bytes(n.expect("write without a deadline") as u64);
+                let n = n.expect("write without a deadline");
+                self.progress.add_bytes(n as u64);
+                if !self.r.commit_pinned(self.offset, n) {
+                    self.held = None;
+                    self.pending_grant = None;
+                    return Poll::Ready(());
+                }
+                self.offset += n as u64;
                 if held.is_empty() {
                     self.held = None;
                     self.pending_grant = None;
@@ -1085,12 +1157,13 @@ impl<'a> Direction<'a> {
                 Poll::Ready(None) => return Poll::Ready(()),
                 Poll::Pending => return Poll::Pending,
             };
-            match self.r.poll_read_chunk(
+            match self.r.poll_pin_read(
                 waker,
                 &mut self.r_wait.ticket,
                 capacity.min(self.chunk).min(need),
             ) {
-                Poll::Ready(Ok(Some(chunk))) => {
+                Poll::Ready(Ok(Some((offset, chunk)))) => {
+                    self.offset = offset;
                     self.held = Some(chunk);
                     return self.write_held(waker);
                 }
@@ -1113,8 +1186,7 @@ impl<'a> Direction<'a> {
             // upstream Reliable Size, and possibly more. Towards a peer
             // without RESET_STREAM_AT, they are passed to the carrier
             // before the RESET_STREAM.
-            let _ = self.w.set_reliable_boundary_shared(None);
-            if !self.w.peer_accepts_reset_stream_at() {
+            if reset_needs_flush(self.w, None) {
                 self.phase = Phase::Flush { code };
                 return Poll::Ready(());
             }
@@ -1135,16 +1207,13 @@ impl<'a> Direction<'a> {
     }
 
     fn reset_downstream(&mut self, code: VarInt) {
-        let _ = self.w.reset_shared(code);
-        self.phase = Phase::Done(SpliceEnd::Reset(code));
+        self.phase = Phase::Done(SpliceEnd::Reset(code).terminate(self.r, self.w, code));
     }
 
     /// The splice was aborted with `code`: both parts end with it, and
     /// what the direction holds is released.
     fn abort(&mut self, code: VarInt) {
-        let _ = self.w.reset_shared(code);
-        let _ = self.r.stop_shared(code);
-        self.phase = Phase::Done(SpliceEnd::Cancelled(code));
+        self.phase = Phase::Done(SpliceEnd::Cancelled(code).terminate(self.r, self.w, code));
         let _ = self.poll(&mut Context::from_waker(Waker::noop()));
     }
 
@@ -1152,24 +1221,23 @@ impl<'a> Direction<'a> {
     /// reset and stopped with `ZMUX_CANCELLED`.
     fn limiter_failed(&mut self) {
         let c = code(ApplicationErrorCode::ZMUX_CANCELLED);
-        let _ = self.w.reset_shared(c);
-        let _ = self.r.stop_shared(c);
-        self.phase = Phase::Done(SpliceEnd::LimiterFailed);
+        self.phase = Phase::Done(SpliceEnd::LimiterFailed.terminate(self.r, self.w, c));
     }
 
     /// `r` ended other than by a FIN or a reset seen as such.
     fn upstream_failed(&mut self, e: &StreamError) {
         let (end, c) = upstream_end(e);
-        let _ = self.w.reset_shared(c);
-        self.phase = Phase::Done(end);
+        self.phase = Phase::Done(end.terminate(self.r, self.w, c));
     }
 
     /// `w` ended: stopped by its peer, refused, or its session ended.
     fn poll_write_capacity(&mut self, waker: &Waker, min: usize) -> Poll<Option<usize>> {
-        match self
-            .w
-            .poll_capacity_with(waker, &mut self.w_wait.ticket, min as u64)
-        {
+        match self.w.poll_capacity(
+            waker,
+            &mut self.w_wait.ticket,
+            min as u64,
+            crate::driver::handle::WriteInterest::Transfer,
+        ) {
             Poll::Ready(Ok(room)) => Poll::Ready(Some(crate::util::usize_sat(room))),
             Poll::Ready(Err(error)) => {
                 self.downstream_failed(&error);
@@ -1181,8 +1249,7 @@ impl<'a> Direction<'a> {
 
     fn downstream_failed(&mut self, e: &StreamError) {
         let (end, c) = downstream_end(e);
-        let _ = self.r.stop_shared(c);
-        self.phase = Phase::Done(end);
+        self.phase = Phase::Done(end.terminate(self.r, self.w, c));
     }
 }
 
@@ -1218,8 +1285,7 @@ fn downstream_end(e: &StreamError) -> (SpliceEnd, VarInt) {
 }
 
 /// The code a splice ends the other side with when `e`, the end of a
-/// session of it, comes (EXTENSIONS.md Section 10.3): the nonzero
-/// `CONNECTION_CLOSE` code of an application close (local or remote),
+/// session of it, comes: the nonzero `CONNECTION_CLOSE` code of an application close (local or remote),
 /// `ZMUX_CARRIER_FAILED` for any other end (a close without error, a
 /// transport error, an idle timeout, the carrier's loss).
 fn lost_code(e: &StreamError) -> VarInt {

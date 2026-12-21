@@ -48,15 +48,20 @@ async fn wait_gone(held: &Held) {
 const LIMIT: Duration = Duration::from_secs(3);
 
 #[tokio::test(start_paused = true)]
-// HS-50
 async fn a_drain_that_never_ends_is_dropped_at_its_limit() {
     let held = Arc::new(Held::default());
     let (a, b) = tokio::io::duplex(1 << 16);
     let a = PipeIo::new(a).with_drain(endless(&held), LIMIT);
-    let server = tokio::spawn(Session::accept(PipeIo::new(b), Config::default()));
-    let client = Session::connect(a, Config::default()).await.unwrap();
+    let server = tokio::spawn(Session::start(
+        PipeIo::new(b),
+        zmux::Role::Server,
+        Config::default(),
+    ));
+    let client = Session::start(a, zmux::Role::Client, Config::default())
+        .await
+        .unwrap();
     let server = server.await.unwrap().unwrap();
-    client.close().await;
+    client.close(zmux::VarInt::ZERO, b"").await;
     client.closed().await;
     let ended = Instant::now();
     wait_gone(&held).await;
@@ -111,10 +116,16 @@ async fn a_carrier_whose_end_failed_drops_its_drain_unrun() {
     let held = Arc::new(Held::default());
     let (a, b) = tokio::io::duplex(1 << 16);
     let a = PipeIo::new(FailingEnd(a)).with_drain(endless(&held), LIMIT);
-    let server = tokio::spawn(Session::accept(PipeIo::new(b), Config::default()));
-    let client = Session::connect(a, Config::default()).await.unwrap();
+    let server = tokio::spawn(Session::start(
+        PipeIo::new(b),
+        zmux::Role::Server,
+        Config::default(),
+    ));
+    let client = Session::start(a, zmux::Role::Client, Config::default())
+        .await
+        .unwrap();
     let server = server.await.unwrap().unwrap();
-    client.close().await;
+    client.close(zmux::VarInt::ZERO, b"").await;
     client.closed().await;
     tokio::time::timeout(Duration::from_millis(100), wait_gone(&held))
         .await
@@ -146,10 +157,16 @@ async fn a_drain_that_ends_releases_at_once() {
         },
         LIMIT,
     );
-    let server = tokio::spawn(Session::accept(PipeIo::new(b), Config::default()));
-    let client = Session::connect(a, Config::default()).await.unwrap();
+    let server = tokio::spawn(Session::start(
+        PipeIo::new(b),
+        zmux::Role::Server,
+        Config::default(),
+    ));
+    let client = Session::start(a, zmux::Role::Client, Config::default())
+        .await
+        .unwrap();
     let server = server.await.unwrap().unwrap();
-    client.close().await;
+    client.close(zmux::VarInt::ZERO, b"").await;
     client.closed().await;
     let ended = Instant::now();
     wait_gone(&held).await;
@@ -159,7 +176,6 @@ async fn a_drain_that_ends_releases_at_once() {
 }
 
 #[tokio::test(start_paused = true)]
-// HS-50
 async fn pipe_closed_waits_for_its_carrier_drain() {
     let (a, b) = tokio::io::duplex(1 << 16);
     let (entered, draining) = tokio::sync::oneshot::channel();
@@ -171,11 +187,17 @@ async fn pipe_closed_waits_for_its_carrier_drain() {
         },
         LIMIT,
     );
-    let server = tokio::spawn(Session::accept(PipeIo::new(b), Config::default()));
-    let client = Session::connect(io, Config::default()).await.unwrap();
+    let server = tokio::spawn(Session::start(
+        PipeIo::new(b),
+        zmux::Role::Server,
+        Config::default(),
+    ));
+    let client = Session::start(io, zmux::Role::Client, Config::default())
+        .await
+        .unwrap();
     let _server = server.await.unwrap().unwrap();
     let pipe = client.pipe(zmux::PipeId::new(0)).unwrap();
-    client.close().await;
+    client.close(zmux::VarInt::ZERO, b"").await;
     draining.await.unwrap();
     let mut closed = std::pin::pin!(pipe.closed());
     assert!(
@@ -197,14 +219,18 @@ async fn joined_drains_each_keep_their_limit() {
     let a = PipeIo::new(a)
         .with_drain(endless(&short), Duration::from_secs(1))
         .with_drain(endless(&long), LIMIT);
-    let server = tokio::spawn(Session::accept(PipeIo::new(b), Config::default()));
+    let server = tokio::spawn(Session::start(
+        PipeIo::new(b),
+        zmux::Role::Server,
+        Config::default(),
+    ));
     let (clock, domain) = clock::ManualClock::domain(Duration::ZERO);
     clock.advance(Duration::from_hours(1));
     let mut config = Config::default();
-    config.clock_domain = domain;
-    let client = Session::connect(a, config).await.unwrap();
+    config.runtime.clock_domain = domain;
+    let client = Session::start(a, zmux::Role::Client, config).await.unwrap();
     let server = server.await.unwrap().unwrap();
-    client.close().await;
+    client.close(zmux::VarInt::ZERO, b"").await;
     client.closed().await;
     let ended = Instant::now();
     tokio::time::timeout(LIMIT, wait_gone(&short))
@@ -228,8 +254,12 @@ async fn an_aborted_carrier_drops_its_drain_unrun() {
     use zmux::{Listener, ListenerConfig, PipeAuth, PipeHint, PipeId, PipeOptions};
     let held = Arc::new(Held::default());
     let mut config = Config::default();
-    config.session_policy.limits.steady_attachments = 4;
-    config.pipe_auth = PipeAuth::psk(*b"drain-abort-test-0123456789abcde").with_end_to_end();
+    config.multipath.steady_attachments = 4;
+    config.multipath.pipe_auth = PipeAuth {
+        psk: Some(zmux::JoinSecret::new(*b"drain-abort-test-0123456789abcde")),
+        end_to_end: true,
+        ..Default::default()
+    };
     let listener = Listener::new(config.clone(), ListenerConfig::default()).unwrap();
     let carrier = |drain: Option<&Arc<Held>>| {
         let (a, b) = tokio::io::duplex(1 << 16);
@@ -248,7 +278,7 @@ async fn an_aborted_carrier_drops_its_drain_unrun() {
             None => io,
         }
     };
-    let client = Session::connect(carrier(Some(&held)), config)
+    let client = Session::start(carrier(Some(&held)), zmux::Role::Client, config)
         .await
         .unwrap();
     let server = listener.accept().await.unwrap();
@@ -274,8 +304,12 @@ async fn a_joined_carriers_unused_half_arms_its_drain() {
     use zmux::{Listener, ListenerConfig, PipeAuth, PipeDirection, PipeHint, PipeOptions};
     let held = Arc::new(Held::default());
     let mut config = Config::default();
-    config.session_policy.limits.steady_attachments = 4;
-    config.pipe_auth = PipeAuth::psk(*b"drain-unused-test-0123456789abcd").with_end_to_end();
+    config.multipath.steady_attachments = 4;
+    config.multipath.pipe_auth = PipeAuth {
+        psk: Some(zmux::JoinSecret::new(*b"drain-unused-test-0123456789abcd")),
+        end_to_end: true,
+        ..Default::default()
+    };
     let listener = Listener::new(config.clone(), ListenerConfig::default()).unwrap();
     let carrier = || {
         let (a, b) = tokio::io::duplex(1 << 16);
@@ -290,7 +324,9 @@ async fn a_joined_carriers_unused_half_arms_its_drain() {
         });
         PipeIo::new(a)
     };
-    let client = Session::connect(carrier(), config).await.unwrap();
+    let client = Session::start(carrier(), zmux::Role::Client, config)
+        .await
+        .unwrap();
     let server = listener.accept().await.unwrap();
     let mut only_in = PipeOptions::default();
     only_in.direction = PipeDirection::In;
@@ -301,7 +337,7 @@ async fn a_joined_carriers_unused_half_arms_its_drain() {
         )
         .await
         .unwrap();
-    client.close().await;
+    client.close(zmux::VarInt::ZERO, b"").await;
     client.closed().await;
     tokio::time::timeout(Duration::from_secs(5), wait_gone(&held))
         .await
@@ -311,7 +347,6 @@ async fn a_joined_carriers_unused_half_arms_its_drain() {
 }
 
 #[test]
-// HS-53
 fn runtime_exit_releases_the_drain_even_before_first_poll() {
     for poll in [false, true] {
         let rt = tokio::runtime::Builder::new_current_thread()

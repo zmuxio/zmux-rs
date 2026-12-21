@@ -4,7 +4,7 @@
 #![no_main]
 
 use libfuzzer_sys::fuzz_target;
-use zmux::proto::varint;
+use zmux::__private::varint;
 
 fuzz_target!(|data: &[u8]| {
     if let Some((value, width)) = varint::decode(data) {

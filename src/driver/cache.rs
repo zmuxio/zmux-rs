@@ -11,7 +11,6 @@ use std::time::{Duration, Instant, SystemTime};
 use serde::{Deserialize, Serialize};
 use time::OffsetDateTime;
 
-use crate::util::checked_clock_deadline;
 use crate::{Backoff, CarrierKind, InvalidConfig};
 
 use super::capacity_change::{OpenerAdmission, RetryAdmission};
@@ -396,7 +395,7 @@ pub struct RetryMetrics {
     /// Unique episodes that committed a local cooldown.
     pub faults: u64,
     /// Blocked start opportunities by reason.
-    pub suppressions: BTreeMap<crate::ControllerBlock, u64>,
+    pub suppressions: BTreeMap<crate::control::ControllerBlock, u64>,
     /// Elapsed time since the current fault, when anchored.
     pub elapsed: Option<Duration>,
     /// Remaining ordinary local cooldown, excluding hard restrictions.
@@ -407,7 +406,7 @@ pub struct RetryMetrics {
 }
 
 impl RetryMetrics {
-    fn suppress(&mut self, reason: crate::ControllerBlock) {
+    fn suppress(&mut self, reason: crate::control::ControllerBlock) {
         let count = self.suppressions.entry(reason).or_default();
         *count = count.saturating_add(1);
     }
@@ -762,7 +761,7 @@ impl Entry {
         opportunity: Option<&super::controller::domain::StartOpportunity>,
         start: StartKind,
         now: Instant,
-        reason: crate::ControllerBlock,
+        reason: crate::control::ControllerBlock,
     ) {
         if let StartKind::Recovery { cutoff, stagger } = start
             && (opportunity.is_some_and(|o| !o.recovery_held)
@@ -855,7 +854,10 @@ impl Entry {
         }
         if entry.cooling.point.at > self.cooling.point.at {
             let left = Duration::from_millis(entry.cooling.remaining_ms.unsigned_abs());
-            entry.cooling.until = now.mono.checked_add(left.saturating_sub(elapsed));
+            entry.cooling.until = Some(crate::util::saturating_deadline(
+                now.mono,
+                left.saturating_sub(elapsed),
+            ));
             self.cooling = entry.cooling;
         }
         if entry.rtt.point.at > self.rtt.point.at {
@@ -1117,8 +1119,7 @@ impl CarrierCache {
     ///
     /// # Errors
     ///
-    /// Returns an invalid configuration error for zero durations, waits that
-    /// exceed the configured clock, invalid backoff bounds, or invalid scoring settings.
+    /// Returns an invalid configuration error for zero durations, invalid backoff bounds, or invalid scoring settings.
     pub fn new(config: CarrierCacheConfig) -> Result<Self, InvalidConfig> {
         config.backoff.validate()?;
         if config.short_drop_resilient && config.backoff != CarrierCacheConfig::short_drop_backoff()
@@ -1128,7 +1129,6 @@ impl CarrierCache {
                 "cannot override the short-drop-resilient profile",
             ));
         }
-        let now = config.clock_domain.now();
         for (field, duration) in [
             ("CarrierCacheConfig::half_life", config.half_life),
             ("CarrierCacheConfig::drop_window", config.drop_window),
@@ -1142,7 +1142,6 @@ impl CarrierCache {
             if duration.is_zero() {
                 return Err(InvalidConfig::new(field, "zero duration"));
             }
-            checked_clock_deadline(now, duration, field)?;
         }
         if config
             .kind_priors
@@ -1191,7 +1190,7 @@ impl CarrierCache {
     }
 
     /// Checks the pin invariant and returns the pinned keys.
-    #[cfg(test)]
+    #[cfg(all(test, feature = "tokio"))]
     pub(in crate::driver) fn checked_pins(&self) -> Vec<Key> {
         let table = self.entries();
         table.check_invariant();
@@ -1314,7 +1313,7 @@ impl CarrierCache {
         candidate: &Candidate<D>,
         opportunity: &super::controller::domain::StartOpportunity,
         start: StartKind,
-        reason: crate::ControllerBlock,
+        reason: crate::control::ControllerBlock,
     ) {
         let now = self.clock_domain().now();
         self.entries()
@@ -2120,24 +2119,6 @@ impl CarrierRetryAfter {
     }
 }
 
-fn retry_deadline(now: Instant, delay: Duration) -> Instant {
-    if let Some(at) = now.checked_add(delay) {
-        return at;
-    }
-    // An unrepresentable peer deadline blocks until the end of the clock.
-    let mut lower = Duration::ZERO;
-    let mut upper = delay;
-    while upper.saturating_sub(lower) > Duration::from_nanos(1) {
-        let midpoint = lower + upper.saturating_sub(lower) / 2;
-        if now.checked_add(midpoint).is_some() {
-            lower = midpoint;
-        } else {
-            upper = midpoint;
-        }
-    }
-    now + lower
-}
-
 impl fmt::Display for CarrierRetryAfter {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.write_str("the carrier requires a later retry")
@@ -2267,7 +2248,7 @@ impl AttemptStart {
                 self.current_opportunity().as_ref(),
                 self.start_kind(),
                 now,
-                crate::ControllerBlock::from_admission(reason),
+                crate::control::ControllerBlock::from_admission(reason),
             );
             return Err(reason);
         }
@@ -2324,7 +2305,7 @@ impl AttemptStart {
             })
     }
 
-    pub(super) fn suppress(&self, reason: crate::ControllerBlock) {
+    pub(super) fn suppress(&self, reason: crate::control::ControllerBlock) {
         let opportunity = self.current_opportunity();
         let now = self.cache.clock_domain().now();
         self.cache
@@ -2352,7 +2333,7 @@ impl AttemptStart {
                 .in_flight()
                 .is_some_and(|held| Arc::ptr_eq(held, &self.ticket))
         {
-            entry.defer_until(retry_deadline(at, delay));
+            entry.defer_until(crate::util::saturating_deadline(at, delay));
         }
         drop(entries);
         self.cache.notify();
@@ -2363,7 +2344,7 @@ impl OpenerAdmission for AttemptStart {
     fn start(&self, refusal: Option<Instant>, expired: bool) -> Result<(), RetryAdmission> {
         self.start_after(refusal, expired)
     }
-    fn suppress(&self, reason: crate::ControllerBlock) {
+    fn suppress(&self, reason: crate::control::ControllerBlock) {
         self.suppress(reason);
     }
     fn host_returned(&self) {

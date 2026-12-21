@@ -6,12 +6,12 @@
 use std::time::Duration;
 
 use bytes::Bytes;
-use zmux::proto::TransportErrorCode;
-use zmux::proto::frame::{Dir, channel};
-use zmux::proto::session::shaping::{
+use zmux::__private::frame::{Dir, channel};
+use zmux::__private::session::shaping::{
     Caps, DatagramPlan, DatagramView, Effects, Event, EventKind, Shaper,
 };
-use zmux::proto::session::{Config, NativeDatagramResult, PipeId, SessionCore, State};
+use zmux::__private::session::{Config, NativeDatagramResult, PipeId, SessionCore, State};
+use zmux::TransportErrorCode;
 
 #[path = "common/budgets.rs"]
 mod budgets;
@@ -66,8 +66,13 @@ fn negotiated_datagrams_go_on_the_channel() {
     assert!(p.a.features().carrier_datagrams && p.b.features().carrier_datagrams);
     assert!(p.a.local_parameters().zmux_carrier_datagrams);
     let records = p.a.stats().records_sent;
-    p.a.send_datagram(Bytes::from_static(b"hello"), true, p.now)
-        .unwrap();
+    p.a.try_send_datagram(
+        Bytes::from_static(b"hello"),
+        zmux::DatagramSendOptions::default(),
+        true,
+        p.now,
+    )
+    .unwrap();
     // Not in a record: the pipe has nothing to write for it.
     assert!(!p.a.wants_write(P0));
     let now = p.now;
@@ -107,8 +112,13 @@ fn a_channel_datagram_can_overtake_its_senders_parameters() {
     assert!(p.a.is_established() && !p.b.is_established());
 
     let before = p.b.stats().datagrams_dropped_recv;
-    p.a.send_datagram(Bytes::from_static(b"too early"), true, p.now)
-        .unwrap();
+    p.a.try_send_datagram(
+        Bytes::from_static(b"too early"),
+        zmux::DatagramSendOptions::default(),
+        true,
+        p.now,
+    )
+    .unwrap();
     assert_eq!(move_channel(&mut p.a, &mut p.b, p.now), 1);
     assert_eq!(p.b.stats().datagrams_dropped_recv, before + 1);
     assert_eq!(p.b.stats().datagrams_received_channel, 0);
@@ -117,8 +127,13 @@ fn a_channel_datagram_can_overtake_its_senders_parameters() {
     p.a.ping().unwrap();
     p.pump();
     assert!(p.b.is_established());
-    p.a.send_datagram(Bytes::from_static(b"ready"), true, p.now)
-        .unwrap();
+    p.a.try_send_datagram(
+        Bytes::from_static(b"ready"),
+        zmux::DatagramSendOptions::default(),
+        true,
+        p.now,
+    )
+    .unwrap();
     assert_eq!(move_channel(&mut p.a, &mut p.b, p.now), 1);
     assert_eq!(
         p.b.recv_datagram(p.now).unwrap().as_deref(),
@@ -132,8 +147,13 @@ fn records_without_a_negotiated_channel() {
     let mut p = pair(Some(MAX), None);
     assert!(!p.b.local_parameters().zmux_carrier_datagrams);
     assert!(!p.a.features().carrier_datagrams);
-    p.a.send_datagram(Bytes::from_static(b"x"), true, p.now)
-        .unwrap();
+    p.a.try_send_datagram(
+        Bytes::from_static(b"x"),
+        zmux::DatagramSendOptions::default(),
+        true,
+        p.now,
+    )
+    .unwrap();
     let mut out = Vec::new();
     assert!(
         !p.a.poll_channel(P0, &mut out, p.now),
@@ -149,8 +169,13 @@ fn records_without_a_negotiated_channel() {
     // No channel at all on this end.
     let mut p = pair(None, Some(MAX));
     assert!(!p.b.features().carrier_datagrams);
-    p.b.send_datagram(Bytes::from_static(b"y"), true, p.now)
-        .unwrap();
+    p.b.try_send_datagram(
+        Bytes::from_static(b"y"),
+        zmux::DatagramSendOptions::default(),
+        true,
+        p.now,
+    )
+    .unwrap();
     p.pump();
     assert_eq!(
         p.a.recv_datagram(p.now).unwrap().as_deref(),
@@ -166,10 +191,20 @@ fn records_without_a_negotiated_channel() {
 fn the_choice_is_per_frame() {
     let mut p = pair(Some(100), Some(100));
     // One byte each for Pipe Stream ID, type, Sequence and Flow.
-    p.a.send_datagram(Bytes::from(vec![1u8; 96]), true, p.now)
-        .unwrap();
-    p.a.send_datagram(Bytes::from(vec![2u8; 97]), true, p.now)
-        .unwrap();
+    p.a.try_send_datagram(
+        Bytes::from(vec![1u8; 96]),
+        zmux::DatagramSendOptions::default(),
+        true,
+        p.now,
+    )
+    .unwrap();
+    p.a.try_send_datagram(
+        Bytes::from(vec![2u8; 97]),
+        zmux::DatagramSendOptions::default(),
+        true,
+        p.now,
+    )
+    .unwrap();
     let now = p.now;
     assert_eq!(move_channel(&mut p.a, &mut p.b, now), 1);
     assert!(p.a.wants_write(P0), "the larger one goes in a record");
@@ -184,8 +219,13 @@ fn the_choice_is_per_frame() {
     assert_eq!(p.a.stats().datagrams_sent, 2);
     // A channel that takes nothing now (0): records.
     p.a.set_pipe_channel(P0, Some(ID), 0, 0);
-    p.a.send_datagram(Bytes::from_static(b"z"), true, p.now)
-        .unwrap();
+    p.a.try_send_datagram(
+        Bytes::from_static(b"z"),
+        zmux::DatagramSendOptions::default(),
+        true,
+        p.now,
+    )
+    .unwrap();
     assert!(p.a.wants_write(P0));
     p.pump();
     assert_eq!(
@@ -216,8 +256,13 @@ fn native_shaping_waits_trims_and_reports_at_completion() {
     let mut p = pair(Some(MAX), Some(MAX));
     let events = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
     assert!(p.a.set_pipe_shaper(P0, Some(Box::new(NativeShaper(events.clone())))));
-    p.a.send_datagram(Bytes::from_static(b"a\0"), true, p.now)
-        .unwrap();
+    p.a.try_send_datagram(
+        Bytes::from_static(b"a\0"),
+        zmux::DatagramSendOptions::default(),
+        true,
+        p.now,
+    )
+    .unwrap();
     let initial_limit = p.a.datagram_path().native_payload;
     let mut out = Vec::new();
     assert!(p.a.poll_channel(P0, &mut out, p.now));
@@ -266,8 +311,13 @@ fn native_shaping_waits_trims_and_reports_at_completion() {
 fn temporary_channel_room_waits_without_record_fallback() {
     let mut p = pair(Some(MAX), Some(MAX));
     p.a.set_pipe_channel(P0, Some(ID), MAX, 0);
-    p.a.send_datagram(Bytes::from_static(b"native"), true, p.now)
-        .unwrap();
+    p.a.try_send_datagram(
+        Bytes::from_static(b"native"),
+        zmux::DatagramSendOptions::default(),
+        true,
+        p.now,
+    )
+    .unwrap();
     assert!(!p.a.wants_write(P0));
     let now = p.now;
     assert_eq!(move_channel(&mut p.a, &mut p.b, now), 0);
@@ -281,8 +331,13 @@ fn failed_channel_sends_count_as_dropped() {
 
     let mut p = pair(Some(MAX), Some(MAX));
     for _ in 0..3 {
-        p.a.send_datagram(Bytes::from_static(b"d"), true, p.now)
-            .unwrap();
+        p.a.try_send_datagram(
+            Bytes::from_static(b"d"),
+            zmux::DatagramSendOptions::default(),
+            true,
+            p.now,
+        )
+        .unwrap();
     }
     let mut out = Vec::new();
     assert!(p.a.poll_channel(P0, &mut out, p.now));
@@ -376,7 +431,7 @@ fn malformed_channel_datagrams_are_a_protocol_violation() {
 #[test]
 fn channel_datagrams_are_not_records() {
     let mut cfg = dgram_config();
-    cfg.max_idle_timeout = Some(Duration::from_secs(5));
+    cfg.timeouts.max_idle_timeout = Some(Duration::from_secs(5));
     let mut p = Pair::attached(cfg.clone(), cfg);
     p.a.set_pipe_channel(P0, Some(ID), MAX, MAX);
     p.b.set_pipe_channel(P0, Some(ID), MAX, MAX);
@@ -390,7 +445,12 @@ fn channel_datagrams_are_not_records() {
         p.a.handle_timeout(now);
         p.b.handle_timeout(now);
         if p.a
-            .send_datagram(Bytes::from_static(b"tick"), true, p.now)
+            .try_send_datagram(
+                Bytes::from_static(b"tick"),
+                zmux::DatagramSendOptions::default(),
+                true,
+                p.now,
+            )
             .is_err()
         {
             // The sender timed out first: neither do its own channel
@@ -416,10 +476,24 @@ fn a_stream_datagram_that_overtakes_the_opening_frame_is_held_until_it_opens() {
     for i in 0..5u8 {
         let k = p.a.open(Dir::Bidi).unwrap();
         p.a.write(k, &[i]).unwrap();
-        p.a.send_stream_datagram(k, 0, Bytes::from(vec![i]), true, p.now)
-            .unwrap();
-        p.a.send_stream_datagram(k, 2, Bytes::from(vec![i, i]), true, p.now)
-            .unwrap();
+        p.a.try_send_stream_datagram(
+            k,
+            0,
+            Bytes::from(vec![i]),
+            zmux::DatagramSendOptions::default(),
+            true,
+            p.now,
+        )
+        .unwrap();
+        p.a.try_send_stream_datagram(
+            k,
+            2,
+            Bytes::from(vec![i, i]),
+            zmux::DatagramSendOptions::default(),
+            true,
+            p.now,
+        )
+        .unwrap();
         // The channel first: the opening frame is still to be written.
         let now = p.now;
         assert_eq!(move_channel(&mut p.a, &mut p.b, now), 2);
@@ -447,8 +521,15 @@ fn held_datagrams_expire_after_one_smoothed_rtt() {
     let mut p = pair(Some(MAX), Some(MAX));
     let k = p.a.open(Dir::Bidi).unwrap();
     p.a.write(k, b"o").unwrap();
-    p.a.send_stream_datagram(k, 0, Bytes::from_static(b"late"), true, p.now)
-        .unwrap();
+    p.a.try_send_stream_datagram(
+        k,
+        0,
+        Bytes::from_static(b"late"),
+        zmux::DatagramSendOptions::default(),
+        true,
+        p.now,
+    )
+    .unwrap();
     let now = p.now;
     move_channel(&mut p.a, &mut p.b, now);
     let due = now + Duration::from_millis(333);
@@ -481,8 +562,15 @@ fn held_datagrams_count_in_the_session_bytes_and_go_first() {
     for _ in 0..40 {
         let k = p.a.open(Dir::Bidi).unwrap();
         p.a.write(k, b"o").unwrap();
-        p.a.send_stream_datagram(k, 0, Bytes::from(vec![7u8; 60_000]), true, p.now)
-            .unwrap();
+        p.a.try_send_stream_datagram(
+            k,
+            0,
+            Bytes::from(vec![7u8; 60_000]),
+            zmux::DatagramSendOptions::default(),
+            true,
+            p.now,
+        )
+        .unwrap();
         move_channel(&mut p.a, &mut p.b, now);
         keys.push(k);
     }
@@ -505,8 +593,15 @@ fn held_datagrams_for_streams_in_records_too() {
     let mut p = Pair::new(dgram_config(), dgram_config());
     let k = p.a.open(Dir::Bidi).unwrap();
     p.a.write(k, b"o").unwrap();
-    p.a.send_stream_datagram(k, 0, Bytes::from_static(b"d"), true, p.now)
-        .unwrap();
+    p.a.try_send_stream_datagram(
+        k,
+        0,
+        Bytes::from_static(b"d"),
+        zmux::DatagramSendOptions::default(),
+        true,
+        p.now,
+    )
+    .unwrap();
     p.pump();
     let s = p.b.accept(Dir::Bidi).unwrap().expect("opened");
     assert_eq!(
@@ -528,8 +623,15 @@ fn tiny_held_datagrams_are_bounded_by_their_entry_cost() {
     let k = p.a.open(Dir::Bidi).unwrap();
     p.a.write(k, b"o").unwrap();
     for _ in 0..20_000 {
-        p.a.send_stream_datagram(k, 0, Bytes::new(), true, p.now)
-            .unwrap();
+        p.a.try_send_stream_datagram(
+            k,
+            0,
+            Bytes::new(),
+            zmux::DatagramSendOptions::default(),
+            true,
+            p.now,
+        )
+        .unwrap();
         move_channel(&mut p.a, &mut p.b, now);
     }
     let stats = p.b.stats();
@@ -545,8 +647,15 @@ fn held_datagrams_expire_in_arrival_order() {
     for i in 0..3u8 {
         let k = p.a.open(Dir::Bidi).unwrap();
         p.a.write(k, b"o").unwrap();
-        p.a.send_stream_datagram(k, 0, Bytes::from(vec![i]), true, p.now)
-            .unwrap();
+        p.a.try_send_stream_datagram(
+            k,
+            0,
+            Bytes::from(vec![i]),
+            zmux::DatagramSendOptions::default(),
+            true,
+            p.now,
+        )
+        .unwrap();
         move_channel(&mut p.a, &mut p.b, now);
     }
     // One deadline, the oldest's; at it every one due expires.
@@ -554,28 +663,38 @@ fn held_datagrams_expire_in_arrival_order() {
     assert_eq!(p.b.stats().datagrams_dropped_recv, 3);
 }
 
-/// `path_datagram_size` is what fits one channel datagram: a datagram of
+/// `datagram_path` is what fits one channel datagram: a datagram of
 /// it goes on the channel, one byte more in a record; a smaller channel
 /// lowers it and `DatagramPathChanged` reports it.
 #[test]
 fn the_path_datagram_size_fits_one_channel_datagram() {
-    use zmux::proto::session::CoreEvent;
+    use zmux::__private::session::CoreEvent;
     let mut p = pair(Some(MAX), Some(MAX));
-    let max = p.a.max_datagram_size().expect("datagrams");
+    let max = p.a.max_datagram_payload().expect("datagrams");
     let path =
         p.a.datagram_path()
             .native_payload
             .expect("native datagrams");
-    assert_eq!(p.a.path_datagram_size(), Some(max));
+    assert_eq!(p.a.datagram_path().path_payload, Some(max));
     // One byte each for Pipe Stream ID, type, Sequence and Flow.
     assert_eq!(path, MAX - 4);
     assert!(path < max);
-    p.a.send_datagram(Bytes::from(vec![1u8; path]), true, p.now)
-        .unwrap();
+    p.a.try_send_datagram(
+        Bytes::from(vec![1u8; path]),
+        zmux::DatagramSendOptions::default(),
+        true,
+        p.now,
+    )
+    .unwrap();
     let now = p.now;
     assert_eq!(move_channel(&mut p.a, &mut p.b, now), 1, "on the channel");
-    p.a.send_datagram(Bytes::from(vec![2u8; path + 1]), true, p.now)
-        .unwrap();
+    p.a.try_send_datagram(
+        Bytes::from(vec![2u8; path + 1]),
+        zmux::DatagramSendOptions::default(),
+        true,
+        p.now,
+    )
+    .unwrap();
     assert_eq!(move_channel(&mut p.a, &mut p.b, now), 0, "in a record");
     p.pump();
     assert_eq!(p.a.stats().datagrams_sent_channel, 1);
@@ -584,7 +703,9 @@ fn the_path_datagram_size_fits_one_channel_datagram() {
     assert!(
         events.contains(&CoreEvent::DatagramPathChanged {
             path: zmux::DatagramPath {
-                payload: Some(max),
+                max_payload: Some(max),
+                path_payload: Some(max),
+                native: true,
                 native_payload: Some(path - 400),
                 native_room: Some(path - 400),
             }
@@ -594,7 +715,7 @@ fn the_path_datagram_size_fits_one_channel_datagram() {
     assert_eq!(p.a.datagram_path().native_payload, Some(path - 400));
     // A session without a channel: the records' bound.
     let q = pair(None, None);
-    assert_eq!(q.a.path_datagram_size(), q.a.max_datagram_size());
+    assert_eq!(q.a.datagram_path().path_payload, q.a.max_datagram_payload());
 }
 
 #[test]
@@ -603,8 +724,13 @@ fn carrier_routing_prefix_is_outside_native_shaping_length() {
     let events = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
     assert!(p.a.set_pipe_shaper(P0, Some(Box::new(NativeShaper(events.clone())))));
     p.a.set_pipe_channel(P0, channel::Prefix::Carrier(64), MAX, MAX);
-    p.a.send_datagram(Bytes::from_static(b"a\0"), true, p.now)
-        .unwrap();
+    p.a.try_send_datagram(
+        Bytes::from_static(b"a\0"),
+        zmux::DatagramSendOptions::default(),
+        true,
+        p.now,
+    )
+    .unwrap();
     let mut out = Vec::new();
     assert!(p.a.poll_channel(P0, &mut out, p.now));
     assert!(out.is_empty());
@@ -637,7 +763,8 @@ fn a_native_hold_spends_the_next_units_delay_on_the_same_flow() {
     let events = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
     assert!(p.a.set_pipe_shaper(P0, Some(Box::new(NativeShaper(events)))));
     for data in [Bytes::from_static(b"a"), Bytes::from_static(b"b")] {
-        p.a.send_datagram(data, true, p.now).unwrap();
+        p.a.try_send_datagram(data, zmux::DatagramSendOptions::default(), true, p.now)
+            .unwrap();
     }
     let mut out = Vec::new();
     p.a.poll_channel(P0, &mut out, p.now);
@@ -685,12 +812,25 @@ fn g4_reliable_successors_share_the_flow_delay_budget() {
     p.a.set_pipe_shaper(P0, Some(Box::new(FlowDelay)));
     // These two frames fit only in separate records.
     let data = Bytes::from(vec![42; 40_000]);
-    p.a.send_datagram(data.clone(), true, p.now).unwrap();
+    p.a.try_send_datagram(
+        data.clone(),
+        zmux::DatagramSendOptions::default(),
+        true,
+        p.now,
+    )
+    .unwrap();
     assert_eq!(p.send(true), 0);
     p.now += Duration::from_micros(100);
-    p.a.send_datagram(data.clone(), true, p.now).unwrap();
+    p.a.try_send_datagram(
+        data.clone(),
+        zmux::DatagramSendOptions::default(),
+        true,
+        p.now,
+    )
+    .unwrap();
     p.now += Duration::from_micros(100);
-    p.a.send_datagram(data, true, p.now).unwrap();
+    p.a.try_send_datagram(data, zmux::DatagramSendOptions::default(), true, p.now)
+        .unwrap();
     p.now += Duration::from_micros(1800);
     p.a.handle_timeout(p.now);
     assert!(p.send(true) > 0);
@@ -715,8 +855,13 @@ fn g4_reliable_successors_share_the_flow_delay_budget() {
 fn g4_native_fallback_keeps_its_flow_delay_budget() {
     let mut p = pair(Some(MAX), Some(MAX));
     p.a.set_pipe_shaper(P0, Some(Box::new(FlowDelay)));
-    p.a.send_datagram(Bytes::from_static(b"fallback"), true, p.now)
-        .unwrap();
+    p.a.try_send_datagram(
+        Bytes::from_static(b"fallback"),
+        zmux::DatagramSendOptions::default(),
+        true,
+        p.now,
+    )
+    .unwrap();
     let mut native = Vec::new();
     p.a.poll_channel(P0, &mut native, p.now);
     assert!(native.is_empty());
@@ -741,21 +886,31 @@ fn g4_native_fallback_keeps_its_flow_delay_budget() {
 
 #[test]
 fn g4_native_receipts_share_the_queue_limit_across_shaper_replacement() {
-    use zmux::proto::session::{DatagramDrop, DatagramError};
+    use zmux::__private::session::{DatagramDrop, DatagramError};
 
     let mut p = pair(Some(MAX), Some(MAX));
-    let limit = p.a.config().datagram_send_queue;
+    let limit = p.a.config().datagram.send_queue;
     let mut out = Vec::new();
     for _ in 0..limit {
-        p.a.send_datagram(Bytes::from_static(b"x"), true, p.now)
-            .unwrap();
+        p.a.try_send_datagram(
+            Bytes::from_static(b"x"),
+            zmux::DatagramSendOptions::default(),
+            true,
+            p.now,
+        )
+        .unwrap();
         p.a.poll_channel(P0, &mut out, p.now);
     }
     assert_eq!(out.len(), limit);
     assert!(p.a.datagram_queue_full());
     p.a.set_pipe_shaper(P0, Some(Box::new(FlowDelay)));
     assert!(matches!(
-        p.a.send_datagram(Bytes::from_static(b"extra"), true, p.now),
+        p.a.try_send_datagram(
+            Bytes::from_static(b"extra"),
+            zmux::DatagramSendOptions::default(),
+            true,
+            p.now
+        ),
         Err(DatagramError::Dropped(DatagramDrop::QueueOverflow))
     ));
     p.a.poll_channel(P0, &mut out, p.now);
@@ -763,22 +918,37 @@ fn g4_native_receipts_share_the_queue_limit_across_shaper_replacement() {
     let completed = out.pop().unwrap();
     p.a.channel_done(P0, completed.outcome, NativeDatagramResult::Accepted, p.now);
     assert!(!p.a.datagram_queue_full());
-    p.a.send_datagram(Bytes::from_static(b"new"), true, p.now)
-        .unwrap();
+    p.a.try_send_datagram(
+        Bytes::from_static(b"new"),
+        zmux::DatagramSendOptions::default(),
+        true,
+        p.now,
+    )
+    .unwrap();
     assert!(p.a.datagram_queue_full());
 }
 
 #[test]
 fn g4_native_batch_stops_after_the_last_valid_sequence() {
-    use zmux::proto::frame::{Frame, Gates};
-    use zmux::proto::session::DatagramError;
-    use zmux::proto::varint;
+    use zmux::__private::frame::{Frame, Gates};
+    use zmux::__private::session::DatagramError;
+    use zmux::__private::varint;
 
     let mut p = pair(Some(MAX), Some(MAX));
-    p.a.send_datagram(Bytes::from_static(b"last"), true, p.now)
-        .unwrap();
-    p.a.send_datagram(Bytes::from_static(b"overflow"), true, p.now)
-        .unwrap();
+    p.a.try_send_datagram(
+        Bytes::from_static(b"last"),
+        zmux::DatagramSendOptions::default(),
+        true,
+        p.now,
+    )
+    .unwrap();
+    p.a.try_send_datagram(
+        Bytes::from_static(b"overflow"),
+        zmux::DatagramSendOptions::default(),
+        true,
+        p.now,
+    )
+    .unwrap();
     p.a.seed_datagram_sequence(varint::MAX);
     let mut out = Vec::new();
     p.a.poll_channel(P0, &mut out, p.now);
@@ -792,15 +962,20 @@ fn g4_native_batch_stops_after_the_last_valid_sequence() {
     p.a.channel_done(P0, unit.outcome, NativeDatagramResult::Accepted, p.now);
     assert_eq!(p.a.datagram_stats().drops.sequence_exhausted, 1);
     assert!(matches!(
-        p.a.send_datagram(Bytes::from_static(b"x"), true, p.now),
+        p.a.try_send_datagram(
+            Bytes::from_static(b"x"),
+            zmux::DatagramSendOptions::default(),
+            true,
+            p.now
+        ),
         Err(DatagramError::SequenceExhausted)
     ));
 }
 
 #[test]
 fn g4_native_rekey_expires_the_old_native_loss_source() {
-    use zmux::proto::frame::DatagramChannelKind::{Native, Record};
-    use zmux::proto::session::{DatagramLossSample, DatagramLossSourceExpired};
+    use zmux::__private::frame::DatagramChannelKind::{Native, Record};
+    use zmux::__private::session::{DatagramLossSample, DatagramLossSourceExpired};
 
     let mut p = pair(Some(MAX), Some(MAX));
     let sample = |now| DatagramLossSample {
@@ -831,15 +1006,15 @@ fn g4_native_rekey_expires_the_old_native_loss_source() {
 
 #[test]
 fn g4_native_original_keeps_session_and_flow_queue_charges() {
-    use zmux::proto::session::{DatagramDrop, DatagramError};
+    use zmux::__private::session::{DatagramDrop, DatagramError};
 
     for (slots, flow_bytes, session_bytes, other_flow) in
         [(1, 64, 64, false), (64, 4, 64, false), (64, 64, 4, true)]
     {
         let mut config = dgram_config();
-        config.datagram_stream_queue = Some(slots);
-        config.datagram_config_mut().stream_receive_bytes = Some(flow_bytes);
-        config.datagram_send_bytes = std::num::NonZeroUsize::new(session_bytes).unwrap();
+        config.datagram.stream_queue = Some(slots);
+        config.datagram.stream_receive_bytes = Some(flow_bytes);
+        config.datagram.send_bytes = std::num::NonZeroUsize::new(session_bytes).unwrap();
         let mut p = Pair::attached(config, dgram_config());
         p.a.set_pipe_channel(P0, Some(ID), MAX, MAX);
         p.b.set_pipe_channel(P0, Some(ID), MAX, MAX);
@@ -848,8 +1023,15 @@ fn g4_native_original_keeps_session_and_flow_queue_charges() {
         let stream = p.a.open(Dir::Bidi).unwrap();
         p.a.write(stream, b"open").unwrap();
         p.pump();
-        p.a.send_stream_datagram(stream, 0, Bytes::from_static(b"four"), true, p.now)
-            .unwrap();
+        p.a.try_send_stream_datagram(
+            stream,
+            0,
+            Bytes::from_static(b"four"),
+            zmux::DatagramSendOptions::default(),
+            true,
+            p.now,
+        )
+        .unwrap();
 
         let mut out = Vec::new();
         assert!(p.a.poll_channel(P0, &mut out, p.now));
@@ -860,9 +1042,21 @@ fn g4_native_original_keeps_session_and_flow_queue_charges() {
         );
         let send = |p: &mut Pair| {
             if other_flow {
-                p.a.send_datagram(Bytes::from_static(b"x"), true, p.now)
+                p.a.try_send_datagram(
+                    Bytes::from_static(b"x"),
+                    zmux::DatagramSendOptions::default(),
+                    true,
+                    p.now,
+                )
             } else {
-                p.a.send_stream_datagram(stream, 1, Bytes::from_static(b"x"), true, p.now)
+                p.a.try_send_stream_datagram(
+                    stream,
+                    1,
+                    Bytes::from_static(b"x"),
+                    zmux::DatagramSendOptions::default(),
+                    true,
+                    p.now,
+                )
             }
         };
         // Protected native submissions count at both scopes. Only
@@ -881,8 +1075,13 @@ fn g4_native_original_keeps_session_and_flow_queue_charges() {
 fn g4_native_delay_suspends_when_the_channel_has_no_room() {
     let mut p = pair(Some(MAX), Some(MAX));
     p.a.set_pipe_shaper(P0, Some(Box::new(FlowDelay)));
-    p.a.send_datagram(Bytes::from_static(b"wait for room"), true, p.now)
-        .unwrap();
+    p.a.try_send_datagram(
+        Bytes::from_static(b"wait for room"),
+        zmux::DatagramSendOptions::default(),
+        true,
+        p.now,
+    )
+    .unwrap();
     let mut out = Vec::new();
     p.a.poll_channel(P0, &mut out, p.now);
     assert!(out.is_empty());
@@ -915,7 +1114,7 @@ fn g4_native_delay_suspends_when_the_channel_has_no_room() {
 /// for the next datagram.
 #[test]
 fn an_expired_original_withdraws_its_native_plan() {
-    use zmux::proto::session::shaping::RuntimeReason;
+    use zmux::__private::session::shaping::RuntimeReason;
 
     let mut p = pair(Some(MAX), Some(MAX));
     p.a.set_pipe_shaper(P0, Some(Box::new(FlowDelay)));
@@ -923,7 +1122,7 @@ fn an_expired_original_withdraws_its_native_plan() {
         deadline: Some(zmux::DatagramDeadline::At(p.now + Duration::from_millis(1))),
         ..Default::default()
     };
-    p.a.send_datagram_with(Bytes::from_static(b"late"), options, true, p.now)
+    p.a.try_send_datagram(Bytes::from_static(b"late"), options, true, p.now)
         .unwrap();
     let mut out = Vec::new();
     p.a.poll_channel(P0, &mut out, p.now);
@@ -931,8 +1130,13 @@ fn an_expired_original_withdraws_its_native_plan() {
 
     p.now += Duration::from_millis(1);
     p.a.handle_timeout(p.now);
-    p.a.send_datagram(Bytes::from_static(b"next"), true, p.now)
-        .unwrap();
+    p.a.try_send_datagram(
+        Bytes::from_static(b"next"),
+        zmux::DatagramSendOptions::default(),
+        true,
+        p.now,
+    )
+    .unwrap();
     p.a.poll_channel(P0, &mut out, p.now);
     let expired = RuntimeReason::ApplicationExpired as usize;
     assert_eq!(p.a.shaping_stats().runtime_reasons[expired], 1);
@@ -950,23 +1154,38 @@ fn an_expired_original_withdraws_its_native_plan() {
 /// overflow; no queued original is dropped for it.
 #[test]
 fn an_oversized_datagram_beside_a_native_submission_evicts_nothing() {
-    use zmux::proto::session::{DatagramDrop, DatagramError};
+    use zmux::__private::session::{DatagramDrop, DatagramError};
 
     let mut config = dgram_config();
-    config.datagram_send_bytes = std::num::NonZeroUsize::new(100).unwrap();
+    config.datagram.send_bytes = std::num::NonZeroUsize::new(100).unwrap();
     let mut p = Pair::attached(config, dgram_config());
     p.a.set_pipe_channel(P0, Some(ID), MAX, MAX);
     p.b.set_pipe_channel(P0, Some(ID), MAX, MAX);
     p.pump();
-    p.a.send_datagram(Bytes::from(vec![1; 50]), true, p.now)
-        .unwrap();
+    p.a.try_send_datagram(
+        Bytes::from(vec![1; 50]),
+        zmux::DatagramSendOptions::default(),
+        true,
+        p.now,
+    )
+    .unwrap();
     let mut out = Vec::new();
     assert!(p.a.poll_channel(P0, &mut out, p.now));
     assert_eq!(out.len(), 1);
-    p.a.send_datagram(Bytes::from(vec![2; 40]), true, p.now)
-        .unwrap();
+    p.a.try_send_datagram(
+        Bytes::from(vec![2; 40]),
+        zmux::DatagramSendOptions::default(),
+        true,
+        p.now,
+    )
+    .unwrap();
     assert_eq!(
-        p.a.send_datagram(Bytes::from(vec![3; 120]), true, p.now),
+        p.a.try_send_datagram(
+            Bytes::from(vec![3; 120]),
+            zmux::DatagramSendOptions::default(),
+            true,
+            p.now
+        ),
         Err(DatagramError::Dropped(DatagramDrop::QueueOverflow))
     );
     assert_eq!(p.a.datagram_stats().drops.queue_overflow, 1);
@@ -1018,8 +1237,13 @@ fn a_native_unit_reserves_and_returns_its_head_padding() {
 
     let mut out = Vec::new();
     let hold = |p: &mut Pair, out: &mut Vec<_>| {
-        p.a.send_datagram(Bytes::from_static(b"unit"), true, p.now)
-            .unwrap();
+        p.a.try_send_datagram(
+            Bytes::from_static(b"unit"),
+            zmux::DatagramSendOptions::default(),
+            true,
+            p.now,
+        )
+        .unwrap();
         assert!(p.a.poll_channel(P0, out, p.now));
         assert!(out.is_empty());
     };

@@ -50,14 +50,22 @@ async fn the_write_overhead_reaches_the_shaper_factory() {
             Some(Box::new(Seen(s.clone(), Vec::new())) as Box<dyn Shaper>)
         });
         let mut config = Config::default();
-        config.shaper = Some(factory);
+        config.shaping.shaper = Some(factory);
         let (a, b) = tokio::io::duplex(1 << 16);
-        let server = tokio::spawn(Session::accept(PipeIo::new(b), Config::default()));
-        let client = Session::connect(PipeIo::new(a).with_write_overhead(29), config)
-            .await
-            .unwrap();
+        let server = tokio::spawn(Session::start(
+            PipeIo::new(b),
+            zmux::Role::Server,
+            Config::default(),
+        ));
+        let client = Session::start(
+            PipeIo::new(a).with_write_overhead(29),
+            zmux::Role::Client,
+            config,
+        )
+        .await
+        .unwrap();
         let server = server.await.unwrap().unwrap();
-        let (mut send, _recv) = client.open_bi().await.unwrap();
+        let (mut send, _recv) = client.open_bi(None).await.unwrap();
         send.write_all(&[7; 200_000]).await.unwrap();
         send.finish().unwrap();
         let (_s, mut r) = server.accept_bi().await.unwrap();
@@ -89,13 +97,20 @@ async fn pipe_stats_start_native_sampling_on_explicit_read() {
             })
         });
     let (client, server) = tokio::join!(
-        Session::connect(io, Config::default()),
-        Session::accept(PipeIo::new(b), Config::default()),
+        Session::start(io, zmux::Role::Client, Config::default()),
+        Session::start(PipeIo::new(b), zmux::Role::Server, Config::default()),
     );
     let client = client.unwrap();
     let server = server.unwrap();
     assert_eq!(calls.load(Relaxed), 0);
-    assert!(server.pipe_stats().remove(0).carrier_sample.is_none());
+    assert!(
+        server
+            .observation()
+            .pipe_stats()
+            .remove(0)
+            .carrier_sample
+            .is_none()
+    );
 
     let pipe = client.pipes().remove(0);
     assert!(pipe.stats().unwrap().carrier_sample.is_none());
@@ -128,12 +143,16 @@ async fn receive_only_pipes_never_register_or_query() {
 
     tokio::time::timeout(LIMIT, async {
         let mut cfg = Config::default();
-        cfg.session_policy.limits.steady_attachments = 4;
-        cfg.pipe_auth = PipeAuth::psk([7; 32]).with_end_to_end();
+        cfg.multipath.steady_attachments = 4;
+        cfg.multipath.pipe_auth = PipeAuth {
+            psk: Some(zmux::JoinSecret::new([7; 32])),
+            end_to_end: true,
+            ..Default::default()
+        };
         let listener = Listener::new(cfg.clone(), ListenerConfig::default()).unwrap();
         let (a, b) = tokio::io::duplex(65536);
         let (client, setup) = tokio::join!(
-            Session::connect(PipeIo::new(a), cfg),
+            Session::start(PipeIo::new(a), zmux::Role::Client, cfg),
             listener.handle_pipe(PipeIo::new(b), PipeHint::default()),
         );
         setup.unwrap();

@@ -12,7 +12,7 @@ use std::time::{Duration, Instant};
 
 use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
 use tokio::sync::{mpsc, oneshot};
-use zmux::proto::frame::{ConnectionClose, Frame, Frames, Gates};
+use zmux::__private::frame::{ConnectionClose, Frame, Frames, Gates};
 use zmux::{ClockDomain, Config, MonotonicClock, VarInt};
 
 const WATCHDOG: Duration = Duration::from_secs(30);
@@ -62,7 +62,7 @@ fn config() -> Config {
     // Keep handshake, handoff and linger deadlines out of the scenario.
     // The real-time watchdog only detects a stalled test.
     let mut config = Config::default();
-    config.clock_domain = ClockDomain::with_source(StoppedClock(Instant::now()));
+    config.runtime.clock_domain = ClockDomain::with_source(StoppedClock(Instant::now()));
     config.test_hooks().no_first_ping = true;
     config
 }
@@ -117,7 +117,7 @@ impl AsyncRead for Reader {
     }
 }
 
-impl zmux::blocking::RecordRead for Reader {
+impl zmux::blocking::adapter::RecordRead for Reader {
     fn next_len(&mut self, _: &mut [u8; 16]) -> io::Result<Option<usize>> {
         self.pending = self.wire.blocking_recv();
         self.read_end.eof = self.pending.is_none();
@@ -303,25 +303,27 @@ async fn the_peer_close_and_the_carrier_end_do_not_abort_the_local_close() {
         let (scenario, (client_read, client_write), (server_read, server_write)) = Scenario::new();
         let config = config();
         let (client, server) = tokio::try_join!(
-            zmux::Session::connect(
+            zmux::Session::start(
                 zmux::PipeIo::from_halves(client_read, client_write).records(),
+                zmux::Role::Client,
                 config.clone()
             ),
-            zmux::Session::accept(
+            zmux::Session::start(
                 zmux::PipeIo::from_halves(server_read, server_write).records(),
+                zmux::Role::Server,
                 config
             ),
         )
         .unwrap();
 
         let local = tokio::spawn(async move {
-            client.close_with_error(LOCAL_CLOSE.0, LOCAL_CLOSE.1).await;
+            client.close(LOCAL_CLOSE.0, LOCAL_CLOSE.1).await;
             client.closed().await;
         });
         let (close, should_close) = oneshot::channel();
         let peer = tokio::spawn(async move {
             should_close.await.unwrap();
-            server.close_with_error(PEER_CLOSE.0, PEER_CLOSE.1).await;
+            server.close(PEER_CLOSE.0, PEER_CLOSE.1).await;
         });
         scenario
             .check(|| close.send(()).unwrap(), async { local.await.unwrap() })
@@ -346,11 +348,15 @@ async fn blocking_peer_close_and_carrier_end_do_not_abort_the_local_close() {
         let (done, closed) = oneshot::channel();
         let (peer_done, peer_closed) = oneshot::channel();
         let peer = std::thread::spawn(move || {
-            let server = Session::accept(PipeIo::records(server_read, server_write), peer_config)
-                .expect("the peer established its session");
+            let server = Session::start(
+                PipeIo::records(server_read, server_write),
+                zmux::Role::Server,
+                peer_config,
+            )
+            .expect("the peer established its session");
             peer_ready.send(()).unwrap();
             should_close.blocking_recv().unwrap();
-            server.close_with_error(PEER_CLOSE.0, PEER_CLOSE.1);
+            server.close(PEER_CLOSE.0, PEER_CLOSE.1);
             let _ = peer_done.send(());
         });
         let local = std::thread::spawn(move || {
@@ -359,13 +365,13 @@ async fn blocking_peer_close_and_carrier_end_do_not_abort_the_local_close() {
                     shutdown.store(true, Relaxed);
                 }
             });
-            let client = Session::connect(pipe, client_config)
+            let client = Session::start(pipe, zmux::Role::Client, client_config)
                 .expect("the local endpoint established its session");
             // Receiving the peer's parameters can establish the client before its
             // writer builds the first record. Wait until the peer has consumed
             // our parameters so the close gate cannot hold up its handshake.
             peer_established.blocking_recv().unwrap();
-            client.close_with_error(LOCAL_CLOSE.0, LOCAL_CLOSE.1);
+            client.close(LOCAL_CLOSE.0, LOCAL_CLOSE.1);
             client.closed().unwrap();
             let _ = done.send(());
         });

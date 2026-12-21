@@ -11,11 +11,12 @@ use std::hint::black_box;
 use std::time::Duration;
 
 use criterion::{BenchmarkId, Criterion, Throughput, criterion_group, criterion_main};
-use zmux::proto::frame::{
+use zmux::__private::frame::Gates;
+use zmux::__private::frame::{
     Frame, MaxStreamData, PipeAck, PipeAckEntry, Priority, PriorityUpdate, Stream, StreamHeader,
 };
-use zmux::proto::record::{Event, RecordBuilder, RecordReader};
-use zmux::proto::{Gates, varint};
+use zmux::__private::record::{Event, RecordBuilder, RecordReader};
+use zmux::__private::varint;
 
 fn stream_frames(c: &mut Criterion) {
     let mut g = c.benchmark_group("stream");

@@ -44,11 +44,8 @@ pub(super) struct EarlyState {
 }
 
 /// What became of a session's early data
-#[cfg_attr(
-    feature = "tokio",
-    doc = " ([`Session::early_data`](crate::Session#method.early_data))."
-)]
-#[cfg_attr(not(feature = "tokio"), doc = " (`Session::early_data`).")]
+#[cfg_attr(feature = "tokio", doc = " (`SessionInfo::early_data`).")]
+#[cfg_attr(not(feature = "tokio"), doc = " (`SessionInfo::early_data`).")]
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash)]
 #[non_exhaustive]
 pub enum EarlyDataState {
@@ -108,7 +105,7 @@ impl SessionCore {
     /// carrier resumption context bound to a plain QMux peer.
     pub fn assume_remembered(&mut self, remembered: &TransportParameters) -> bool {
         if !remembered.is_plain_qmux()
-            || !self.config.early_data.carrier_early_data
+            || !self.config.security.early_data.carrier_early_data
             || self.state != State::Establishing
             || self.stats.bytes_sent > 0
         {
@@ -147,7 +144,7 @@ impl SessionCore {
     /// own early data. Call it before anything is written on that pipe, and
     /// tell the verdict with [`SessionCore::carrier_early_data_settled`]:
     /// after a rejection the parameters count as unsent and are written
-    /// again, first (SPEC.md Section 6.1.2). Returns whether the session
+    /// again, first. Returns whether the session
     /// treats its first bytes so; [`SessionCore::assume_remembered`] does
     /// this too.
     pub fn carrier_early_parameters(&mut self) -> bool {
@@ -166,7 +163,7 @@ impl SessionCore {
 
     /// Keeps the stored part of the peer's parameters (on establishment).
     pub(super) fn keep_to_remember(&mut self, tp: &TransportParameters) {
-        if self.config.early_data.carrier_early_data && tp.is_plain_qmux() {
+        if self.config.security.early_data.carrier_early_data && tp.is_plain_qmux() {
             self.early_state().remember = Some(stored(tp));
         }
     }
@@ -289,6 +286,7 @@ impl SessionCore {
         }
         // The bootstrap pipe starts again with the parameters.
         self.early_state().starts += 1;
+        self.params_written = false;
         let rtt = self.initial_rtt(0);
         if let Some(i) = self.att_index(0) {
             let framing = self.atts.at(i).out().map(OutPipe::framing);
@@ -323,7 +321,7 @@ impl SessionCore {
 
     /// Whether the configuration allows carrier early data.
     pub fn carrier_early_data_allowed(&self) -> bool {
-        self.config.early_data.carrier_early_data
+        self.config.security.early_data.carrier_early_data
     }
 
     /// Server side: data arriving now is carrier early data (`true`) until
@@ -342,13 +340,14 @@ impl SessionCore {
     /// whatever followed the handshake.
     pub fn is_replayable(&self, key: super::StreamKey) -> bool {
         self.streams.get(key).is_some_and(|s| s.replayable)
+            || self.streams.ended(key).is_some_and(|e| e.replayable)
     }
 
     /// Server side, with [`SessionCore::set_carrier_early_data`]: the
     /// carrier's evidence that it accepted the early data and bound it to a
     /// plain QMux resumption context (`true`), or not (`false`, the
     /// default: an unknown context). Without it, carrier early data carries
-    /// no application frame (SPEC.md Section 6.1).
+    /// no application frame.
     pub fn set_carrier_early_context(&mut self, plain_qmux: bool) {
         if plain_qmux || self.early.is_some() {
             self.early_state().carrier_in_plain = plain_qmux;
@@ -363,7 +362,7 @@ impl SessionCore {
     /// Whether `frame`, read now, is refused as carrier early data: other
     /// than the parameters, padding, `QX_PING` and `CONNECTION_CLOSE`, only
     /// STREAM from a plain QMux peer, in early data bound to a plain QMux
-    /// resumption context (SPEC.md Section 6.1). A misplaced `PIPE_QUALITY`
+    /// resumption context. A misplaced `PIPE_QUALITY`
     /// is discarded unread.
     pub(super) fn refused_early(&self, frame: &crate::proto::frame::Frame<'_>) -> bool {
         use crate::proto::frame::Frame;
@@ -411,6 +410,7 @@ impl SessionCore {
     /// Whether early data may be sent now: before the peer's parameters.
     pub(super) fn early_open(&self) -> bool {
         self.early.as_deref().is_some_and(|e| e.sending.is_some())
+            && !self.peer_ready()
             && self.state == State::Establishing
     }
 

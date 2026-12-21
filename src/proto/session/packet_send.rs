@@ -1,14 +1,12 @@
-//! The sending side of a packet stream (EXTENSIONS.md Section 12) in the
+//! The sending side of a packet stream in the
 //! core: the per-stream budget shared by the stream's queued datagrams and
 //! capsules, the stream's FIFO capsule queue, and the send counters.
 //!
 //! A capsule enters the queue from a try write (evictable) or a blocking
-//! write (kept until committed or withdrawn by its caller). The head moves
-//! whole into the stream's send buffer when nothing committed is unsent,
-//! or when what is unsent plus the head stays within one largest capsule
-//! and the buffer has room for it. The bytes the buffer holds unsent are
-//! therefore at most about one capsule, and the rest of the backlog is
-//! evictable, oldest first.
+//! write (kept until committed or withdrawn by its caller). A capsule
+//! commits once its first prefix enters the ordered stream. The remaining
+//! bytes stay in the same paid root and advance as logical room returns.
+//! Only uncommitted try entries can be evicted, oldest first.
 
 use std::collections::VecDeque;
 use std::time::Instant;
@@ -36,7 +34,7 @@ struct QueuedCapsule {
 /// How a blocking write's capsule left the queue.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) enum CapsuleOutcome {
-    /// Committed whole to the send buffer.
+    /// Committed to the ordered byte stream.
     Committed,
     /// Removed before its commit: expired, or the stream or session ended.
     Removed(PacketSendError),
@@ -68,6 +66,8 @@ pub(crate) struct PacketSendCounts {
 #[derive(Debug, Default)]
 pub(crate) struct PacketSend {
     queue: VecDeque<QueuedCapsule>,
+    /// Already committed to the FIFO, awaiting logical stream room.
+    suffix: Option<Chunk>,
     /// Payload bytes in `queue`.
     queued: usize,
     /// Committed capsules not yet entirely sent: the application offset of
@@ -86,7 +86,7 @@ pub(crate) struct PacketSend {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum PacketSent {
     Datagram,
-    /// Committed whole to the send buffer.
+    /// Committed to the ordered byte stream.
     Capsule,
     /// Queued as an evictable try entry.
     CapsuleQueued,
@@ -124,18 +124,12 @@ impl SessionCore {
     }
 
     fn packet_send(&self, key: StreamKey) -> Option<&PacketSend> {
-        self.streams
-            .get(key)?
-            .datagrams
-            .as_deref()?
-            .packet
-            .as_deref()
+        self.streams.datagrams(key)?.packet.as_deref()
     }
 
     fn packet_send_mut(&mut self, key: StreamKey) -> Option<&mut PacketSend> {
         self.streams
-            .get_mut(key)?
-            .datagrams
+            .datagram_slot(key)?
             .as_deref_mut()?
             .packet
             .as_deref_mut()
@@ -225,8 +219,8 @@ impl SessionCore {
             )
         } else {
             (
-                Some(self.config.datagram_send_queue),
-                Some(self.config.datagram_send_bytes.get()),
+                Some(self.config.datagram.send_queue),
+                Some(self.config.datagram.send_bytes.get()),
             )
         };
         slots.is_none_or(|n| items < n)
@@ -271,6 +265,7 @@ impl SessionCore {
         true
     }
 
+    #[cfg(any(test, all(feature = "tokio", not(loom))))]
     pub(super) fn make_packet_room(
         &mut self,
         key: Option<StreamKey>,
@@ -292,7 +287,16 @@ impl SessionCore {
                     Some(k) => self.stream_send_charge(k),
                     None => (d.held_send_items(), d.held_send_bytes()),
                 };
-                if self.packet_fits(scope, items, bytes, len) {
+                let pending = match scope {
+                    None => self.dgram().send.replacements(None),
+                    Some(k) => self
+                        .streams
+                        .get(k)
+                        .and_then(|s| s.id)
+                        .map(|id| self.dgram().send.replacements(Some(id)))
+                        .unwrap_or_default(),
+                };
+                if self.packet_fits(scope, items - pending.items, bytes - pending.bytes, len) {
                     break;
                 }
                 let d = self.dgram();
@@ -367,8 +371,7 @@ impl SessionCore {
         context: u64,
         payload: &Bytes,
         deadline: Option<Instant>,
-        blocking: bool,
-        max_packet: usize,
+        (max_packet, blocking, plan): (usize, bool, &mut crate::proto::memory::WritePlan),
     ) -> Result<PacketSent, DatagramError> {
         self.writable_part(key)
             .map_err(|_| DatagramError::ClosedStream)?;
@@ -376,7 +379,7 @@ impl SessionCore {
         let mut header = [0; capsule::MAX_HEADER];
         let width = capsule::datagram_header(context, payload.len(), &mut header);
         let data = self
-            .packet_storage(&header[..width], payload)
+            .packet_storage(&header[..width], payload, plan)
             .inspect_err(|_| self.packet_refused())?;
         if !self.make_packet_room(Some(key), payload.len(), true) {
             self.dgram_mut().stats.capsules_dropped_send.queue_overflow += 1;
@@ -444,25 +447,27 @@ impl SessionCore {
         &mut self,
         flow: (StreamKey, u64),
         data: Bytes,
-        options: super::DatagramSendOptions,
+        options: impl super::datagram::PacketSettings,
         policy: super::SendPolicy,
         allowed: bool,
         now: Instant,
-        (max_packet, blocking): (usize, bool),
+        shape: (usize, bool, &mut crate::proto::memory::WritePlan),
     ) -> Result<PacketSent, DatagramError> {
         let result = self
             .prepare_stream_packet(flow, data.len(), options, policy, now)
             .and_then(|(options, representation)| match representation {
-                super::PacketRepresentation::Capsule => self.queue_capsule(
-                    flow.0,
-                    flow.1,
-                    &data,
-                    options.deadline,
-                    blocking,
-                    max_packet,
-                ),
+                super::PacketRepresentation::Capsule => {
+                    self.queue_capsule(flow.0, flow.1, &data, options.deadline, shape)
+                }
                 super::PacketRepresentation::Datagram { stream_id, context } => self
-                    .queue_stream_packet(flow.0, (stream_id, context), data, options, allowed, true)
+                    .queue_stream_packet(
+                        flow.0,
+                        (stream_id, context),
+                        data,
+                        options,
+                        allowed,
+                        shape.2,
+                    )
                     .map(|()| PacketSent::Datagram),
             });
         self.count_packet_result(flow.0, &result);
@@ -531,9 +536,60 @@ impl SessionCore {
         true
     }
 
+    pub(super) fn capsule_pending(&self, key: StreamKey) -> bool {
+        self.packet_send(key).is_some_and(|p| p.suffix.is_some())
+    }
+
+    // The packet already pays for the root. Only the next segment and
+    // the logical prefix need admission. The suffix stays irrevocable.
+    fn stage_capsule(&mut self, key: StreamKey, data: &mut Chunk, room: u64) -> bool {
+        let n = crate::util::usize_sat(room).min(data.len());
+        if n == 0 {
+            self.wait_writable(key);
+            return false;
+        }
+        let epoch = self.current_budget_epoch();
+        let need = self
+            .streams
+            .send(key)
+            .expect("live sender")
+            .buf
+            .push_peak(0);
+        let mut prefix = data.slice(..n);
+        if self.streams.write_bytes(key, &mut prefix) != Some(true) {
+            self.wait_for_write_memory(key, epoch, need, true);
+            return false;
+        }
+        bytes::Buf::advance(data, n);
+        self.wrote(key, n, !data.is_empty());
+        true
+    }
+
+    fn stage_suffix(&mut self, key: StreamKey) -> bool {
+        let Some(mut data) = self.packet_send_mut(key).and_then(|p| p.suffix.take()) else {
+            return true;
+        };
+        let room = self.send_room(key);
+        self.stage_capsule(key, &mut data, room);
+        if !data.is_empty() {
+            self.packet_send_mut(key).unwrap().suffix = Some(data);
+            return false;
+        }
+        if let Some(send) = self.streams.send_mut(key)
+            && send.outcome == Some(super::stream::SendOutcome::Finished)
+        {
+            send.fin = true;
+            self.schedule(key);
+        }
+        true
+    }
+
     /// Moves the stream's queue heads into its send buffer while they may
     /// go, or empties the queue once the stream can no longer be written.
     pub(super) fn dispatch_capsules(&mut self, key: StreamKey) {
+        if !self.stage_suffix(key) {
+            return;
+        }
         loop {
             let Some(p) = self.packet_send(key) else {
                 return;
@@ -573,39 +629,30 @@ impl SessionCore {
             let send = self.writable_part(key).expect("checked above");
             let unsent = send.buf.len() + send.preamble_left as u64;
             let largest = p.largest as u64;
-            let fits = unsent == 0
-                || (unsent + len as u64 <= largest && self.send_room(key) >= len as u64);
-            if !fits {
-                // Woken when room appears or every unsent byte left.
+            let room = self.send_room(key);
+            if unsent != 0 && (unsent + len as u64 > largest || room < len as u64) {
                 let written = send.written;
                 self.wait_writable(key);
-                if let Some(send) = self.streams.send_mut(key) {
-                    send.wait_sent_through(written);
-                }
+                self.streams
+                    .send_mut(key)
+                    .unwrap()
+                    .wait_sent_through(written);
                 return;
             }
-            let epoch = self.current_budget_epoch();
-            let p = self.packet_send_mut(key).expect("queued capsule");
-            let mut e = p.remove(0);
+            let end = send.written + len as u64;
+            let mut e = self.packet_send_mut(key).unwrap().remove(0);
             let capacity = e.data.backing_capacity();
-            if !self
-                .streams
-                .write_bytes(key, &mut e.data)
-                .expect("checked writable")
-            {
-                let p = self.packet_send_mut(key).expect("queued capsule");
+            if !self.stage_capsule(key, &mut e.data, room) {
+                let p = self.packet_send_mut(key).unwrap();
                 p.queued += e.payload;
                 p.queue.push_front(e);
-                self.wait_for_write_memory(key, epoch);
                 return;
             }
-            self.wrote(key, len, false);
-            let end = self
-                .streams
-                .get(key)
-                .and_then(|s| s.send.as_ref())
-                .map_or(0, |s| s.written);
-            let p = self.packet_send_mut(key).expect("queued capsule");
+            let partial = !e.data.is_empty();
+            let p = self.packet_send_mut(key).unwrap();
+            if partial {
+                p.suffix = Some(e.data);
+            }
             p.committed.push_back((end, payload));
             p.counts.sent_capsules += 1;
             if let Some(id) = blocking {
@@ -615,6 +662,9 @@ impl SessionCore {
             d.capsule_remove(0, 0, capacity);
             d.stats.capsules_sent += 1;
             d.stats.capsule_bytes_sent += payload as u64;
+            if partial {
+                return;
+            }
         }
     }
 
@@ -664,6 +714,7 @@ impl SessionCore {
             items += p.committed.len();
             bytes += p.unsent();
             p.committed.clear();
+            p.suffix = None;
         }
         let d = self.dgram_mut();
         d.capsule_remove(items, bytes, freed);

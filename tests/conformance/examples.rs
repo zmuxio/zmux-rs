@@ -10,11 +10,12 @@
 use std::collections::BTreeMap;
 
 use serde_json::Value;
-use zmux::proto::frame::Frame;
-use zmux::proto::ident::{Classifier, Verdict};
-use zmux::proto::params::{Grease, TransportParameters};
-use zmux::proto::payload::{Flow, WirePreamble};
-use zmux::proto::{Gates, keys};
+use zmux::__private::frame::Frame;
+use zmux::__private::frame::Gates;
+use zmux::__private::ident::{Classifier, Verdict};
+use zmux::__private::keys;
+use zmux::__private::params::{Grease, TransportParameters};
+use zmux::__private::payload::{Flow, WirePreamble};
 
 use crate::corpus::read_records;
 use crate::model::FrameSpec;
@@ -107,7 +108,7 @@ fn example(id: &str) -> Vec<u8> {
 
 /// The frames of a single-record example.
 fn body(bytes: &[u8]) -> &[u8] {
-    let (size, width) = zmux::proto::varint::decode(bytes).unwrap();
+    let (size, width) = zmux::__private::varint::decode(bytes).unwrap();
     assert_eq!(bytes.len(), width + size as usize);
     &bytes[width..]
 }
@@ -162,7 +163,7 @@ fn examples_semantics() {
         ("datagram-session", Flow::Session, &b"ping\0"[..], 2),
     ] {
         let bytes = example(id);
-        let mut frames = zmux::proto::Frames::new(body(&bytes), EXAMPLE_GATES);
+        let mut frames = zmux::__private::frame::Frames::new(body(&bytes), EXAMPLE_GATES);
         if padding != 0 {
             assert!(matches!(frames.next(), Some(Ok(Frame::Padding(p))) if p.len == padding));
         }
@@ -188,27 +189,27 @@ fn key_schedule_vectors() {
     let nr: [u8; 16] = get("responder Session Nonce").try_into().unwrap();
     let secret = keys::session_secret(&ni, &nr, &[], &get(&psk_key));
     assert_eq!(to_hex(&secret), v["session_secret"]);
-    let one = zmux::proto::seal::SessionCrypto {
+    let one = zmux::__private::seal::SessionCrypto {
         suites: vec![1],
         groups: vec![2],
     };
-    let encoded = zmux::proto::seal::session_crypto(&one, &one).unwrap();
+    let encoded = zmux::__private::seal::session_crypto(&one, &one).unwrap();
     assert_eq!(
         to_hex(&encoded),
         v["session_crypto (Suite 1, Group 2 at each end)"]
     );
-    let suite = zmux::proto::seal::Suite::from_value(1).unwrap();
+    let suite = zmux::__private::seal::Suite::from_value(1).unwrap();
     for (role, row) in [
         (
-            zmux::proto::seal::JoinRole::Initiator,
+            zmux::__private::seal::JoinRole::Initiator,
             "join_psk_i, epoch 0, Suite 1",
         ),
         (
-            zmux::proto::seal::JoinRole::Responder,
+            zmux::__private::seal::JoinRole::Responder,
             "join_psk_r, epoch 0, Suite 1",
         ),
     ] {
-        let psk = zmux::proto::seal::derive_join_psk(suite, &secret, role, &encoded).unwrap();
+        let psk = zmux::__private::seal::derive_join_psk(suite, &secret, role, &encoded).unwrap();
         assert_eq!(to_hex(&psk), v[row]);
     }
 }

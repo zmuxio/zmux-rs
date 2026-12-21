@@ -40,6 +40,12 @@ struct Pool {
     streaming_low: [usize; CLASS_COUNT],
     /// A trim thread runs while the lists hold blocks.
     trimming: bool,
+    #[cfg(all(
+        feature = "test-hooks",
+        any(feature = "tokio", feature = "blocking"),
+        not(loom)
+    ))]
+    manual: usize,
 }
 
 impl Pool {
@@ -55,6 +61,12 @@ impl Pool {
             low: [0; CLASS_COUNT],
             streaming_low: [0; CLASS_COUNT],
             trimming: false,
+            #[cfg(all(
+                feature = "test-hooks",
+                any(feature = "tokio", feature = "blocking"),
+                not(loom)
+            ))]
+            manual: 0,
         }
     }
 
@@ -88,6 +100,14 @@ impl Pool {
 
     /// Whether the caller must start the trim thread.
     fn arm(&mut self) -> bool {
+        #[cfg(all(
+            feature = "test-hooks",
+            any(feature = "tokio", feature = "blocking"),
+            not(loom)
+        ))]
+        if self.manual != 0 {
+            return false;
+        }
         !std::mem::replace(&mut self.trimming, true)
     }
 
@@ -223,13 +243,42 @@ impl Pool {
 
 /// A shared pool may purge additional entries. A pressured budget must
 /// not disable reuse for unrelated endpoints.
-pub(crate) fn reclaim() {
+#[cfg(all(
+    feature = "test-hooks",
+    any(feature = "tokio", feature = "blocking"),
+    not(loom)
+))]
+pub(crate) fn manual_trim() -> impl Drop {
+    struct Guard;
+    impl Drop for Guard {
+        fn drop(&mut self) {
+            let mut pool = POOL
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            pool.pressure(true);
+            pool.pressure(false);
+            pool.manual -= 1;
+        }
+    }
+    let mut pool = POOL
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    pool.manual += 1;
+    pool.pressure(true);
+    pool.pressure(false);
+    Guard
+}
+
+pub(crate) fn reclaim_idle() {
     let mut pool = POOL
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner);
     pool.pressure(true);
     pool.pressure(false);
-    drop(pool);
+}
+
+pub(crate) fn reclaim() {
+    reclaim_idle();
     super::session::storage_pressure(true);
     super::memory::storage_pressure(true);
     super::session::storage_pressure(false);
@@ -261,6 +310,14 @@ fn start_trim() {
             loop {
                 std::thread::sleep(TRIM_PERIOD);
                 let Ok(mut pool) = POOL.lock() else { return };
+                #[cfg(all(
+                    feature = "test-hooks",
+                    any(feature = "tokio", feature = "blocking"),
+                    not(loom)
+                ))]
+                if pool.manual != 0 {
+                    continue;
+                }
                 if !pool.trim() {
                     pool.trimming = false;
                     return;

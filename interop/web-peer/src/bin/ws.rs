@@ -66,23 +66,27 @@ async fn server(addr: &str) {
 async fn client(addr: &str, authed: bool) {
     let mut options = zmux_websocket::Options::default();
     if authed {
-        options = options.with_carrier_credential(Arc::new(common::auth(KEY)));
+        options = options.with_credential(Arc::new(common::auth(KEY)));
     }
     let url = format!("wss://{addr}/zmux");
     let tls = common::tls_connector(b"http/1.1");
-    let session =
-        match zmux_websocket::connect_tls(url.as_str(), &tls, &options, zmux::Config::default())
+    let session = match async {
+        let pipe = zmux_websocket::dial_tls(url.as_str(), &tls, &options)
             .await
-        {
-            Ok(s) => s,
-            Err(e) => {
-                println!("REFUSED {e}");
-                return;
-            }
-        };
+            .map_err(|e| zmux::ConnectError::Io(Arc::new(e)))?;
+        zmux::Session::start(pipe, zmux::Role::Client, zmux::Config::default()).await
+    }
+    .await
+    {
+        Ok(s) => s,
+        Err(e) => {
+            println!("REFUSED {e}");
+            return;
+        }
+    };
     match common::ping(&session).await {
         Ok(got) => println!("OK {got}"),
         Err(e) => println!("REFUSED {e}"),
     }
-    session.close().await;
+    session.close(zmux::VarInt::ZERO, b"").await;
 }

@@ -2,7 +2,7 @@
 //! send queue, the session receive queue and each stream's receive queue
 //! record when each datagram was queued; the sojourn of the datagram that
 //! leaves decides whether it is dropped instead
-//! ([`Config::datagram_queue_delay`](super::Config::datagram_queue_delay)).
+//! (`DatagramConfig::queue_delay`).
 
 use std::time::{Duration, Instant};
 
@@ -11,7 +11,7 @@ use std::time::{Duration, Instant};
 const INTERVAL: Duration = Duration::from_millis(100);
 
 /// The default target of the datagram queues
-/// ([`Config::datagram_queue_delay`](super::Config::datagram_queue_delay)): 20 ms.
+/// (`DatagramConfig::queue_delay`): 20 ms.
 pub(super) const DEFAULT_DATAGRAM_QUEUE_DELAY: Duration = Duration::from_millis(20);
 
 /// The CoDel state of one datagram queue (RFC 8289, Section 5): a datagram

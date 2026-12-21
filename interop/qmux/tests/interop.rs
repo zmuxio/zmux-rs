@@ -44,10 +44,13 @@ use moq_net::transport::{
 use qmux::transport::Stream as QmuxTransport;
 use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
 use tokio::net::{TcpListener, TcpStream};
-use zmux::proto::frame::Frame;
-use zmux::proto::params::RawParameters;
-use zmux::proto::{Event, Gates, RecordReader, TransportParameters};
 use zmux::{PipeIo, SessionError, StreamError, VarInt};
+use zmux::__private::frame::Frame;
+use zmux::__private::params::RawParameters;
+use zmux::{TransportParameters};
+use zmux::__private::record::Event;
+use zmux::__private::frame::Gates;
+use zmux::__private::record::RecordReader;
 
 /// The bound of every run; a hang is a bug.
 const RUN_TIMEOUT: Duration = Duration::from_secs(60);
@@ -206,9 +209,9 @@ where
 
 async fn zmux_establish(io: PipeIo, zmux_client: bool) -> zmux::Session {
     let s = if zmux_client {
-        zmux::Session::connect(io, zmux_config()).await
+        zmux::Session::start(io, zmux::Role::Client, zmux_config()).await
     } else {
-        zmux::Session::accept(io, zmux_config()).await
+        zmux::Session::start(io, zmux::Role::Server, zmux_config()).await
     };
     s.expect("zmux establishment")
 }
@@ -347,7 +350,7 @@ async fn zmux_drives(z: &zmux::Session, q: &qmux::Session) {
     // 1. Bidirectional stream: 4 MiB echoed while it is being sent.
     let data = zmux::Chunk::from(pattern_vec(BULK, 1));
     let zmux_side = async {
-        let (mut send, mut recv) = z.open_bi().await.unwrap();
+        let (mut send, mut recv) = z.open_bi(None).await.unwrap();
         let writer = async {
             send.write_chunk(data.clone()).await.unwrap();
             send.finish().unwrap();
@@ -372,7 +375,7 @@ async fn zmux_drives(z: &zmux::Session, q: &qmux::Session) {
     // 2. Unidirectional stream, answered on a unidirectional stream.
     let data = zmux::Chunk::from(pattern_vec(UNI_BULK, 2));
     let zmux_side = async {
-        let mut send = z.open_uni().await.unwrap();
+        let mut send = z.open_uni(None).await.unwrap();
         send.write_chunk(data.clone()).await.unwrap();
         send.finish().unwrap();
         let mut back = z.accept_uni().await.unwrap();
@@ -394,7 +397,7 @@ async fn zmux_drives(z: &zmux::Session, q: &qmux::Session) {
     // 3. RESET_STREAM from zmux, after data the peer has partly read.
     let (seen_tx, seen_rx) = tokio::sync::oneshot::channel();
     let zmux_side = async {
-        let (mut send, mut recv) = z.open_bi().await.unwrap();
+        let (mut send, mut recv) = z.open_bi(None).await.unwrap();
         send.write_chunk(zmux::Chunk::from(pattern_vec(100_000, 3)))
             .await
             .unwrap();
@@ -420,7 +423,7 @@ async fn zmux_drives(z: &zmux::Session, q: &qmux::Session) {
 
     // 4. STOP_SENDING from zmux while the peer writes.
     let zmux_side = async {
-        let (mut send, mut recv) = z.open_bi().await.unwrap();
+        let (mut send, mut recv) = z.open_bi(None).await.unwrap();
         send.write_all(b"x").await.unwrap();
         send.finish().unwrap();
         zmux_read_at_least(&mut recv, 64 * 1024).await;
@@ -474,7 +477,7 @@ async fn qmux_drives(z: &zmux::Session, q: &qmux::Session) {
     let zmux_side = async {
         let mut recv = z.accept_uni().await.unwrap();
         let got = recv.read_to_end(2 * UNI_BULK).await.unwrap();
-        let mut send = z.open_uni().await.unwrap();
+        let mut send = z.open_uni(None).await.unwrap();
         send.write_chunk(got.into()).await.unwrap();
         send.finish().unwrap();
     };
@@ -537,7 +540,7 @@ async fn qmux_drives(z: &zmux::Session, q: &qmux::Session) {
 /// `QX_PING` and DATAGRAM, both ways.
 async fn pings_and_datagrams(z: &zmux::Session, q: &qmux::Session) {
     // zmux's QX_PING request, answered by the peer.
-    let rtt = z.ping().await.unwrap();
+    let rtt = z.observation().ping().await.unwrap();
     assert!(rtt < Duration::from_secs(5));
     // The peer's RTT probe (every 20 ms), answered by zmux.
     let mut waited = Duration::ZERO;
@@ -546,14 +549,15 @@ async fn pings_and_datagrams(z: &zmux::Session, q: &qmux::Session) {
         tokio::time::sleep(Duration::from_millis(10)).await;
         waited += Duration::from_millis(10);
     }
-    let size = z.max_datagram_size().expect("the peer accepts DATAGRAM");
+    let size = z.max_datagram_payload().expect("the peer accepts DATAGRAM");
     assert!(size >= 1000, "{size}");
     let d = pattern(1000, 11);
-    z.send_datagram(d.clone()).unwrap();
+    z.try_send_datagram(d.clone(), zmux::DatagramSendOptions::default())
+        .unwrap();
     assert_eq!(q.recv_datagram().await.unwrap(), d);
     let d = pattern(q.max_datagram_size().min(1200), 12);
     q.send_datagram(d.clone(), SendOptions::default()).unwrap();
-    assert_eq!(z.read_datagram().await.unwrap(), d);
+    assert_eq!(z.receive_datagram().await.unwrap(), d);
 }
 
 async fn close(z: &zmux::Session, q: &qmux::Session, closer: Closer) {
@@ -875,10 +879,10 @@ async fn scenario(carrier: Carrier, zmux_client: bool, closer: Closer) {
         let pair = establish(carrier, zmux_client).await;
         let (z, q) = (&pair.zmux, &pair.qmux);
         assert!(
-            z.is_plain_qmux_peer(),
+            z.info().is_plain_qmux_peer,
             "the qmux crate not detected as plain"
         );
-        assert_eq!(z.multipath(), zmux::Multipath::Off);
+        assert_eq!(z.info().multipath, zmux::Multipath::Off);
         zmux_drives(z, q).await;
         qmux_drives(z, q).await;
         pings_and_datagrams(z, q).await;
@@ -932,14 +936,14 @@ async fn early_data_requires_carrier_resumption() {
     tokio::time::timeout(RUN_TIMEOUT, async {
         let (client, server) = tokio::io::duplex(256 * 1024);
         let mut cfg = zmux_config();
-        cfg.early_data = zmux::EarlyData::default().with_carrier_early_data(true);
+        cfg.security.early_data = zmux::EarlyData::default().with_carrier_early_data(true);
         let (client, peer) = tokio::join!(
-            zmux::Session::connect(PipeIo::new(client), cfg),
+            zmux::Session::start(PipeIo::new(client), zmux::Role::Client, cfg),
             qmux_establish(server, true),
         );
         let client = client.unwrap();
-        assert!(client.is_plain_qmux_peer());
-        assert_eq!(client.early_data(), zmux::EarlyDataState::NotSent);
+        assert!(client.info().is_plain_qmux_peer);
+        assert_eq!(client.info().early_data, zmux::EarlyDataState::NotSent);
         zmux_drives(&client, &peer).await;
     })
     .await

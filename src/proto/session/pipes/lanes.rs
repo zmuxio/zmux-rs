@@ -106,8 +106,8 @@ impl LaneTx {
     }
 
     /// One past the send-order number of byte `pos - 1` of the lane, the
-    /// byte from whose arrival the peer counts the entry's ACK Delay
-    /// (MULTIPATH.md Section 6.2); `None` outside the map.
+    /// byte from whose arrival the peer counts the entry's ACK Delay;
+    /// `None` outside the map.
     fn top(&self, pos: u64) -> Option<u64> {
         self.segs
             .iter()
@@ -176,6 +176,9 @@ pub(crate) struct OutLane {
     unsent: u64,
     /// Bytes of its batch that the carrier stream has not taken yet.
     writing: u64,
+    // Bytes following the last reliable record in this batch. Compare with
+    // the existing remaining-byte count only when the session ends.
+    reliable_tail: u64,
     /// Since when the carrier stream refuses bytes it was given (its write
     /// stall).
     refused_since: Option<Instant>,
@@ -443,6 +446,7 @@ impl OutLanes {
             writable: true,
             unsent: 0,
             writing: 0,
+            reliable_tail: 0,
             refused_since: None,
             shutdown_reported: false,
             out_closed: false,
@@ -654,10 +658,16 @@ impl OutLanes {
         self.zero_unsent + self.lanes.iter().map(|l| l.unsent).sum::<u64>()
     }
 
+    /// A nonzero lane still holds part of a reliable record.
+    pub(crate) fn reliable_pending(&self) -> bool {
+        self.lanes.iter().any(|l| l.writing > l.reliable_tail)
+    }
+
     /// Lane `n` (not 0) was handed a batch of `bytes`.
-    pub(crate) fn set_writing(&mut self, n: u64, bytes: u64) {
+    pub(crate) fn set_writing(&mut self, n: u64, bytes: u64, reliable_tail: u64) {
         if let Some(l) = self.get_mut(n) {
             l.writing = bytes;
+            l.reliable_tail = reliable_tail;
         }
     }
 
@@ -924,7 +934,7 @@ impl OutLane {
     }
 
     #[inline]
-    pub(crate) fn writable(&self) -> bool {
+    pub(crate) fn is_writable(&self) -> bool {
         self.writable
     }
 

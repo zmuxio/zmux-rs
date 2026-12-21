@@ -1,6 +1,6 @@
 //! A join that names the Locator of a session the listener presented but has
-//! not registered yet (SPEC.md Section 6.1, after carrier handshake
-//! completion rule 4): the client has the parameters, and so the Locator,
+//! not registered yet:
+//! the client has the parameters, and so the Locator,
 //! while the server has not read the first record of pipe 0. The join waits
 //! for the session's registration and then joins; it is refused at once when
 //! the presentation is dropped, and fails at its timeout when the session is
@@ -27,11 +27,15 @@ const JOIN_TIMEOUT: Duration = Duration::from_secs(60);
 
 fn config(domain: Option<&ClockDomain>) -> Config {
     let mut c = Config::default();
-    c.session_policy.limits.steady_attachments = 4;
-    c.pipe_auth = PipeAuth::psk(*b"pending-locator-psk-0123456789ab").with_end_to_end();
-    c.join_timeout = JOIN_TIMEOUT;
+    c.multipath.steady_attachments = 4;
+    c.multipath.pipe_auth = PipeAuth {
+        psk: Some(zmux::JoinSecret::new(*b"pending-locator-psk-0123456789ab")),
+        end_to_end: true,
+        ..Default::default()
+    };
+    c.timeouts.join_timeout = JOIN_TIMEOUT;
     if let Some(d) = domain {
-        c.clock_domain = d.clone();
+        c.runtime.clock_domain = d.clone();
     }
     c
 }
@@ -123,7 +127,8 @@ async fn held_join(
     let mut limits = ListenerConfig::default();
     // Pipe 0's own bounds do not end it first.
     limits.limits.first_record_timeout = Duration::from_secs(3600);
-    limits.handshake_timeout = Duration::from_secs(3600);
+    limits.limits.handshake_timeout = Some(Duration::from_secs(3600));
+    limits.limits.pending_join_timeout = JOIN_TIMEOUT;
     let listener = Listener::new(config(Some(domain)), limits).unwrap();
     let (client0, server0) = tokio::io::duplex(1 << 16);
     let gate = Gate::new();
@@ -137,7 +142,7 @@ async fn held_join(
         let _ = l.handle_pipe(io, PipeHint::default()).await;
     });
     // The client establishes on the presented parameters alone.
-    let client = Session::connect(PipeIo::new(client0), config(None))
+    let client = Session::start(PipeIo::new(client0), zmux::Role::Client, config(None))
         .await
         .unwrap();
     let (client1, server1) = tokio::io::duplex(1 << 16);
@@ -147,7 +152,7 @@ async fn held_join(
             .await
     });
     let pipe = client
-        .test_begin_join(PipeIo::new(client1), PipeOptions::new())
+        .test_begin_join(PipeIo::new(client1), &PipeOptions::new())
         .unwrap();
     (gate, pipe, client, listener, serving)
 }
@@ -158,7 +163,7 @@ async fn join_waits(listener: &Listener, pipe: &zmux::Pipe) {
     tokio::select! {
         biased;
         () = listener.joins_waiting(1) => {}
-        r = pipe.joined() => panic!("the join ended before the session registered: {r:?}"),
+        r = pipe.wait_joined() => panic!("the join ended before the session registered: {r:?}"),
     }
 }
 
@@ -171,10 +176,10 @@ async fn a_join_before_registration_joins_once_registered() {
         join_waits(&listener, &pipe).await;
         gate.open(Opened::Through);
         let server = listener.accept().await.unwrap();
-        pipe.joined().await.unwrap();
+        pipe.wait_joined().await.unwrap();
         assert_eq!(listener.stats().joins, 1);
         drop(server);
-        client.close().await;
+        client.close(zmux::VarInt::ZERO, b"").await;
     })
     .await
     .expect("in time");
@@ -190,7 +195,7 @@ async fn a_join_for_a_dropped_presentation_is_refused_at_once() {
         join_waits(&listener, &pipe).await;
         gate.open(Opened::End);
         serving.await.unwrap();
-        assert!(pipe.joined().await.is_err());
+        assert!(pipe.wait_joined().await.is_err());
         assert_eq!(listener.stats().joins, 0);
         drop(client);
     })
@@ -210,7 +215,7 @@ async fn a_join_for_a_session_never_confirmed_fails_at_its_timeout() {
         join_waits(&listener, &pipe).await;
         while timers.recv().await.unwrap() != deadline {}
         clock.advance(JOIN_TIMEOUT);
-        assert!(pipe.joined().await.is_err());
+        assert!(pipe.wait_joined().await.is_err());
         assert_eq!(listener.stats().joins, 0);
         drop((gate, client));
     })

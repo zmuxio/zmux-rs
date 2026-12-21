@@ -952,8 +952,8 @@
       "zmux_sends": "when peer-reported receive quality is enabled",
       "spec": "MULTIPATH.md#6.7",
       "id": {
-        "value": 235374176,
-        "hex": "0x0e078660"
+        "value": 509537998,
+        "hex": "0x1e5eeece"
       }
     },
     {
@@ -964,6 +964,16 @@
       "id": {
         "value": 37710781,
         "hex": "0x023f6bbd"
+      }
+    },
+    {
+      "name": "zmux_peer_quality_window_loss",
+      "scope": "zmux-retired",
+      "zmux_sends": "never",
+      "spec": "MULTIPATH.md#6.7",
+      "id": {
+        "value": 235374176,
+        "hex": "0x0e078660"
       }
     },
     {

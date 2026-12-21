@@ -7,7 +7,7 @@
 //!   ([`dial_http1`], [`Http2Connection::open_pipe`]).
 //! - **Uplink**: a `POST` whose request body is the uplink, and
 //!   **Downlink**: a `GET` whose response body is the downlink
-//!   ([`dial_http1_carrier_over`], [`Http2Connection::open_carrier`]):
+//!   ([`dial_http1_carrier_over`], [`Http2Connection::open_pipe`]):
 //!   the two carriers of a split bootstrap or join paired by `Zmux-Pipe-Pair`
 //!   (or another agreed field, [`Options::pair_field`])
 //!   ([`dial_http1_split`], [`Http2Connection::open_split`]) for paths
@@ -17,7 +17,7 @@
 //!
 //! The server classifies each request by its head alone ([`classify`]), so
 //! that every kind can share one request target, and answers nothing before
-//! the carrier is accepted: with a [`ListenerConfig::admission`](zmux::ListenerConfig::admission), when its
+//! the carrier is accepted: with a `ListenerConfig::admission`, when its
 //! decision is `Accept` (on the first bytes of the request body, or on the
 //! request head for a request without a body); without, when the listener
 //! first writes on the carrier or has taken it. Responses that carry a
@@ -33,7 +33,7 @@
 //! end, never a clean end.
 //!
 //! - HTTP/1.1: one carrier per connection ([`dial_http1`],
-//!   [`connect_http1`]; a split bootstrap uses two).
+//!   a split bootstrap uses two).
 //! - HTTP/2: one connection carries many carriers ([`Http2Connection`]),
 //!   which report the connection as their carrier connection, so that the
 //!   listener knows they share it. Lanes (further requests of the same
@@ -42,22 +42,22 @@
 //!   recover nothing from a loss;
 //!   [`Options::lanes`] turns them on. Only the client opens lanes (a
 //!   server cannot open requests).
-//! - The server: [`serve`] accepts TCP connections and serves both
+//! - The server: [`Endpoint::serve`] accepts TCP connections and serves both
 //!   protocols (HTTP/2 with prior knowledge, as a reverse proxy that speaks
 //!   HTTP/2 to its origin without TLS does), handing every carrier on
-//!   [`Options::path`] to a [`Listener`](zmux::Listener); [`serve_with`] sets each
-//!   connection up first (TLS), [`serve_connection`] serves one
+//!   [`Options::path`] to a [`Listener`](zmux::Listener); [`Endpoint::serve_with`] sets each
+//!   connection up first (TLS), [`Endpoint::serve_connection`] serves one
 //!   established connection, and [`handle_request`] hands over one request
 //!   inside an existing HTTP server, giving back the requests that carry
 //!   no pipe ([`Unhandled`]).
 //! - Behind a reverse proxy or CDN, a carrier's source is the client that
 //!   an intermediary the listener trusts reports
 //!   ([`zmux::ListenerConfig::trusted_proxies`]): in a PROXY protocol
-//!   header ([`serve`]) or a forwarding header field
+//!   header ([`Endpoint::serve`]) or a forwarding header field
 //!   ([`request_source`]).
 //!
 //! TLS is the caller's: the `*_over`/[`Http2Connection::handshake`] entry
-//! points and [`serve_with`] speak HTTP over any established connection.
+//! points and [`Endpoint::serve_with`] speak HTTP over any established connection.
 //! Given as a [`zmux_rustls::TlsConnection`], a TLS connection this process
 //! terminates declares its bidirectional carriers
 //! ([`zmux_rustls::TlsBinding`]): over TLS 1.3 they are secure
@@ -78,10 +78,11 @@
 //! // Server.
 //! let listener = Listener::new(Config::default(), ListenerConfig::default()).expect("valid listener configuration");
 //! let tcp = tokio::net::TcpListener::bind("127.0.0.1:8080").await?;
-//! tokio::spawn(zmux_http::serve(listener.clone(), tcp, Options::default()));
+//! tokio::spawn(zmux_http::Endpoint::new(listener.clone(),Options::default()).unwrap().serve(tcp));
 //!
 //! // Client: one session over an HTTP/2 connection.
-//! let session = zmux_http::connect_http2("127.0.0.1:8080", &Options::default(), Config::default()).await?;
+//! let pipe = zmux_http::Http2Connection::dial("127.0.0.1:8080", Options::default()).await?.open_pipe(&zmux::DialRequest::bidi()).await?;
+//! let session = zmux::Session::start(pipe, zmux::Role::Client, Config::default()).await?;
 //! let server_side = listener.accept().await;
 //! # drop((session, server_side));
 //! # Ok(())
@@ -96,6 +97,7 @@ mod client;
 mod conformance_tests;
 mod endpoint;
 mod exchange;
+mod input;
 mod server;
 mod tls;
 mod util;
@@ -108,19 +110,16 @@ use zmux::CarrierCredential;
 pub use body::{PipeBody, ReplayBody};
 pub use classify::{PairField, RequestClass, classify, classify_head, forwarded_early_data};
 pub use client::{
-    Http2Connection, candidate, candidate_exchange, candidate_split, connect_http1,
-    connect_http1_split, connect_http2, dial_http1, dial_http1_carrier_over, dial_http1_over,
-    dial_http1_split, dial_http1_split_with, http1_dial, join_http1_split_with,
+    Http2Connection, candidate, candidate_exchange, candidate_split, dial_http1,
+    dial_http1_carrier_over, dial_http1_over, dial_http1_split, dial_http1_split_with, http1_dial,
 };
 pub use endpoint::Endpoint;
 pub use exchange::{
-    BodyEncoding, ExchangeEndpoint, ExchangeOptions, ExchangeServer, connect_exchange,
-    default_piece_size, dial_exchange, dial_exchange_split, dial_exchange_with,
+    BodyEncoding, ExchangeEndpoint, ExchangeOptions, ExchangeServer, default_piece_size,
+    dial_exchange, dial_exchange_split, dial_exchange_with,
 };
 pub use server::{
-    Fallback, FallbackRequest, Unhandled, handle_request, request_source, route_request, serve,
-    serve_connection, serve_connection_with, serve_proxied, serve_proxied_with, serve_with,
-    too_early,
+    Fallback, FallbackRequest, Unhandled, handle_request, request_source, route_request, too_early,
 };
 
 /// The adapter's options.
@@ -163,7 +162,7 @@ pub struct Options {
     /// [`zmux_rustls::TlsConnection`] the credential is given the
     /// connection's metadata and exporter (`TlsBinding::info`); on another
     /// byte stream it is given none, so a bound one fails each request.
-    pub carrier_credential: Option<Arc<dyn CarrierCredential>>,
+    pub credential: Option<Arc<dyn CarrierCredential>>,
     /// Client: the connections carry TLS, so the carriers' URL is
     /// `https://` (default `false`, `http://`): the scheme redirects are
     /// checked against and HTTP/2 requests name, and a bidirectional
@@ -206,7 +205,7 @@ impl Default for Options {
             timeout: zmux::adapter::DIAL_TIMEOUT,
             exchange: None,
             fallback: None,
-            carrier_credential: None,
+            credential: None,
             https: false,
             max_redirects: zmux::adapter::redirect::DEFAULT_MAX_REDIRECTS,
             pair_field: PairField::default(),
@@ -301,8 +300,8 @@ impl Options {
 
     /// Presents `credential` on each carrier.
     #[must_use]
-    pub fn with_carrier_credential(mut self, credential: Arc<dyn CarrierCredential>) -> Self {
-        self.carrier_credential = Some(credential);
+    pub fn with_credential(mut self, credential: Arc<dyn CarrierCredential>) -> Self {
+        self.credential = Some(credential);
         self
     }
 }

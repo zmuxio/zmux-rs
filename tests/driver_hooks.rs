@@ -16,7 +16,7 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use tokio::net::{TcpListener, TcpStream};
-use zmux::proto::session::{FrameInfo, Pick, PickAnswer, PipeSnapshot, WindowIncrease};
+use zmux::__private::session::{FrameInfo, Pick, PickAnswer, PipeSnapshot, WindowIncrease};
 use zmux::sched::Scheduler;
 use zmux::{
     ClockDomain, Config, Listener, ListenerConfig, MonotonicClock, PipeAuth, PipeHint, PipeIo,
@@ -49,8 +49,9 @@ impl Pick for LeastUnsent {
             Mode::Blocking if n == 0 => {
                 // A blocking zmux call on the driver's task fails at once.
                 let tcp = std::net::TcpStream::connect(self.spare).unwrap();
-                let r = zmux::blocking::Session::connect(
+                let r = zmux::blocking::Session::start(
                     zmux::blocking::PipeIo::from_tcp(tcp),
+                    zmux::Role::Client,
                     Config::default(),
                 );
                 self.refused.store(
@@ -81,8 +82,12 @@ impl Pick for LeastUnsent {
 
 fn mp_config() -> Config {
     let mut c = Config::default();
-    c.session_policy.limits.steady_attachments = 4;
-    c.pipe_auth = PipeAuth::psk(*b"hooks-test-psk--0123456789abcdef").with_end_to_end();
+    c.multipath.steady_attachments = 4;
+    c.multipath.pipe_auth = PipeAuth {
+        psk: Some(zmux::JoinSecret::new(*b"hooks-test-psk--0123456789abcdef")),
+        end_to_end: true,
+        ..Default::default()
+    };
     c
 }
 
@@ -96,14 +101,14 @@ fn mp_config() -> Config {
 const STILL_WINDOW: u64 = 32 << 20;
 
 fn still_sender(mut c: Config) -> Config {
-    c.probation = None;
-    c.liveness.suspect_floor = Duration::from_secs(600);
+    c.scheduling.probation = None;
+    c.scheduling.liveness.suspect_floor = Duration::from_secs(600);
     c
 }
 
 fn still_receiver(mut c: Config) -> Config {
-    c.initial_stream_receive_window = STILL_WINDOW;
-    c.initial_connection_receive_window = STILL_WINDOW;
+    c.windows.initial_stream_receive_window = STILL_WINDOW;
+    c.windows.initial_connection_receive_window = STILL_WINDOW;
     c
 }
 
@@ -154,9 +159,10 @@ async fn custom_transfer(mode: Mode, len: usize) -> (zmux::SessionStats, Arc<Lea
     });
     let (addr, _listener) = sink().await;
     let mut config = still_sender(mp_config());
-    config.scheduler = Scheduler::Custom(policy.clone());
-    let client = Session::connect(
+    config.scheduling.scheduler = Scheduler::Custom(policy.clone());
+    let client = Session::start(
         PipeIo::from_tcp(TcpStream::connect(addr).await.unwrap()),
+        zmux::Role::Client,
         config,
     )
     .await
@@ -169,7 +175,7 @@ async fn custom_transfer(mode: Mode, len: usize) -> (zmux::SessionStats, Arc<Lea
         )
         .await
         .unwrap();
-    let mut send = client.open_uni().await.unwrap();
+    let mut send = client.open_uni(None).await.unwrap();
     let chunk = vec![7u8; 64 * 1024];
     let mut sent = 0;
     while sent < len {
@@ -187,7 +193,7 @@ async fn custom_transfer(mode: Mode, len: usize) -> (zmux::SessionStats, Arc<Lea
         "{:?}",
         client.close_reason()
     );
-    client.close().await;
+    client.close(zmux::VarInt::ZERO, b"").await;
     (stats, policy)
 }
 
@@ -256,11 +262,11 @@ async fn window_transfer(approve: bool, panic: bool) -> (u64, u64) {
     let tcp = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let addr = tcp.local_addr().unwrap();
     let mut config = Config::default();
-    config.allow_connection_window_increase =
+    config.hooks.allow_connection_window_increase =
         Some(predicate(approve, panic, calls.clone(), slot.clone()));
     let rtt = Duration::from_millis(5);
     let (clock, domain) = clock::ManualClock::domain(Duration::ZERO);
-    config.clock_domain = domain;
+    config.runtime.clock_domain = domain;
     // Keep the receive clock fixed between tuning samples. A paced sender can
     // reach its in-flight limit below the byte threshold for an immediate
     // PIPE_ACK, so this receiver must acknowledge without waiting for its clock.
@@ -270,10 +276,13 @@ async fn window_transfer(approve: bool, panic: bool) -> (u64, u64) {
     config.test_hooks().rtt = Some(rtt);
     let receiver = tokio::spawn(async move {
         let (c, _) = tcp.accept().await.unwrap();
-        Session::accept(PipeIo::from_tcp(c), config).await.unwrap()
+        Session::start(PipeIo::from_tcp(c), zmux::Role::Server, config)
+            .await
+            .unwrap()
     });
-    let sender = Session::connect(
+    let sender = Session::start(
         PipeIo::from_tcp(TcpStream::connect(addr).await.unwrap()),
+        zmux::Role::Client,
         Config::default(),
     )
     .await
@@ -282,7 +291,7 @@ async fn window_transfer(approve: bool, panic: bool) -> (u64, u64) {
     *slot.lock().unwrap() = Some(receiver.clone());
     // Bidirectional: a unidirectional opener would wait for the credit
     // that the receiver's first accept grants.
-    let (mut send, _r) = sender.open_bi().await.unwrap();
+    let (mut send, _r) = sender.open_bi(None).await.unwrap();
     // Deliver half the initial connection window in one RTT. The next
     // chunk closes the rate interval and triggers a credit update.
     let chunk = vec![1u8; 256 * 1024];
@@ -299,7 +308,7 @@ async fn window_transfer(approve: bool, panic: bool) -> (u64, u64) {
     // before the hook task commits it. Stay below the initial limit and
     // keep the sample current until the driver has applied the increase.
     tokio::time::timeout(Duration::from_secs(10), async {
-        let mut revisions = zmux::test_hooks::session_revisions(&receiver);
+        let mut revisions = zmux::__private::test_hooks::session_revisions(&receiver);
         while calls.load(Ordering::SeqCst) == 0
             || (approve && !panic && receiver.adapter().window_growth() == 0)
         {
@@ -323,7 +332,7 @@ async fn window_transfer(approve: bool, panic: bool) -> (u64, u64) {
     writer.await.unwrap();
     let growth = receiver.adapter().window_growth();
     slot.lock().unwrap().take();
-    sender.close().await;
+    sender.close(zmux::VarInt::ZERO, b"").await;
     receiver.closing().await;
     (growth, calls.load(Ordering::SeqCst))
 }
@@ -370,8 +379,8 @@ async fn a_pending_window_answer_does_not_hold_the_tracer_back() {
     let tcp = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let addr = tcp.local_addr().unwrap();
     let mut config = mp_config();
-    config.tracer = Some(Arc::new(Traces(trace_tx)));
-    config.allow_connection_window_increase = Some(WindowIncrease::new_async(move |_| {
+    config.hooks.tracer = Some(Arc::new(Traces(trace_tx)));
+    config.hooks.allow_connection_window_increase = Some(WindowIncrease::new_async(move |_| {
         let _ = asked_tx.send(());
         let held = answer_rx.lock().unwrap().take();
         async move {
@@ -393,14 +402,15 @@ async fn a_pending_window_answer_does_not_hold_the_tracer_back() {
             .await;
     });
     // The receiver dials (an endpoint that dials can add pipes).
-    let receiver = Session::connect(
+    let receiver = Session::start(
         PipeIo::from_tcp(TcpStream::connect(addr).await.unwrap()),
+        zmux::Role::Client,
         config,
     )
     .await
     .unwrap();
     let sender = listener.accept().await.unwrap();
-    let (mut send, _r) = sender.open_bi().await.unwrap();
+    let (mut send, _r) = sender.open_bi(None).await.unwrap();
     // Data until the receiver's window wants to grow (a host that is fast or slow reaches that
     // after a different amount); the answer is held.
     let writer = tokio::spawn(async move {
@@ -420,7 +430,7 @@ async fn a_pending_window_answer_does_not_hold_the_tracer_back() {
     // A session event now, while the answer is pending: it reaches the tracer.
     let (carrier, _far) = tokio::io::duplex(1 << 16);
     let pipe = receiver
-        .test_begin_join(PipeIo::new(carrier), PipeOptions::default())
+        .test_begin_join(PipeIo::new(carrier), &PipeOptions::default())
         .unwrap();
     let id = pipe.id();
     loop {
@@ -449,7 +459,7 @@ async fn a_pending_window_answer_does_not_hold_the_tracer_back() {
     }
     writer.abort();
     drain.abort();
-    sender.close().await;
+    sender.close(zmux::VarInt::ZERO, b"").await;
     receiver.closing().await;
 }
 
@@ -471,19 +481,20 @@ fn blocking_driver_runs_hooks_outside_the_lock() {
         spare: spare.local_addr().unwrap(),
     });
     let mut config = mp_config();
-    config.scheduler = Scheduler::Custom(policy.clone());
-    let client = zmux::blocking::Session::connect(
+    config.scheduling.scheduler = Scheduler::Custom(policy.clone());
+    let client = zmux::blocking::Session::start(
         zmux::blocking::PipeIo::from_tcp(std::net::TcpStream::connect(addr).unwrap()),
+        zmux::Role::Client,
         config,
     )
     .unwrap();
     client
         .test_begin_join(
             zmux::blocking::PipeIo::from_tcp(std::net::TcpStream::connect(addr).unwrap()),
-            PipeOptions::default(),
+            &PipeOptions::default(),
         )
         .unwrap();
-    let mut send = client.open_uni().unwrap();
+    let mut send = client.open_uni(None).unwrap();
     let chunk = vec![3u8; 64 * 1024];
     for _ in 0..64 {
         send.write_all(&chunk).unwrap();
@@ -493,7 +504,7 @@ fn blocking_driver_runs_hooks_outside_the_lock() {
     let stats = client.stats();
     assert!(stats.scheduler_answers > 0, "{stats:?}");
     assert!(policy.refused.load(Ordering::SeqCst));
-    client.close();
+    client.close(zmux::VarInt::ZERO, b"");
     drop(listener);
 
     // The predicate on the blocking receiver's hook thread.
@@ -508,7 +519,7 @@ fn blocking_driver_runs_hooks_outside_the_lock() {
         let calls = calls.clone();
         let blocked = blocked.clone();
         let slot = slot.clone();
-        config.allow_connection_window_increase = Some(WindowIncrease::new(move |_| {
+        config.hooks.allow_connection_window_increase = Some(WindowIncrease::new(move |_| {
             calls.fetch_add(1, Ordering::SeqCst);
             let s = slot.lock().unwrap().clone();
             if let Some(s) = s {
@@ -522,16 +533,22 @@ fn blocking_driver_runs_hooks_outside_the_lock() {
     }
     let receiver = std::thread::spawn(move || {
         let (c, _) = l.accept().unwrap();
-        zmux::blocking::Session::accept(zmux::blocking::PipeIo::from_tcp(c), config).unwrap()
+        zmux::blocking::Session::start(
+            zmux::blocking::PipeIo::from_tcp(c),
+            zmux::Role::Server,
+            config,
+        )
+        .unwrap()
     });
-    let sender = zmux::blocking::Session::connect(
+    let sender = zmux::blocking::Session::start(
         zmux::blocking::PipeIo::from_tcp(std::net::TcpStream::connect(addr).unwrap()),
+        zmux::Role::Client,
         Config::default(),
     )
     .unwrap();
     let receiver = receiver.join().unwrap();
     *slot.lock().unwrap() = Some(receiver.clone());
-    let (mut send, _r) = sender.open_bi().unwrap();
+    let (mut send, _r) = sender.open_bi(None).unwrap();
     // The window grows once the arrival rate is measured over an interval, which a host
     // that is fast or slow reaches after a different amount of data: the sender goes on
     // until the hook ran (at least 16 MiB, at most 1 GiB).
@@ -553,7 +570,7 @@ fn blocking_driver_runs_hooks_outside_the_lock() {
     assert!(receiver.adapter().window_growth() > 0);
     assert!(blocked.load(Ordering::SeqCst));
     slot.lock().unwrap().take();
-    sender.close();
+    sender.close(zmux::VarInt::ZERO, b"");
     receiver.closing().unwrap();
     drop(rt);
 }

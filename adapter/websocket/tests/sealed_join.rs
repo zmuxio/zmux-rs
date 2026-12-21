@@ -45,17 +45,17 @@ impl Gate for OneKey {
         &'a self,
         _: zmux_seal::Admission<'a>,
         _: Option<SocketAddr>,
-    ) -> BoxFuture<'a, Result<AdmittedValue, VerifyError>> {
+    ) -> BoxFuture<'a, Result<AdmittedValue, zmux::RefusalError>> {
         Box::pin(async { Ok(Arc::new("client") as AdmittedValue) })
     }
 }
 
 fn config() -> Config {
     let mut c = Config::default();
-    c.session_policy.limits.steady_attachments = 4;
-    c.resume_timeout = Some(LIMIT);
-    c.pipe_auth = PipeAuth::none();
-    c.allow_record_mode = Some(AllowRecordMode::new(|_, _, _| true));
+    c.multipath.steady_attachments = 4;
+    c.multipath.resume_timeout = Some(LIMIT);
+    c.multipath.pipe_auth = PipeAuth::default();
+    c.security.allow_record_mode = Some(AllowRecordMode::new(|_, _, _| true));
     c
 }
 
@@ -73,13 +73,15 @@ async fn established(url: &str, listener: &Listener) -> (Session, Session) {
         .await
         .unwrap();
     let (io, _) = establish(io, &client).await.unwrap();
-    let session = Session::connect(io, config()).await.unwrap();
+    let session = Session::start(io, zmux::Role::Client, config())
+        .await
+        .unwrap();
     (session, listener.accept().await.unwrap())
 }
 
 /// `data` to the server and back, the server reading all of it first.
 async fn echo(client: &Session, server: &Session, data: &[u8]) {
-    let (mut send, mut recv) = client.open_bi().await.unwrap();
+    let (mut send, mut recv) = client.open_bi(None).await.unwrap();
     let written = {
         let data = data.to_vec();
         tokio::spawn(async move {
@@ -132,14 +134,14 @@ async fn a_joined_pipe_takes_over_after_the_first_is_aborted() {
                 .await
                 .unwrap();
             let pipe = client
-                .test_begin_join(io, PipeOptions::new().with_record_mode(mode))
+                .test_begin_join(io, &PipeOptions::new().with_record_mode(mode))
                 .unwrap();
-            pipe.joined().await.unwrap();
+            pipe.wait_joined().await.unwrap();
             client.pipe(PipeId::new(0)).unwrap().abort().unwrap();
             echo(&client, &server, &vec![5; 128 << 10]).await;
             assert_eq!(listener.stats().joins, 1, "{mode:?}");
             assert_eq!(listener.stats().rejected, 0, "{mode:?}");
-            client.close().await;
+            client.close(zmux::VarInt::ZERO, b"").await;
         })
         .await
         .unwrap_or_else(|_| panic!("{mode:?} within the limit"));
@@ -153,10 +155,14 @@ async fn a_joined_pipe_takes_over_after_the_first_is_aborted() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_large_first_message_is_read_whole() {
     let mut config = Config::default();
-    config.session_policy.limits.steady_attachments = 4;
-    config.resume_timeout = Some(LIMIT);
-    config.pipe_auth = PipeAuth::psk(vec![7u8; 32]).with_end_to_end();
-    config.allow_record_mode = Some(AllowRecordMode::new(|_, _, _| true));
+    config.multipath.steady_attachments = 4;
+    config.multipath.resume_timeout = Some(LIMIT);
+    config.multipath.pipe_auth = PipeAuth {
+        psk: Some(zmux::JoinSecret::new(vec![7u8; 32])),
+        end_to_end: true,
+        ..Default::default()
+    };
+    config.security.allow_record_mode = Some(AllowRecordMode::new(|_, _, _| true));
     let listener = Listener::new(config.clone(), ListenerConfig::default())
         .expect("valid listener configuration");
     let tcp = TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -167,16 +173,20 @@ async fn a_large_first_message_is_read_whole() {
         zmux_websocket::Options::default(),
     ));
     let mut joining = config.clone();
-    joining.join_early_hello = Some(32 << 10);
+    joining.multipath.join_early_hello = Some(32 << 10);
     timeout(LIMIT, async {
-        let client =
-            zmux_websocket::connect(url.as_str(), &zmux_websocket::Options::default(), joining)
+        let client = async {
+            let pipe = zmux_websocket::dial(url.as_str(), &zmux_websocket::Options::default())
                 .await
-                .unwrap();
+                .map_err(|e| zmux::ConnectError::Io(Arc::new(e)))?;
+            Session::start(pipe, zmux::Role::Client, joining).await
+        }
+        .await
+        .unwrap();
         let server = listener.accept().await.unwrap();
         let pipe = client.pipe(PipeId::new(0)).unwrap();
         // Data waits for a pipe, so that the Hello takes it.
-        let (mut a, mut b) = client.open_bi().await.unwrap();
+        let (mut a, mut b) = client.open_bi(None).await.unwrap();
         pipe.abort().unwrap();
         a.write_all(&vec![3; 24 << 10]).await.unwrap();
         a.finish().unwrap();
@@ -184,16 +194,16 @@ async fn a_large_first_message_is_read_whole() {
             .await
             .unwrap();
         client
-            .test_begin_join(io, PipeOptions::new().with_record_mode(RecordMode::Sealed))
+            .test_begin_join(io, &PipeOptions::new().with_record_mode(RecordMode::Sealed))
             .unwrap()
-            .joined()
+            .wait_joined()
             .await
             .unwrap();
         let (mut s, mut r) = server.accept_bi().await.unwrap();
         assert_eq!(r.read_to_end(1 << 20).await.unwrap().len(), 24 << 10);
         s.finish().unwrap();
         assert_eq!(b.read_to_end(16).await.unwrap(), Vec::<u8>::new());
-        client.close().await;
+        client.close(zmux::VarInt::ZERO, b"").await;
     })
     .await
     .expect("within the limit");

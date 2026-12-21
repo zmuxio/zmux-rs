@@ -70,10 +70,10 @@ pub(crate) fn open_fds() -> usize {
 
 /// Small stream and session windows: credit pressure.
 pub(crate) fn small_windows(mut c: Config) -> Config {
-    c.initial_stream_receive_window = 16 * 1024;
-    c.max_stream_receive_window = zmux::Cap::Fixed(64 * 1024);
-    c.initial_connection_receive_window = 64 * 1024;
-    c.max_connection_receive_window = zmux::Cap::Fixed(256 * 1024);
+    c.windows.initial_stream_receive_window = 16 * 1024;
+    c.windows.max_stream_receive_window = zmux::Cap::Fixed(64 * 1024);
+    c.windows.initial_connection_receive_window = 64 * 1024;
+    c.windows.max_connection_receive_window = zmux::Cap::Fixed(256 * 1024);
     c
 }
 

@@ -25,7 +25,7 @@ use super::capacity_change::{
     AttachmentSpec, AttemptCause, AttemptId, CarrierOpenerFor, OpenRequest, OpenStage,
     OpenedCarriersFor,
 };
-/// One carrier a [`crate::SessionController`] may use: its kind and how to open a carrier
+/// One carrier a [`crate::control::SessionController`] may use: its kind and how to open a carrier
 /// of it (the adapter's options, with the credential the server's
 /// admission wants, captured in the dial). The adapters' `candidate`
 /// constructors give ready ones. Cheap to clone.
@@ -36,8 +36,9 @@ pub struct Candidate<D: Driver> {
     variant: Option<Arc<str>>,
     target: Option<Arc<HttpTarget>>,
     opener: CarrierOpenerFor<D::Carrier>,
-    pub(super) id: Option<crate::CandidateId>,
-    pub(super) cache_key: Option<Arc<str>>,
+    /// Registration identity within this controller.
+    pub id: crate::CandidateId,
+    cache_key: Arc<str>,
     pub(super) can_start: bool,
     pub(super) layout: Vec<AttachmentSpec>,
 }
@@ -112,17 +113,14 @@ impl<D: Driver> fmt::Debug for Candidate<D> {
 }
 
 impl<D: Driver> Candidate<D> {
-    /// A candidate of `kind` whose carriers `dial` opens. A carrier must
-    /// live until its pipe ends; the choice bounds the opening.
-    pub(super) fn from_dial<F, Fut>(kind: CarrierKind, dial: F) -> Self
-    where
-        F: Fn() -> Fut + Send + Sync + 'static,
-        Fut: Future<Output = io::Result<D::Carrier>> + Send + 'static,
-    {
-        let opener = CarrierOpenerFor::new(move |_| {
-            let future = dial();
-            async move { future.await.map(|carrier| vec![carrier]) }
-        });
+    /// Registers an opener. The candidate identity is the initial cache key.
+    #[must_use]
+    pub fn new(
+        id: impl Into<crate::CandidateId>,
+        kind: CarrierKind,
+        opener: CarrierOpenerFor<D::Carrier>,
+    ) -> Self {
+        let id = id.into();
         Self {
             kind,
             tier: 0,
@@ -130,8 +128,8 @@ impl<D: Driver> Candidate<D> {
             variant: None,
             target: None,
             opener,
-            id: None,
-            cache_key: None,
+            cache_key: id.0.clone(),
+            id,
             can_start: true,
             layout: vec![AttachmentSpec::new(
                 crate::Directions::BOTH,
@@ -140,23 +138,16 @@ impl<D: Driver> Candidate<D> {
         }
     }
 
-    /// Registers this candidate with a host identity and a stable cache key.
+    /// Attributes observations to a stable cache key.
     #[must_use]
-    pub fn with_identity(
-        mut self,
-        id: impl Into<crate::CandidateId>,
-        cache_key: impl Into<Arc<str>>,
-    ) -> Self {
-        self.id = Some(id.into());
-        self.cache_key = Some(cache_key.into());
+    pub fn with_cache_key(mut self, key: impl Into<Arc<str>>) -> Self {
+        self.cache_key = key.into();
         self
     }
 
     /// The cache key a decision made now is charged to.
     pub(super) fn key(&self) -> &str {
-        self.cache_key
-            .as_deref()
-            .expect("registered candidates have cache keys")
+        &self.cache_key
     }
 
     /// The directions the candidate's members cover.
@@ -199,19 +190,16 @@ impl<D: Driver> Candidate<D> {
         self
     }
 
-    /// Registers a candidate's single opener for Bootstrap and Join.
+    /// Sets the carrier layout supplied to the opener for each Join.
     #[must_use]
-    pub fn with_opener(
-        mut self,
-        layout: Vec<AttachmentSpec>,
-        opener: CarrierOpenerFor<D::Carrier>,
-    ) -> Self {
+    pub fn with_layout(mut self, layout: Vec<AttachmentSpec>) -> Self {
         self.layout = layout;
-        self.opener = opener;
         self
     }
 
-    pub(super) fn opener(&self) -> CarrierOpenerFor<D::Carrier> {
+    /// The registered opener, including carrier kind and variant attribution.
+    #[must_use]
+    pub fn opener(&self) -> CarrierOpenerFor<D::Carrier> {
         let candidate = self.clone();
         CarrierOpenerFor::new(move |request| {
             let candidate = candidate.clone();
@@ -239,11 +227,11 @@ impl<D: Driver> Candidate<D> {
         self
     }
 
-    /// Wraps the candidate's dial: `wrap` gets each carrier the dial opens,
+    /// Applies `wrap` to each carrier returned by the opener,
     /// once it is open, and returns the carrier to use, such as the same
     /// one with a host's shaping or accounting around it.
     #[must_use]
-    pub fn wrap_dial<F, Fut>(self, wrap: F) -> Self
+    pub fn map_carriers<F, Fut>(self, wrap: F) -> Self
     where
         F: Fn(D::Carrier) -> Fut + Send + Sync + 'static,
         Fut: Future<Output = io::Result<D::Carrier>> + Send + 'static,
@@ -312,50 +300,25 @@ impl<D: Driver> Candidate<D> {
     pub fn variant(&self) -> Option<&Arc<str>> {
         self.variant.as_ref()
     }
-
-    /// Opens a carrier of the candidate.
-    /// Its kind is the candidate's (the registered transport kind).
-    ///
-    /// # Errors
-    ///
-    /// The candidate's dial function's error.
-    pub async fn dial(&self) -> io::Result<D::Carrier> {
-        let deadline = D::now() + crate::DEFAULT_HANDSHAKE_TIMEOUT;
-        let request = bootstrap_request(AttemptId(1), deadline);
-        one_bootstrap_carrier(self.opener().open(request).await)
-    }
-}
-
-#[cfg(feature = "tokio")]
-impl Candidate<super::tokio::Tokio> {
-    /// Registers an asynchronous host dial function.
-    pub fn new<F, Fut>(kind: CarrierKind, dial: F) -> Self
-    where
-        F: Fn() -> Fut + Send + Sync + 'static,
-        Fut: Future<Output = io::Result<super::tokio::PipeIo>> + Send + 'static,
-    {
-        Self::from_dial(kind, dial)
-    }
-}
-
-#[cfg(feature = "blocking")]
-impl Candidate<super::blocking::Blocking> {
-    /// Registers a synchronous host dial function for the native blocking driver.
-    pub fn new(
-        kind: CarrierKind,
-        dial: impl Fn() -> io::Result<super::blocking::PipeIo> + Send + Sync + 'static,
-    ) -> Self {
-        Self::from_dial(kind, move || std::future::ready(dial()))
-    }
 }
 
 /// Outcomes when no candidate could establish the session.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, Default)]
 #[non_exhaustive]
 pub struct BootstrapError {
     /// Actual attempts in observation order.
     pub results: Vec<CandidateResult>,
+    first_failure: Option<Arc<ConnectError>>,
 }
+
+// Equality compares the complete observed sequence. The underlying I/O
+// error is retained for source traversal and has no identity in a snapshot.
+impl PartialEq for BootstrapError {
+    fn eq(&self, other: &Self) -> bool {
+        self.results == other.results
+    }
+}
+impl Eq for BootstrapError {}
 
 impl fmt::Display for BootstrapError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
@@ -370,24 +333,57 @@ impl fmt::Display for BootstrapError {
     }
 }
 
-impl std::error::Error for BootstrapError {}
+impl std::error::Error for BootstrapError {
+    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+        self.first_failure.as_deref().map(|error| error as _)
+    }
+}
+
+// Keep errors typed while racing candidates. Only the diagnostic snapshot
+// enters session statistics, so successful sessions retain no failed I/O.
+struct TrialResult {
+    kind: CarrierKind,
+    variant: Option<Arc<str>>,
+    outcome: CandidateOutcome,
+    error: Option<ConnectError>,
+}
+
+impl BootstrapError {
+    fn push(&mut self, trial: TrialResult) {
+        self.results.push(CandidateResult {
+            kind: trial.kind,
+            variant: trial.variant,
+            outcome: trial.outcome,
+            joined: false,
+            error: trial.error.as_ref().map(ToString::to_string),
+        });
+        if self.first_failure.is_none() {
+            self.first_failure = trial.error.map(Arc::new);
+        }
+    }
+}
 
 fn result<D: Driver>(
     cand: &Candidate<D>,
-    joined: bool,
-    r: Result<(), (CandidateOutcome, String)>,
-) -> CandidateResult {
+    r: Result<(), (CandidateOutcome, ConnectError)>,
+) -> TrialResult {
     let (outcome, error) = match r {
         Ok(()) => (CandidateOutcome::Usable, None),
         Err((o, e)) => (o, Some(e)),
     };
-    CandidateResult {
+    TrialResult {
         kind: cand.kind,
         variant: cand.variant.clone(),
         outcome,
-        joined,
         error,
     }
+}
+
+fn timed_out(reason: impl Into<String>) -> ConnectError {
+    ConnectError::Io(Arc::new(io::Error::new(
+        io::ErrorKind::TimedOut,
+        reason.into(),
+    )))
 }
 
 struct PendingEstablishment<D: Driver>(Option<std::sync::Weak<handle::Shared<D>>>);
@@ -428,17 +424,26 @@ struct PreparedCarrier<D: Driver> {
     cleanup: CleanupObserver,
 }
 
-fn bootstrap_request(attempt: AttemptId, deadline: Instant) -> OpenRequest {
-    OpenRequest {
-        attempt,
-        cause: AttemptCause::Initial,
-        need: crate::Directions::BOTH,
-        stage: OpenStage::Bootstrap,
-        layout: vec![AttachmentSpec::new(
-            crate::Directions::BOTH,
-            PipeOptions::default(),
-        )],
-        deadline,
+impl OpenRequest {
+    /// A request for the first carrier, before a session exists.
+    #[must_use]
+    pub fn bootstrap(
+        attempt: AttemptId,
+        deadline: Instant,
+        credential: Option<Arc<dyn crate::CarrierCredential>>,
+    ) -> OpenRequest {
+        OpenRequest {
+            credential,
+            attempt,
+            cause: AttemptCause::Initial,
+            need: crate::Directions::BOTH,
+            stage: OpenStage::Bootstrap,
+            layout: vec![AttachmentSpec::new(
+                crate::Directions::BOTH,
+                PipeOptions::default(),
+            )],
+            deadline,
+        }
     }
 }
 
@@ -462,11 +467,11 @@ async fn prepare_bootstrap<D: Driver>(
     candidate: Arc<Candidate<D>>,
     clock: &crate::ClockDomain,
     sequence: Arc<AtomicU64>,
-    start: Instant,
-    deadline: Instant,
+    (start, deadline): (Instant, Instant),
     mut grant: Grant,
     admission: super::cache::AttemptStart,
-) -> Result<PreparedCarrier<D>, CandidateResult> {
+    credential: Option<Arc<dyn crate::CarrierCredential>>,
+) -> Result<PreparedCarrier<D>, TrialResult> {
     // The domain remains busy through the physical return and its cache bookkeeping.
     let execution = grant.opener.take();
     let (opener, cleanup) = grant.reserve_opener::<D>(candidate.opener());
@@ -487,7 +492,11 @@ async fn prepare_bootstrap<D: Driver>(
                 .map_err(|_| crate::RetryAdmission::Stale)?;
             let attempt = AttemptId(previous + 1);
             super::capacity_change::catch_callback(async move {
-                one_bootstrap_carrier(opener.open(bootstrap_request(attempt, deadline)).await)
+                one_bootstrap_carrier(
+                    opener
+                        .open(OpenRequest::bootstrap(attempt, deadline, credential))
+                        .await,
+                )
             })
             .await
             .map_err(|_| crate::RetryAdmission::Stale)
@@ -507,31 +516,33 @@ async fn prepare_bootstrap<D: Driver>(
             admission.record_refusal(&error);
             return Err(result(
                 &candidate,
-                false,
-                Err((io_outcome(&error), error.to_string())),
+                Err((io_outcome(&error), ConnectError::Io(Arc::new(error)))),
             ));
         }
         Some(Ok(Err(reason))) => {
             return Err(result(
                 &candidate,
-                false,
-                Err((CandidateOutcome::Cancelled, reason.to_string())),
+                Err((
+                    CandidateOutcome::Cancelled,
+                    ConnectError::Io(Arc::new(io::Error::other(reason))),
+                )),
             ));
         }
         Some(Err(error)) => {
             return Err(result(
                 &candidate,
-                false,
-                Err((CandidateOutcome::Failed, error.to_string())),
+                Err((
+                    CandidateOutcome::Failed,
+                    ConnectError::Io(Arc::new(io::Error::other(error))),
+                )),
             ));
         }
         None => {
             return Err(result(
                 &candidate,
-                false,
                 Err((
                     CandidateOutcome::TimedOut,
-                    "the carrier did not open before the deadline".into(),
+                    timed_out("the carrier did not open before the deadline"),
                 )),
             ));
         }
@@ -551,8 +562,8 @@ async fn establish_bootstrap<D: Driver>(
     cand: &Candidate<D>,
     config: &Arc<Config>,
     prepared: PreparedCarrier<D>,
-) -> (Option<Session<D>>, CandidateResult) {
-    let now = config.clock_domain.now();
+) -> (Option<Session<D>>, TrialResult) {
+    let now = config.runtime.clock_domain.now();
     let remaining = prepared.deadline.saturating_duration_since(now);
     let limit = prepared
         .open_time
@@ -563,12 +574,12 @@ async fn establish_bootstrap<D: Driver>(
         let error = "the carrier's bootstrap deadline elapsed".to_owned();
         return (
             None,
-            result(cand, false, Err((CandidateOutcome::TimedOut, error))),
+            result(cand, Err((CandidateOutcome::TimedOut, timed_out(error)))),
         );
     }
     let deadline = now.checked_add(limit).unwrap_or(prepared.deadline);
     let mut timer = std::pin::pin!(super::deadline::sleep::<D>(
-        &config.clock_domain,
+        &config.runtime.clock_domain,
         Some(deadline)
     ));
     // Exporter resolution and carrier registration may block on the native driver.
@@ -585,16 +596,16 @@ async fn establish_bootstrap<D: Driver>(
     let (shared, guard) = tokio::select! {
         biased;
         () = &mut timer => {
-            return (None, result(cand, false, Err((CandidateOutcome::TimedOut, "bootstrap deadline elapsed during carrier setup".into()))));
+            return (None, result(cand, Err((CandidateOutcome::TimedOut, timed_out("bootstrap deadline elapsed during carrier setup")))));
         }
         setup = ready => match setup {
             Ok(Ok(prepared)) => prepared,
-            Ok(Err(error)) => return (None, result(cand, false, Err((connect_outcome(&error), error.to_string())))),
-            Err(error) => return (None, result(cand, false, Err((CandidateOutcome::Failed, error.to_string())))),
+            Ok(Err(error)) => return (None, result(cand, Err((connect_outcome(&error), error)))),
+            Err(error) => return (None, result(cand, Err((CandidateOutcome::Failed, ConnectError::Io(Arc::new(io::Error::other(error))))))),
         }
     };
     #[cfg(test)]
-    if let Some(hook) = bootstrap_hook::take(&config.clock_domain) {
+    if let Some(hook) = bootstrap_hook::take(&config.runtime.clock_domain) {
         let session = shared.clone();
         hook(Box::pin(async move {
             let _ = session.established().await;
@@ -633,12 +644,9 @@ async fn establish_bootstrap<D: Driver>(
         Some(Ok(s)) => {
             pending.0 = None;
             confirm(&prepared.cleanup);
-            (Some(s), result(cand, false, Ok(())))
+            (Some(s), result(cand, Ok(())))
         }
-        Some(Err(e)) => (
-            None,
-            result(cand, false, Err((connect_outcome(&e), e.to_string()))),
-        ),
+        Some(Err(e)) => (None, result(cand, Err((connect_outcome(&e), e)))),
         None => {
             // Abandoned before the pending establishment is dropped, so
             // that the session closes without CONNECTION_CLOSE.
@@ -648,7 +656,7 @@ async fn establish_bootstrap<D: Driver>(
             );
             (
                 None,
-                result(cand, false, Err((CandidateOutcome::TimedOut, e))),
+                result(cand, Err((CandidateOutcome::TimedOut, timed_out(e)))),
             )
         }
     }
@@ -670,6 +678,7 @@ pub(super) mod bootstrap_hook {
 
     static HOOKS: Mutex<Vec<(ClockDomain, Hook)>> = Mutex::new(Vec::new());
 
+    #[cfg(feature = "tokio")]
     pub(in crate::driver) fn set(
         clock: ClockDomain,
         hook: impl FnOnce(Wait) -> Wait + Send + 'static,
@@ -727,19 +736,19 @@ struct OpeningTrial<'a, D: Driver> {
     candidate: Arc<Candidate<D>>,
     index: usize,
     permit: AttemptPermit,
-    work: TrialWork<'a, Result<PreparedCarrier<D>, CandidateResult>>,
+    work: TrialWork<'a, Result<PreparedCarrier<D>, TrialResult>>,
 }
 
 type TrialWork<'a, T> = Pin<Box<dyn Future<Output = T> + Send + 'a>>;
 
 struct BootstrapTrial<'a, D: Driver> {
     index: usize,
-    work: TrialWork<'a, (Option<Session<D>>, CandidateResult)>,
+    work: TrialWork<'a, (Option<Session<D>>, TrialResult)>,
 }
 
 enum RaceStep<D: Driver> {
-    Opened(usize, Box<Result<PreparedCarrier<D>, CandidateResult>>),
-    Established(Option<Session<D>>, CandidateResult),
+    Opened(usize, Box<Result<PreparedCarrier<D>, TrialResult>>),
+    Established(Option<Session<D>>, TrialResult),
     StartNext(Option<(Grant, AttemptPermit)>),
 }
 
@@ -1098,7 +1107,7 @@ impl<D: Driver> ChoiceSource<D> {
         let mut next = registry.to_vec();
         for (index, key) in keys {
             let mut candidate = (*next[*index]).clone();
-            candidate.cache_key = Some(key.clone());
+            candidate.cache_key = key.clone();
             next[*index] = Arc::new(candidate);
         }
         *registry = next.into();
@@ -1109,7 +1118,7 @@ impl<D: Driver> ChoiceSource<D> {
         self.registry()
             .iter()
             .filter(|candidate| candidate.can_bootstrap())
-            .filter_map(|candidate| self.dial_after.blocked(candidate.id.as_ref()?, now))
+            .filter_map(|candidate| self.dial_after.blocked(&candidate.id, now))
             .min()
     }
 
@@ -1126,7 +1135,7 @@ impl<D: Driver> ChoiceSource<D> {
     pub(super) fn fixture_ranking(&self) -> Vec<crate::CandidateId> {
         self.ranked()
             .into_iter()
-            .map(|entry| entry.candidate.id.clone().expect("registered candidate"))
+            .map(|entry| entry.candidate.id.clone())
             .collect()
     }
 
@@ -1170,23 +1179,31 @@ impl<D: Driver> ChoiceSource<D> {
     pub(super) async fn race_bootstrap(
         &self,
         config: &Arc<Config>,
+        credential: Option<Arc<dyn crate::CarrierCredential>>,
         owner: &Owner,
-        results: &mut Vec<CandidateResult>,
+        trials: &mut BootstrapError,
     ) -> Option<(usize, Session<D>, u64)> {
         let deadline = self
             .cache
             .clock_domain()
             .now()
-            .checked_add(config.handshake_wait())?;
+            .checked_add(config.handshake_wait());
         let sequence = Arc::new(AtomicU64::new(0));
         let mut changed = self.cache.subscribe();
         loop {
             let order = self.ranked();
             for stage in order.chunk_by(|a, b| a.group == b.group) {
-                let during = self.race_stage(config, owner, stage, results, &sequence, deadline);
+                let during = self.race_stage(
+                    config,
+                    credential.clone(),
+                    owner,
+                    stage,
+                    trials,
+                    (&sequence, deadline),
+                );
                 let established = tokio::select! {
                     biased;
-                    () = super::deadline::sleep::<D>(self.cache.clock_domain(), Some(deadline)) => None,
+                    () = super::deadline::sleep::<D>(self.cache.clock_domain(), deadline) => None,
                     established = during => established,
                 };
                 if let Some((index, session)) = established {
@@ -1194,24 +1211,26 @@ impl<D: Driver> ChoiceSource<D> {
                 }
             }
             let now = self.cache.clock_domain().now();
-            if !results.is_empty() || order.is_empty() || now >= deadline {
+            if !trials.results.is_empty()
+                || order.is_empty()
+                || deadline.is_some_and(|end| now >= end)
+            {
                 return None;
             }
             let retry = order
                 .iter()
                 .filter_map(|rank| {
                     let candidate = &*rank.candidate;
-                    self.dial_after.blocked(candidate.id.as_ref()?, now).max(
+                    self.dial_after.blocked(&candidate.id, now).max(
                         self.cache
                             .next_candidate_retry(candidate.key(), candidate, false, None),
                     )
                 })
-                .min()
-                .unwrap_or(deadline)
-                .min(deadline);
+                .chain(deadline)
+                .min();
             owner.blocked();
             tokio::select! {
-                () = super::deadline::sleep::<D>(self.cache.clock_domain(), Some(retry)) => {}
+                () = super::deadline::sleep::<D>(self.cache.clock_domain(), retry) => {}
                 _ = changed.changed() => {}
             }
         }
@@ -1220,11 +1239,11 @@ impl<D: Driver> ChoiceSource<D> {
     async fn race_stage(
         &self,
         config: &Arc<Config>,
+        credential: Option<Arc<dyn crate::CarrierCredential>>,
         owner: &Owner,
         stage: &[Ranked<D>],
-        results: &mut Vec<CandidateResult>,
-        sequence: &Arc<AtomicU64>,
-        deadline: Instant,
+        trials: &mut BootstrapError,
+        (sequence, deadline): (&Arc<AtomicU64>, Option<Instant>),
     ) -> Option<(usize, Session<D>)> {
         let mut remaining = stage.iter();
         let mut opening = Vec::<OpeningTrial<'_, D>>::new();
@@ -1284,7 +1303,7 @@ impl<D: Driver> ChoiceSource<D> {
                         continue;
                     };
                     let at = self.cache.clock_domain().now();
-                    if at >= deadline {
+                    if deadline.is_some_and(|end| at >= end) {
                         return None;
                     }
                     self.cache.prime(candidate.key(), &candidate);
@@ -1292,11 +1311,14 @@ impl<D: Driver> ChoiceSource<D> {
                         candidate.clone(),
                         self.cache.clock_domain(),
                         sequence.clone(),
-                        at,
-                        at.checked_add(self.attempt_timeout)
-                            .map_or(deadline, |attempt| attempt.min(deadline)),
+                        (at, {
+                            let attempt =
+                                crate::util::saturating_deadline(at, self.attempt_timeout);
+                            deadline.map_or(attempt, |d| attempt.min(d))
+                        }),
                         grant,
                         permit.start_handle(),
+                        credential.clone(),
                     );
                     opening.push(OpeningTrial {
                         candidate,
@@ -1304,7 +1326,7 @@ impl<D: Driver> ChoiceSource<D> {
                         permit,
                         work: Box::pin(work),
                     });
-                    next_start = at + CONTROLLER_STAGGER;
+                    next_start = crate::util::saturating_deadline(at, CONTROLLER_STAGGER);
                 }
                 RaceStep::Opened(i, opened) => {
                     let trial = opening.remove(i);
@@ -1314,26 +1336,28 @@ impl<D: Driver> ChoiceSource<D> {
                         }
                         Err(report) => {
                             self.record(&trial.candidate, report.outcome, true);
-                            results.push(report);
+                            trials.push(report);
                             next_start = self.cache.clock_domain().now();
                         }
                     }
                 }
                 RaceStep::Established(session, report) => {
                     let index = establishing.take()?.index;
-                    results.push(report);
+                    trials.push(report);
                     if let Some(session) = session {
                         let cancelled = ready
                             .into_iter()
                             .map(|(candidate, ..)| candidate)
                             .chain(opening.into_iter().map(|trial| trial.candidate));
-                        results.extend(cancelled.map(|candidate| CandidateResult {
-                            kind: candidate.kind,
-                            variant: candidate.variant.clone(),
-                            outcome: CandidateOutcome::Cancelled,
-                            joined: false,
-                            error: None,
-                        }));
+                        trials
+                            .results
+                            .extend(cancelled.map(|candidate| CandidateResult {
+                                kind: candidate.kind,
+                                variant: candidate.variant.clone(),
+                                outcome: CandidateOutcome::Cancelled,
+                                joined: false,
+                                error: None,
+                            }));
                         return Some((index, session));
                     }
                     next_start = self.cache.clock_domain().now();
@@ -1356,7 +1380,7 @@ impl<D: Driver> ChoiceSource<D> {
         }
 
         let candidate = &remaining.first()?.candidate;
-        let gate = self.dial_after.gate(candidate.id.as_ref()?);
+        let gate = self.dial_after.gate(&candidate.id);
         super::deadline::sleep::<D>(self.cache.clock_domain(), Some(next_start)).await;
         let _demand = PendingDemand(owner);
         let mut domain_changed = owner.subscribe();
@@ -1537,7 +1561,7 @@ fn score_order_treats_signed_zero_as_one_bucket() {
 fn feedback_transfer_keeps_original_window_and_closes_exposure() {
     let origin = crate::ClockDomain::default().now();
     let cache = |window| {
-        let mut config = crate::CarrierCacheConfig::default();
+        let mut config = crate::control::CarrierCacheConfig::default();
         config.drop_window = Duration::from_secs(window);
         CarrierCache::new(config).unwrap()
     };

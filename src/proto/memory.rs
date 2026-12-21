@@ -10,6 +10,43 @@ use crate::util::{CapacityPool, IdHasher};
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+pub(crate) enum Storage {
+    Exact,
+    Blocks,
+    Shared,
+}
+
+/// The admitted prefix and the least peak needed to retry its minimum.
+/// Callers execute the selected storage strategy and retain the same
+/// threshold if funding races with another budget owner.
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct WritePlan {
+    pub(crate) len: u64,
+    pub(crate) need: u64,
+    pub(crate) storage: Storage,
+}
+
+impl Default for WritePlan {
+    fn default() -> Self {
+        Self {
+            len: 0,
+            need: u64::MAX,
+            storage: Storage::Blocks,
+        }
+    }
+}
+impl WritePlan {
+    #[inline]
+    pub(crate) fn consider(&mut self, len: u64, need: u64, storage: Storage) {
+        self.need = self.need.min(need);
+        if len > self.len || (len == self.len && storage > self.storage) {
+            self.len = len;
+            self.storage = storage;
+        }
+    }
+}
+
 /// Marginal price of a run with uniform allocation and descriptor cost.
 /// `tail` bytes already have storage. A compact owned buffer has unit
 /// granularity. Ordinary writes use the actual block and root prices.
@@ -35,7 +72,6 @@ impl CopyBlocks {
 
 /// Price the immutable and copy alternatives against one registry and
 /// one limit, holding the budget lock until the selected grant is paid.
-#[cfg(all(any(feature = "tokio", feature = "blocking"), not(loom)))]
 pub(crate) struct WriteFunding<'a> {
     ledger: &'a Arc<Ledger>,
     state: MutexGuard<'a, LedgerState>,
@@ -48,13 +84,36 @@ pub(crate) struct WriteQuote {
     pub(crate) root: Option<u64>,
 }
 
-#[cfg(all(any(feature = "tokio", feature = "blocking"), not(loom)))]
 impl WriteFunding<'_> {
+    #[cfg(all(any(feature = "tokio", feature = "blocking"), not(loom)))]
     pub(crate) fn quote(&self, view: Option<&crate::Chunk>) -> WriteQuote {
         WriteQuote {
             limit: self.state.snapshot.limit,
-            root: view.map(|v| self.ledger.root_price(&self.state, v)),
+            root: view.map(|v| self.root(v)),
         }
+    }
+
+    pub(crate) fn fund_root(
+        mut self,
+        backing: Backing,
+        packet_metadata: usize,
+    ) -> Result<WriteRoot, u64> {
+        let root =
+            self.ledger
+                .fund_root_locked(&mut self.state, backing, packet_metadata, 0, false)?;
+        self.ledger.publish(self.state);
+        Ok(root)
+    }
+
+    pub(crate) fn cached(&self) -> usize {
+        self.state
+            .write_roots
+            .as_ref()
+            .map_or(0, |r| r.reusable_count)
+    }
+
+    pub(crate) fn root(&self, view: &crate::Chunk) -> u64 {
+        self.ledger.root_price(&self.state, view)
     }
 
     pub(crate) fn room(&self) -> u64 {
@@ -63,6 +122,7 @@ impl WriteFunding<'_> {
 
     /// Consume the decision. The physical increment and the new logical
     /// reservation become visible in the same public budget snapshot.
+    #[cfg(all(any(feature = "tokio", feature = "blocking"), not(loom)))]
     pub(crate) fn issue(
         self,
         bytes: u64,
@@ -77,13 +137,15 @@ impl WriteFunding<'_> {
                 .as_ref()
                 .is_some_and(|root| root.belongs_to(ledger))
         {
-            let root = ledger.fund_root_locked(
-                &mut state,
-                view.backing,
-                0,
-                bytes,
-                owner == Attribution::Asyncio,
-            )?;
+            let root = ledger
+                .fund_root_locked(
+                    &mut state,
+                    view.backing,
+                    0,
+                    bytes,
+                    owner == Attribution::Asyncio,
+                )
+                .ok()?;
             let mut paid = view.clone();
             paid.write = Some(root);
             Some(paid)
@@ -161,6 +223,14 @@ macro_rules! memory_fields {
             pub sequence:u64,
             /// Replaced pending notifications.
             pub pressure_coalesced:u64,
+            /// Consumers awaiting a physical grant.
+            pub waiting_consumers: u64,
+            /// Readiness subscriptions awaiting a threshold.
+            pub waiting_observers: u64,
+            /// Committed grants awaiting collection.
+            pub offered_bytes: u64,
+            /// Available bytes protected for the oldest consumer.
+            pub protected_bytes: u64,
             /// Immediately reclaimable storage outside commitments.
             pub idle_cache:u64,
             /// At least one counter exceeded the public range.
@@ -197,7 +267,7 @@ impl Snapshot {
 #[derive(Default)]
 pub(crate) struct BudgetWait {
     ledger: std::sync::OnceLock<std::sync::Weak<Ledger>>,
-    waker: Mutex<Option<std::task::Waker>>,
+    waker: Mutex<(u64, Option<std::task::Waker>)>,
     rechecked: AtomicU64,
     observing: AtomicBool,
     age: AtomicU64,
@@ -206,14 +276,23 @@ pub(crate) struct BudgetWait {
 #[cfg(all(any(feature = "tokio", feature = "blocking"), not(loom)))]
 impl Drop for BudgetWait {
     fn drop(&mut self) {
+        if let Some(old) = self
+            .waker
+            .get_mut()
+            .unwrap_or_else(PoisonError::into_inner)
+            .1
+            .take()
+        {
+            crate::lock_scope::retire(old);
+        }
         let Some(ledger) = self.ledger.get().and_then(std::sync::Weak::upgrade) else {
             return;
         };
         let mut state = ledger.lock();
         if let Some(index) = state.waits.as_deref_mut() {
             let age = self.age.load(Ordering::Relaxed);
-            index.unregister(age);
-            if index.cancel(self.owner(&ledger)) {
+            let removed = index.unregister(age);
+            if index.cancel(self.owner(&ledger)) || removed {
                 ledger.released.fetch_add(2, Ordering::Release);
                 ledger.publish(state);
             }
@@ -245,7 +324,12 @@ impl BudgetWait {
             fn drop(&mut self) {
                 CLAIM.set(self.2);
                 let mut state = self.0.lock();
-                if state.waits.as_deref_mut().is_some_and(|i| i.cancel(self.1)) {
+                if state.waits.as_deref_mut().is_some_and(|i| {
+                    if i.bypass_owner == Some(self.1) {
+                        i.bypass_owner = None;
+                    }
+                    i.cancel(self.1)
+                }) {
                     self.0.released.fetch_add(2, Ordering::Release);
                     self.0.publish(state);
                 }
@@ -255,23 +339,36 @@ impl BudgetWait {
         let Some(ledger) = slot.ledger.get().and_then(std::sync::Weak::upgrade) else {
             return f();
         };
-        // A non-budget wake can race the previous registration. It must
-        // not receive a second offer during the new admission.
-        if let Some(index) = ledger.lock().waits.as_deref_mut() {
-            index.unregister(slot.age.load(Ordering::Relaxed));
-        }
+        // Keep the request in age order during a speculative retry.
+        // A concurrent release can fund this same owner, and a successful
+        // growth retires its registration before dispatching again.
         let owner = slot.owner(&ledger);
         let _reset = Reset(ledger, owner, CLAIM.replace(owner));
         f()
     }
 
-    fn arm(&self, waker: &std::task::Waker) {
+    fn arm(self: &Arc<Self>, waker: &std::task::Waker) -> Notice {
         let mut pending = self.waker.lock().unwrap_or_else(PoisonError::into_inner);
-        if let Some(previous) = pending.as_mut() {
-            previous.clone_from(waker);
-        } else {
-            *pending = Some(waker.clone());
+        pending.0 = pending.0.wrapping_add(1);
+        let notice = Notice(Arc::downgrade(self), pending.0);
+        if !pending.1.as_ref().is_some_and(|w| w.will_wake(waker)) {
+            let old = pending.1.replace(waker.clone());
+            drop(pending);
+            if let Some(old) = old {
+                crate::lock_scope::retire(old);
+            }
         }
+        notice
+    }
+}
+
+#[cfg(all(any(feature = "tokio", feature = "blocking"), not(loom)))]
+pub(crate) struct WriteTurn((usize, u64));
+
+#[cfg(all(any(feature = "tokio", feature = "blocking"), not(loom)))]
+impl Drop for WriteTurn {
+    fn drop(&mut self) {
+        CLAIM.set(self.0);
     }
 }
 
@@ -280,6 +377,13 @@ use std::sync::atomic::AtomicI64;
 
 /// A shared memory commitment limit for standalone sessions and listeners.
 /// Clones refer to the same ledger, including reservations that outlive a session.
+///
+/// A budget accounts for live commitments. Idle pipes release their read
+/// and write buffers after a second, and the process-wide receive pool
+/// retains up to 8 MiB of idle backing capacity. The global allocator
+/// controls when released allocations leave the process. Its arena
+/// and purge settings can affect resident memory after a burst, so
+/// measure both live heap and resident memory with the application's workload.
 #[derive(Debug, Clone)]
 pub struct MemoryBudget(pub(crate) Arc<Ledger>);
 
@@ -298,13 +402,17 @@ struct Recipient {
 }
 
 impl Recipient {
-    fn notify(&mut self, event: PressureEvent) -> u64 {
+    fn notify(
+        &mut self,
+        event: PressureEvent,
+        signals: &mut Vec<std::sync::mpsc::SyncSender<()>>,
+    ) -> u64 {
         if self.hook.is_none() {
             return 0;
         }
         let replaced = self.pending.replace(event).is_some();
         if let Some(tx) = &self.signal {
-            let _ = tx.try_send(());
+            signals.push(tx.clone());
         }
         u64::from(replaced)
     }
@@ -357,6 +465,13 @@ impl MemoryBudget {
         let host = state.host.as_deref();
         let mut m = host.map(|h| h.gauges).unwrap_or_default();
         m.limit = cut.limit;
+        #[cfg(all(any(feature = "tokio", feature = "blocking"), not(loom)))]
+        if let Some(i) = &state.waits {
+            m.waiting_consumers = i.requests.len() as u64;
+            m.waiting_observers = i.observers.len() as u64;
+            m.offered_bytes = i.held;
+            m.protected_bytes = i.protected(cut.available().unwrap_or(u64::MAX), state.ceiling());
+        }
         m.pressure = cut.pressure;
         m.committed = cut.used;
         m.overflow = state.total.max(state.descriptors) > u128::from(u64::MAX);
@@ -634,17 +749,28 @@ pub(crate) struct LedgerBook {
     transfer_done: std::sync::Condvar,
     cache: Option<Arc<IdleCounter>>,
     pressure: AtomicBool,
+    /// A registered request waits for bytes. Unlike pressure it has no
+    /// threshold: the room left can be anything below the request.
+    #[cfg(all(any(feature = "tokio", feature = "blocking"), not(loom)))]
+    starved: AtomicBool,
     /// Release epoch in the upper bits, with a registered wait in bit zero.
     released: AtomicU64,
 }
 
 #[cfg(all(any(feature = "tokio", feature = "blocking"), not(loom)))]
-type WaitRequest = ((usize, u64), std::sync::Weak<BudgetWait>);
+#[derive(Default, Debug)]
+struct Notice(std::sync::Weak<BudgetWait>, u64);
+
+#[cfg(all(any(feature = "tokio", feature = "blocking"), not(loom)))]
+type WaitRequest = ((usize, u64), Notice);
 
 #[cfg(all(any(feature = "tokio", feature = "blocking"), not(loom)))]
 #[derive(Default)]
 struct WaitIndex {
     next: u64,
+    bypassed: Option<u64>,
+    bypass_owner: Option<(usize, u64)>,
+    observers: std::collections::BTreeMap<(u64, u64), WaitRequest>,
     requests: std::collections::BTreeMap<(u64, u64), WaitRequest>,
     offers: std::collections::BTreeMap<(usize, u64), u64>,
     held: u64,
@@ -653,10 +779,27 @@ struct WaitIndex {
 
 #[cfg(all(any(feature = "tokio", feature = "blocking"), not(loom)))]
 impl WaitIndex {
-    fn unregister(&mut self, age: u64) {
+    #[cfg(all(any(feature = "tokio", feature = "blocking"), not(loom)))]
+    fn starved(&self) -> bool {
+        self.requests
+            .last_key_value()
+            .is_some_and(|(&(need, _), _)| need > 0)
+    }
+
+    fn protected(&self, room: u64, ceiling: u64) -> u64 {
+        self.by_age
+            .first_key_value()
+            .filter(|(age, need)| Some(**age) == self.bypassed && **need <= ceiling)
+            .map_or(0, |(_, need)| room.min(*need))
+    }
+
+    fn unregister(&mut self, age: u64) -> bool {
         if let Some(need) = self.by_age.remove(&age) {
             self.requests.remove(&(need, age));
+            return true;
         }
+        self.observers.retain(|&(_, id), _| id != age);
+        false
     }
 
     fn cancel(&mut self, owner: (usize, u64)) -> bool {
@@ -678,36 +821,60 @@ impl WaitIndex {
         }
     }
 
-    fn offer(&mut self, mut room: u64) -> Vec<std::sync::Weak<BudgetWait>> {
-        let mut keys: Vec<_> = self
-            .requests
-            .range(..=(room, u64::MAX))
-            .map(|(&k, _)| k)
-            .collect();
-        keys.sort_unstable_by_key(|&(_, age)| age);
+    fn offer(&mut self, mut room: u64, ceiling: u64) -> Vec<Notice> {
         let mut ready = Vec::new();
-        for key in keys {
-            let (amount, _) = key;
-            if amount > room {
-                continue;
-            }
+        while let Some((&head, &need)) = self.by_age.first_key_value() {
+            let key = if need <= room {
+                (need, head)
+            } else {
+                if self.bypassed == Some(head) && need <= ceiling {
+                    break;
+                }
+                let Some((&key, _)) = self
+                    .requests
+                    .range(..=(room, u64::MAX))
+                    .min_by_key(|&(&(_, age), _)| age)
+                else {
+                    break;
+                };
+                key
+            };
             let (owner, weak) = self.requests.remove(&key).unwrap();
             self.by_age.remove(&key.1);
-            if weak.strong_count() == 0 {
+            if weak.0.strong_count() == 0 {
                 continue;
             }
-            if amount > 0 {
-                room -= amount;
-                self.held += amount;
-                *self.offers.entry(owner).or_default() += amount;
+            if key.1 != head {
+                self.bypassed = Some(head);
+                self.bypass_owner = None;
             }
+            room -= key.0;
+            self.held += key.0;
+            self.offers.insert(owner, key.0);
             ready.push(weak);
+        }
+        room -= self.protected(room, ceiling);
+        while self
+            .observers
+            .first_key_value()
+            .is_some_and(|(&(need, _), _)| need <= room)
+        {
+            let (_, (_, notice)) = self.observers.pop_first().unwrap();
+            ready.push(notice);
         }
         ready
     }
 }
 
 impl LedgerState {
+    #[cfg(all(any(feature = "tokio", feature = "blocking"), not(loom)))]
+    fn ceiling(&self) -> u64 {
+        self.snapshot.limit.map_or(u64::MAX, |limit| {
+            let fixed = self.host.as_ref().map_or(0, |h| h.fixed);
+            limit.saturating_sub(u64::try_from(fixed).unwrap_or(u64::MAX))
+        })
+    }
+
     fn recipient(&mut self, id: u64) -> Option<&mut Recipient> {
         if id == 0 {
             self.host.as_mut()?.recipient.as_deref_mut()
@@ -721,6 +888,8 @@ impl LedgerState {
 // Store their totals with the host callback, outside private ledgers.
 #[derive(Default)]
 struct BudgetHost {
+    // Session bootstrap, pinned direction slots and initial windows.
+    fixed: u128,
     recipient: Option<Box<Recipient>>,
     gauges: MemorySnapshot,
     windows: u128,
@@ -838,7 +1007,11 @@ impl Ledger {
             tx
         });
         if exhausted {
-            let _ = tx.try_send(());
+            let tx = tx.clone();
+            drop(state);
+            crate::lock_scope::outside_session(move || {
+                let _ = tx.try_send(());
+            });
         }
     }
 
@@ -915,6 +1088,8 @@ impl Ledger {
                     write_roots: None,
                 }),
                 pressure: AtomicBool::new(false),
+                #[cfg(all(any(feature = "tokio", feature = "blocking"), not(loom)))]
+                starved: AtomicBool::new(false),
                 released: AtomicU64::new(0),
             }),
         })
@@ -1175,15 +1350,6 @@ impl Ledger {
         state
     }
 
-    /// Available physical growth and reusable registry entries in one snapshot.
-    pub(crate) fn write_room(&self) -> (u64, usize) {
-        let state = self.lock();
-        (
-            self.growth_room(&state),
-            state.write_roots.as_ref().map_or(0, |r| r.reusable_count),
-        )
-    }
-
     #[cfg(all(
         test,
         zmux_dev_checkout,
@@ -1200,22 +1366,6 @@ impl Ledger {
 
     pub(crate) const ROOT_COST: u64 = WriteSlot::OVERHEAD;
 
-    pub(crate) fn reserve_write_root(self: &Arc<Self>, backing: Backing) -> Option<WriteRoot> {
-        self.fund_root(backing, 0)
-    }
-
-    pub(crate) fn fund_root(
-        self: &Arc<Self>,
-        backing: Backing,
-        packet_metadata: usize,
-    ) -> Option<WriteRoot> {
-        let mut state = self.lock();
-        let root = self.fund_root_locked(&mut state, backing, packet_metadata, 0, false)?;
-        self.publish(state);
-        Some(root)
-    }
-
-    #[cfg(all(any(feature = "tokio", feature = "blocking"), not(loom)))]
     pub(crate) fn write_funding(self: &Arc<Self>) -> WriteFunding<'_> {
         WriteFunding {
             ledger: self,
@@ -1223,12 +1373,6 @@ impl Ledger {
         }
     }
 
-    #[cfg(all(any(feature = "tokio", feature = "blocking"), not(loom)))]
-    pub(crate) fn root_increment(self: &Arc<Self>, chunk: &crate::Chunk) -> u64 {
-        self.root_price(&self.lock(), chunk)
-    }
-
-    #[cfg(all(any(feature = "tokio", feature = "blocking"), not(loom)))]
     fn root_price(self: &Arc<Self>, state: &LedgerState, chunk: &crate::Chunk) -> u64 {
         if chunk
             .write
@@ -1249,18 +1393,6 @@ impl Ledger {
         (chunk.backing_capacity() as u64).saturating_add(slot)
     }
 
-    /// Admit the directory or packet descriptor and its known root in
-    /// one critical section. No speculative payload charge for aliases.
-    #[cfg(all(any(feature = "tokio", feature = "blocking"), not(loom)))]
-    pub(crate) fn reserve_input(
-        self: &Arc<Self>,
-        bytes: u64,
-        input: Option<&crate::Chunk>,
-        attribution: Attribution,
-    ) -> Option<(Reservation, Option<crate::Chunk>)> {
-        self.write_funding().issue(bytes, input, attribution, 0)
-    }
-
     fn fund_root_locked(
         self: &Arc<Self>,
         state: &mut LedgerState,
@@ -1268,21 +1400,21 @@ impl Ledger {
         packet_metadata: usize,
         extra: u64,
         asyncio: bool,
-    ) -> Option<WriteRoot> {
+    ) -> Result<WriteRoot, u64> {
         if let Some(slot) = state
             .write_roots
             .as_deref()
             .and_then(|roots| roots.get(backing.id))
         {
             if !self.growth_fits(state, extra) {
-                return None;
+                return Err(extra);
             }
             let root = slot.share();
             if extra != 0 {
                 state.total += u128::from(extra);
                 self.transfer(0, extra);
             }
-            return Some(root);
+            return Ok(root);
         }
         let overhead = if state
             .write_roots
@@ -1293,10 +1425,15 @@ impl Ledger {
         } else {
             0
         };
-        let storage = (backing.size as u64).checked_add(packet_metadata as u64)?;
-        let bytes = storage.checked_add(overhead)?.checked_add(extra)?;
+        let storage = (backing.size as u64)
+            .checked_add(packet_metadata as u64)
+            .ok_or(u64::MAX)?;
+        let bytes = storage
+            .checked_add(overhead)
+            .and_then(|n| n.checked_add(extra))
+            .ok_or(u64::MAX)?;
         if !self.growth_fits(state, bytes) {
-            return None;
+            return Err(bytes);
         }
         state.total += u128::from(bytes);
         self.project_root(state, 0, storage + WriteSlot::OVERHEAD + extra, |u| {
@@ -1324,7 +1461,7 @@ impl Ledger {
             Ordering::Relaxed,
         );
         roots.insert(backing.id, slot.clone());
-        Some(WriteRoot(slot))
+        Ok(WriteRoot(slot))
     }
 
     pub(crate) const CONTROL: usize = size_of::<Self>()
@@ -1358,12 +1495,22 @@ impl Ledger {
         }
     }
 
-    pub(crate) fn update(&self, change: impl FnOnce(&mut MemorySnapshot)) {
+    pub(crate) fn update_floor(
+        &self,
+        old: u64,
+        new: u64,
+        change: impl FnOnce(&mut MemorySnapshot),
+    ) {
         let mut state = self.lock();
         if let Some(host) = &mut state.host {
+            host.fixed = host.fixed - u128::from(old) + u128::from(new);
             change(&mut host.gauges);
         }
         state.snapshot.generation = state.snapshot.generation.wrapping_add(1);
+    }
+
+    pub(crate) fn update(&self, change: impl FnOnce(&mut MemorySnapshot)) {
+        self.update_floor(0, 0, change);
     }
 
     pub(crate) fn snapshot(&self) -> Snapshot {
@@ -1385,10 +1532,19 @@ impl Ledger {
         self.pressure.load(Ordering::Acquire)
     }
 
+    /// Whether a request waits for more room than is left.
+    #[cfg(all(any(feature = "tokio", feature = "blocking"), not(loom)))]
+    pub(crate) fn starved(&self) -> bool {
+        self.starved.load(Ordering::Acquire)
+    }
+
     pub(crate) fn set_limit(&self, limit: Option<u64>) -> bool {
         let mut state = self.lock();
         let old = state.snapshot;
-        if limit != old.limit && limit.is_some_and(|limit| u128::from(limit) < state.total) {
+        let committed = state.total;
+        #[cfg(all(any(feature = "tokio", feature = "blocking"), not(loom)))]
+        let committed = committed + u128::from(state.waits.as_ref().map_or(0, |i| i.held));
+        if limit.is_some_and(|limit| u128::from(limit) < committed) {
             return false;
         }
         if limit == old.limit {
@@ -1398,17 +1554,15 @@ impl Ledger {
         self.released.fetch_add(2, Ordering::Release);
         #[cfg(all(any(feature = "tokio", feature = "blocking"), not(loom)))]
         let pending = if limit.is_some() && (old.limit.is_none() || limit < old.limit) {
-            // Changing the hard ceiling may turn any outstanding request
-            // into an impossible one. Invalidate offers and reclassify.
+            // Recheck outstanding minima without revoking any promises.
             state
                 .waits
                 .as_deref_mut()
                 .map(|index| {
-                    index.held = 0;
-                    index.offers.clear();
                     index.by_age.clear();
                     std::mem::take(&mut index.requests)
                         .into_values()
+                        .chain(std::mem::take(&mut index.observers).into_values())
                         .map(|(_, w)| w)
                         .collect()
                 })
@@ -1510,6 +1664,9 @@ impl Ledger {
         }
         state.total += u128::from(total);
         self.transfer(0, total);
+        if let Some(host) = &mut state.host {
+            host.fixed += u128::from(bytes);
+        }
         self.resize_window(&mut state, 0, bytes);
         self.publish(state);
         Some((
@@ -1536,27 +1693,57 @@ impl Ledger {
         if token.0 == id { token } else { (id, 0) }
     }
 
+    /// Directory growth and payload funding form one admission. Give an
+    /// immediate caller an identity only when it can pass a queued writer.
+    #[cfg(all(any(feature = "tokio", feature = "blocking"), not(loom)))]
+    #[inline]
+    pub(crate) fn write_turn(&self) -> Option<WriteTurn> {
+        if !self.starved() || self.owner().1 != 0 {
+            return None;
+        }
+        self.contended_turn()
+    }
+
+    #[cold]
+    #[cfg(all(any(feature = "tokio", feature = "blocking"), not(loom)))]
+    fn contended_turn(&self) -> Option<WriteTurn> {
+        let mut state = self.lock();
+        let index = state.waits.as_mut()?;
+        if index.by_age.is_empty() {
+            return None;
+        }
+        index.next += 1;
+        Some(WriteTurn(
+            CLAIM.replace((std::ptr::from_ref(self).addr(), index.next)),
+        ))
+    }
+
     fn growth_room(&self, state: &LedgerState) -> u64 {
         let room = state.snapshot.available().unwrap_or(u64::MAX);
         #[cfg(not(all(any(feature = "tokio", feature = "blocking"), not(loom))))]
         let _ = self;
         #[cfg(all(any(feature = "tokio", feature = "blocking"), not(loom)))]
         if let Some(i) = &state.waits {
-            return room.saturating_add(i.offers.get(&self.owner()).copied().unwrap_or(0));
+            let owner = self.owner();
+            let protection = if i.bypassed == Some(owner.1) || i.bypass_owner == Some(owner) {
+                0
+            } else {
+                i.protected(room, state.ceiling())
+            };
+            return (room - protection).saturating_add(i.offers.get(&owner).copied().unwrap_or(0));
         }
         room
     }
 
     fn optional_room(&self, state: &LedgerState) -> u64 {
-        let room = self.growth_room(state);
-        #[cfg(all(any(feature = "tokio", feature = "blocking"), not(loom)))]
-        if let Some(index) = &state.waits
-            && !index.offers.contains_key(&self.owner())
-            && let Some((_, &need)) = index.by_age.first_key_value()
-        {
-            return room.saturating_sub(need);
+        if state.snapshot.pressure {
+            return 0;
         }
-        room
+        #[cfg(all(any(feature = "tokio", feature = "blocking"), not(loom)))]
+        if state.waits.as_ref().is_some_and(|i| !i.requests.is_empty()) {
+            return 0;
+        }
+        self.growth_room(state)
     }
 
     fn resize(&self, old: u64, new: u64) -> Option<Snapshot> {
@@ -1599,7 +1786,7 @@ impl Ledger {
     }
 
     #[cfg(all(any(feature = "tokio", feature = "blocking"), not(loom)))]
-    fn broadcast(waiting: Vec<std::sync::Weak<BudgetWait>>, edge: bool) {
+    fn broadcast(waiting: Vec<Notice>, edge: bool) {
         // A user waker can run a different writer synchronously.
         struct Restore((usize, u64));
         impl Drop for Restore {
@@ -1610,20 +1797,27 @@ impl Ledger {
         if waiting.is_empty() {
             return;
         }
-        let _restore = Restore(CLAIM.replace((0, 0)));
-        for waiter in waiting.into_iter().filter_map(|waiter| waiter.upgrade()) {
-            if edge {
-                waiter.observing.store(false, Ordering::Release);
+        crate::lock_scope::outside_session(move || {
+            let _restore = Restore(CLAIM.replace((0, 0)));
+            for Notice(weak, generation) in waiting {
+                let Some(waiter) = weak.upgrade() else {
+                    continue;
+                };
+                if edge {
+                    waiter.observing.store(false, Ordering::Release);
+                }
+                let waker = {
+                    let mut pending = waiter.waker.lock().unwrap_or_else(PoisonError::into_inner);
+                    if !edge && pending.0 != generation {
+                        continue;
+                    }
+                    pending.1.take()
+                };
+                if let Some(waker) = waker {
+                    waker.wake();
+                }
             }
-            let waker = waiter
-                .waker
-                .lock()
-                .unwrap_or_else(PoisonError::into_inner)
-                .take();
-            if let Some(waker) = waker {
-                waker.wake();
-            }
-        }
+        });
     }
 
     /// Idle sessions only need pressure transitions. Ordinary releases
@@ -1656,15 +1850,46 @@ impl Ledger {
     }
 
     #[cfg(all(any(feature = "tokio", feature = "blocking"), not(loom)))]
+    pub(crate) fn close_waits(&self) {
+        // The session wakes all its callers, including futures which
+        // have not yet polled a delivered offer. Recycle those bytes now.
+        let id = std::ptr::from_ref(self).addr();
+        let mut state = self.lock();
+        let Some(index) = state.waits.as_deref_mut() else {
+            return;
+        };
+        index.observers.retain(|_, (owner, _)| owner.0 != id);
+        index.requests.retain(|&(_, age), (owner, _)| {
+            if owner.0 == id {
+                index.by_age.remove(&age);
+                false
+            } else {
+                true
+            }
+        });
+        index.offers.retain(|owner, n| {
+            if owner.0 == id {
+                index.held -= *n;
+                false
+            } else {
+                true
+            }
+        });
+        self.released.fetch_add(2, Ordering::Release);
+        self.publish(state);
+    }
+
+    #[cfg(all(any(feature = "tokio", feature = "blocking"), not(loom)))]
     pub(crate) fn watch(
         self: &Arc<Self>,
         expected: u64,
         need: u64,
         slot: &mut Option<Arc<BudgetWait>>,
         waker: &std::task::Waker,
+        observer: bool,
     ) -> bool {
         let slot = slot.get_or_insert_with(Arc::default);
-        slot.arm(waker);
+        let notice = slot.arm(waker);
         let mut state = self.lock();
         let waits = state.waits.get_or_insert_with(Box::default);
         let current = self.released.fetch_or(1, Ordering::AcqRel) >> 1;
@@ -1677,7 +1902,7 @@ impl Ledger {
             waits.unregister(age);
         }
         if current != expected && slot.rechecked.swap(current, Ordering::Relaxed) != current {
-            if waits.requests.is_empty() {
+            if waits.requests.is_empty() && waits.observers.is_empty() {
                 self.released.fetch_and(!1, Ordering::AcqRel);
             }
             return true;
@@ -1689,15 +1914,53 @@ impl Ledger {
         } else {
             age
         };
-        waits.by_age.insert(age, need);
-        let owner = slot.owner(self);
-        waits
-            .requests
-            .insert((need, age), (owner, Arc::downgrade(slot)));
+        if waits.offers.contains_key(&slot.owner(self)) {
+            return true;
+        }
+        if observer || need == 0 {
+            waits
+                .observers
+                .insert((need, age), (slot.owner(self), notice));
+        } else {
+            waits.by_age.insert(age, need);
+            waits
+                .requests
+                .insert((need, age), (slot.owner(self), notice));
+        }
+        #[cfg(all(any(feature = "tokio", feature = "blocking"), not(loom)))]
+        self.starved.store(waits.starved(), Ordering::Release);
         false
     }
 
-    fn publish(&self, mut state: MutexGuard<'_, LedgerState>) -> Snapshot {
+    #[inline]
+    fn record_cut(&self, state: &mut LedgerState, used: u128) {
+        if used < u128::from(state.snapshot.used) {
+            self.released.fetch_add(2, Ordering::Release);
+        }
+        state.snapshot.used = u64::try_from(used).unwrap_or(u64::MAX);
+        state.snapshot.generation = state.snapshot.generation.wrapping_add(1);
+    }
+
+    fn publish(&self, state: MutexGuard<'_, LedgerState>) -> Snapshot {
+        // No dispatch or pressure transition can occur on this cut.
+        #[cfg(all(any(feature = "tokio", feature = "blocking"), not(loom)))]
+        if state.waits.is_none()
+            && !state.snapshot.pressure
+            && state
+                .snapshot
+                .limit
+                .is_none_or(|limit| state.total < u128::from(limit))
+        {
+            let mut state = state;
+            let used = state.total;
+            self.record_cut(&mut state, used);
+            return state.snapshot;
+        }
+        self.dispatch_cut(state)
+    }
+
+    #[cfg_attr(all(any(feature = "tokio", feature = "blocking"), not(loom)), cold)]
+    fn dispatch_cut(&self, mut state: MutexGuard<'_, LedgerState>) -> Snapshot {
         let deliver = self.prepare(&mut state);
         drop(state);
         deliver()
@@ -1708,37 +1971,45 @@ impl Ledger {
     fn prepare(&self, state: &mut LedgerState) -> impl FnOnce() -> Snapshot + use<> {
         let used = state.total;
         #[cfg(all(any(feature = "tokio", feature = "blocking"), not(loom)))]
-        let old_held = state.waits.as_deref().map_or(0, |i| i.held);
-        #[cfg(not(all(any(feature = "tokio", feature = "blocking"), not(loom))))]
-        let old_held = 0u64;
-        if used + u128::from(old_held) < u128::from(state.snapshot.used) {
-            self.released.fetch_add(2, Ordering::Release);
-        }
-        #[cfg(all(any(feature = "tokio", feature = "blocking"), not(loom)))]
         let (ready, used) = {
+            let ceiling = state.ceiling();
             let previous = state.snapshot.used;
             let limit = state.snapshot.limit.unwrap_or(u64::MAX);
             if let Some(index) = state.waits.as_deref_mut() {
                 let increase = (used + u128::from(index.held)).saturating_sub(u128::from(previous));
                 if increase > 0 {
-                    index.spend(self.owner(), u64::try_from(increase).unwrap_or(u64::MAX));
+                    let owner = self.owner();
+                    if increase > u128::from(index.offers.get(&owner).copied().unwrap_or(0))
+                        && let Some((&head, _)) = index.by_age.first_key_value()
+                        && (owner.1 == 0 || owner.1 > head)
+                        && index.bypassed != Some(head)
+                    {
+                        index.bypassed = Some(head);
+                        index.bypass_owner = (owner.1 != 0).then_some(owner);
+                    }
+                    if owner.1 != 0 && index.by_age.contains_key(&owner.1) {
+                        index.unregister(owner.1);
+                    }
+                    index.spend(owner, u64::try_from(increase).unwrap_or(u64::MAX));
                 }
                 let room = u128::from(limit).saturating_sub(used + u128::from(index.held));
-                let ready = index.offer(u64::try_from(room).unwrap_or(u64::MAX));
-                if index.requests.is_empty() {
+                let ready = index.offer(u64::try_from(room).unwrap_or(u64::MAX), ceiling);
+                if index.requests.is_empty() && index.observers.is_empty() {
                     self.released.fetch_and(!1, Ordering::AcqRel);
                 }
+                #[cfg(all(any(feature = "tokio", feature = "blocking"), not(loom)))]
+                self.starved.store(index.starved(), Ordering::Release);
                 (ready, used + u128::from(index.held))
             } else {
                 (Vec::new(), used)
             }
         };
-        state.snapshot.used = u64::try_from(used).unwrap_or(u64::MAX);
-        state.snapshot.generation = state.snapshot.generation.wrapping_add(1);
+        self.record_cut(state, used);
+        let mut signals = Vec::new();
         let exhausted = state.snapshot.available() == Some(0);
         #[cfg(all(any(feature = "tokio", feature = "blocking"), not(loom)))]
         if exhausted && let Some(tx) = state.policy.as_ref().and_then(|p| p.worker.as_ref()) {
-            let _ = tx.try_send(());
+            signals.push(tx.clone());
         }
         let pressure = exhausted
             || state.snapshot.pressure
@@ -1764,10 +2035,10 @@ impl Ledger {
                 .host
                 .as_deref_mut()
                 .and_then(|host| host.recipient.as_deref_mut())
-                .map_or(0, |recipient| recipient.notify(edge));
+                .map_or(0, |recipient| recipient.notify(edge, &mut signals));
             if let Some(policy) = state.policy.as_mut() {
                 for r in policy.recipients.values_mut() {
-                    replaced += r.notify(edge);
+                    replaced += r.notify(edge, &mut signals);
                 }
             }
             state.coalesced = state.coalesced.saturating_add(replaced);
@@ -1783,12 +2054,23 @@ impl Ledger {
         }
         let event = state.snapshot;
         move || {
-            if transition && pressure {
-                super::receive::reclaim();
+            if !signals.is_empty() || (transition && pressure) {
+                let notify = move || {
+                    for tx in signals {
+                        let _ = tx.try_send(());
+                    }
+                    if transition && pressure {
+                        super::receive::reclaim();
+                    }
+                };
+                #[cfg(all(any(feature = "tokio", feature = "blocking"), not(loom)))]
+                crate::lock_scope::outside_session(notify);
+                #[cfg(not(all(any(feature = "tokio", feature = "blocking"), not(loom))))]
+                notify();
             }
             #[cfg(all(any(feature = "tokio", feature = "blocking"), not(loom)))]
             {
-                Self::broadcast(observers, true);
+                Self::broadcast(observers.into_iter().map(|w| Notice(w, 0)).collect(), true);
                 Self::broadcast(ready, false);
             }
             event
@@ -2425,10 +2707,10 @@ impl Drop for WorkspaceCharge {
             {
                 std::mem::take(&mut blocked.1)
             } else {
-                std::sync::Weak::new()
+                Notice::default()
             }
         };
-        if waiter.strong_count() != 0 {
+        if waiter.0.strong_count() != 0 {
             Ledger::broadcast(vec![waiter], false);
         }
     }
@@ -2443,7 +2725,7 @@ pub(crate) struct WriteWorkspace {
     used: AtomicU64,
     // One writer owns the workspace. A retained record can become
     // reusable without freeing any bytes in the shared budget.
-    blocked: Mutex<(u64, std::sync::Weak<BudgetWait>)>,
+    blocked: Mutex<(u64, Notice)>,
 }
 
 #[cfg(all(feature = "tokio", not(loom)))]
@@ -2471,17 +2753,21 @@ impl WriteWorkspace {
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
             .0;
-        let (_, cached) = self.domain().write_room();
+        let cached = self.domain().write_funding().cached();
         let growth = if cached == 0 {
             need
         } else {
             need.saturating_sub(WriteSlot::OVERHEAD)
         };
-        if self.domain().watch(epoch, growth, slot, waker) {
+        if self.domain().watch(epoch, growth, slot, waker, false) {
             return true;
         }
         let mut blocked = self.blocked.lock().unwrap_or_else(PoisonError::into_inner);
-        blocked.1 = Arc::downgrade(slot.as_ref().unwrap());
+        let slot = slot.as_ref().unwrap();
+        blocked.1 = Notice(
+            Arc::downgrade(slot),
+            slot.waker.lock().unwrap_or_else(PoisonError::into_inner).0,
+        );
         self.used.load(Ordering::Acquire).saturating_add(need) <= Self::COST
     }
 
@@ -2502,7 +2788,7 @@ impl WriteWorkspace {
         let Some(previous) = previous else {
             drop(state);
             *self.blocked.lock().unwrap_or_else(PoisonError::into_inner) =
-                (bytes, std::sync::Weak::new());
+                (bytes, Notice::default());
             return None;
         };
         domain.project(&mut state, |u| {
@@ -2642,17 +2928,6 @@ impl Reservation {
 
     pub(crate) fn release_epoch(&self) -> u64 {
         self.ledger.released.load(Ordering::Acquire) >> 1
-    }
-
-    #[cfg(all(any(feature = "tokio", feature = "blocking"), not(loom)))]
-    pub(crate) fn watch(
-        &self,
-        expected: u64,
-        need: u64,
-        slot: &mut Option<Arc<BudgetWait>>,
-        waker: &std::task::Waker,
-    ) -> bool {
-        self.ledger.watch(expected, need, slot, waker)
     }
 
     pub(crate) fn reserve(&self, bytes: u64) -> Option<Self> {
@@ -2896,6 +3171,10 @@ impl ReceiveWindow {
 
     fn replace(&self, state: &mut LedgerState, new: u64) {
         state.total = state.total - u128::from(self.bytes) + u128::from(new);
+        if let Some(host) = &mut state.host {
+            host.fixed =
+                host.fixed - u128::from(self.initial_bytes()) + u128::from(self.initial.min(new));
+        }
         self.ledger.resize_window(state, self.bytes, new);
     }
 
@@ -2922,6 +3201,17 @@ impl Drop for ReceiveWindow {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Counts its wakes.
+    #[cfg(all(any(feature = "tokio", feature = "blocking"), not(loom)))]
+    #[derive(Default)]
+    struct Count(AtomicU64);
+    #[cfg(all(any(feature = "tokio", feature = "blocking"), not(loom)))]
+    impl std::task::Wake for Count {
+        fn wake(self: Arc<Self>) {
+            self.0.fetch_add(1, Ordering::Relaxed);
+        }
+    }
 
     #[test]
     fn private_gauge_updates_advance_the_same_session_cut_as_grants() {
@@ -2991,14 +3281,7 @@ mod tests {
     #[test]
     #[cfg(all(feature = "tokio", not(loom)))]
     fn z19_workspace_wait_is_local_until_enough_room_returns() {
-        use std::task::{Wake, Waker};
-        #[derive(Default)]
-        struct Count(AtomicU64);
-        impl Wake for Count {
-            fn wake(self: Arc<Self>) {
-                self.0.fetch_add(1, Ordering::Relaxed);
-            }
-        }
+        use std::task::Waker;
         let budget = MemoryBudget::new(Some(WriteWorkspace::COST + 10));
         let session = budget.0.session();
         let space = WriteWorkspace::new(session.reserve(WriteWorkspace::COST).unwrap());
@@ -3116,14 +3399,7 @@ mod tests {
     #[cfg(all(any(feature = "tokio", feature = "blocking"), not(loom)))]
     #[test]
     fn release_wakes_an_installed_waiter_and_a_racing_registration_rechecks_once() {
-        use std::task::{Wake, Waker};
-        #[derive(Default)]
-        struct Count(AtomicU64);
-        impl Wake for Count {
-            fn wake(self: Arc<Self>) {
-                self.0.fetch_add(1, Ordering::Relaxed);
-            }
-        }
+        use std::task::Waker;
         let ledger = Ledger::new(Some(100));
         let watched = ledger.reserve(80).unwrap();
         let excess = ledger.reserve(20).unwrap();
@@ -3131,13 +3407,25 @@ mod tests {
         let waker = Waker::from(count.clone());
         let mut waiter = None;
         let epoch = watched.release_epoch();
-        assert!(!watched.watch(epoch, 12, &mut waiter, &waker));
+        assert!(
+            !watched
+                .domain()
+                .watch(epoch, 12, &mut waiter, &waker, false)
+        );
         let mut other = None;
-        assert!(!watched.watch(epoch, 21, &mut other, &waker));
+        assert!(!watched.domain().watch(epoch, 21, &mut other, &waker, false));
         drop(excess);
         assert_eq!(count.0.load(Ordering::Relaxed), 1);
-        assert!(watched.watch(epoch, 12, &mut waiter, &waker));
-        assert!(!watched.watch(epoch, 12, &mut waiter, &waker));
+        assert!(
+            watched
+                .domain()
+                .watch(epoch, 12, &mut waiter, &waker, false)
+        );
+        assert!(
+            watched
+                .domain()
+                .watch(epoch, 12, &mut waiter, &waker, false)
+        );
     }
 
     #[cfg(all(any(feature = "tokio", feature = "blocking"), not(loom)))]
@@ -3152,7 +3440,7 @@ mod tests {
         let w = std::task::Waker::noop();
         let epoch = hold.release_epoch();
         for (n, slot) in [(50, &mut first), (50, &mut second), (10, &mut small)] {
-            assert!(!ledger.watch(epoch, n, slot, w));
+            assert!(!ledger.watch(epoch, n, slot, w, false));
         }
         assert!(hold.resize(90));
         assert!(ledger.reserve(1).is_none());
@@ -3161,7 +3449,7 @@ mod tests {
         assert_eq!(budget.used(), 100);
         assert!(ledger.reserve(1).is_none());
         assert!(BudgetWait::attempt(second.as_deref(), || ledger.reserve(1)).is_none());
-        assert!(!ledger.watch(hold.release_epoch(), 50, &mut second, w));
+        assert!(!ledger.watch(hold.release_epoch(), 50, &mut second, w, false));
         // Abort the oldest offer before claiming it. Its successor owns
         // it before even a competing thread can observe a free byte.
         drop(first);
@@ -3180,7 +3468,7 @@ mod tests {
         let (mut big, mut a, mut b) = (None, None, None);
         let w = std::task::Waker::noop();
         for (n, s) in [(90, &mut big), (50, &mut a), (50, &mut b)] {
-            assert!(!ledger.watch(live.release_epoch(), n, s, w));
+            assert!(!ledger.watch(live.release_epoch(), n, s, w, false));
         }
         assert!(live.resize(80));
         assert_eq!(ledger.optional_room(&ledger.lock()), 0);
@@ -3189,7 +3477,9 @@ mod tests {
         assert!(BudgetWait::attempt(a.as_deref(), || ledger.reserve(61)).is_none());
         assert!(ledger.reserve(11).is_none());
         let held = BudgetWait::attempt(b.as_deref(), || ledger.reserve(50)).unwrap();
-        assert_eq!(ledger.optional_room(&ledger.lock()), 10);
+        assert!(ledger.pressure());
+        assert_eq!(ledger.optional_room(&ledger.lock()), 0);
+        assert_eq!(ledger.write_funding().room(), 10);
         drop((live, held));
         assert_eq!(ledger.snapshot().used, 0);
     }

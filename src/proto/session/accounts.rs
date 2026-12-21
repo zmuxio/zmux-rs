@@ -311,7 +311,7 @@ pub fn valid_name(name: &str) -> bool {
 }
 
 const fn invalid(reason: &'static str) -> InvalidConfig {
-    InvalidConfig::new("shaping budget", reason)
+    InvalidConfig::new("shaping.budget", reason)
 }
 
 fn validate_accounts(accounts: &[Account], local: bool) -> Result<(), InvalidConfig> {
@@ -371,7 +371,11 @@ fn window_representable(window_seconds: u32) -> bool {
 
 fn validate_delay(delay: Duration) -> Result<(), InvalidConfig> {
     if delay > MAX_ADDED_DELAY || !delay.subsec_nanos().is_multiple_of(1000) {
-        return Err(invalid("range: max_added_delay"));
+        return Err(InvalidConfig::new(
+            "shaping.budget.max_added_delay",
+            "use whole microseconds up to 1,000,000,000 s",
+        )
+        .with_duration(delay));
     }
     Ok(())
 }
@@ -511,7 +515,8 @@ impl Budget {
     /// Checks the budget before it takes effect.
     pub fn validate(&self) -> Result<(), InvalidConfig> {
         validate_delay(self.max_added_delay)?;
-        validate_accounts(&self.accounts, false)?;
+        validate_accounts(&self.accounts, false)
+            .map_err(|error| error.at("shaping.budget.accounts"))?;
         if self.charges.len() > MAX_ACCOUNTS {
             return Err(invalid("limit: more than 64 charges"));
         }
@@ -621,23 +626,28 @@ impl Limits {
     /// Checks the bounds before they take effect.
     pub fn validate(&self) -> Result<(), InvalidConfig> {
         if let Some(delay) = self.max_added_delay {
-            validate_delay(delay)?;
+            validate_delay(delay).map_err(|error| error.at("shaping.limits.max_added_delay"))?;
         }
-        validate_accounts(&self.accounts, true)?;
+        validate_accounts(&self.accounts, true)
+            .map_err(|error| error.at("shaping.limits.accounts"))?;
         if self
             .require
             .iter()
             .any(|r| r.account.index() >= self.accounts.len())
         {
-            return Err(invalid("reference: undefined local account"));
+            return Err(InvalidConfig::new(
+                "shaping.limits.require",
+                "choose an account declared in shaping.limits.accounts",
+            ));
         }
         // An account pays at most once in an increment's charge.
         for (i, r) in self.require.iter().enumerate() {
             if self.require[..i].iter().any(|q| {
                 q.account == r.account && q.classes.iter().zip(&r.classes).any(|(a, b)| *a && *b)
             }) {
-                return Err(invalid(
-                    "conflict: local account required twice for a class",
+                return Err(InvalidConfig::new(
+                    "shaping.limits.require",
+                    "require each account at most once per class",
                 ));
             }
         }
@@ -797,6 +807,10 @@ impl AccountStats {
 pub struct ShapingBudget(pub Arc<dyn Fn() -> Budget + Send + Sync>);
 
 impl ShapingBudget {
+    /// What [`Self::ask`] reports of a source that panicked.
+    pub(crate) const PANICKED: InvalidConfig =
+        InvalidConfig::new("shaping.budget", "budget source panicked");
+
     /// A source that draws with `f`.
     #[must_use]
     pub fn new(f: impl Fn() -> Budget + Send + Sync + 'static) -> Self {
@@ -809,8 +823,7 @@ impl ShapingBudget {
     ///
     /// The source panicked while sampling the policy.
     pub fn ask(&self) -> Result<Budget, InvalidConfig> {
-        std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| self.0()))
-            .map_err(|_| InvalidConfig::new("shaping budget", "budget source panicked"))
+        crate::proto::decision::host(|| self.0()).ok_or(Self::PANICKED)
     }
 }
 

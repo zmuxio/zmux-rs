@@ -1,7 +1,7 @@
 //! Small primitives of the exchange carrier: hex encoding, and zmux's
 //! HMAC-SHA256 and random `u64`.
 
-pub(crate) use zmux::adapter::{HmacSha256, random_u64};
+pub(crate) use zmux::__private::{HmacSha256, random_u64};
 
 /// `bytes` in lowercase hex.
 pub(crate) fn hex(bytes: &[u8]) -> String {

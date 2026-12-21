@@ -24,7 +24,8 @@ fn protected<T>(call: impl FnOnce() -> T) -> std::thread::Result<T> {
     catch_unwind(AssertUnwindSafe(call))
 }
 
-pub(crate) async fn host_future<F: Future>(call: impl FnOnce() -> F) -> Option<F::Output> {
+/// Runs a host callback, catching panics during construction and polling.
+pub async fn host_future<F: Future>(call: impl FnOnce() -> F) -> Option<F::Output> {
     host_result(call).await.ok()
 }
 
@@ -161,7 +162,6 @@ mod tests {
     }
 
     #[test]
-    // HS-07
     fn host_future_destructor_panic_is_contained_on_return_and_cancellation() {
         struct Host(bool);
         impl Drop for Host {

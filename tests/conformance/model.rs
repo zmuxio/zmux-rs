@@ -154,9 +154,19 @@ pub struct QualityEntrySpec {
     pub report_delay_us: u64,
     pub delivered: u64,
     pub load: u64,
-    pub flags: u64,
-    pub sent: Option<u64>,
-    pub lost: Option<u64>,
+}
+
+#[derive(Debug, Clone, Deserialize, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
+pub struct QualityLossSpec {
+    pub pipe: u64,
+    pub interval_us: u64,
+    #[serde(deserialize_with = "uint")]
+    pub delay_us: u64,
+    #[serde(deserialize_with = "uint")]
+    pub sent: u64,
+    #[serde(deserialize_with = "uint")]
+    pub lost: u64,
 }
 
 fn uint<'de, D: Deserializer<'de>>(deserializer: D) -> Result<u64, D::Error> {
@@ -277,6 +287,8 @@ pub enum FrameSpec {
         #[serde(deserialize_with = "uint")]
         batch_sequence: u64,
         entries: Vec<QualityEntrySpec>,
+        #[serde(default)]
+        losses: Vec<QualityLossSpec>,
     },
     PipeLane {
         lane_key: Hex,
@@ -534,7 +546,7 @@ pub enum FramingName {
     Records,
 }
 
-/// A carrier attached before its handshake completed (TRACES.md, `pipe_up`).
+/// A carrier attached before its handshake completed (`pipe_up`).
 #[derive(Debug, Clone, Copy, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "snake_case")]
 pub enum CarrierHandshake {

@@ -5,7 +5,7 @@ use crate::proto::ident::{FirstBytes, classify_first_bytes};
 use crate::proto::record::Framing;
 use crate::proto::varint;
 
-/// The handshake message floor (secure-carrier/SPEC.md Section 4.1): every handshake message
+/// The handshake message floor: every handshake message
 /// is written in at most 8192 bytes, from its first byte through the end of its last unit,
 /// the carrier record floor. Receivers accept up to 65535.
 pub const HANDSHAKE_MESSAGE_FLOOR: usize = 8192;

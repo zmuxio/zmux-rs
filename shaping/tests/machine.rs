@@ -114,8 +114,8 @@ fn a_session_takes_the_budget_of_the_direction_its_role_sends() {
     let bundle =
         Arc::new(Bundle::from_json(raw.to_string().as_bytes(), &Options::default()).unwrap());
     let mut config = zmux::Config::default();
-    config.shaper = Some(bundle);
-    let balance = |core: &zmux::proto::session::SessionCore| {
+    config.shaping.shaper = Some(bundle);
+    let balance = |core: &zmux::__private::session::SessionCore| {
         core.shaping_stats().account("cover").unwrap().balance
     };
     let pair = core_pair::CorePair::new(config.clone(), config.clone());
@@ -130,7 +130,7 @@ fn a_session_takes_the_budget_of_the_direction_its_role_sends() {
         zmux::shaping::Scope::Direction,
         zmux::shaping::AccountKind::Balance(zmux::shaping::Balance::new(41, 41)),
     ));
-    explicit.shaping_budget = Some(zmux::shaping::ShapingBudget::new(move || own.clone()));
+    explicit.shaping.budget = Some(zmux::shaping::ShapingBudget::new(move || own.clone()));
     let pair = core_pair::CorePair::new(explicit.clone(), explicit);
     assert_eq!(balance(&pair.a), Some(41));
     assert_eq!(balance(&pair.b), Some(41));

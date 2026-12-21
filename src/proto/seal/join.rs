@@ -935,7 +935,7 @@ impl Acceptor {
         if !payload.has(JOIN_HELLO_REQUIRED) {
             return Err(Error::MissingField);
         }
-        // Status 2 with no first batch (Section 11.3).
+        // Status 2 with no first batch.
         if payload.join_pipe_held() && payload.frames().is_some() {
             return Err(Error::BadField);
         }

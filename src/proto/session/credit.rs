@@ -47,7 +47,7 @@ impl SessionCore {
                     .saturating_mul(uni),
             )
             .saturating_add(self.streams.local_recv_window());
-        let window = match self.config.max_connection_receive_window {
+        let window = match self.config.windows.max_connection_receive_window {
             Cap::Fixed(cap) => cap,
             Cap::Auto => self
                 .streams
@@ -96,9 +96,9 @@ impl SessionCore {
     pub(super) fn session_credit_value(&mut self, now: Instant) -> u64 {
         let paused = self.streams.growth_paused();
         let rtt = self.autotune_rtt(None);
-        if let Some(target) = self
-            .streams
-            .session_proposal(rtt, self.config.latency_budget, paused)
+        if let Some(target) =
+            self.streams
+                .session_proposal(rtt, self.config.windows.latency_budget, paused)
         {
             self.grow_session_window(target);
             if rtt.is_none() {
@@ -116,7 +116,7 @@ impl SessionCore {
     }
 
     fn session_candidate(&self, target: u64) -> u64 {
-        let cap = match self.config.max_connection_receive_window {
+        let cap = match self.config.windows.max_connection_receive_window {
             Cap::Fixed(value) => value,
             Cap::Auto => MAX_WINDOW,
         };
@@ -144,7 +144,7 @@ impl SessionCore {
         if !self.can_propose(target) {
             return;
         }
-        if self.config.allow_connection_window_increase.is_some() {
+        if self.config.hooks.allow_connection_window_increase.is_some() {
             let class = self.inbound_generation();
             let base = self.autotune_rtt(None);
             let w = self.window_increase.get_or_insert_with(Box::default);
@@ -268,7 +268,7 @@ impl SessionCore {
         self.settle_receive();
         let paused = self.streams.growth_paused() || self.memory_opener;
         let rtt = self.autotune_rtt(Some(key));
-        let b = self.config.latency_budget;
+        let b = self.config.windows.latency_budget;
         // Stream positions are shared within the already funded session.
         // Only the accompanying session proposal can buy more positions.
         let allowance = self.streams.recv_flow().window;
@@ -515,7 +515,10 @@ mod tests {
     #[test]
     fn crossing_a_credit_limit_invalidates_an_approval_on_the_same_tick() {
         let mut core = session(super::super::Config {
-            allow_connection_window_increase: Some(super::super::WindowIncrease::new(|_| true)),
+            hooks: crate::HooksConfig {
+                allow_connection_window_increase: Some(super::super::WindowIncrease::new(|_| true)),
+                ..Default::default()
+            },
             ..Default::default()
         });
         let key = core.open(super::super::Dir::Bidi).unwrap();
@@ -543,8 +546,11 @@ mod tests {
     fn z19_window_approval_expires_and_growth_spends_before_publication() {
         let budget = crate::MemoryBudget::new(Some(24 << 20));
         let mut core = session(super::super::Config {
+            hooks: crate::HooksConfig {
+                allow_connection_window_increase: Some(super::super::WindowIncrease::new(|_| true)),
+                ..Default::default()
+            },
             memory_budget: Some(budget.clone()),
-            allow_connection_window_increase: Some(super::super::WindowIncrease::new(|_| true)),
             ..Default::default()
         });
         let initial = core.streams.recv_flow().window;
@@ -591,8 +597,8 @@ mod tests {
         assert_eq!(core.streams.recv_flow().window, affordable);
         assert!(core.buffer_cap() >= affordable);
         config.memory_budget = Some(crate::MemoryBudget::new(None));
-        config.max_connection_receive_window = Cap::Fixed(8 * MIB);
-        config.send_buffer = 2 * MIB;
+        config.windows.max_connection_receive_window = Cap::Fixed(8 * MIB);
+        config.windows.send_buffer = 2 * MIB;
         let mut core = session(config);
         for _ in 0..4 {
             core.grow_session_window(1 << 40);
@@ -636,7 +642,7 @@ mod tests {
     #[test]
     fn receive_window_getter_reads_the_setting_not_the_tuned_window() {
         let c = super::super::Config::default();
-        let initial = c.initial_stream_receive_window;
+        let initial = c.windows.initial_stream_receive_window;
         let mut s = session(c);
         let k = s.open(super::super::Dir::Bidi).unwrap();
         // The session's initial window; the automatic cap reads 0.
@@ -658,7 +664,10 @@ mod tests {
         );
         // A fixed cap in the configuration reads as configured.
         let c = super::super::Config {
-            max_stream_receive_window: Cap::Fixed(4 * initial),
+            windows: crate::WindowsConfig {
+                max_stream_receive_window: Cap::Fixed(4 * initial),
+                ..Default::default()
+            },
             ..Default::default()
         };
         let mut s = session(c);
@@ -668,9 +677,14 @@ mod tests {
 
     #[test]
     fn set_receive_window_zero_max_is_automatic() {
-        let initial = super::super::Config::default().initial_stream_receive_window;
+        let initial = super::super::Config::default()
+            .windows
+            .initial_stream_receive_window;
         let c = super::super::Config {
-            max_stream_receive_window: Cap::Fixed(4 * initial),
+            windows: crate::WindowsConfig {
+                max_stream_receive_window: Cap::Fixed(4 * initial),
+                ..Default::default()
+            },
             ..Default::default()
         };
         let mut s = session(c);
@@ -695,7 +709,9 @@ mod tests {
     /// A window above the largest varint is refused, not cut to it.
     #[test]
     fn set_receive_window_rejects_values_above_the_largest_varint() {
-        let initial = super::super::Config::default().initial_stream_receive_window;
+        let initial = super::super::Config::default()
+            .windows
+            .initial_stream_receive_window;
         let mut s = session(super::super::Config::default());
         let k = s.open(super::super::Dir::Bidi).unwrap();
         let big = crate::proto::varint::MAX + 1;
@@ -716,7 +732,9 @@ mod tests {
 
     #[test]
     fn set_receive_window_rejects_a_max_below_initial() {
-        let initial = super::super::Config::default().initial_stream_receive_window;
+        let initial = super::super::Config::default()
+            .windows
+            .initial_stream_receive_window;
         let mut s = session(super::super::Config::default());
         let k = s.open(super::super::Dir::Bidi).unwrap();
         s.set_receive_window(k, 2 * initial, 4 * initial).unwrap();
@@ -738,7 +756,9 @@ mod tests {
 
     #[test]
     fn set_receive_window_never_withdraws_credit() {
-        let initial = super::super::Config::default().initial_stream_receive_window;
+        let initial = super::super::Config::default()
+            .windows
+            .initial_stream_receive_window;
         let mut s = session(super::super::Config::default());
         let k = s.open(super::super::Dir::Bidi).unwrap();
         // Above the window in force: raised at once.
@@ -755,7 +775,9 @@ mod tests {
 
     #[test]
     fn set_receive_window_rejects_a_zero_initial() {
-        let initial = super::super::Config::default().initial_stream_receive_window;
+        let initial = super::super::Config::default()
+            .windows
+            .initial_stream_receive_window;
         let mut s = session(super::super::Config::default());
         let k = s.open(super::super::Dir::Bidi).unwrap();
         s.set_receive_window(k, 2 * initial, 4 * initial).unwrap();

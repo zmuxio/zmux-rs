@@ -17,12 +17,12 @@ use std::time::Duration;
 
 use tokio::io::AsyncReadExt;
 use tokio::io::{AsyncRead, AsyncWrite, DuplexStream, ReadBuf, duplex};
+use zmux::__private::listener::{OnReject, RejectAction};
+use zmux::__private::seal::RecordMode;
+use zmux::__private::session::{AllowRecordMode, AuthorizeJoin, RecordPolicy};
 use zmux::adapter::PAIRING_TOKEN_LEN;
 #[cfg(unix)]
 use zmux::blocking as b;
-use zmux::proto::listener::{OnReject, RejectAction};
-use zmux::proto::seal::RecordMode;
-use zmux::proto::session::{AllowRecordMode, AuthorizeJoin, RecordPolicy};
 use zmux::shaping::{HandshakeShaper, UnitPlan};
 use zmux::{
     Config, HandleError, Listener, ListenerConfig, PipeAuth, PipeHint, PipeIo, PipeOptions,
@@ -30,7 +30,11 @@ use zmux::{
 };
 
 fn config() -> Config {
-    Config::multipath(PipeAuth::psk(*b"0123456789abcdef0123456789abcdef").with_end_to_end())
+    Config::multipath(PipeAuth {
+        psk: Some(zmux::JoinSecret::new(*b"0123456789abcdef0123456789abcdef")),
+        end_to_end: true,
+        ..Default::default()
+    })
 }
 
 async fn sessions(c: Config, server: Config) -> (Session, Session, Listener) {
@@ -40,7 +44,9 @@ async fn sessions(c: Config, server: Config) -> (Session, Session, Listener) {
     tokio::spawn(async move {
         let _ = l2.handle_pipe(PipeIo::new(far), PipeHint::default()).await;
     });
-    let s = Session::connect(PipeIo::new(a), c).await.unwrap();
+    let s = Session::start(PipeIo::new(a), zmux::Role::Client, c)
+        .await
+        .unwrap();
     let srv = l.accept().await.unwrap();
     (s, srv, l)
 }
@@ -56,7 +62,7 @@ async fn record_policy_runs_without_the_session_lock() {
         let (tx, rx) = mpsc::channel();
         let (h, tx) = (holder.clone(), Mutex::new(tx));
         let mut c = config();
-        c.record_policy = Some(RecordPolicy::new(move |_| {
+        c.security.record_policy = Some(RecordPolicy::new(move |_| {
             // Another thread asks the session something while the policy waits for it.
             let h = h.clone();
             let (done, finished) = mpsc::channel();
@@ -71,7 +77,7 @@ async fn record_policy_runs_without_the_session_lock() {
         let (s, _srv, _l) = sessions(c, config()).await;
         holder.set(s.clone()).ok();
         let (x, _y) = duplex(1 << 16);
-        let _ = s.test_begin_join(PipeIo::new(x), PipeOptions::default());
+        let _ = s.test_begin_join(PipeIo::new(x), &PipeOptions::default());
         assert!(rx.recv_timeout(Duration::from_secs(10)).unwrap());
     })
     .await
@@ -82,10 +88,10 @@ async fn record_policy_runs_without_the_session_lock() {
 async fn a_panicking_record_policy_leaves_sealed() {
     timed(async {
         let mut c = config();
-        c.record_policy = Some(RecordPolicy::new(|_| panic!("the policy")));
+        c.security.record_policy = Some(RecordPolicy::new(|_| panic!("the policy")));
         let (s, _srv, _l) = sessions(c, config()).await;
         let (x, _y) = duplex(1 << 16);
-        s.test_begin_join(PipeIo::new(x), PipeOptions::default())
+        s.test_begin_join(PipeIo::new(x), &PipeOptions::default())
             .unwrap();
     })
     .await
@@ -96,7 +102,7 @@ async fn a_panicking_record_policy_leaves_sealed() {
 async fn join_through(s: &Session, l: &Listener) -> Result<(), HandleError> {
     let (x, y) = duplex(1 << 16);
     let _pipe = s
-        .test_begin_join(PipeIo::new(x), PipeOptions::default())
+        .test_begin_join(PipeIo::new(x), &PipeOptions::default())
         .unwrap();
     l.handle_pipe(PipeIo::new(y), PipeHint::default()).await
 }
@@ -107,9 +113,10 @@ async fn panicking_join_policies_refuse() {
         for allow in [true, false] {
             let mut server = config();
             if allow {
-                server.allow_record_mode = Some(AllowRecordMode::new(|_, _, _| panic!("a")));
+                server.security.allow_record_mode =
+                    Some(AllowRecordMode::new(|_, _, _| panic!("a")));
             } else {
-                server.session_policy.authorize_join = Some(AuthorizeJoin::new(|_| panic!("b")));
+                server.multipath.authorize_join = Some(AuthorizeJoin::new(|_| panic!("b")));
             }
             let (s, _srv, l) = sessions(config(), server).await;
             while !s.adapter().join_ready() {
@@ -135,7 +142,7 @@ async fn a_panicking_reject_policy_closes() {
         let (s, _srv, l) = sessions_with(limits).await;
         // A Hello in Bound on a carrier with nothing to check it with.
         let (near, far) = duplex(1 << 16);
-        let _pipe = s.test_begin_join(bound_carrier(near), bound()).unwrap();
+        let _pipe = s.test_begin_join(bound_carrier(near), &bound()).unwrap();
         assert_eq!(
             l.handle_pipe(PipeIo::new(far), PipeHint::default()).await,
             Err(HandleError::Rejected)
@@ -156,7 +163,7 @@ fn a_panicking_reject_policy_closes_on_the_std_driver() {
         seen.fetch_add(1, Ordering::SeqCst);
         panic!("the policy");
     }));
-    limits.handshake_timeout = Duration::from_secs(5);
+    limits.limits.handshake_timeout = Some(Duration::from_secs(5));
     let l = b::Listener::new(config(), limits, None).expect("valid listener configuration");
     // An unknown Locator: whichever join of no session.
     let (x, y) = std::os::unix::net::UnixStream::pair().unwrap();
@@ -167,7 +174,7 @@ fn a_panicking_reject_policy_closes_on_the_std_driver() {
         let _ = x.write_all(&stray_join_hello());
         x
     });
-    let r = l.handle_pipe(served(y, y2), b::PipeHint::default());
+    let r = l.handle_pipe(served(y, y2), b::adapter::PipeHint::default());
     assert_eq!(r, Err(HandleError::Rejected));
     assert_eq!(calls.load(Ordering::SeqCst), 1);
     drop((x2, t.join().unwrap()));
@@ -184,7 +191,7 @@ fn stray_join_hello() -> Vec<u8> {
         }
         let (x, mut y) = duplex(1 << 16);
         let _pipe = s
-            .test_begin_join(PipeIo::new(x), PipeOptions::default())
+            .test_begin_join(PipeIo::new(x), &PipeOptions::default())
             .unwrap();
         let mut hello = vec![0; 4096];
         let n = y.read(&mut hello).await.unwrap();
@@ -200,7 +207,9 @@ async fn sessions_with(limits: ListenerConfig) -> (Session, Session, Listener) {
     tokio::spawn(async move {
         let _ = l2.handle_pipe(PipeIo::new(far), PipeHint::default()).await;
     });
-    let s = Session::connect(PipeIo::new(a), config()).await.unwrap();
+    let s = Session::start(PipeIo::new(a), zmux::Role::Client, config())
+        .await
+        .unwrap();
     let srv = l.accept().await.unwrap();
     while !s.adapter().join_ready() {
         tokio::time::sleep(Duration::from_millis(5)).await;
@@ -231,7 +240,7 @@ fn bound_listener() -> (ListenerConfig, Config, Arc<Mutex<Vec<String>>>) {
         RejectAction::Close
     }));
     let mut server = config();
-    server.allow_record_mode = Some(AllowRecordMode::new(|_, _, _| true));
+    server.security.allow_record_mode = Some(AllowRecordMode::new(|_, _, _| true));
     (limits, server, reasons)
 }
 
@@ -245,7 +254,9 @@ async fn bound_without_a_binding_is_auth() {
         tokio::spawn(async move {
             let _ = l2.handle_pipe(PipeIo::new(far), PipeHint::default()).await;
         });
-        let s = Session::connect(PipeIo::new(a), config()).await.unwrap();
+        let s = Session::start(PipeIo::new(a), zmux::Role::Client, config())
+            .await
+            .unwrap();
         let _srv = l.accept().await.unwrap();
         while !s.adapter().join_ready() {
             tokio::time::sleep(Duration::from_millis(5)).await;
@@ -263,7 +274,7 @@ async fn bound_without_a_binding_is_auth() {
         ];
         for acceptor in carriers {
             let (x, y) = duplex(1 << 16);
-            let _pipe = s.test_begin_join(bound_carrier(x), bound()).unwrap();
+            let _pipe = s.test_begin_join(bound_carrier(x), &bound()).unwrap();
             let r = l.handle_pipe(acceptor(y), PipeHint::default()).await;
             assert_eq!(r, Err(HandleError::Rejected));
         }
@@ -285,14 +296,16 @@ async fn bound_on_a_split_acceptor_is_auth() {
         tokio::spawn(async move {
             let _ = l2.handle_pipe(PipeIo::new(far), PipeHint::default()).await;
         });
-        let s = Session::connect(PipeIo::new(a), config()).await.unwrap();
+        let s = Session::start(PipeIo::new(a), zmux::Role::Client, config())
+            .await
+            .unwrap();
         let _srv = l.accept().await.unwrap();
         while !s.adapter().join_ready() {
             tokio::time::sleep(Duration::from_millis(5)).await;
         }
         let (x, y) = duplex(1 << 16);
         let (y_read, y_write) = tokio::io::split(y);
-        let _pipe = s.test_begin_join(bound_carrier(x), bound()).unwrap();
+        let _pipe = s.test_begin_join(bound_carrier(x), &bound()).unwrap();
         let pair = || {
             let mut h = PipeHint::default();
             h.pair = Some(vec![5; PAIRING_TOKEN_LEN]);
@@ -397,7 +410,7 @@ async fn a_join_finished_on_an_ended_session_starts_no_pipe_task() {
         });
         let (r, w) = tokio::io::split(carrier);
         let _pipe = s
-            .test_begin_join(PipeIo::from_halves(r, w), PipeOptions::default())
+            .test_begin_join(PipeIo::from_halves(r, w), &PipeOptions::default())
             .unwrap();
         watched.dropped.notified().await;
         assert_eq!(watched.writes.load(Ordering::SeqCst), 2);
@@ -445,9 +458,9 @@ fn a_join_finished_on_an_ended_session_starts_no_pipe_thread() {
         .expect("valid listener configuration");
     let (x, y) = UnixStream::pair().unwrap();
     let (l2, y2) = (l.clone(), y.try_clone().unwrap());
-    std::thread::spawn(move || l2.handle_pipe(served(y, y2), b::PipeHint::default()));
+    std::thread::spawn(move || l2.handle_pipe(served(y, y2), b::adapter::PipeHint::default()));
     let x2 = x.try_clone().unwrap();
-    let s = b::Session::connect(b::PipeIo::from_halves(x, x2), c).unwrap();
+    let s = b::Session::start(b::PipeIo::from_halves(x, x2), zmux::Role::Client, c).unwrap();
     let srv = l
         .accept_timeout(Duration::from_secs(5))
         .ok()
@@ -460,7 +473,7 @@ fn a_join_finished_on_an_ended_session_starts_no_pipe_thread() {
     holder.set(s.clone()).ok();
     let (p, q) = UnixStream::pair().unwrap();
     let (l3, q2) = (l.clone(), q.try_clone().unwrap());
-    std::thread::spawn(move || l3.handle_pipe(served(q, q2), b::PipeHint::default()));
+    std::thread::spawn(move || l3.handle_pipe(served(q, q2), b::adapter::PipeHint::default()));
     let seen = Arc::new(Seen::default());
     let ended = Arc::new(AtomicUsize::new(0));
     let e = ended.clone();
@@ -473,7 +486,7 @@ fn a_join_finished_on_an_ended_session_starts_no_pipe_thread() {
             e.fetch_add(1, Ordering::SeqCst);
         }
     });
-    let _pipe = s.test_begin_join(carrier, PipeOptions::default()).unwrap();
+    let _pipe = s.test_begin_join(carrier, &PipeOptions::default()).unwrap();
     let end = std::time::Instant::now() + Duration::from_secs(10);
     while seen.writes.load(Ordering::SeqCst) < 2 && std::time::Instant::now() < end {
         std::thread::sleep(Duration::from_millis(5));
@@ -498,9 +511,9 @@ fn paired_join_on_the_std_driver() {
         .expect("valid listener configuration");
     let (x, y) = UnixStream::pair().unwrap();
     let (l2, y2) = (l.clone(), y.try_clone().unwrap());
-    std::thread::spawn(move || l2.handle_pipe(served(y, y2), b::PipeHint::default()));
+    std::thread::spawn(move || l2.handle_pipe(served(y, y2), b::adapter::PipeHint::default()));
     let x2 = x.try_clone().unwrap();
-    let s = b::Session::connect(b::PipeIo::from_halves(x, x2), c).unwrap();
+    let s = b::Session::start(b::PipeIo::from_halves(x, x2), zmux::Role::Client, c).unwrap();
     let srv = l
         .accept_timeout(Duration::from_secs(5))
         .ok()
@@ -529,7 +542,7 @@ fn paired_join_on_the_std_driver() {
         })
         .with_closer(closer(closed.clone()));
     let pair = b::PipeIo::paired_join(up, down);
-    let pipe = s.test_begin_join(pair, PipeOptions::default()).unwrap();
+    let pipe = s.test_begin_join(pair, &PipeOptions::default()).unwrap();
     let (l3, f2) = (l.clone(), up_far.try_clone().unwrap());
     let df = down_far.try_clone().unwrap();
     std::thread::spawn(move || {
@@ -538,9 +551,9 @@ fn paired_join_on_the_std_driver() {
         let io = b::PipeIo::from_halves(up_far, df).with_closer(move |h| {
             let _ = c.shutdown(h);
         });
-        l3.handle_pipe(io, b::PipeHint::default())
+        l3.handle_pipe(io, b::adapter::PipeHint::default())
     });
-    pipe.joined_timeout(Duration::from_secs(10)).unwrap();
+    pipe.wait_joined_timeout(Duration::from_secs(10)).unwrap();
     let echo = std::thread::spawn(move || {
         let (mut send, mut recv) = srv.accept_bi().unwrap();
         let mut got = [0; 5];
@@ -552,14 +565,14 @@ fn paired_join_on_the_std_driver() {
         send.finish().unwrap();
         srv
     });
-    let (mut send, mut recv) = s.open_bi().unwrap();
+    let (mut send, mut recv) = s.open_bi(None).unwrap();
     send.write_all(b"hello").unwrap();
     send.finish().unwrap();
     let mut got = [0; 5];
     recv.read_exact(&mut got).unwrap();
     assert_eq!(&got, b"hello");
     let srv = echo.join().unwrap();
-    s.close();
+    s.close(VarInt::ZERO, b"");
     let end = std::time::Instant::now() + Duration::from_secs(10);
     while closed.load(Ordering::SeqCst) < 2 && std::time::Instant::now() < end {
         std::thread::sleep(Duration::from_millis(5));
@@ -578,7 +591,7 @@ fn paired_join_on_the_std_driver() {
             true
         });
     let pair = b::PipeIo::paired_join(up, b::PipeIo::reader(i));
-    assert!(s.test_begin_join(pair, with_mode).is_err());
+    assert!(s.test_begin_join(pair, &with_mode).is_err());
 }
 
 #[test]
@@ -592,7 +605,7 @@ fn hook_lengths_saturate() {
     rt.block_on(async {
         timed(async {
             let mut c = config();
-            c.handshake_shaper = Some(HandshakeShaper::new(|_| {
+            c.shaping.handshake_shaper = Some(HandshakeShaper::new(|_| {
                 Some(UnitPlan::new(usize::MAX, 0, usize::MAX))
             }));
             let (s, _srv, l) = sessions(c, config()).await;
@@ -601,13 +614,13 @@ fn hook_lengths_saturate() {
             }
             let (x, y) = duplex(1 << 18);
             let pipe = s
-                .test_begin_join(PipeIo::new(x), PipeOptions::default())
+                .test_begin_join(PipeIo::new(x), &PipeOptions::default())
                 .unwrap();
             let l2 = l.clone();
             tokio::spawn(async move {
                 let _ = l2.handle_pipe(PipeIo::new(y), PipeHint::default()).await;
             });
-            pipe.joined().await.unwrap();
+            pipe.wait_joined().await.unwrap();
         })
         .await
         .unwrap();
@@ -621,10 +634,9 @@ fn poll<F: Future>(f: Pin<&mut F>) -> bool {
 
 /// A paired setup survives one withdrawal and releases both halves after the second.
 #[tokio::test(flavor = "current_thread")]
-// HS-43
 async fn both_requests_withdraw_from_a_matched_pair() {
     let mut limits = ListenerConfig::default();
-    limits.handshake_timeout = Duration::from_secs(30);
+    limits.limits.handshake_timeout = Some(Duration::from_secs(30));
     let l = Listener::new(config(), limits).expect("valid listener configuration");
     let hint = || {
         let mut h = PipeHint::default();
@@ -656,7 +668,6 @@ async fn both_requests_withdraw_from_a_matched_pair() {
 
 /// The same with no second half yet: nothing of the token stays.
 #[tokio::test(flavor = "current_thread")]
-// HS-41
 async fn a_lone_first_half_dropped_frees_the_token() {
     let l =
         Listener::new(config(), ListenerConfig::default()).expect("valid listener configuration");
@@ -687,25 +698,25 @@ async fn a_failing_session_config_is_logged() {
         limits.logger = Some(zmux::Logger::new(move |_, m| {
             sink.lock().unwrap().push(m.to_string());
         }));
-        limits.session_config = Some(zmux::proto::listener::SessionConfigFn::new(move |_| {
+        limits.session_config = Some(zmux::__private::listener::SessionConfigFn::new(move |_| {
             assert!(!panics, "the chooser");
-            Err("no configuration".to_string())
+            Err(zmux::RefusalError::refused("no configuration"))
         }));
         let l = Listener::new(config(), limits).expect("valid listener configuration");
         let (a, far) = duplex(1 << 16);
-        let client = tokio::spawn(Session::connect(PipeIo::new(a), config()));
+        let client = tokio::spawn(Session::start(PipeIo::new(a), zmux::Role::Client, config()));
         let r = tokio::time::timeout(
             Duration::from_secs(5),
             l.handle_pipe(PipeIo::new(far), PipeHint::default()),
         )
         .await
         .expect("handled");
-        assert!(matches!(r, Err(HandleError::Rejected)), "{r:?}");
+        assert!(matches!(r, Err(HandleError::HostRefused(_))), "{r:?}");
         let logged = logged.lock().unwrap().clone();
         let want = if panics {
             "panicked"
         } else {
-            "failed: no configuration"
+            "failed: session refused: no configuration"
         };
         assert!(
             logged
@@ -738,7 +749,10 @@ fn the_std_listener_refuses_carriers_it_could_not_bound() {
     let (_x, y) = UnixStream::pair().unwrap();
     let y2 = y.try_clone().unwrap();
     assert_eq!(
-        l.handle_pipe(b::PipeIo::from_halves(y, y2), b::PipeHint::default()),
+        l.handle_pipe(
+            b::PipeIo::from_halves(y, y2),
+            b::adapter::PipeHint::default()
+        ),
         Err(HandleError::SetupFailed)
     );
     let (_x, y) = UnixStream::pair().unwrap();
@@ -746,7 +760,7 @@ fn the_std_listener_refuses_carriers_it_could_not_bound() {
     let rt = tokio::runtime::Builder::new_current_thread()
         .build()
         .unwrap();
-    let r = rt.block_on(async { l.handle_pipe(served(y, y2), b::PipeHint::default()) });
+    let r = rt.block_on(async { l.handle_pipe(served(y, y2), b::adapter::PipeHint::default()) });
     assert_eq!(r, Err(HandleError::SetupFailed));
     assert_eq!(l.stats().setup_failures, 2);
 }
@@ -766,10 +780,14 @@ fn the_std_listener_refuses_at_its_memory_limit() {
     let peer_writer = peer.try_clone().unwrap();
     let accepted = listener.clone();
     let handler = std::thread::spawn(move || {
-        accepted.handle_pipe(served(peer, peer_writer), b::PipeHint::default())
+        accepted.handle_pipe(served(peer, peer_writer), b::adapter::PipeHint::default())
     });
     let writer = client.try_clone().unwrap();
-    let result = b::Session::connect(b::PipeIo::from_halves(client, writer), config);
+    let result = b::Session::start(
+        b::PipeIo::from_halves(client, writer),
+        zmux::Role::Client,
+        config,
+    );
     assert_eq!(handler.join().unwrap(), Err(HandleError::Refused));
     let error = match result {
         Ok(session) => session.closing().unwrap(),
@@ -778,7 +796,7 @@ fn the_std_listener_refuses_at_its_memory_limit() {
     };
     assert!(
         matches!(error, zmux::SessionError::TransportClosed { code, remote: true, .. }
-        if code == zmux::proto::TransportErrorCode::CONNECTION_REFUSED)
+        if code == zmux::TransportErrorCode::CONNECTION_REFUSED)
     );
     listener.close();
 }

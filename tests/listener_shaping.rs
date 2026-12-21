@@ -19,7 +19,7 @@ use zmux::shaping::{Factory, RecordPlan, RecordView, RuntimeReason, ShapedPipe, 
 use zmux::{Config, Listener, ListenerConfig, PipeIo, Session};
 
 const LIMIT: Duration = Duration::from_secs(10);
-const PADDED: usize = 700;
+const PADDED: usize = 600;
 /// A padding budget the first record's padding to `pad_to` exceeds.
 const CUT: usize = 300;
 
@@ -59,13 +59,13 @@ async fn first_record(floor: u64) -> (usize, usize, u64) {
     });
     let (_clock, domain) = ManualClock::domain(Duration::from_secs(120));
     let mut config = Config::default();
-    config.clock_domain = domain;
-    config.shaper = Some(factory);
+    config.runtime.clock_domain = domain;
+    config.shaping.shaper = Some(factory);
     // The budget's deployment limits, which the local ones allow.
     let mut limits = zmux::shaping::Limits::default();
     budgets::local_window(&mut limits, 10, 50_000, floor);
-    config.shaping_limits = Some(Box::new(limits));
-    config.shaping_budget = Some(zmux::shaping::ShapingBudget::new(move || {
+    config.shaping.limits = Some(Box::new(limits));
+    config.shaping.budget = Some(zmux::shaping::ShapingBudget::new(move || {
         budgets::window(10, 50_000, floor, Duration::from_micros(2000))
     }));
     let listener = Listener::new(config, ListenerConfig::default()).unwrap();
@@ -94,7 +94,11 @@ async fn first_record(floor: u64) -> (usize, usize, u64) {
     first.extend_from_slice(&body);
     // The rest of a client's handshake: the session starts on them.
     let (near, mut far) = tokio::io::duplex(1 << 16);
-    let connecting = tokio::spawn(Session::connect(PipeIo::new(near), Config::default()));
+    let connecting = tokio::spawn(Session::start(
+        PipeIo::new(near),
+        zmux::Role::Client,
+        Config::default(),
+    ));
     let mut hello = vec![0; 4096];
     let n = far.read(&mut hello).await.unwrap();
     ours.write_all(&hello[..n]).await.unwrap();
@@ -106,7 +110,7 @@ async fn first_record(floor: u64) -> (usize, usize, u64) {
     let client = connecting.await.unwrap().unwrap();
     let server = listener.accept().await.unwrap();
     handled.await.unwrap().unwrap();
-    let stats = server.shaping_stats();
+    let stats = server.shaping().stats();
     let cut = stats.runtime_reasons[RuntimeReason::OverheadLimit as usize];
     // The padding the plan added, as the overhead ledger consumed it once
     // the carrier took the record.
@@ -120,8 +124,8 @@ async fn first_record(floor: u64) -> (usize, usize, u64) {
     (2 + len, padding, cut)
 }
 
-/// `pad_to` is the record's whole wire length: with a budget the padding
-/// does not reach, the first record is exactly `pad_to` long.
+/// `pad_to` is the record's whole wire length: with padding the built-in
+/// budget covers, the first record is exactly `pad_to` long.
 #[tokio::test]
 async fn the_first_record_fills_its_planned_wire_length() {
     let (wire, _, cut) = tokio::time::timeout(LIMIT, first_record(100_000))
@@ -130,14 +134,14 @@ async fn the_first_record_fills_its_planned_wire_length() {
     assert_eq!((wire, cut), (PADDED, 0));
 }
 
-/// A budget below the padding cuts it, as the overhead limit, to what the
-/// budget leaves: exactly the budget, on a clock that stands still.
+/// Local limits below the padding cut it, as the overhead limit, to what
+/// they allow: exactly that, on a clock that stands still.
 #[tokio::test]
-async fn the_overhead_budget_cuts_the_first_record() {
+async fn the_shaping_limits_cut_the_first_record() {
     let (wire, padding, cut) = tokio::time::timeout(LIMIT, first_record(CUT as u64))
         .await
         .expect("in time");
-    // The whole budget, and no more: short of `pad_to`, the overhead limit.
+    // All that is allowed, and no more: short of `pad_to`, the overhead limit.
     assert_eq!((padding, cut), (CUT, 1));
     assert!(wire < PADDED);
 }

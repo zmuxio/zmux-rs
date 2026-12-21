@@ -49,9 +49,14 @@ mod benchmark {
         let uri = format!("https://127.0.0.1:{}/zmux", addr.port())
             .parse()
             .unwrap();
-        let c = zmux_h3::connect(&client, addr, uri, &opts, Config::default())
-            .await
-            .unwrap();
+        let c = async {
+            let pipe = zmux_h3::dial(&client, addr, uri, &opts)
+                .await
+                .map_err(|e| zmux::ConnectError::Io(Arc::new(e)))?;
+            Session::start(pipe, zmux::Role::Client, Config::default()).await
+        }
+        .await
+        .unwrap();
         let s = listener.accept().await.unwrap();
         std::mem::forget(client);
         (c, s)
@@ -73,7 +78,7 @@ mod benchmark {
             }
             (n, server)
         });
-        let mut s = client.open_uni().await.unwrap();
+        let mut s = client.open_uni(None).await.unwrap();
         let chunk = zmux::Chunk::from(vec![1u8; 64 * 1024]);
         let (mut sent, mut t) = (0u64, Instant::now());
         while sent < total + warm {

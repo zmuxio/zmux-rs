@@ -178,13 +178,12 @@ impl<S> AccountLink<S> {
     }
 }
 
-#[cfg(test)]
+#[cfg(all(test, feature = "tokio"))]
 mod tests {
     use super::*;
     use std::time::Duration;
     /// A lowered `max_suspended` gives the longest-suspended sessions
     /// beyond it back for closing.
-    #[cfg(feature = "tokio")]
     #[test]
     fn a_lowered_max_suspended_trims_the_oldest() {
         let account = Account::<u8>::new(crate::ListenerLimits::default(), None);

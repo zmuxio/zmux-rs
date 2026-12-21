@@ -982,7 +982,7 @@ impl Session {
     #[must_use]
     pub fn max_datagram_size(&self) -> usize {
         let mut header = [0; 8];
-        let len = zmux::proto::varint::encode(self.id() / 4, &mut header).unwrap_or(0);
+        let len = zmux::__private::varint::encode(self.id() / 4, &mut header).unwrap_or(0);
         self.0
             .conn
             .max_datagram_size()
@@ -998,7 +998,7 @@ impl Session {
     pub async fn send_datagram_wait(&self, payload: Bytes) -> io::Result<()> {
         self.while_open(async {
             let mut header = [0; 8];
-            let len = zmux::proto::varint::encode(self.id() / 4, &mut header)
+            let len = zmux::__private::varint::encode(self.id() / 4, &mut header)
                 .map_err(io::Error::other)?;
             let mut data = BytesMut::with_capacity(len + payload.len());
             data.extend_from_slice(&header[..len]);
@@ -1029,7 +1029,7 @@ impl Session {
                     .read_datagram()
                     .await
                     .map_err(io::Error::other)?;
-                let Some((quarter, len)) = zmux::proto::varint::decode(&data) else {
+                let Some((quarter, len)) = zmux::__private::varint::decode(&data) else {
                     continue;
                 };
                 if quarter == self.id() / 4 {
@@ -1272,7 +1272,7 @@ impl Capsules {
         }
         let len = 1 << (buf[0] >> 6);
         self.exact(recv, &mut buf[1..len]).await?;
-        Ok(zmux::proto::varint::decode(&buf[..len]).map(|(value, _)| value))
+        Ok(zmux::__private::varint::decode(&buf[..len]).map(|(value, _)| value))
     }
 
     async fn receive(

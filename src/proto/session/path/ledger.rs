@@ -710,9 +710,9 @@ impl crate::proto::session::SessionCore {
         Parts {
             share: Share::of(
                 send,
-                &self.config.scheduler,
-                self.config.spread_chunk as u64,
-                self.config.redundancy,
+                &self.config.scheduling.scheduler,
+                self.config.scheduling.spread_chunk as u64,
+                self.config.scheduling.redundancy,
             ),
             held: self.held_of(key, send),
             waiter: Waiter::of(send),

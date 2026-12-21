@@ -1,5 +1,5 @@
-//! `helpers::PacketStream` and `helpers::splice_packets` (EXTENSIONS.md
-//! Section 12): packets as datagrams or DATAGRAM capsules, the send
+//! `helpers::PacketStream` and `helpers::splice_packets`:
+//! packets as datagrams or DATAGRAM capsules, the send
 //! policies, malformed bytes ending the stream with `ZMUX_PACKET_ERROR`, and
 //! a relay with a packet policy for each direction.
 
@@ -21,12 +21,12 @@ use std::task::{Context, Poll, Waker};
 
 use bytes::Bytes;
 use common::{connect, duplex, multi_thread, watchdog};
+use zmux::ApplicationErrorCode;
 use zmux::PacketError;
 use zmux::helpers::{
     PacketOptions, PacketStream, SendPolicy, Sent, SpliceDirection, SpliceError, SpliceOptions,
     splice, splice_packets,
 };
-use zmux::proto::ApplicationErrorCode;
 use zmux::{Cap, Config, Limiter, RecvStream, SendStream, Session, StreamError, VarInt};
 
 fn packet_error() -> VarInt {
@@ -46,7 +46,7 @@ async fn pair(datagrams: bool) -> (Session, Session) {
 
 /// A bidirectional stream from `a` to `b`, both parts on each side.
 async fn stream(a: &Session, b: &Session) -> ((SendStream, RecvStream), (SendStream, RecvStream)) {
-    let (s, r) = a.open_bi().await.unwrap();
+    let (s, r) = a.open_bi(None).await.unwrap();
     s.pin_id().unwrap();
     let far = watchdog(10, "accept", b.accept_bi()).await.unwrap();
     ((s, r), far)
@@ -55,32 +55,35 @@ async fn stream(a: &Session, b: &Session) -> ((SendStream, RecvStream), (SendStr
 async fn packets(a: &Session, b: &Session, opts: PacketOptions) -> (PacketStream, PacketStream) {
     let ((s, r), (fs, fr)) = stream(a, b).await;
     (
-        PacketStream::with_options(s, r, opts),
-        PacketStream::with_options(fs, fr, opts),
+        PacketStream::wrap(s, r, opts),
+        PacketStream::wrap(fs, fr, opts),
     )
 }
 
 async fn next(p: &mut PacketStream) -> (u64, Bytes) {
-    let got = watchdog(10, "packet", p.recv()).await.unwrap().unwrap();
+    let got = watchdog(10, "packet", p.receive_packet())
+        .await
+        .unwrap()
+        .unwrap();
     (got.context, got.payload)
 }
 
 #[tokio::test]
 async fn capsule_only_rejects_inherited_require_native() {
     let (client, _server) = pair(true).await;
-    let (send, recv) = client.open_bi().await.unwrap();
+    let (send, recv) = client.open_bi(None).await.unwrap();
     send.set_datagram_options(zmux::DatagramSendOptions {
         carrier: Some(zmux::DatagramCarrier::RequireNative),
         ..zmux::DatagramSendOptions::default()
     })
     .unwrap();
-    let mut packet = PacketStream::with_options(
+    let mut packet = PacketStream::wrap(
         send,
         recv,
         PacketOptions::with_policy(SendPolicy::StreamOnly),
     );
     assert!(matches!(
-        packet.send(Bytes::new()).await,
+        packet.send_packet(0,Bytes::new(),zmux::DatagramSendOptions::default()).await,
         Err(PacketError::Datagram(zmux::DatagramError::InvalidOptions(error)))
         if error.field() == "packet_policy"
     ));
@@ -99,7 +102,7 @@ fn capsule(context: u64, payload: &[u8]) -> Vec<u8> {
 
 fn varint(v: u64) -> Vec<u8> {
     let mut b = [0; 8];
-    let n = zmux::proto::varint::encode(v, &mut b).unwrap();
+    let n = zmux::__private::varint::encode(v, &mut b).unwrap();
     b[..n].to_vec()
 }
 
@@ -109,44 +112,72 @@ fn prefer_datagram_sends_what_fits_as_datagrams_and_the_rest_as_capsules() {
         let (a, b) = pair(true).await;
         let (mut p, mut q) = packets(&a, &b, PacketOptions::default()).await;
         assert_eq!(
-            p.send(Bytes::from_static(b"small")).await,
+            p.send_packet(
+                0,
+                Bytes::from_static(b"small"),
+                zmux::DatagramSendOptions::default()
+            )
+            .await,
             Ok(Sent::Datagram)
         );
         assert_eq!(next(&mut q).await, (0, Bytes::from_static(b"small")));
         // Context IDs travel with the packet, either way.
         assert_eq!(
-            p.send_with_context(77, Bytes::from_static(b"ctx")).await,
+            p.send_packet(
+                77,
+                Bytes::from_static(b"ctx"),
+                zmux::DatagramSendOptions::default()
+            )
+            .await,
             Ok(Sent::Datagram)
         );
         assert_eq!(next(&mut q).await, (77, Bytes::from_static(b"ctx")));
         // The largest packet does not fit a datagram: a capsule.
         let big = Bytes::from(vec![7u8; 65535]);
         assert_eq!(
-            p.send_with_context(1 << 40, big.clone()).await,
+            p.send_packet(1 << 40, big.clone(), zmux::DatagramSendOptions::default())
+                .await,
             Ok(Sent::Capsule)
         );
         assert_eq!(next(&mut q).await, (1 << 40, big));
         assert_eq!(
-            p.send(Bytes::from(vec![0; 65536])).await,
+            p.send_packet(
+                0,
+                Bytes::from(vec![0; 65536]),
+                zmux::DatagramSendOptions::default()
+            )
+            .await,
             Err(PacketError::TooLarge { max: 65535 })
         );
         assert_eq!(
-            p.send_with_context(1 << 62, Bytes::new()).await,
+            p.send_packet(1 << 62, Bytes::new(), zmux::DatagramSendOptions::default())
+                .await,
             Err(PacketError::InvalidContext)
         );
         // An empty packet, and the end.
-        p.send(Bytes::new()).await.unwrap();
+        p.send_packet(0, Bytes::new(), zmux::DatagramSendOptions::default())
+            .await
+            .unwrap();
         assert_eq!(next(&mut q).await, (0, Bytes::new()));
         p.close().await.unwrap();
-        assert_eq!(watchdog(10, "end", q.recv()).await, Ok(None));
+        assert_eq!(watchdog(10, "end", q.receive_packet()).await, Ok(None));
         let (ps, qs) = (p.stats(), q.stats());
         assert_eq!((ps.sent_datagrams, ps.sent_capsules), (3, 1));
         assert_eq!((qs.received_datagrams, qs.received_capsules), (3, 1));
         // The other direction works the same, through split halves.
         let (mut qt, _qr) = q.split();
         let (_pt, mut pr) = p.split();
-        qt.send(Bytes::from_static(b"back")).await.unwrap();
-        let got = watchdog(10, "back", pr.recv()).await.unwrap().unwrap();
+        qt.send_packet(
+            0,
+            Bytes::from_static(b"back"),
+            zmux::DatagramSendOptions::default(),
+        )
+        .await
+        .unwrap();
+        let got = watchdog(10, "back", pr.receive_packet())
+            .await
+            .unwrap()
+            .unwrap();
         assert_eq!(&got.payload[..], b"back");
     });
 }
@@ -159,7 +190,12 @@ fn stream_only_keeps_order_and_datagram_only_refuses_what_does_not_fit() {
             packets(&a, &b, PacketOptions::with_policy(SendPolicy::StreamOnly)).await;
         for i in 0..100u8 {
             assert_eq!(
-                p.send(Bytes::from(vec![i; 1 + i as usize])).await,
+                p.send_packet(
+                    0,
+                    Bytes::from(vec![i; 1 + i as usize]),
+                    zmux::DatagramSendOptions::default()
+                )
+                .await,
                 Ok(Sent::Capsule)
             );
         }
@@ -170,9 +206,23 @@ fn stream_only_keeps_order_and_datagram_only_refuses_what_does_not_fit() {
 
         let (mut p, mut q) =
             packets(&a, &b, PacketOptions::with_policy(SendPolicy::DatagramOnly)).await;
-        assert_eq!(p.send(Bytes::from_static(b"d")).await, Ok(Sent::Datagram));
+        assert_eq!(
+            p.send_packet(
+                0,
+                Bytes::from_static(b"d"),
+                zmux::DatagramSendOptions::default()
+            )
+            .await,
+            Ok(Sent::Datagram)
+        );
         assert_eq!(next(&mut q).await.1, Bytes::from_static(b"d"));
-        let r = p.send(Bytes::from(vec![0; 65535])).await;
+        let r = p
+            .send_packet(
+                0,
+                Bytes::from(vec![0; 65535]),
+                zmux::DatagramSendOptions::default(),
+            )
+            .await;
         assert!(
             matches!(r, Err(PacketError::TooLarge { max }) if max < 65535),
             "{r:?}"
@@ -187,14 +237,24 @@ fn without_datagrams_packets_fall_back_to_capsules() {
         let (a, b) = pair(false).await;
         let (mut p, mut q) = packets(&a, &b, PacketOptions::default()).await;
         assert_eq!(
-            p.send_with_context(5, Bytes::from_static(b"x")).await,
+            p.send_packet(
+                5,
+                Bytes::from_static(b"x"),
+                zmux::DatagramSendOptions::default()
+            )
+            .await,
             Ok(Sent::Capsule)
         );
         assert_eq!(next(&mut q).await, (5, Bytes::from_static(b"x")));
         let (mut p, _q) =
             packets(&a, &b, PacketOptions::with_policy(SendPolicy::DatagramOnly)).await;
         assert_eq!(
-            p.send(Bytes::from_static(b"x")).await,
+            p.send_packet(
+                0,
+                Bytes::from_static(b"x"),
+                zmux::DatagramSendOptions::default()
+            )
+            .await,
             Err(PacketError::NotNegotiated)
         );
     });
@@ -216,14 +276,14 @@ async fn raw_to_packets(
     let ((mut s, mut r), (fs, fr)) = stream(&a, &b).await;
     let mut opts = PacketOptions::default();
     opts.max_packet = 100;
-    let mut q = PacketStream::with_options(fs, fr, opts);
+    let mut q = PacketStream::wrap(fs, fr, opts);
     s.write_all(&bytes).await.unwrap();
     if finish {
         s.finish().unwrap();
     }
     let mut out = Vec::new();
     loop {
-        let got = watchdog(10, "recv", q.recv()).await;
+        let got = watchdog(10, "recv", q.receive_packet()).await;
         let end = !matches!(got, Ok(Some(_)));
         out.push(got.map(|o| o.map(|p| (p.context, p.payload))));
         if end {
@@ -346,7 +406,7 @@ impl Hop {
         let (rb, b) = connect(x, y, config(next_hop_datagrams), config(next_hop_datagrams)).await;
         let mut keep = Vec::new();
         for _ in 0..burn {
-            let (s, r) = rb.open_bi().await.unwrap();
+            let (s, r) = rb.open_bi(None).await.unwrap();
             s.pin_id().unwrap();
             keep.push((s, r));
         }
@@ -357,7 +417,7 @@ impl Hop {
         let inbound = ra.clone();
         let relay = tokio::spawn(async move {
             let (s_in, r_in) = ra.accept_bi().await.unwrap();
-            let out = rb.open_bi_with(&r_in.preamble()).await.unwrap();
+            let out = rb.open_bi(Some(&r_in.preamble())).await.unwrap();
             let r = if packets {
                 splice_packets((s_in, r_in), out, opts).await
             } else {
@@ -380,25 +440,26 @@ impl Hop {
 fn a_packet_relay_turns_a_datagram_too_large_for_the_next_hop_into_a_capsule() {
     multi_thread(async {
         let hop = Hop::new(true, 20, true).await;
-        let (mut s, r) = hop.a.open_bi().await.unwrap();
+        let (mut s, r) = hop.a.open_bi(None).await.unwrap();
         // Capsules pass through as they are, unknown types included.
         let mut raw = vec![0x17, 0x02, 1, 2];
         raw.extend(capsule(9, b"first"));
         s.write_all(&raw).await.unwrap();
-        let max = s.max_datagram_size(9).unwrap();
-        let mut p = PacketStream::new(s, r);
+        let max = s.max_datagram_payload(9).unwrap();
+        let mut p = PacketStream::wrap(s, r, PacketOptions::default());
         let (fs, fr) = watchdog(10, "accept", hop.b.accept_bi()).await.unwrap();
         assert!(
             fs.id().unwrap().into_inner() >= 64,
             "the outbound Flow takes 2 bytes: {:?}",
             fs.id()
         );
-        let mut q = PacketStream::new(fs, fr);
+        let mut q = PacketStream::wrap(fs, fr, PacketOptions::default());
         // A datagram that just fits the first hop, and with the other
         // stream ID not the second: a DATAGRAM capsule there.
         let big = Bytes::from(vec![3u8; max]);
         assert_eq!(
-            p.send_with_context(9, big.clone()).await,
+            p.send_packet(9, big.clone(), zmux::DatagramSendOptions::default())
+                .await,
             Ok(Sent::Datagram)
         );
         let mut got = Vec::new();
@@ -408,7 +469,15 @@ fn a_packet_relay_turns_a_datagram_too_large_for_the_next_hop_into_a_capsule() {
         assert!(got.contains(&(9, Bytes::from_static(b"first"))));
         assert!(got.contains(&(9, big)));
         // Small datagrams stay datagrams.
-        assert_eq!(p.send(Bytes::from_static(b"s")).await, Ok(Sent::Datagram));
+        assert_eq!(
+            p.send_packet(
+                0,
+                Bytes::from_static(b"s"),
+                zmux::DatagramSendOptions::default()
+            )
+            .await,
+            Ok(Sent::Datagram)
+        );
         assert_eq!(next(&mut q).await, (0, Bytes::from_static(b"s")));
         let qs = q.stats();
         assert_eq!(
@@ -421,8 +490,8 @@ fn a_packet_relay_turns_a_datagram_too_large_for_the_next_hop_into_a_capsule() {
         );
         p.close().await.unwrap();
         q.close().await.unwrap();
-        assert_eq!(watchdog(10, "end", q.recv()).await, Ok(None));
-        assert_eq!(watchdog(10, "end", p.recv()).await, Ok(None));
+        assert_eq!(watchdog(10, "end", q.receive_packet()).await, Ok(None));
+        assert_eq!(watchdog(10, "end", p.receive_packet()).await, Ok(None));
         let (ab, _) = watchdog(10, "relay", hop.relay).await.unwrap();
         assert_eq!((ab.datagrams_as_capsules, ab.drops.total()), (1, 0));
     });
@@ -432,18 +501,22 @@ fn a_packet_relay_turns_a_datagram_too_large_for_the_next_hop_into_a_capsule() {
 fn a_packet_relay_turns_datagrams_into_capsules_towards_a_hop_without_datagrams() {
     multi_thread(async {
         let hop = Hop::new(false, 0, true).await;
-        let (s, r) = hop.a.open_bi().await.unwrap();
+        let (s, r) = hop.a.open_bi(None).await.unwrap();
         s.pin_id().unwrap();
-        let mut p = PacketStream::new(s, r);
+        let mut p = PacketStream::wrap(s, r, PacketOptions::default());
         for i in 0..20u64 {
             assert_eq!(
-                p.send_with_context(i, Bytes::from(vec![i as u8; 1000]))
-                    .await,
+                p.send_packet(
+                    i,
+                    Bytes::from(vec![i as u8; 1000]),
+                    zmux::DatagramSendOptions::default()
+                )
+                .await,
                 Ok(Sent::Datagram)
             );
         }
         let (fs, fr) = watchdog(10, "accept", hop.b.accept_bi()).await.unwrap();
-        let mut q = PacketStream::new(fs, fr);
+        let mut q = PacketStream::wrap(fs, fr, PacketOptions::default());
         let mut seen = 0;
         while seen < 20 {
             let (c, payload) = next(&mut q).await;
@@ -453,38 +526,48 @@ fn a_packet_relay_turns_datagrams_into_capsules_towards_a_hop_without_datagrams(
         assert_eq!(q.stats().received_capsules, 20);
         p.close().await.unwrap();
         q.close().await.unwrap();
-        assert_eq!(watchdog(10, "end", p.recv()).await, Ok(None));
+        assert_eq!(watchdog(10, "end", p.receive_packet()).await, Ok(None));
         let (ab, _) = watchdog(10, "relay", hop.relay).await.unwrap();
         assert_eq!(ab.datagrams_as_capsules, 20);
     });
 }
 
-/// Lock 9, record-only (Z17): a datagram within the next hop's negotiated
+/// A datagram within the next hop's negotiated
 /// frame limit but above its carrier's record limit cannot be sent as a
 /// datagram there, so it is converted to a capsule, not dropped.
 #[test]
 fn a_packet_relay_converts_a_datagram_above_only_the_next_hop_record_limit() {
     multi_thread(async {
         let hop = Hop::build(true, 0, true, SpliceOptions::default(), Some(8192)).await;
-        let (s, r) = hop.a.open_bi().await.unwrap();
+        let (s, r) = hop.a.open_bi(None).await.unwrap();
         s.pin_id().unwrap();
-        let mut p = PacketStream::new(s, r);
+        let mut p = PacketStream::wrap(s, r, PacketOptions::default());
         assert_eq!(
-            p.send(Bytes::from(vec![1; 12_000])).await,
+            p.send_packet(
+                0,
+                Bytes::from(vec![1; 12_000]),
+                zmux::DatagramSendOptions::default()
+            )
+            .await,
             Ok(Sent::Datagram)
         );
         let (fs, fr) = watchdog(10, "accept", hop.b.accept_bi()).await.unwrap();
-        let mut q = PacketStream::new(fs, fr);
+        let mut q = PacketStream::wrap(fs, fr, PacketOptions::default());
         assert_eq!(next(&mut q).await, (0, Bytes::from(vec![1; 12_000])));
         assert_eq!(
-            p.send(Bytes::from_static(b"fits")).await,
+            p.send_packet(
+                0,
+                Bytes::from_static(b"fits"),
+                zmux::DatagramSendOptions::default()
+            )
+            .await,
             Ok(Sent::Datagram)
         );
         assert_eq!(next(&mut q).await, (0, Bytes::from_static(b"fits")));
         p.close().await.unwrap();
-        assert_eq!(watchdog(10, "end", q.recv()).await, Ok(None));
+        assert_eq!(watchdog(10, "end", q.receive_packet()).await, Ok(None));
         q.close().await.unwrap();
-        assert_eq!(watchdog(10, "end", p.recv()).await, Ok(None));
+        assert_eq!(watchdog(10, "end", p.receive_packet()).await, Ok(None));
         let (ab, _) = watchdog(10, "relay", hop.relay).await.unwrap();
         assert_eq!((ab.datagrams_as_capsules, ab.drops.total()), (1, 0));
     });
@@ -496,28 +579,38 @@ fn a_datagram_only_relay_drops_a_datagram_above_the_next_hop_record_limit() {
         let mut opts = SpliceOptions::default();
         opts.a_to_b_packets = SendPolicy::DatagramOnly;
         let hop = Hop::build(true, 0, true, opts, Some(8192)).await;
-        let (s, r) = hop.a.open_bi().await.unwrap();
+        let (s, r) = hop.a.open_bi(None).await.unwrap();
         s.pin_id().unwrap();
-        let mut p = PacketStream::new(s, r);
+        let mut p = PacketStream::wrap(s, r, PacketOptions::default());
         assert_eq!(
-            p.send(Bytes::from(vec![1; 12_000])).await,
+            p.send_packet(
+                0,
+                Bytes::from(vec![1; 12_000]),
+                zmux::DatagramSendOptions::default()
+            )
+            .await,
             Ok(Sent::Datagram)
         );
         assert_eq!(
-            p.send(Bytes::from_static(b"fits")).await,
+            p.send_packet(
+                0,
+                Bytes::from_static(b"fits"),
+                zmux::DatagramSendOptions::default()
+            )
+            .await,
             Ok(Sent::Datagram)
         );
         let (fs, fr) = watchdog(10, "accept", hop.b.accept_bi()).await.unwrap();
-        let mut q = PacketStream::new(fs, fr);
+        let mut q = PacketStream::wrap(fs, fr, PacketOptions::default());
         assert_eq!(next(&mut q).await, (0, Bytes::from_static(b"fits")));
         p.close().await.unwrap();
-        assert_eq!(watchdog(10, "end", q.recv()).await, Ok(None));
+        assert_eq!(watchdog(10, "end", q.receive_packet()).await, Ok(None));
         assert_eq!(
             (q.stats().received_datagrams, q.stats().received_capsules),
             (1, 0)
         );
         q.close().await.unwrap();
-        assert_eq!(watchdog(10, "end", p.recv()).await, Ok(None));
+        assert_eq!(watchdog(10, "end", p.receive_packet()).await, Ok(None));
         let (ab, _) = watchdog(10, "relay", hop.relay).await.unwrap();
         assert_eq!(
             (
@@ -536,17 +629,22 @@ fn a_stream_only_relay_converts_a_small_datagram_in_its_direction() {
         let mut opts = SpliceOptions::default();
         opts.b_to_a_packets = SendPolicy::StreamOnly;
         let hop = Hop::with(true, 0, true, opts).await;
-        let (s, r) = hop.a.open_bi().await.unwrap();
+        let (s, r) = hop.a.open_bi(None).await.unwrap();
         s.pin_id().unwrap();
-        let mut p = PacketStream::new(s, r);
+        let mut p = PacketStream::wrap(s, r, PacketOptions::default());
         let small = Bytes::from_static(b"fits");
-        assert_eq!(p.send(small.clone()).await, Ok(Sent::Datagram));
+        assert_eq!(
+            p.send_packet(0, small.clone(), zmux::DatagramSendOptions::default())
+                .await,
+            Ok(Sent::Datagram)
+        );
         let (fs, fr) = watchdog(10, "accept", hop.b.accept_bi()).await.unwrap();
-        let mut q = PacketStream::new(fs, fr);
+        let mut q = PacketStream::wrap(fs, fr, PacketOptions::default());
         assert_eq!(next(&mut q).await, (0, small.clone()));
         assert_eq!(q.stats().received_datagrams, 1);
         assert_eq!(
-            q.send_with_context(9, small.clone()).await,
+            q.send_packet(9, small.clone(), zmux::DatagramSendOptions::default())
+                .await,
             Ok(Sent::Datagram)
         );
         assert_eq!(next(&mut p).await, (9, small));
@@ -555,9 +653,9 @@ fn a_stream_only_relay_converts_a_small_datagram_in_its_direction() {
             (0, 1)
         );
         p.close().await.unwrap();
-        assert_eq!(watchdog(10, "end", q.recv()).await, Ok(None));
+        assert_eq!(watchdog(10, "end", q.receive_packet()).await, Ok(None));
         q.close().await.unwrap();
-        assert_eq!(watchdog(10, "end", p.recv()).await, Ok(None));
+        assert_eq!(watchdog(10, "end", p.receive_packet()).await, Ok(None));
         let (ab, ba) = watchdog(10, "relay", hop.relay).await.unwrap();
         assert_eq!(
             (
@@ -596,23 +694,28 @@ fn splice_rejects_a_non_default_packet_policy() {
 fn a_packet_relay_keeps_a_converted_datagram_between_its_neighbours() {
     multi_thread(async {
         let hop = Hop::new(true, 20, true).await;
-        let (mut s, r) = hop.a.open_bi().await.unwrap();
+        let (mut s, r) = hop.a.open_bi(None).await.unwrap();
         s.pin_id().unwrap();
-        let big = s.max_datagram_size(9).unwrap();
+        let big = s.max_datagram_payload(9).unwrap();
         s.write_all(&capsule(1, b"X")).await.unwrap();
         let (fs, fr) = watchdog(10, "accept", hop.b.accept_bi()).await.unwrap();
-        let mut q = PacketStream::new(fs, fr);
+        let mut q = PacketStream::wrap(fs, fr, PacketOptions::default());
         assert_eq!(next(&mut q).await, (1, Bytes::from_static(b"X")));
-        s.try_send_datagram(9, Bytes::from(vec![3; big])).unwrap();
+        s.try_send_datagram(
+            9,
+            Bytes::from(vec![3; big]),
+            zmux::DatagramSendOptions::default(),
+        )
+        .unwrap();
         assert_eq!(next(&mut q).await, (9, Bytes::from(vec![3; big])));
         s.write_all(&capsule(1, b"Y")).await.unwrap();
         assert_eq!(next(&mut q).await, (1, Bytes::from_static(b"Y")));
         assert_eq!(q.stats().received_capsules, 3);
         s.finish().unwrap();
-        assert_eq!(watchdog(10, "end", q.recv()).await, Ok(None));
+        assert_eq!(watchdog(10, "end", q.receive_packet()).await, Ok(None));
         q.close().await.unwrap();
-        let mut p = PacketStream::new(s, r);
-        assert_eq!(watchdog(10, "end", p.recv()).await, Ok(None));
+        let mut p = PacketStream::wrap(s, r, PacketOptions::default());
+        assert_eq!(watchdog(10, "end", p.receive_packet()).await, Ok(None));
         let (ab, _) = watchdog(10, "relay", hop.relay).await.unwrap();
         assert_eq!((ab.datagrams_as_capsules, ab.drops.total()), (1, 0));
     });
@@ -622,13 +725,24 @@ fn a_packet_relay_keeps_a_converted_datagram_between_its_neighbours() {
 fn splice_counts_datagrams_too_large_for_the_next_hop() {
     multi_thread(async {
         let hop = Hop::new(true, 20, false).await;
-        let (mut s, mut r) = hop.a.open_bi().await.unwrap();
+        let (mut s, mut r) = hop.a.open_bi(None).await.unwrap();
         s.write_all(b"x").await.unwrap();
         let (mut fs, mut fr) = watchdog(10, "accept", hop.b.accept_bi()).await.unwrap();
-        s.try_send_datagram(0, Bytes::from(vec![1u8; s.max_datagram_size(0).unwrap()]))
+        s.try_send_datagram(
+            0,
+            Bytes::from(vec![1u8; s.max_datagram_payload(0).unwrap()]),
+            zmux::DatagramSendOptions::default(),
+        )
+        .unwrap();
+        s.try_send_datagram(
+            0,
+            Bytes::from_static(b"fits"),
+            zmux::DatagramSendOptions::default(),
+        )
+        .unwrap();
+        let d = watchdog(10, "datagram", fr.receive_datagram())
+            .await
             .unwrap();
-        s.try_send_datagram(0, Bytes::from_static(b"fits")).unwrap();
-        let d = watchdog(10, "datagram", fr.read_datagram()).await.unwrap();
         assert_eq!(&d.payload[..], b"fits");
         s.finish().unwrap();
         fs.finish().unwrap();
@@ -660,9 +774,9 @@ fn splice_counts_datagrams_too_large_for_the_next_hop() {
 fn a_packet_relay_inserts_capsules_only_at_capsule_boundaries() {
     multi_thread(async {
         let hop = Hop::new(true, 20, true).await;
-        let (mut s, mut r) = hop.a.open_bi().await.unwrap();
+        let (mut s, mut r) = hop.a.open_bi(None).await.unwrap();
         s.pin_id().unwrap();
-        let big = s.max_datagram_size(2).unwrap();
+        let big = s.max_datagram_payload(2).unwrap();
         let mut far = None;
         for i in 0..30u8 {
             // Capsules that the relay reads in pieces, with datagrams that
@@ -670,16 +784,21 @@ fn a_packet_relay_inserts_capsules_only_at_capsule_boundaries() {
             s.write_all(&capsule(1, &vec![i; 3000 + i as usize * 997]))
                 .await
                 .unwrap();
-            s.try_send_datagram(2, Bytes::from(vec![i; big])).unwrap();
+            s.try_send_datagram(
+                2,
+                Bytes::from(vec![i; big]),
+                zmux::DatagramSendOptions::default(),
+            )
+            .unwrap();
             if far.is_none() {
                 let (fs, fr) = watchdog(10, "accept", hop.b.accept_bi()).await.unwrap();
-                far = Some(PacketStream::new(fs, fr));
+                far = Some(PacketStream::wrap(fs, fr, PacketOptions::default()));
             }
         }
         s.finish().unwrap();
         let mut q = far.unwrap();
         let (mut ones, mut twos) = (0, 0);
-        while let Some(p) = watchdog(10, "packet", q.recv()).await.unwrap() {
+        while let Some(p) = watchdog(10, "packet", q.receive_packet()).await.unwrap() {
             let i = p.payload[0];
             assert!(p.payload.iter().all(|&b| b == i));
             match p.context {
@@ -712,7 +831,7 @@ fn a_packet_relay_inserts_capsules_only_at_capsule_boundaries() {
 /// Waits until everything `a` sent so far reached `b`: a stream opened
 /// after it carries a byte across the same carrier.
 async fn barrier(a: &Session, b: &Session) {
-    let (mut s, _r) = a.open_bi().await.unwrap();
+    let (mut s, _r) = a.open_bi(None).await.unwrap();
     s.write_all(b"!").await.unwrap();
     let (_fs, mut fr) = watchdog(10, "barrier", b.accept_bi()).await.unwrap();
     let mut one = [0];
@@ -730,17 +849,25 @@ fn datagrams_queued_before_the_end_are_delivered_before_it() {
         for n in 1..=2u8 {
             let (mut p, mut q) = packets(&a, &b, PacketOptions::default()).await;
             for i in 0..n {
-                assert_eq!(p.send(Bytes::from(vec![i; 4])).await, Ok(Sent::Datagram));
+                assert_eq!(
+                    p.send_packet(
+                        0,
+                        Bytes::from(vec![i; 4]),
+                        zmux::DatagramSendOptions::default()
+                    )
+                    .await,
+                    Ok(Sent::Datagram)
+                );
             }
             p.close().await.unwrap();
             barrier(&a, &b).await;
             let mut got = Vec::new();
-            while let Some(p) = watchdog(10, "recv", q.recv()).await.unwrap() {
+            while let Some(p) = watchdog(10, "recv", q.receive_packet()).await.unwrap() {
                 got.push(p.payload[0]);
             }
             got.sort_unstable();
             assert_eq!(got, (0..n).collect::<Vec<_>>());
-            assert_eq!(watchdog(10, "ended", q.recv()).await, Ok(None));
+            assert_eq!(watchdog(10, "ended", q.receive_packet()).await, Ok(None));
         }
     });
 }
@@ -751,8 +878,8 @@ fn datagrams_queued_before_the_end_are_delivered_before_it() {
 async fn cancel_a_stalled_send(size: usize) -> (u64, u64, u64) {
     const SEND_BUFFER: u64 = 64 * 1024;
     let mut c = config(true);
-    c.initial_stream_receive_window = SEND_BUFFER;
-    c.max_stream_receive_window = Cap::Fixed(SEND_BUFFER);
+    c.windows.initial_stream_receive_window = SEND_BUFFER;
+    c.windows.max_stream_receive_window = Cap::Fixed(SEND_BUFFER);
     let ((x, gate), (y, _)) = duplex(1 << 20);
     let (a, b) = connect(x, y, c.clone(), c).await;
     let ((mut send, recv), (far_send, far_recv)) = stream(&a, &b).await;
@@ -773,19 +900,25 @@ async fn cancel_a_stalled_send(size: usize) -> (u64, u64, u64) {
     send.set_send_buffer(SEND_BUFFER).unwrap();
     gate.stall(true);
     let options = PacketOptions::with_policy(SendPolicy::StreamOnly);
-    let mut p = PacketStream::with_options(send, recv, options);
-    let mut q = PacketStream::with_options(far_send, far_recv, options);
+    let mut p = PacketStream::wrap(send, recv, options);
+    let mut q = PacketStream::wrap(far_send, far_recv, options);
     // A one-byte Context ID and a two-byte Length.
     let payload = Bytes::from(vec![7; size - 4]);
     let ok = SEND_BUFFER / size as u64;
     for _ in 0..ok {
         assert_eq!(
-            watchdog(30, "send within buffer", p.send(payload.clone())).await,
+            watchdog(
+                30,
+                "send within buffer",
+                p.send_packet(0, payload.clone(), zmux::DatagramSendOptions::default())
+            )
+            .await,
             Ok(Sent::Capsule)
         );
     }
     {
-        let mut pending = std::pin::pin!(p.send(payload.clone()));
+        let mut pending =
+            std::pin::pin!(p.send_packet(0, payload.clone(), zmux::DatagramSendOptions::default()));
         let poll = poll_fn(|cx| Poll::Ready(pending.as_mut().poll(cx))).await;
         assert!(poll.is_pending(), "the next capsule fills the buffer");
     }
@@ -793,7 +926,7 @@ async fn cancel_a_stalled_send(size: usize) -> (u64, u64, u64) {
     let reader = tokio::spawn(async move {
         assert_eq!(next(&mut q).await.1.len() as u64, credit - 6);
         let mut n = 0u64;
-        while let Some(got) = watchdog(10, "recv", q.recv()).await.unwrap() {
+        while let Some(got) = watchdog(10, "recv", q.receive_packet()).await.unwrap() {
             assert_eq!(got.payload.len(), size - 4);
             n += 1;
         }
@@ -831,7 +964,7 @@ fn a_send_cancelled_while_queued_is_never_sent() {
 /// counted as dropped, not forwarded, and not as too large.
 async fn queued_capsules_dropped_by_the_end(reset: bool) {
     let hop = Hop::new(false, 0, true).await;
-    let (mut s, mut r) = hop.a.open_bi().await.unwrap();
+    let (mut s, mut r) = hop.a.open_bi(None).await.unwrap();
     s.pin_id().unwrap();
     let cut = capsule(1, &[5; 100]);
     s.write_all(&cut[..10]).await.unwrap();
@@ -841,7 +974,12 @@ async fn queued_capsules_dropped_by_the_end(reset: bool) {
         .await
         .unwrap();
     for i in 0..5u8 {
-        s.try_send_datagram(0, Bytes::from(vec![i; 50])).unwrap();
+        s.try_send_datagram(
+            0,
+            Bytes::from(vec![i; 50]),
+            zmux::DatagramSendOptions::default(),
+        )
+        .unwrap();
     }
     // Still inside the capsule: the datagrams wait for its end.
     s.write_all(&cut[10..11]).await.unwrap();
@@ -957,19 +1095,30 @@ impl Limiter for Rec {
 async fn packet_capsules_do_not_call_the_datagram_limiter() {
     let limiter = Arc::new(Rec::default());
     let mut client = config(true);
-    client.datagram_limiter.send = Some(limiter.clone());
+    client.datagram.limiter.send = Some(limiter.clone());
     let ((a, _), (b, _)) = duplex(1 << 20);
     let (a, b) = connect(a, b, client, config(true)).await;
     let (mut sender, mut receiver) = packets(&a, &b, PacketOptions::default()).await;
 
     assert!(matches!(
-        sender.send(Bytes::from_static(b"denied")).await,
+        sender
+            .send_packet(
+                0,
+                Bytes::from_static(b"denied"),
+                zmux::DatagramSendOptions::default()
+            )
+            .await,
         Err(PacketError::Datagram(zmux::DatagramError::Dropped(
             zmux::DatagramDrop::Limiter
         )))
     ));
     let oversized = Bytes::from(vec![0; 65535]);
-    assert_eq!(sender.send(oversized.clone()).await, Ok(Sent::Capsule));
+    assert_eq!(
+        sender
+            .send_packet(0, oversized.clone(), zmux::DatagramSendOptions::default())
+            .await,
+        Ok(Sent::Capsule)
+    );
     assert_eq!(next(&mut receiver).await, (0, oversized));
     assert_eq!(*limiter.tries.lock().unwrap(), [(6, 6)]);
 }
@@ -983,7 +1132,7 @@ fn limited(rec: &Arc<Rec>) -> SpliceOptions {
 /// Reads `p` to its end: the packets in order.
 async fn drain(p: &mut PacketStream) -> Vec<(u64, Bytes)> {
     let mut got = Vec::new();
-    while let Some(x) = watchdog(10, "packet", p.recv()).await.unwrap() {
+    while let Some(x) = watchdog(10, "packet", p.receive_packet()).await.unwrap() {
         got.push((x.context, x.payload));
     }
     got
@@ -996,7 +1145,7 @@ fn a_packet_relay_takes_one_whole_grant_per_capsule() {
         let mut opts = limited(&rec);
         opts.chunk = 4096;
         let hop = Hop::with(true, 0, true, opts).await;
-        let (mut s, r) = hop.a.open_bi().await.unwrap();
+        let (mut s, r) = hop.a.open_bi(None).await.unwrap();
         // Larger than the chunk, small, empty, and of an unknown type.
         let sizes = [60_000usize, 5, 0];
         let mut raw = Vec::new();
@@ -1011,7 +1160,7 @@ fn a_packet_relay_takes_one_whole_grant_per_capsule() {
         s.write_all(&raw).await.unwrap();
         s.finish().unwrap();
         let (fs, fr) = watchdog(10, "accept", hop.b.accept_bi()).await.unwrap();
-        let mut q = PacketStream::new(fs, fr);
+        let mut q = PacketStream::wrap(fs, fr, PacketOptions::default());
         let got = drain(&mut q).await;
         assert_eq!(got.len(), sizes.len());
         for (i, (c, p)) in got.iter().enumerate() {
@@ -1049,7 +1198,7 @@ fn a_short_atomic_grant_refunds_and_ends_the_direction() {
             ..Rec::default()
         });
         let hop = Hop::with(true, 0, true, limited(&rec)).await;
-        let (mut send, recv) = hop.a.open_bi().await.unwrap();
+        let (mut send, recv) = hop.a.open_bi(None).await.unwrap();
         let unit = capsule(4, &[9; 1000]);
         send.write_all(&unit).await.unwrap();
         let stopped = watchdog(30, "limiter STOP", send.stopped()).await.unwrap();
@@ -1070,7 +1219,7 @@ fn a_packet_relay_holds_only_the_header_while_the_limiter_waits() {
         let rec = Arc::new(Rec::default());
         rec.closed.store(true, Ordering::SeqCst);
         let hop = Hop::with(true, 0, true, limited(&rec)).await;
-        let (mut s, r) = hop.a.open_bi().await.unwrap();
+        let (mut s, r) = hop.a.open_bi(None).await.unwrap();
         // Type 0x00, a two-byte Length (1 + 1000), Context ID 4.
         let c = capsule(4, &[9; 1000]);
         s.write_all(&c).await.unwrap();
@@ -1084,7 +1233,7 @@ fn a_packet_relay_holds_only_the_header_while_the_limiter_waits() {
         rec.open();
         s.finish().unwrap();
         let (fs, fr) = watchdog(10, "accept", hop.b.accept_bi()).await.unwrap();
-        let mut q = PacketStream::new(fs, fr);
+        let mut q = PacketStream::wrap(fs, fr, PacketOptions::default());
         assert_eq!(drain(&mut q).await, [(4, Bytes::from(vec![9; 1000]))]);
         q.close().await.unwrap();
         drop(r);
@@ -1103,7 +1252,7 @@ fn a_reset_ends_a_packet_relay_waiting_for_a_capsule_grant() {
         let rec = Arc::new(Rec::default());
         rec.closed.store(true, Ordering::SeqCst);
         let hop = Hop::with(true, 0, true, limited(&rec)).await;
-        let (mut s, r) = hop.a.open_bi().await.unwrap();
+        let (mut s, r) = hop.a.open_bi(None).await.unwrap();
         s.write_all(&capsule(4, &[9; 1000])).await.unwrap();
         watchdog(30, "exact reservation requested", rec.requested.notified()).await;
         s.reset(VarInt::from_u32(9)).unwrap();
@@ -1121,7 +1270,7 @@ fn a_packet_relay_dropped_inside_a_capsule_refunds_the_rest_of_its_grant() {
     multi_thread(async {
         let rec = Arc::new(Rec::default());
         let hop = Hop::with(true, 0, true, limited(&rec)).await;
-        let (mut s, _r) = hop.a.open_bi().await.unwrap();
+        let (mut s, _r) = hop.a.open_bi(None).await.unwrap();
         let c = capsule(4, &[9; 1000]);
         s.write_all(&c[..13]).await.unwrap();
         let (_fs, mut fr) = watchdog(10, "accept", hop.b.accept_bi()).await.unwrap();
@@ -1147,18 +1296,29 @@ fn a_packet_relay_polices_datagrams_and_drops_them_without_a_grant() {
         for capsules in [false, true] {
             let rec = Arc::new(Rec::default());
             let hop = Hop::with(!capsules, 0, true, limited(&rec)).await;
-            let (mut s, mut r) = hop.a.open_bi().await.unwrap();
+            let (mut s, mut r) = hop.a.open_bi(None).await.unwrap();
             s.write_all(&capsule(1, b"x")).await.unwrap();
             let (fs, fr) = watchdog(10, "accept", hop.b.accept_bi()).await.unwrap();
-            let mut q = PacketStream::new(fs, fr);
+            let mut q = PacketStream::wrap(fs, fr, PacketOptions::default());
             assert_eq!(next(&mut q).await, (1, Bytes::from_static(b"x")));
             // Refused: dropped and counted. Then granted, and an empty
             // one that passes without a call.
-            s.try_send_datagram(2, Bytes::from(vec![5; 100])).unwrap();
+            s.try_send_datagram(
+                2,
+                Bytes::from(vec![5; 100]),
+                zmux::DatagramSendOptions::default(),
+            )
+            .unwrap();
             watchdog(30, "datagram policed", rec.tried.notified()).await;
             rec.try_grant.store(u64::MAX, Ordering::SeqCst);
-            s.try_send_datagram(3, Bytes::from(vec![6; 50])).unwrap();
-            s.try_send_datagram(4, Bytes::new()).unwrap();
+            s.try_send_datagram(
+                3,
+                Bytes::from(vec![6; 50]),
+                zmux::DatagramSendOptions::default(),
+            )
+            .unwrap();
+            s.try_send_datagram(4, Bytes::new(), zmux::DatagramSendOptions::default())
+                .unwrap();
             let mut got = vec![next(&mut q).await, next(&mut q).await];
             got.sort();
             assert_eq!(

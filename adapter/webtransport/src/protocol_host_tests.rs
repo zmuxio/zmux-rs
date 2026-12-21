@@ -159,7 +159,7 @@ fn limited_listener(admission: Admission, options: &Options) -> Listener {
     config.memory_budget = Some(zmux::MemoryBudget::new(Some(
         options.windows.receive_window(),
     )));
-    config.handshake_timeout = Duration::from_secs(60);
+    config.limits.handshake_timeout = Some(Duration::from_secs(60));
     config.admission = Some(admission.with_peek_timeout(Duration::from_secs(60)));
     Listener::new(Config::default(), config).unwrap()
 }
@@ -458,7 +458,7 @@ async fn borrowed_connection_stays_open_after_session_end() {
             .unwrap();
         let datagram = server.read_datagram().await.unwrap();
         assert_eq!(
-            zmux::proto::varint::decode(&datagram),
+            zmux::__private::varint::decode(&datagram),
             Some((session.id() / 4, 1))
         );
         routes.datagrams.send(datagram.slice(1..)).await.unwrap();

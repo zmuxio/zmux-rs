@@ -400,8 +400,8 @@ impl Attachment {
 
     pub(super) fn accounting_sources(
         &self,
-        mut sources: crate::CarrierHalfSources,
-    ) -> crate::CarrierHalfSources {
+        mut sources: crate::adapter::CarrierHalfSources,
+    ) -> crate::adapter::CarrierHalfSources {
         if let Some(identity) = self.sample_cache().and_then(|sample| sample.identity()) {
             if sources
                 .send
@@ -421,7 +421,7 @@ impl Attachment {
         core: &mut crate::proto::session::SessionCore,
         session: crate::SessionId,
         id: crate::PipeId,
-        sources: crate::CarrierHalfSources,
+        sources: crate::adapter::CarrierHalfSources,
     ) -> Result<(), crate::InvalidConfig> {
         use crate::PipeHalf;
         let adapter_connection = [
@@ -433,18 +433,15 @@ impl Attachment {
         .find(|connection| connection.is_verified())
         .cloned();
         let sources = self.accounting_sources(sources);
-        let policy = core.config().accounting;
+        let policy = core.config().runtime.accounting;
         let send = core.pipe_state(id, PipeHalf::Outbound).is_some();
         let receive = core.pipe_state(id, PipeHalf::Inbound).is_some();
         sources.check(send, receive, policy)?;
         if let Some(identity) = adapter_connection.or_else(|| sources.send.connection.clone()) {
-            core.set_pipe_connection(id, identity);
+            core.set_pipe_connection(id, &identity);
         }
-        if core.config().peer_quality
-            && let Some(cache) = self.sample_cache()
-            && let Some(attachment) = core.att_mut(id.get())
-        {
-            attachment.set_loss_cache(Arc::downgrade(cache));
+        if let Some(cache) = self.sample_cache() {
+            core.set_pipe_counters(id, cache);
         }
         if !policy.enabled {
             return Ok(());
@@ -589,7 +586,6 @@ mod tests {
     use std::task::{Context, Waker};
 
     #[test]
-    // HS-06
     fn released_attachment_cannot_register_another_worker() {
         let group = Arc::<Attachment>::default();
         let weak = Arc::downgrade(&group);

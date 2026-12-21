@@ -6,9 +6,10 @@ use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::path::{Path, PathBuf};
 
 use serde_json::Value;
-use zmux::proto::ident::{Classifier, Verdict};
-use zmux::proto::record::{Event, RecordReader};
-use zmux::proto::{Gates, TransportErrorCode};
+use zmux::__private::frame::Gates;
+use zmux::__private::ident::{Classifier, Verdict};
+use zmux::__private::record::{Event, RecordReader};
+use zmux::TransportErrorCode;
 
 use crate::corpus::{read_messages, read_records};
 use crate::model::{
@@ -190,7 +191,7 @@ fn check_references(rel: &str, trace: &Trace) {
             }
             Op::ExpectClose { error, .. } => match (error.space, &error.code) {
                 (ErrorSpace::Transport, CodeRef::Name(name)) => assert!(
-                    zmux::proto::error::TRANSPORT_ERRORS
+                    zmux::__private::error::TRANSPORT_ERRORS
                         .iter()
                         .any(|(_, n, _)| n == name),
                     "{rel} step {n}: transport error {name}"
@@ -439,7 +440,7 @@ fn feed(
     bytes: &[u8],
     chunks: Option<&[usize]>,
     gates: &Gates,
-) -> Result<Vec<Vec<Value>>, zmux::proto::Error> {
+) -> Result<Vec<Vec<Value>>, zmux::__private::error::Error> {
     let sizes: Vec<usize> = chunks.map_or_else(|| vec![bytes.len()], <[usize]>::to_vec);
     let mut records = Vec::new();
     let mut current: Vec<Value> = Vec::new();

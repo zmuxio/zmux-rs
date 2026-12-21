@@ -101,18 +101,22 @@ fn carrier(link: Link) -> (PipeIo, PipeIo) {
 fn config() -> Config {
     // Default probation and scheduler: the joined pipe takes no new data at first.
     let mut c = Config::default();
-    c.session_policy.limits.steady_attachments = 4;
+    c.multipath.steady_attachments = 4;
     // Within the 6 s measurement the joined pipe must finish probation and
     // prove current delivery, even while it has no application data to send.
-    c.session_policy.stability.hold_for = Duration::ZERO;
-    c.liveness.probe_interval = Some(Duration::from_secs(1));
-    c.liveness.probe_jitter = 0.0;
-    c.pipe_auth = PipeAuth::psk(*b"slow-path-test-psk-0123456789abc").with_end_to_end();
+    c.multipath.stability.hold_for = Duration::ZERO;
+    c.scheduling.liveness.probe_interval = Some(Duration::from_secs(1));
+    c.scheduling.liveness.probe_jitter = 0.0;
+    c.multipath.pipe_auth = PipeAuth {
+        psk: Some(zmux::JoinSecret::new(*b"slow-path-test-psk-0123456789abc")),
+        end_to_end: true,
+        ..Default::default()
+    };
     c
 }
 
 /// The bytes echoed in 6 s of a stream offered at about 3 MB/s, over a bootstrap pipe
-/// through `first` and a joined one through `joined`.
+/// through `first` and a joined one through `wait_joined`.
 async fn echoed(first: Link, joined: Link) -> usize {
     echoed_with(config(), first, joined).await.0
 }
@@ -132,7 +136,9 @@ async fn echoed_with(
     };
     let (near, far) = carrier(first);
     serve(far);
-    let client = Session::connect(near, config()).await.unwrap();
+    let client = Session::start(near, zmux::Role::Client, config())
+        .await
+        .unwrap();
     let server = listener.accept().await.unwrap();
     let (near, far) = carrier(joined);
     serve(far);
@@ -150,7 +156,7 @@ async fn echoed_with(
         }
         server
     });
-    let (mut send, mut recv) = client.open_bi().await.unwrap();
+    let (mut send, mut recv) = client.open_bi(None).await.unwrap();
     // About 3 MB/s offered.
     let writer = tokio::spawn(async move {
         let chunk = vec![7u8; 32 * 1024];
@@ -173,11 +179,12 @@ async fn echoed_with(
     echo.abort();
     let stats = client.stats();
     let slow_sent = client
+        .observation()
         .pipe_stats()
         .iter()
         .find(|p| p.pipe.get() == 0)
         .map_or(0, |p| p.bytes_sent);
-    client.close().await;
+    client.close(zmux::VarInt::ZERO, b"").await;
     (got, stats, slow_sent)
 }
 
@@ -226,8 +233,8 @@ async fn two_fast_paths_carry_the_offered_rate() {
 #[tokio::test(start_paused = true)]
 async fn a_penalty_resends_what_a_moved_direction_left_on_the_slow_pipe() {
     let mut c = config();
-    c.initial_stream_receive_window = 16 << 20;
-    c.initial_connection_receive_window = 16 << 20;
+    c.windows.initial_stream_receive_window = 16 << 20;
+    c.windows.initial_connection_receive_window = 16 << 20;
     let (got, stats, slow_sent) = echoed_with(c, SLOW, FAST).await;
     assert!(
         got >= 8 << 20,

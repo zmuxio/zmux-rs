@@ -33,7 +33,7 @@
 //!   write `<text>`, FIN, read the answer and reply `opened=<answer>`;
 //! - `open-uni:<text>`: open a unidirectional stream carrying `<text>`;
 //! - `dgram`: echo the stream's datagrams (context + 1) until FIN;
-//! - `packets[:stream]`: a packet stream (EXTENSIONS.md Section 12) that
+//! - `packets[:stream]`: a packet stream that
 //!   echoes every packet with its Context ID until FIN, then FIN; `stream`
 //!   sends the echoes as capsules only, else datagrams are preferred; the
 //!   packet bound is 1 MiB;
@@ -76,10 +76,16 @@ use zmux::{
 /// The QUIC modes' sessions: multipath (PSK), carrier early data.
 fn quic_config(exporter: bool) -> Config {
     let mut c = config(true);
-    c.early_data = zmux::EarlyData::default().with_carrier_early_data(true);
+    c.security.early_data = zmux::EarlyData::default().with_carrier_early_data(true);
     if exporter {
-        c.pipe_auth = PipeAuth::exporter().with_end_to_end();
-        c.allow_record_mode = Some(zmux::proto::session::AllowRecordMode::new(|_, _, _| true));
+        c.multipath.pipe_auth = PipeAuth {
+            exporter: true,
+            end_to_end: true,
+            ..Default::default()
+        };
+        c.security.allow_record_mode = Some(zmux::__private::session::AllowRecordMode::new(
+            |_, _, _| true,
+        ));
     }
     c
 }
@@ -124,16 +130,24 @@ async fn run(args: &[String]) {
             let listener = TcpListener::bind(addr).await.expect("bind");
             println!("LISTEN {}", listener.local_addr().expect("addr"));
             let (tcp, _) = listener.accept().await.expect("accept");
-            Session::accept(zmux::PipeIo::from_tcp(tcp), config(false))
-                .await
-                .expect("establish")
+            Session::start(
+                zmux::PipeIo::from_tcp(tcp),
+                zmux::Role::Server,
+                config(false),
+            )
+            .await
+            .expect("establish")
         }
         "client" => {
             let addr = args.get(2).expect("address");
             let tcp = TcpStream::connect(addr).await.expect("connect");
-            Session::connect(zmux::PipeIo::from_tcp(tcp), config(false))
-                .await
-                .expect("establish")
+            Session::start(
+                zmux::PipeIo::from_tcp(tcp),
+                zmux::Role::Client,
+                config(false),
+            )
+            .await
+            .expect("establish")
         }
         "mp-server" => {
             let addr = args.get(2).map_or("127.0.0.1:0", String::as_str);
@@ -150,9 +164,13 @@ async fn run(args: &[String]) {
         "mp-client" => {
             let addr = args.get(2).expect("address");
             let tcp = TcpStream::connect(addr).await.expect("connect");
-            let session = Session::connect(zmux::PipeIo::from_tcp(tcp), config(true))
-                .await
-                .expect("establish");
+            let session = Session::start(
+                zmux::PipeIo::from_tcp(tcp),
+                zmux::Role::Client,
+                config(true),
+            )
+            .await
+            .expect("establish");
             let joined = TcpStream::connect(addr).await.expect("connect joined pipe");
             join_carrier(
                 &session,
@@ -243,22 +261,23 @@ async fn quic_client(addr: SocketAddr, exporter: bool) {
     let opts = quic_options(&memory);
     let mut ep = quinn::Endpoint::client("127.0.0.1:0".parse().unwrap()).expect("bind");
     ep.set_default_client_config(zmux_quinn::client_config(tls, &opts).expect("client config"));
-    let s = zmux_quinn::connect(&ep, addr, "localhost", &opts, quic_config(exporter))
+    let (s, _) = zmux_quinn::connect(&ep, addr, "localhost", &opts, quic_config(exporter))
         .await
         .expect("connect");
     if exporter {
         print_keys_when_ready(s.clone());
     }
     serve(s).await;
-    let (s, report) =
-        zmux_quinn::connect_with_report(&ep, addr, "localhost", &opts, quic_config(exporter))
-            .await
-            .expect("connect resumed");
+    let (s, report) = zmux_quinn::connect(&ep, addr, "localhost", &opts, quic_config(exporter))
+        .await
+        .expect("connect resumed");
     if exporter {
         print_keys_when_ready(s.clone());
     }
     let (mut send, mut recv) = s
-        .open_bi_with(&Preamble::new().with_info(Bytes::from_static(b"early")))
+        .open_bi(Some(
+            &Preamble::new().with_info(Bytes::from_static(b"early")),
+        ))
         .await
         .expect("open");
     send.write_all(b"early-data").await.expect("write");
@@ -278,8 +297,14 @@ async fn quic_client(addr: SocketAddr, exporter: bool) {
 /// the bootstrap carrier alone.
 fn tls_config() -> Config {
     let mut c = config(true);
-    c.pipe_auth = PipeAuth::exporter().with_end_to_end();
-    c.allow_record_mode = Some(zmux::proto::session::AllowRecordMode::new(|_, _, _| true));
+    c.multipath.pipe_auth = PipeAuth {
+        exporter: true,
+        end_to_end: true,
+        ..Default::default()
+    };
+    c.security.allow_record_mode = Some(zmux::__private::session::AllowRecordMode::new(
+        |_, _, _| true,
+    ));
     c
 }
 
@@ -319,6 +344,7 @@ fn half_exporter<C>(
 
 fn print_keys(session: &Session) {
     let v = session
+        .security()
         .export_keying_material(APP_LABEL, b"", 16)
         .expect("export");
     println!("KEYS {}", hex(&v));
@@ -328,7 +354,11 @@ fn print_keys(session: &Session) {
 /// early data starts before it completes).
 fn print_keys_when_ready(session: Session) {
     tokio::spawn(async move {
-        while session.export_keying_material(APP_LABEL, b"", 16).is_err() {
+        while session
+            .security()
+            .export_keying_material(APP_LABEL, b"", 16)
+            .is_err()
+        {
             tokio::time::sleep(Duration::from_millis(5)).await;
         }
         print_keys(&session);
@@ -379,7 +409,7 @@ impl zmux_seal::Gate for SealGate {
         &'a self,
         _: zmux_seal::Admission<'a>,
         _: Option<SocketAddr>,
-    ) -> zmux_seal::BoxFuture<'a, Result<zmux::AdmittedValue, zmux_seal::VerifyError>> {
+    ) -> zmux_seal::BoxFuture<'a, Result<zmux::AdmittedValue, zmux::RefusalError>> {
         Box::pin(async { Ok(Arc::new(()) as zmux::AdmittedValue) })
     }
 }
@@ -433,7 +463,9 @@ async fn seal_client(addr: &str, profile: u64) -> Session {
         .await
         .expect("seal establish");
     println!("PROFILE {}", peer.profile);
-    let session = Session::connect(p, seal_config()).await.expect("establish");
+    let session = Session::start(p, zmux::Role::Client, seal_config())
+        .await
+        .expect("establish");
     print_keys_when_ready(session.clone());
     session
 }
@@ -517,7 +549,7 @@ async fn wss_client(addr: &str) -> Session {
     let boot = zmux_websocket::dial_tls(url.as_str(), &tls, &options)
         .await
         .expect("dial");
-    let session = Session::connect(boot, tls_config())
+    let session = Session::start(boot, zmux::Role::Client, tls_config())
         .await
         .expect("establish");
     session.established().await.expect("established");
@@ -570,7 +602,7 @@ async fn tls_client(addr: &str, split: bool) -> Session {
     } else {
         zmux_rustls::over_tcp(dial(b'B').await)
     };
-    let session = Session::connect(boot, tls_config())
+    let session = Session::start(boot, zmux::Role::Client, tls_config())
         .await
         .expect("establish");
     session.established().await.expect("established");
@@ -612,7 +644,7 @@ async fn serve(session: Session) {
                 let s = s.clone();
                 tokio::spawn(async move {
                     if let Ok(data) = recv.read_to_end(1 << 24).await
-                        && let Ok(mut send) = s.open_uni().await
+                        && let Ok(mut send) = s.open_uni(None).await
                     {
                         let _ = send.write_all(&data).await;
                         let _ = send.finish();
@@ -625,8 +657,8 @@ async fn serve(session: Session) {
     {
         let s = session.clone();
         tokio::spawn(async move {
-            while let Ok(d) = s.read_datagram().await {
-                let _ = s.send_datagram(d);
+            while let Ok(d) = s.receive_datagram().await {
+                let _ = s.try_send_datagram(d, zmux::DatagramSendOptions::default());
             }
         });
     }
@@ -701,7 +733,9 @@ async fn bidi(session: Session, mut send: SendStream, mut recv: RecvStream) {
         }
         "open-bidi" => {
             let text = match session
-                .open_bi_with(&Preamble::new().with_info(Bytes::from_static(b"back")))
+                .open_bi(Some(
+                    &Preamble::new().with_info(Bytes::from_static(b"back")),
+                ))
                 .await
             {
                 Ok((mut s2, mut r2)) => {
@@ -717,7 +751,7 @@ async fn bidi(session: Session, mut send: SendStream, mut recv: RecvStream) {
             reply(&mut send, &text).await;
         }
         "open-uni" => {
-            if let Ok(mut s2) = session.open_uni().await {
+            if let Ok(mut s2) = session.open_uni(None).await {
                 let _ = s2.write_all(arg.as_bytes()).await;
                 let _ = s2.finish();
                 let _ = s2.stopped().await;
@@ -728,9 +762,16 @@ async fn bidi(session: Session, mut send: SendStream, mut recv: RecvStream) {
             // Echoes `arg` stream datagrams (context + 1), then answers.
             let n: u64 = arg.parse().unwrap_or(1);
             for _ in 0..n {
-                match recv.read_datagram().await {
+                match recv.receive_datagram().await {
                     Ok(d) => {
-                        if send.try_send_datagram(d.context + 1, d.payload).is_err() {
+                        if send
+                            .try_send_datagram(
+                                d.context + 1,
+                                d.payload,
+                                zmux::DatagramSendOptions::default(),
+                            )
+                            .is_err()
+                        {
                             break;
                         }
                     }
@@ -748,11 +789,15 @@ async fn bidi(session: Session, mut send: SendStream, mut recv: RecvStream) {
             };
             let mut opts = PacketOptions::with_policy(policy);
             opts.max_packet = 1 << 20;
-            let mut ps = PacketStream::with_options(send, recv, opts);
+            let mut ps = PacketStream::wrap(send, recv, opts);
             loop {
-                match ps.recv().await {
+                match ps.receive_packet().await {
                     Ok(Some(p)) => {
-                        if ps.send_with_context(p.context, p.payload).await.is_err() {
+                        if ps
+                            .send_packet(p.context, p.payload, zmux::DatagramSendOptions::default())
+                            .await
+                            .is_err()
+                        {
                             return;
                         }
                     }
@@ -776,7 +821,7 @@ async fn bidi(session: Session, mut send: SendStream, mut recv: RecvStream) {
                     Err(e) => break format!("packet-error={e}"),
                 }
             };
-            if let Ok(mut s2) = session.open_uni().await {
+            if let Ok(mut s2) = session.open_uni(None).await {
                 let _ = s2.write_all(text.as_bytes()).await;
                 let _ = s2.finish();
                 let _ = s2.stopped().await;
@@ -784,7 +829,9 @@ async fn bidi(session: Session, mut send: SendStream, mut recv: RecvStream) {
         }
         "schedule" => {
             assert_eq!(arg, "round-robin", "unknown scheduler");
-            session.set_scheduler(Scheduler::SpreadRoundRobin);
+            session
+                .tuning()
+                .set_scheduler(zmux::Direction::Send, Scheduler::SpreadRoundRobin);
             reply(&mut send, "scheduled").await;
         }
         "drop-bootstrap" => {
@@ -832,11 +879,11 @@ async fn bidi(session: Session, mut send: SendStream, mut recv: RecvStream) {
             let code: u64 = code.parse().unwrap_or(0);
             let n: usize = n.parse().unwrap_or(0);
             let _ = recv.read_to_end(1 << 20).await;
-            if let Ok((mut s2, _r2)) = session.open_bi().await {
+            if let Ok((mut s2, _r2)) = session.open_bi(None).await {
                 let _ = s2.write_all(&vec![0u8; n]).await;
                 let _ = s2.finish();
                 session
-                    .close_with_error(VarInt::from_u64(code).unwrap_or(VarInt::ZERO), b"")
+                    .close(VarInt::from_u64(code).unwrap_or(VarInt::ZERO), b"")
                     .await;
             }
         }
@@ -855,7 +902,7 @@ async fn bidi(session: Session, mut send: SendStream, mut recv: RecvStream) {
                 reason.as_bytes(),
             );
             // Returns once the abort's CONNECTION_CLOSE has been handed over.
-            session.close().await;
+            session.close(VarInt::ZERO, b"").await;
         }
         other => {
             reply(&mut send, &format!("unknown={other}")).await;

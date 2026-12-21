@@ -30,6 +30,20 @@
 //! lane ([`LaneId`]; a [`PipeId`] is the pipe's lane 0), and everything
 //! else sees one pipe.
 
+// Compile fixture overrides out together with their storage.
+macro_rules! configured {
+    ($normal:expr, $fixture:expr) => {{
+        #[cfg(feature = "test-hooks")]
+        {
+            $fixture
+        }
+        #[cfg(not(feature = "test-hooks"))]
+        {
+            $normal
+        }
+    }};
+}
+
 pub(crate) mod accounting;
 mod active;
 mod api;
@@ -41,14 +55,17 @@ mod clock;
 mod codel;
 mod config;
 mod credit;
+mod credit_hold;
 mod datagram;
 mod receive_queue;
 use receive_queue::Queue;
 mod datagram_feedback;
 mod deadline;
+mod delivery;
 mod early;
 mod error;
 mod estimator;
+pub(crate) use estimator::INITIAL_RTT;
 mod event;
 mod filter;
 mod health;
@@ -57,9 +74,15 @@ mod lanes;
 mod limiter;
 mod memory;
 #[cfg(all(any(feature = "tokio", feature = "blocking"), not(loom)))]
+mod offer;
+mod opening;
+#[cfg(all(any(feature = "tokio", feature = "blocking"), not(loom)))]
 pub(crate) use memory::JoinWork;
-#[cfg(test)]
+#[cfg(all(test, feature = "tokio"))]
 pub(crate) use memory::minimum_listener_admission;
+#[cfg(all(any(feature = "tokio", feature = "blocking"), not(loom)))]
+pub(crate) use offer::Offer;
+pub use shape_accounts::CarrierPayment;
 mod output;
 mod pacing;
 mod packet_send;
@@ -158,19 +181,21 @@ pub use config::{
     DEFAULT_KEEP_ALIVE_PERIOD, DEFAULT_LATENCY_BUDGET, DEFAULT_MAX_BACKOFF,
     DEFAULT_MAX_IDLE_TIMEOUT, DEFAULT_MEMORY_BUDGET, DEFAULT_MIN_BACKOFF, DEFAULT_OVERFLOW_DELAY,
     DEFAULT_PROBE_INTERVAL, DEFAULT_PROBE_JITTER, DEFAULT_STANDBY_PROBE, DEFAULT_SUSPECT_FLOOR,
-    DeadTimeout, EarlyData, Inherit, Liveness, LogFn, LogLevel, Logger, MAX_STREAM_CREDIT,
-    PipeAuth, Redial, RedialAttempt, RedialCause, RedialOutcome, RedialResult, Redundancy,
-    STREAM_WINDOW_FLOOR, UniCredit, WindowIncrease,
+    DatagramConfig, DeadTimeout, EarlyData, HooksConfig, Inherit, JoinSecret, Liveness, LogFn,
+    LogLevel, Logger, MAX_STREAM_CREDIT, MultipathConfig, PipeAuth, Redial, RedialAttempt,
+    RedialCause, RedialOutcome, RedialResult, Redundancy, RuntimeConfig, STREAM_WINDOW_FLOOR,
+    SchedulingConfig, SecurityConfig, ShapingConfig, TimeoutsConfig, UniCredit, WindowIncrease,
+    WindowsConfig,
 };
 pub(crate) use config::{Period, STAGED_UNI_STREAMS};
 pub(crate) use datagram::PacketRepresentation;
-#[cfg(all(any(feature = "tokio", feature = "blocking"), not(loom)))]
-pub(crate) use datagram::ResolvedDatagramOptions;
 pub use datagram::{
-    DatagramCarrier, DatagramConfig, DatagramCopyPolicy, DatagramDeadline, DatagramDispatchStats,
-    DatagramDrop, DatagramDrops, DatagramPath, DatagramReplicaDegradation, DatagramSendOptions,
-    DatagramStats, SendPolicy,
+    DatagramCarrier, DatagramCopyPolicy, DatagramDeadline, DatagramDispatchStats, DatagramDrop,
+    DatagramDrops, DatagramPath, DatagramReplicaDegradation, DatagramSendOptions, DatagramStats,
+    SendPolicy,
 };
+#[cfg(all(any(feature = "tokio", feature = "blocking"), not(loom)))]
+pub(crate) use datagram::{PacketSettings, ResolvedDatagramOptions};
 #[cfg(all(
     feature = "test-hooks",
     any(feature = "tokio", feature = "blocking"),
@@ -189,7 +214,7 @@ pub use datagram_feedback::{
 };
 pub use early::EarlyDataState;
 pub use epoch::{
-    DEFAULT_EPOCH_JOINS, DEFAULT_EPOCH_PERIOD, EPOCH_RETENTION, EpochPolicy, MAX_JOIN_DEADLINE,
+    DEFAULT_EPOCH_JOINS, DEFAULT_EPOCH_PERIOD, EPOCH_RETENTION, EpochPolicy, MAX_JOIN_TIMEOUT,
 };
 pub use error::PacketError;
 pub use error::{
@@ -358,19 +383,15 @@ impl From<PipeId> for LaneId {
 
 /// The application protocol of the `application_protocols` exchange: the
 /// accepting side's most preferred name that both listed (RFC 7301 order,
-/// as the `qmux` crate selects it).
-fn select_protocol(ours: &[String], theirs: &[Vec<u8>], server: bool) -> Option<Box<str>> {
-    let listed = |name: &[u8], list: &[String]| list.iter().any(|o| o.as_bytes() == name);
+/// as the `qmux` crate selects it), as its place in `ours`.
+fn select_protocol(ours: &[String], theirs: &[Vec<u8>], server: bool) -> Option<usize> {
     if server {
         ours.iter()
-            .find(|o| theirs.iter().any(|t| t == o.as_bytes()))
-            .map(|o| o.as_str().into())
+            .position(|o| theirs.iter().any(|t| t == o.as_bytes()))
     } else {
         theirs
             .iter()
-            .find(|t| listed(t, ours))
-            .and_then(|t| std::str::from_utf8(t).ok())
-            .map(Into::into)
+            .find_map(|t| ours.iter().position(|o| o.as_bytes() == t))
     }
 }
 
@@ -424,6 +445,21 @@ pub enum State {
     Closed,
 }
 
+/// Final local disposition of reliable output. This is independent of
+/// the close code and does not acknowledge delivery to the application.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum DrainOutcome {
+    /// The session has not settled its output yet.
+    #[default]
+    Pending,
+    /// All reliable output reached the local carriers.
+    HandedOff,
+    /// A forced close abandoned stream work.
+    Incomplete,
+    /// Carrier handoff could not be confirmed.
+    Unknown,
+}
+
 /// Session statistics: transport bytes and other counts, a snapshot taken under
 /// the core lock. `bytes_sent` and
 /// `bytes_received` count every byte of the records passed to or received
@@ -433,6 +469,10 @@ pub enum State {
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 #[non_exhaustive]
 pub struct SessionStats {
+    /// Effective local carrier quota, including the resolved automatic limit.
+    pub local_carrier_limit: usize,
+    /// Local drain result.
+    pub drain_outcome: DrainOutcome,
     /// Memory commitment and payload at the same session cut.
     pub memory: crate::SessionMemory,
     /// Cover requests committed.
@@ -582,8 +622,8 @@ pub struct SessionStats {
     /// Times the session entered SUSPENDED.
     pub suspensions: u64,
     /// Frames that arrived on a held attachment although a held direction
-    /// does not carry them: sent before the hold took effect at the peer
-    /// (MULTIPATH Section 9.1); processed normally, diagnostic only.
+    /// does not carry them: sent before the hold took effect at the peer;
+    /// processed normally, diagnostic only.
     pub held_arrivals: u64,
     /// Custom scheduler answers that fell back to `affinity` (stale,
     /// invalid, or a panic).
@@ -978,7 +1018,7 @@ pub(super) struct DatagramState {
     send: datagram::SendDatagrams,
     /// Received session datagrams and when each was queued.
     recv: VecDeque<(Chunk, Instant, u64)>,
-    /// The session queue's delay bound ([`Config::datagram_queue_delay`]).
+    /// The session queue's delay bound ([`DatagramConfig::queue_delay`]).
     recv_codel: codel::Codel,
     index: receive_queue::Index,
     /// Bytes held in every stream's queue together, each bounded by its own
@@ -1000,7 +1040,7 @@ pub(super) struct DatagramState {
     /// [`SessionCore::channel_generation`].
     channel_gen: u64,
     native_plans: Option<Box<channel::NativePlans>>,
-    /// The last [`SessionCore::path_datagram_size`] reported
+    /// The last [`SessionCore::datagram_path`] reported
     /// ([`CoreEvent::DatagramPathChanged`]).
     path: DatagramPath,
     next_sequence: u64,
@@ -1015,6 +1055,7 @@ pub(super) struct DatagramState {
 /// The send queue protects the slot until commit or cancellation.
 #[cfg(all(any(feature = "tokio", feature = "blocking"), not(loom)))]
 pub(crate) struct PacketGrant {
+    may_evict: bool,
     pub(crate) bound: Option<Chunk>,
     flow: Option<(u64, u64)>,
     len: usize,
@@ -1028,6 +1069,12 @@ impl PacketGrant {
         + size_of::<crate::proto::memory::PacketView>()
         + 2 * size_of::<usize>()) as u64;
 
+    fn copy_cost(len: usize) -> u64 {
+        (len as u64)
+            .saturating_add(Self::DESCRIPTOR)
+            .saturating_add(MemoryLedger::ROOT_COST)
+    }
+
     fn release_pending(&self, paid: &Reservation, cancel: bool) {
         paid.domain().usage(|u| {
             if self.bound.is_some() {
@@ -1038,7 +1085,7 @@ impl PacketGrant {
                 return;
             }
             u.packet_roots -= self.len as u64;
-            u.continuing -= SessionCore::packet_cost(self.len);
+            u.continuing -= Self::copy_cost(self.len);
             if cancel {
                 u.metadata -= Self::DESCRIPTOR + MemoryLedger::ROOT_COST;
             }
@@ -1084,7 +1131,7 @@ struct OutDatagram {
     /// The flow prefix: stream ID and context, `None` for the session.
     flow: Option<(u64, u64)>,
     data: Chunk,
-    /// When it was queued ([`Config::datagram_queue_delay`]).
+    /// When it was queued ([`DatagramConfig::queue_delay`]).
     at: Instant,
     deadline: Option<Instant>,
     require_native: bool,
@@ -1126,6 +1173,14 @@ struct WaitingDatagram {
     data: Chunk,
     /// It arrived on a carrier's datagram channel.
     channel: bool,
+}
+
+/// How long an endpoint reads on once its `CONNECTION_CLOSE` is out, at the
+/// smoothed RTT `rtt`.
+pub(crate) fn linger_after(rtt: Duration) -> Duration {
+    (rtt * 3)
+        .max(Duration::from_millis(250))
+        .min(Duration::from_secs(2))
 }
 
 /// How long an application close waits for the carriers to take
@@ -1187,7 +1242,9 @@ static NO_DGRAM: DatagramState = DatagramState {
     channel_gen: 0,
     native_plans: None,
     path: DatagramPath {
-        payload: None,
+        max_payload: None,
+        native: false,
+        path_payload: None,
         native_payload: None,
         native_room: None,
     },
@@ -1226,7 +1283,7 @@ impl SessionCore {
 }
 
 /// A received datagram held for the receive limiter
-/// ([`Config::datagram_limiter`]): the core never calls a limiter, which is
+/// ([`DatagramConfig::limiter`]): the core never calls a limiter, which is
 /// application code. The driver takes the held
 /// datagrams with [`SessionCore::take_received_datagrams`] after the input
 /// that carried them, asks the limiter for each outside the lock, records
@@ -1396,9 +1453,9 @@ struct ClosingFrame {
 ///
 /// ```
 /// use std::time::Instant;
-/// use zmux::proto::frame::Dir;
-/// use zmux::proto::record::Framing;
-/// use zmux::proto::session::{Config, PipeId, Role, SessionCore, TransmitBuf};
+/// use zmux::__private::frame::Dir;
+/// use zmux::__private::record::Framing;
+/// use zmux::__private::session::{Config, PipeId, Role, SessionCore, TransmitBuf};
 ///
 /// /// Moves what `from` has to write on pipe 0 to `to`.
 /// fn pump(from: &mut SessionCore, to: &mut SessionCore, buf: &mut TransmitBuf, now: Instant) {
@@ -1486,7 +1543,7 @@ pub struct SessionCore {
     /// The budget's release epoch when a writer or an opener last found
     /// it short; both retry after the next release.
     memory_blocked_at: Option<u64>,
-    memory_writers: Vec<StreamKey>,
+    memory_writers: Vec<(StreamKey, u64)>,
     /// A bidirectional open found no receive funding.
     memory_opener: bool,
     receive_credit: Option<memory::ReceiveCredit>,
@@ -1498,6 +1555,9 @@ pub struct SessionCore {
     tx_lanes: bool,
     /// New stream bytes in the current batch.
     batch_stream_bytes: u64,
+    /// Streams awaiting stream credit that may go on any pipe
+    /// (`credit_hold.rs`).
+    credit_held: u32,
     /// The last input or output of latency-sensitive frames, anything but
     /// acknowledgements and credit.
     exchange_at: Option<Instant>,
@@ -1554,10 +1614,11 @@ pub struct SessionCore {
     /// operations) act at this time.
     now: Instant,
     handshake_deadline: Option<Instant>,
-    /// Pipe 0's record with the local parameters was written
-    /// ([`SessionCore::batch_written`]); with the peer's processed, the
-    /// handshake is done and its timeout ends (SPEC.md Section 6.1 step 3).
+    /// Pipe 0's record with the local parameters was written completely.
     params_written: bool,
+    /// The selected application protocol, one past its place in
+    /// `config.runtime.protocols`, until establishment reports it.
+    negotiated_protocol: Option<std::num::NonZeroU16>,
     /// Pipe 0 writes nothing yet ([`EarlyData::hold_first_flight`]) until
     /// the release or this time; `Some(None)`: no timeout. Boxed: rarely
     /// used, and every session holds the field.
@@ -1583,6 +1644,7 @@ pub struct SessionCore {
     /// The hand-off limit passed: a close no longer waits for the
     /// carriers ([`SessionCore::close_returned`]).
     handoff_expired: bool,
+    drain_outcome: DrainOutcome,
     // The final stream was discarded without a fresh clock sample.
     untimed_shutdown_close: bool,
     /// A graceful close sends what the streams wrote before its
@@ -1644,7 +1706,7 @@ const fn dir_of_index(i: usize) -> Dir {
 use crate::util::{f64_of, random_u64};
 
 /// A Lane Key chosen uniformly at random.
-fn random_key() -> [u8; 16] {
+pub(crate) fn random_key() -> [u8; 16] {
     let mut k = [0u8; 16];
     if getrandom::fill(&mut k).is_err() {
         k[..8].copy_from_slice(&random_u64().to_le_bytes());
@@ -1678,6 +1740,8 @@ impl SessionCore {
         })
     }
 
+    /// [`SessionCore::new`] with the listener's `ledger` and the memory the
+    /// bootstrap carrier holds.
     pub(crate) fn new_in(
         mut config: Arc<Config>,
         role: Role,
@@ -1686,79 +1750,59 @@ impl SessionCore {
         ledger: Option<Arc<MemoryLedger>>,
         carrier_memory: u64,
     ) -> Result<Self, crate::ConnectError> {
-        if config.initial_capacity.is_some() || config.session_policy.revoke_join_authorization {
-            let config = Arc::make_mut(&mut config);
-            config.initial_capacity = None;
-            config.session_policy.revoke_join_authorization = false;
+        Self::prepare(&mut config)?;
+        let opening = opening::Opening::new(&config, role, ledger, carrier_memory)?;
+        Self::open_with_credit(config, opening, (role, transport_role), now)
+    }
+
+    /// A server session whose parameters the peer was already sent: `offer`
+    /// hands over what backs them, unless `config` changes them. It stays to
+    /// end the carrier with when this fails.
+    #[cfg(all(any(feature = "tokio", feature = "blocking"), not(loom)))]
+    pub(crate) fn resume_offer(
+        mut config: Arc<Config>,
+        offer: &mut Offer,
+        now: Instant,
+    ) -> Result<Self, crate::ConnectError> {
+        Self::prepare(&mut config)?;
+        let opening = offer.opening(&config)?;
+        Self::open_with_credit(config, opening, (Role::Server, Some(Role::Server)), now)
+    }
+
+    /// Brings `config` to the form a session runs with and validates it.
+    fn prepare(config: &mut Arc<Config>) -> Result<(), InvalidConfig> {
+        if config.initial_capacity.is_some() {
+            Arc::make_mut(config).initial_capacity = None;
         }
-        let keep_alive_rng = config
-            .hooks
-            .probe_seed
+        config.validate()
+    }
+
+    fn open_with_credit(
+        config: Arc<Config>,
+        opening: opening::Opening,
+        (role, transport_role): (Role, Option<Role>),
+        now: Instant,
+    ) -> Result<Self, crate::ConnectError> {
+        let keep_alive_rng = configured!(None::<u64>, config.test_hooks.probe_seed)
             .map_or_else(random_u64, |s| s ^ 0x6b65_6570_616c_6976);
-        config.validate()?;
-        crate::util::checked_clock_deadline(
-            now,
-            config.redial_backoff.wait_upper(),
-            "redial_backoff",
-        )?;
-        config.datagram_config().defaults.deadline_at(now)?;
-        let role_nonce =
-            (role == Role::Auto).then(|| config.hooks.role_nonce.unwrap_or_else(random_u64));
-        let session_nonce = config.hooks.session_nonce.unwrap_or_else(|| {
-            let mut n = [0u8; 16];
-            n[..8].copy_from_slice(&random_u64().to_le_bytes());
-            n[8..].copy_from_slice(&random_u64().to_le_bytes());
-            n
-        });
-        let lane_key = config.hooks.lane_key.unwrap_or_else(random_key);
-        let ledger = ledger
-            .or_else(|| config.memory_budget.as_ref().map(|budget| budget.0.clone()))
-            .unwrap_or_else(MemoryLedger::private)
-            .session();
-        let mut local_tp = config.transport_parameters(role_nonce, session_nonce, lane_key);
-        if let Some(value) = local_tp.initial_max_data.as_mut() {
-            *value = (*value).min(recv_store::ReceiveStore::MAX_POSITIONS);
-        }
-        // Admission sums the two counts. Validate replay overrides before sizing.
-        local_tp.validate().map_err(|_| {
-            InvalidConfig::new("Config", "gives transport parameters that are not valid")
-        })?;
-        let requested_streams = [
-            local_tp.initial_max_streams_bidi.unwrap_or(0),
-            local_tp.initial_max_streams_uni.unwrap_or(0),
-        ];
-        let staged = config.max_incoming_uni_streams == UniCredit::Staged;
-        let (mut receive_credit, window) = memory::ReceiveCredit::admit(
-            &ledger,
-            local_tp.initial_max_data.unwrap_or(0),
-            carrier_memory,
-            memory::send_price(&config),
-            // TRACES.md fixes the wire parameters for protocol replay.
-            // Fund the specified slots, while normal configuration uses
-            // the initial batches of IMPLEMENTATION 6.3.1.
-            if config.hooks.transport_parameters.is_some() {
-                requested_streams
-            } else {
-                memory::batches(requested_streams, config.initial_stream_receive_window)
-            },
-        )?;
+        let opening::Opening {
+            ledger,
+            local,
+            grease,
+            credit: mut receive_credit,
+            requested: requested_streams,
+        } = opening;
         receive_credit.set_descriptor_capacity(Self::descriptor_capacity(&config));
+        let staged = config.max_incoming_uni_streams == UniCredit::Staged;
         let stream_limits = receive_credit.initial_stream_limits();
-        local_tp.initial_max_data = local_tp.initial_max_data.map(|_| window);
-        local_tp.initial_max_streams_bidi = local_tp
-            .initial_max_streams_bidi
-            .map(|_| stream_limits[BIDI]);
-        local_tp.initial_max_streams_uni =
-            local_tp.initial_max_streams_uni.map(|_| stream_limits[UNI]);
-        let local = tp::LocalTp::of(&local_tp);
-        let grease = config.grease_parameter(random_u64());
+        let window = receive_credit.positions();
         let transport_role = transport_role.or(match role {
             Role::Client => Some(Role::Client),
             Role::Server => Some(Role::Server),
             Role::Auto => None,
         });
         let mut streams = Streams::new(
-            config.send_buffer,
+            config.windows.send_buffer,
             stream_limits,
             requested_streams,
             staged && stream_limits[UNI] < STAGED_UNI_STREAMS.1,
@@ -1767,24 +1811,25 @@ impl SessionCore {
         let mut receive = recv_store::ReceiveStore::default();
         receive.owner = Some(ledger.clone());
         streams.set_write_domain(Some(ledger));
-        let ping_start = config.hooks.ping_seq_start.unwrap_or(0);
-        let srtt = config.hooks.rtt;
-        let hold = config.early_data.hold_first_flight;
+        let ping_start = configured!(None::<u64>, config.test_hooks.ping_seq_start).unwrap_or(0);
+        let srtt = configured!(None::<Duration>, config.test_hooks.rtt);
+        let hold = config.security.early_data.hold_first_flight;
         if hold && role != Role::Client {
             return Err(InvalidConfig::new(
-                "early_data",
+                "security.early_data.hold_first_flight",
                 "hold_first_flight requires the initiating endpoint",
             )
             .into());
         }
         let start_timeout = now.checked_add(config.handshake_wait());
-        let shape_accounts = shape_accounts::Accounts::builtin(config.shaping_limits.as_deref());
+        let shape_accounts = shape_accounts::Accounts::builtin(config.shaping.limits.as_deref());
         let mut session = Self {
             auth_generation: 0,
             early: None,
             // With the first flight held it runs from the release.
             handshake_deadline: start_timeout.filter(|_| !hold),
             params_written: false,
+            negotiated_protocol: None,
             first_held: hold.then(|| Box::new(start_timeout)),
             boot_hold: None,
             config,
@@ -1813,6 +1858,7 @@ impl SessionCore {
             tx_lane: 0,
             tx_lanes: false,
             batch_stream_bytes: 0,
+            credit_held: 0,
             exchange_at: None,
             pace_left: None,
             pacing_timers: None,
@@ -1853,6 +1899,7 @@ impl SessionCore {
             write_failure: None,
             handoff_deadline: None,
             handoff_expired: false,
+            drain_outcome: DrainOutcome::Pending,
             untimed_shutdown_close: false,
             close_flush: None,
             close_aborted: false,
@@ -1872,9 +1919,11 @@ impl SessionCore {
             shape_budget: Some(shape_accounts::Storage::Shared(&shape_accounts::BUILTIN)),
             shape_accounts,
         };
-        if let Some(factory) = session.config.shaper.clone() {
-            let budget = session.config.ask_shaping_budget(role)?;
-            session.set_shaper_budgeted(Some(factory), budget)?;
+        if let Some(budget) = session.config.ask_shaping_budget(role)? {
+            match session.config.shaping.shaper.clone() {
+                Some(factory) => session.set_shaper_budgeted(Some(factory), budget)?,
+                None => session.install_budget(budget)?,
+            }
         }
         session.settle_receive();
         Ok(session)
@@ -1905,7 +1954,11 @@ impl SessionCore {
 
     /// The features in use (empty before establishment).
     pub fn features(&self) -> Features {
-        self.features
+        if self.established {
+            self.features
+        } else {
+            Features::default()
+        }
     }
 
     /// The local transport parameter values in use: the shared
@@ -1936,7 +1989,7 @@ impl SessionCore {
         if let Some(credit) = &mut tp.initial_max_streams_uni {
             *credit = l.receive_streams[UNI];
         }
-        if self.config.hooks.transport_parameters.is_none() {
+        if self.config.replay_parameters().is_none() {
             tp.zmux_carrier_datagrams |=
                 l.carrier_datagrams && tp.max_datagram_frame_size.is_some();
             tp.zmux_carrier_datagram_padding = tp.zmux_carrier_datagrams;
@@ -1999,11 +2052,11 @@ impl SessionCore {
         self.params_written || self.out_ref(0).is_none()
     }
 
-    /// Establishment in the sense of SPEC.md Section 6.1 step 3, which ends
-    /// the handshake timeout: the local parameters were written and the
-    /// peer's processed.
-    fn handshake_done(&self) -> bool {
-        self.established && self.params_out()
+    /// Whether the peer's parameters were processed. Streams and control
+    /// frames go out from then on, behind the local parameters, also while
+    /// the carrier still owes completion of their write.
+    pub(super) fn peer_ready(&self) -> bool {
+        self.peer_tp.is_some()
     }
 
     /// Whether the session was established at some point (its
@@ -2049,13 +2102,21 @@ impl SessionCore {
 
     /// The initial smoothed RTT of a pipe: a test hook, or 333 ms.
     fn initial_rtt(&self, pipe: u64) -> Duration {
-        let h = &self.config.hooks;
-        h.pipe_rtt
-            .iter()
-            .find(|(p, _)| *p == pipe)
-            .map(|(_, d)| *d)
-            .or(h.rtt)
-            .unwrap_or(pipes::INITIAL_RTT)
+        configured!(
+            {
+                let _ = pipe;
+                INITIAL_RTT
+            },
+            {
+                let h = &self.config.test_hooks;
+                h.pipe_rtt
+                    .iter()
+                    .find(|(p, _)| *p == pipe)
+                    .map(|(_, d)| *d)
+                    .or(h.rtt)
+                    .unwrap_or(INITIAL_RTT)
+            }
+        )
     }
 
     fn refresh_pressure(&mut self) -> bool {
@@ -2096,6 +2157,10 @@ impl SessionCore {
     /// A snapshot of a stream's statistics; `None` once
     /// the core no longer holds the stream.
     pub fn stream_stats(&self, key: StreamKey) -> Option<StreamStats> {
+        if let Some(e) = self.streams.ended(key) {
+            return Some(e.stats());
+        }
+
         let s = self.streams.get(key)?;
         let mp = self.retains();
         let d = s.datagram_counts();
@@ -2152,6 +2217,22 @@ impl SessionCore {
     /// stream. The meter counts from the stream's start whenever it is
     /// first asked for, and keeps counting until the stream is discarded.
     pub fn stream_meter(&mut self, key: StreamKey) -> Option<Arc<Meter>> {
+        if let Some(e) = self.streams.ended_mut(key) {
+            let s = e.stats();
+            return Some(
+                e.meter
+                    .get_or_insert_with(|| {
+                        let m = Meter::new();
+                        m.add(Count::Written, s.bytes_written);
+                        m.add(Count::Read, s.bytes_read);
+                        m.add(Count::DatagramSent, s.datagram_bytes_sent);
+                        m.add(Count::DatagramReceived, s.datagram_bytes_received);
+                        Arc::new(m)
+                    })
+                    .clone(),
+            );
+        }
+
         let s = self.streams.get_mut(key)?;
         let m = s.meter.get_or_insert_with(|| {
             let m = Meter::new();
@@ -2169,6 +2250,11 @@ impl SessionCore {
 
     #[cfg(all(any(feature = "tokio", feature = "blocking"), not(loom)))]
     pub(crate) fn observe_stream(&mut self, key: StreamKey, view: &Arc<StreamView>) {
+        if let Some(e) = self.streams.ended_mut(key) {
+            e.view = Some(Arc::downgrade(view));
+            return;
+        }
+
         if let Some(s) = self.streams.get_mut(key) {
             s.final_snapshot = Some(Arc::downgrade(view));
         }
@@ -2268,16 +2354,21 @@ impl SessionCore {
     }
 
     #[cfg(all(any(feature = "tokio", feature = "blocking"), not(loom)))]
-    pub(crate) fn set_pipe_connection(&mut self, id: PipeId, connection: CarrierConnId) {
-        if (self.config.offers_multipath() || self.config.peer_quality)
+    pub(crate) fn set_pipe_connection(&mut self, id: PipeId, connection: &CarrierConnId) {
+        if (self.config.offers_multipath() || self.config.scheduling.peer_quality)
             && let Some(attachment) = self.att_mut(id.0)
         {
-            let replaced = attachment
-                .physical_connection()
-                .is_some_and(|old| *old != connection);
-            attachment.set_physical_connection(connection);
+            let known = attachment.physical_connection();
+            let identified = known.is_none();
+            let replaced = known.is_some_and(|old| old != connection);
+            attachment.set_physical_connection(connection.clone());
+            if identified {
+                self.peer_quality_identified(id.0, connection);
+            }
             if replaced {
-                attachment.set_replica_domain(None);
+                if let Some(attachment) = self.att_mut(id.0) {
+                    attachment.set_replica_domain(None);
+                }
                 self.reset_datagram_outbound((
                     id.0,
                     crate::proto::frame::DatagramChannelKind::Record,
@@ -2292,7 +2383,7 @@ impl SessionCore {
 
     #[cfg(all(any(feature = "tokio", feature = "blocking"), not(loom)))]
     pub(crate) fn pipe_ledger(&self, id: PipeId) -> Option<&Arc<accounting::Ledger>> {
-        if !self.config.accounting.enabled {
+        if !self.config.runtime.accounting.enabled {
             return None;
         }
         self.att(id.0)?.accounting()
@@ -2318,7 +2409,7 @@ impl SessionCore {
                 .map_err(|_| std::io::ErrorKind::PermissionDenied)?;
         }
         if let Some(connection) = connection {
-            self.set_pipe_connection(id, connection);
+            self.set_pipe_connection(id, &connection);
         }
         Ok(())
     }
@@ -2379,6 +2470,9 @@ impl SessionCore {
                     && let Some(o) = self.out_mut(pipe)
                 {
                     o.carrier_closed();
+                    if o.reliable_pending() && !self.close_waiting() {
+                        self.settle_drain(DrainOutcome::Unknown);
+                    }
                     self.views_changed();
                 }
                 // No acknowledgement can arrive any more.
@@ -2386,7 +2480,7 @@ impl SessionCore {
                 self.maybe_closed(now);
             }
             _ if self.write_failure.is_some() => self.finish_write_failure_linger(),
-            _ if clean && self.state != State::Establishing && !self.acknowledged() => {
+            _ if clean && self.is_established() && !self.acknowledged() => {
                 // The peer's idle close; with
                 // acknowledgement a graceful end without CONNECTION_CLOSE is
                 // a carrier failure, below.
@@ -2410,6 +2504,14 @@ impl SessionCore {
     pub fn write_failed(&mut self, at: impl Into<LaneId>, kind: std::io::ErrorKind, now: Instant) {
         let at = at.into();
         self.tick(now);
+        if self.state == State::Closing
+            && !self.close_waiting()
+            && self
+                .out_ref(at.pipe.0)
+                .is_some_and(OutPipe::reliable_pending)
+        {
+            self.settle_drain(DrainOutcome::Unknown);
+        }
         if let Some(ledger) = self.att(at.pipe.0).and_then(|a| a.accounting()) {
             ledger.write_imprecise();
         }
@@ -2552,6 +2654,27 @@ impl SessionCore {
         .min()
     }
 
+    /// Local send work (pacing, shaping, delayed ACKs) needs no carrier poll.
+    /// Check all input deadlines: a late wake can cover several timers.
+    #[cfg(all(any(feature = "blocking", feature = "tokio"), not(loom)))]
+    pub(crate) fn input_timeout_due(&self, now: Instant) -> bool {
+        [
+            self.handshake_deadline,
+            self.idle_deadline,
+            self.keep_alive_deadline,
+            self.linger_deadline,
+            self.lanes_deadline(),
+            self.waiting_deadline(),
+            self.ping
+                .outstanding
+                .and_then(|(_, at)| at.checked_add(self.ping_timeout())),
+        ]
+        .into_iter()
+        .flatten()
+        .any(|at| at <= now)
+            || self.mp_input_due(now)
+    }
+
     /// Fires every timer due at `now`.
     pub fn handle_timeout(&mut self, now: Instant) {
         self.fire_timers(now);
@@ -2600,6 +2723,11 @@ impl SessionCore {
         if self.handoff_deadline.is_some_and(|d| now >= d) {
             self.handoff_deadline = None;
             self.handoff_expired = true;
+            self.settle_drain(if self.close_flush.is_some() {
+                DrainOutcome::Incomplete
+            } else {
+                DrainOutcome::Unknown
+            });
             if let Some(f) = self.close_flush.take() {
                 // The flush took the whole bound: what is left is
                 // discarded, and CONNECTION_CLOSE goes out in the background
@@ -2663,7 +2791,7 @@ impl SessionCore {
         }
         if self.handshake_deadline.is_some_and(|d| now >= d) {
             self.handshake_deadline = None;
-            if self.state < State::Closing && !self.handshake_done() {
+            if self.state == State::Establishing {
                 self.set_error(SessionError::HandshakeTimeout);
                 self.closed_now();
                 return;
@@ -2731,12 +2859,11 @@ impl SessionCore {
     }
 
     fn linger_timeout(&self) -> Duration {
-        if let Some(t) = self.config.hooks.linger_timeout {
+        #[cfg(feature = "test-hooks")]
+        if let Some(t) = self.config.test_hooks.linger_timeout {
             return t;
         }
-        (self.rtt_or_default() * 3)
-            .max(Duration::from_millis(250))
-            .min(Duration::from_secs(2))
+        linger_after(self.rtt_or_default())
     }
 
     fn push_event(&mut self, e: CoreEvent) {
@@ -2754,6 +2881,16 @@ impl SessionCore {
         ) {
             // A custom decision made before no longer applies.
             self.advance_pick_generation();
+        }
+        if matches!(
+            e,
+            CoreEvent::PipeState { .. }
+                | CoreEvent::PipeRetired { .. }
+                | CoreEvent::PipeHold { .. }
+        ) && let Some(mp) = self.mp.as_deref_mut()
+        {
+            // A delivery window must not span the change.
+            mp.topology += 1;
         }
         let pipes = matches!(
             e,
@@ -2783,10 +2920,17 @@ impl SessionCore {
 
     // ---- closing -------------------------------------------------------
 
-    /// Records the session error if none is set yet (the first cause
-    /// wins).
+    /// The first failure wins. A successful local close can still receive
+    /// a peer failure before the session reaches CLOSED.
     fn set_error(&mut self, e: SessionError) {
-        if self.error.is_none() {
+        if self.state == State::Closed {
+            return;
+        }
+        if let Some(current) = self.error.as_deref_mut() {
+            if current.clean_shutdown() && e.is_remote() && !e.clean_shutdown() {
+                *current = e;
+            }
+        } else {
             self.error = Some(Box::new(e.clone()));
             self.sync_all_pipe_health();
             self.events.push_back(CoreEvent::Closed(e));
@@ -2818,10 +2962,11 @@ impl SessionCore {
     }
 
     /// Refuses a bootstrap with the listener's opaque reason bytes.
-    pub fn refuse_with_reason(&mut self, reason: Bytes, now: Instant) {
+    pub fn refuse_with_reason(&mut self, mut reason: Bytes, now: Instant) {
         if self.state >= State::Closing {
             return;
         }
+        reason.truncate(clip_reason(&reason).len());
         let code = TransportErrorCode::CONNECTION_REFUSED;
         self.set_error(SessionError::TransportClosed {
             code,
@@ -2840,44 +2985,33 @@ impl SessionCore {
         );
     }
 
-    /// The carrier a secure handshake presented this session on was handed
-    /// to the listener (its gate's commit returned): the handshake timeout
-    /// starts now, so time in the secure handshake or its commit is not
-    /// charged to it.
+    /// The handshake ends at `at` instead of the configured time from the
+    /// session's creation; `None` is no bound.
     #[cfg(all(any(feature = "tokio", feature = "blocking"), not(loom)))]
-    pub(crate) fn start_handshake_timeout(&mut self, now: Instant) {
-        if self.state < State::Closing
-            && !self.handshake_done()
-            && self.handshake_deadline.is_some()
-        {
-            self.handshake_deadline = now.checked_add(self.config.handshake_wait());
+    pub(crate) fn set_handshake_deadline(&mut self, at: Option<Instant>) {
+        if self.state < State::Closing {
+            self.handshake_deadline = at;
         }
     }
 
     /// Ends a session that never started, on the carrier it presented its
     /// parameters on: its own `CONNECTION_CLOSE`, encoded with the carrier's
-    /// shaping plan as any close. `application` selects an application close
-    /// (a host refusal); `None` the transport `code`. Does nothing once the
-    /// session is closing.
+    /// shaping plan as any close. Does nothing once the session is closing.
     #[cfg(all(any(feature = "tokio", feature = "blocking"), not(loom)))]
-    pub(crate) fn close_unstarted(
-        &mut self,
-        code: TransportErrorCode,
-        application: Option<(VarInt, &[u8])>,
-        now: Instant,
-    ) {
+    pub(crate) fn close_unstarted(&mut self, close: &crate::proto::setup::Close, now: Instant) {
+        use crate::proto::setup::Close;
         if self.state >= State::Closing {
             return;
         }
-        let frame = match application {
-            Some((code, reason)) => CloseFrame::Application {
+        let frame = match close {
+            Close::Application(code, reason) => CloseFrame::Application {
                 code: code.into_inner(),
                 reason: Bytes::copy_from_slice(clip_reason(reason)),
             },
-            None => CloseFrame::Transport {
+            Close::Transport(code, reason) => CloseFrame::Transport {
                 code: code.0,
                 frame_type: 0,
-                reason: Bytes::new(),
+                reason: Bytes::copy_from_slice(clip_reason(reason)),
             },
         };
         self.set_error(match &frame {
@@ -2937,6 +3071,7 @@ impl SessionCore {
         if self.state >= State::Closing {
             return;
         }
+        self.close_flush = None;
         self.state = State::Closing;
         self.clear_timing();
         self.sync_all_pipe_health();
@@ -3066,8 +3201,7 @@ impl SessionCore {
 
     /// Whether `key` counts in [`Self::peer_close_unread`]: the application
     /// holds it and it has received data unread, or an end not yet reported
-    /// to it: a finish whose data all arrived, or a reset (SPEC.md Section
-    /// 6.5: the read drain runs up to the end of the stream).
+    /// to it: a finish whose data all arrived, or a reset.
     pub(super) fn holds_unread(&self, key: StreamKey) -> bool {
         self.streams.get(key).is_some_and(|s| {
             matches!(s.offer, stream::Offer::Local | stream::Offer::Accepted)
@@ -3112,6 +3246,10 @@ impl SessionCore {
         if self.error.is_none() {
             self.set_error(SessionError::PipesLost { last: None });
         }
+        if self.drain_outcome == DrainOutcome::Pending {
+            self.begin_output_drain();
+        }
+        self.settle_drain(DrainOutcome::Unknown);
         self.state = State::Closed;
         self.clear_timing();
         let keys: Vec<_> = self.streams.keys().collect();
@@ -3184,8 +3322,8 @@ impl SessionCore {
         }
     }
 
-    /// The handshake of the bootstrap carrier failed before it completed
-    /// (SPEC.md Section 6.1, carrier handshake completion): the session,
+    /// The handshake of the bootstrap carrier failed before it completed:
+    /// the session,
     /// which never processed the peer's input, is closed without
     /// `CONNECTION_CLOSE` with [`SessionError::HandshakeFailed`]. Nothing
     /// happens to an established session.
@@ -3257,6 +3395,8 @@ impl SessionCore {
     /// The session is closing: the write side of every live pipe is shut
     /// down after `CONNECTION_CLOSE`.
     pub(super) fn shut_down_outs(&mut self) {
+        // No further reinjection is possible once the write sides shut down.
+        self.begin_output_drain();
         self.cancel_held_writes();
         for o in self.atts.outs_mut() {
             o.shut_down();
@@ -3285,17 +3425,58 @@ impl SessionCore {
         if !self.atts.outs().any(OutPipe::is_live) {
             return true;
         }
-        self.streams.keys().all(|k| {
-            let Some(send) = self.streams.send(k) else {
-                return true;
-            };
-            match send.cold().reset {
-                // A reset sends nothing more than its frame (an unopened
-                // stream's is written at once: it sends nothing).
-                Some(r) => r.written,
-                None => send.buf.is_empty() && send.preamble_left == 0 && send.fin == send.fin_sent,
-            }
+        !self.stream_output_pending(false)
+    }
+
+    // A close may flush an open sender, but a successful drain requires a
+    // finish. Explicitly reset bytes outside the reliable prefix are waived.
+    fn stream_output_pending(&self, final_check: bool) -> bool {
+        self.streams.keys().any(|key| {
+            self.streams
+                .send(key)
+                .is_some_and(|send| match send.cold().reset {
+                    Some(reset) => {
+                        let reliable = reset.reliable_app.is_some() || reset.keep_preamble;
+                        (!final_check || reliable)
+                            && (!reset.written || send.mp().reset_lost || send.has_pending())
+                    }
+                    None => send.has_pending() || (final_check && !send.fin_sent),
+                })
         })
+    }
+
+    fn begin_output_drain(&mut self) {
+        let unfinished = self.stream_output_pending(true);
+        if unfinished || self.reliable_records_held() {
+            self.settle_drain(DrainOutcome::Incomplete);
+        } else {
+            self.check_output_handoff();
+            if self.close_aborted {
+                self.settle_drain(DrainOutcome::Unknown);
+            }
+        }
+    }
+
+    fn check_output_handoff(&mut self) {
+        if self.drain_outcome == DrainOutcome::Pending
+            && !self.close_waiting()
+            && !self.atts.outs().any(OutPipe::reliable_pending)
+        {
+            self.settle_drain(DrainOutcome::HandedOff);
+        }
+    }
+
+    // Only terminal transitions and the existing batch completion path
+    // resolve this result. Later linger events cannot revise it.
+    fn settle_drain(&mut self, result: DrainOutcome) {
+        if self.drain_outcome == DrainOutcome::Pending {
+            self.drain_outcome = result;
+        }
+    }
+
+    /// The retained local drain verdict.
+    pub fn drain_outcome(&self) -> DrainOutcome {
+        self.drain_outcome
     }
 
     /// The application `CONNECTION_CLOSE` of a close or of a completed shutdown.
@@ -3320,9 +3501,7 @@ impl SessionCore {
 
     /// The hand-off limit of an application close.
     fn handoff_limit(&self) -> Duration {
-        self.config
-            .hooks
-            .close_handoff_limit
+        configured!(None::<Duration>, self.config.test_hooks.close_handoff_limit)
             .unwrap_or(CLOSE_HANDOFF_LIMIT)
     }
 
@@ -3336,7 +3515,8 @@ impl SessionCore {
         match self.state {
             State::Closed => true,
             State::Closing => {
-                self.close.is_none() || self.atts.outs().all(OutPipe::close_handed_off)
+                self.drain_outcome != DrainOutcome::Pending
+                    && (self.close.is_none() || self.atts.outs().all(OutPipe::close_handed_off))
             }
             _ => false,
         }
@@ -3380,12 +3560,12 @@ impl SessionCore {
             crate::proto::params::resolve_role(local.zmux_role, tp.zmux_role, self.transport_role)?;
         self.role = role;
         // The secret source and its errors are settled before any feature
-        // is enabled (MULTIPATH Section 9).
+        // is enabled.
         self.check_secret_flags(&local, tp)?;
         self.features = Features::negotiate(&local, tp);
         self.early_outcome(tp)?;
         self.keep_to_remember(tp);
-        let protocol = match (&self.config.protocols, &tp.application_protocols) {
+        let protocol = match (&self.config.runtime.protocols, &tp.application_protocols) {
             (Some(ours), Some(theirs)) => select_protocol(ours, theirs, self.role == Role::Server),
             _ => None,
         };
@@ -3398,29 +3578,15 @@ impl SessionCore {
             ],
         );
         self.peer_tp = Some(tp::TpValues::of(tp));
-        self.state = State::Active;
-        if self.params_out() {
-            self.handshake_deadline = None;
-        }
         self.pipe_ack_setup();
         if self.features.multipath {
             self.mp_setup(&local, tp, now);
         }
         self.drop_unselected_secret();
-        if let Some(idle) = self.idle_timeout() {
-            self.idle_deadline = now.checked_add(idle);
-        }
-        self.last_activity = now;
-        self.keep_alive_deadline = self.keep_alive_wait().and_then(|p| now.checked_add(p));
-        self.established = true;
-        self.established_at = Some(now);
-        self.push_event(CoreEvent::Established {
-            role,
-            features: self.features,
-            protocol,
-        });
-        self.sync_pipe_health(0);
-        self.note_datagram_path();
+        // A list the parameters record can hold is far shorter than this.
+        self.negotiated_protocol = protocol
+            .and_then(|at| u16::try_from(at + 1).ok())
+            .and_then(std::num::NonZeroU16::new);
         // Streams opened before establishment may send now.
         for d in 0..2 {
             let ld = self.streams.local_dir(d);
@@ -3435,12 +3601,47 @@ impl SessionCore {
         }
         // The peer's credit is known: waiting parts may send.
         self.wake_capacity_waiters();
+        self.settle_establishment(now);
+        Ok(())
+    }
+
+    /// Establishes the session once the local parameters were written
+    /// completely and the peer's processed, whichever came last: the one
+    /// place where the exchange ends. The session's timers start here and a
+    /// shutdown requested meanwhile begins.
+    pub(super) fn settle_establishment(&mut self, now: Instant) {
+        if self.state != State::Establishing || !self.peer_ready() || !self.params_out() {
+            return;
+        }
+        self.handshake_deadline = None;
+        self.state = if self.streams.goaway_received() {
+            State::Draining
+        } else {
+            State::Active
+        };
+        if let Some(idle) = self.idle_timeout() {
+            self.idle_deadline = now.checked_add(idle);
+        }
+        self.last_activity = now;
+        self.keep_alive_deadline = self.keep_alive_wait().and_then(|p| now.checked_add(p));
+        self.established = true;
+        self.established_at = Some(now);
+        let protocol = self.negotiated_protocol.take().and_then(|at| {
+            let names = self.config.runtime.protocols.as_ref()?;
+            Some(names.get(usize::from(at.get()) - 1)?.as_str().into())
+        });
+        self.push_event(CoreEvent::Established {
+            role: self.role,
+            features: self.features,
+            protocol,
+        });
+        self.sync_pipe_health(0);
+        self.note_datagram_path();
         // A shutdown requested before establishment starts now.
         if let Some(code) = self.goaway().shutdown {
             self.start_drain(code);
             self.check_shutdown_done(Some(now));
         }
-        Ok(())
     }
 
     /// The effective idle timeout, once established.
@@ -3478,7 +3679,7 @@ impl SessionCore {
         if let Some(idle) = self.idle_timeout() {
             k = k.min(idle / 2);
         }
-        let j = self.config.liveness.probe_jitter;
+        let j = self.config.scheduling.liveness.probe_jitter;
         if j <= 0.0 {
             return Some(k);
         }
@@ -3568,7 +3769,8 @@ impl SessionCore {
         let b2 = self.streams.remote_dir(BIDI).offered.min(b1);
         let u2 = self.streams.remote_dir(UNI).offered.min(u1);
         self.goaway_mut().final_sent = true;
-        if let Some(f) = &self.config.hooks.goaway_final {
+        #[cfg(feature = "test-hooks")]
+        if let Some(f) = &self.config.test_hooks.goaway_final {
             f.store(true, std::sync::atomic::Ordering::SeqCst);
         }
         if b2 < b1 || u2 < u1 {
@@ -3665,7 +3867,7 @@ fn violation(code: TransportErrorCode, frame_type: u64, reason: &'static str) ->
 
 /// A Reason Phrase of at most 1024 bytes, cut before
 /// a UTF-8 continuation byte so that text is not split inside a character.
-fn clip_reason(reason: &[u8]) -> &[u8] {
+pub(crate) fn clip_reason(reason: &[u8]) -> &[u8] {
     const MAX: usize = 1024;
     if reason.len() <= MAX {
         return reason;

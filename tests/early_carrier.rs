@@ -64,7 +64,7 @@ impl<W: AsyncWrite + Unpin> AsyncWrite for Discarding<W> {
 
 fn carrier_early() -> Config {
     let mut c = Config::default();
-    c.early_data = EarlyData::default().with_carrier_early_data(true);
+    c.security.early_data = EarlyData::default().with_carrier_early_data(true);
     c
 }
 
@@ -72,17 +72,17 @@ fn carrier_early() -> Config {
 async fn other_traffic() {
     let (a, b) = tokio::io::duplex(1 << 16);
     let (client, server) = tokio::join!(
-        Session::connect(PipeIo::new(a), Config::default()),
-        Session::accept(PipeIo::new(b), Config::default()),
+        Session::start(PipeIo::new(a), zmux::Role::Client, Config::default()),
+        Session::start(PipeIo::new(b), zmux::Role::Server, Config::default()),
     );
     let (client, server) = (client.unwrap(), server.unwrap());
-    let (mut send, _recv) = client.open_bi().await.unwrap();
+    let (mut send, _recv) = client.open_bi(None).await.unwrap();
     send.write_all(&[0xff; 64]).await.unwrap();
     send.finish().unwrap();
     let (_s, mut r) = server.accept_bi().await.unwrap();
     r.read_to_end(1024).await.unwrap();
-    client.close().await;
-    server.close().await;
+    client.close(zmux::VarInt::ZERO, b"").await;
+    server.close(zmux::VarInt::ZERO, b"").await;
 }
 
 /// The server speaks before the carrier decided, with less than the client
@@ -97,7 +97,7 @@ fn a_peer_speaking_before_a_rejection_leaves_the_restart() {
         .build()
         .unwrap();
     rt.block_on(watchdog(20, "restart", async {
-        let remembered = zmux::proto::params::TransportParameters {
+        let remembered = zmux::__private::params::TransportParameters {
             initial_max_data: Some(2 << 20),
             initial_max_streams_bidi: Some(8),
             initial_max_stream_data_bidi_remote: Some(1 << 16),
@@ -124,27 +124,30 @@ fn a_peer_speaking_before_a_rejection_leaves_the_restart() {
             hook.store(true, Ordering::SeqCst);
             Ok(None)
         });
-        let client = Session::connect(pipe, carrier_early()).await.unwrap();
-        let (mut send, _recv) = client.open_bi().await.unwrap();
+        let client = Session::start(pipe, zmux::Role::Client, carrier_early())
+            .await
+            .unwrap();
+        let (mut send, _recv) = client.open_bi(None).await.unwrap();
         send.write_all(b"early request").await.unwrap();
         send.finish().unwrap();
         let mut server = Config::default();
-        server.test_hooks().transport_parameters = Some(zmux::proto::params::TransportParameters {
-            initial_max_data: Some(1 << 20),
-            initial_max_streams_bidi: Some(8),
-            initial_max_stream_data_bidi_remote: Some(1 << 16),
-            ..Default::default()
-        });
-        let accepting = tokio::spawn(Session::accept(PipeIo::new(b), server));
+        server.test_hooks().transport_parameters =
+            Some(zmux::__private::params::TransportParameters {
+                initial_max_data: Some(1 << 20),
+                initial_max_streams_bidi: Some(8),
+                initial_max_stream_data_bidi_remote: Some(1 << 16),
+                ..Default::default()
+            });
+        let accepting = tokio::spawn(Session::start(PipeIo::new(b), zmux::Role::Server, server));
         read.await.unwrap();
-        assert_eq!(client.early_data(), EarlyDataState::Pending);
+        assert_eq!(client.info().early_data, EarlyDataState::Pending);
         other_traffic().await;
         decide.send(false).unwrap();
         let server = accepting.await.unwrap().unwrap();
         let (_s, mut r) = server.accept_bi().await.unwrap();
         assert_eq!(r.read_to_end(1024).await.unwrap(), b"early request");
-        assert_eq!(client.early_data(), EarlyDataState::Rejected);
-        client.close().await;
-        server.close().await;
+        assert_eq!(client.info().early_data, EarlyDataState::Rejected);
+        client.close(zmux::VarInt::ZERO, b"").await;
+        server.close(zmux::VarInt::ZERO, b"").await;
     }));
 }

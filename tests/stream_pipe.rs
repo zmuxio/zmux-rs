@@ -31,7 +31,7 @@ use std::time::Duration;
 use bytes::Bytes;
 use common::{connect, duplex, eventually, multi_thread, settle, snapshot, watchdog};
 use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
-use zmux::proto::{ApplicationErrorCode, TransportParameters};
+use zmux::{ApplicationErrorCode, TransportParameters};
 use zmux::{
     Config, InboundState, Listener, ListenerConfig, OutboundState, PipeAuth, PipeError, PipeHint,
     PipeIo, PipeOptions, RecvStream, RttSource, SendStream, Session, VarInt,
@@ -43,8 +43,12 @@ fn carrier_failed() -> VarInt {
 
 fn multipath() -> Config {
     let mut c = Config::default();
-    c.session_policy.limits.steady_attachments = 6;
-    c.pipe_auth = PipeAuth::psk(*b"nested-psk------0123456789abcdef").with_end_to_end();
+    c.multipath.steady_attachments = 6;
+    c.multipath.pipe_auth = PipeAuth {
+        psk: Some(zmux::JoinSecret::new(*b"nested-psk------0123456789abcdef")),
+        end_to_end: true,
+        ..Default::default()
+    };
     c
 }
 
@@ -74,7 +78,7 @@ async fn echo(client: &Session, server: &Session, len: usize) {
             send.finish().unwrap();
         })
     };
-    let (mut send, mut recv) = client.open_bi().await.unwrap();
+    let (mut send, mut recv) = client.open_bi(None).await.unwrap();
     let data: Vec<u8> = (0..len).map(|i| (i * 7 + i / 251) as u8).collect();
     let writer = {
         let data = data.clone();
@@ -100,9 +104,13 @@ async fn nested_over(oc: &Session, os: &Session, tlvs: &[(u64, &[u8])]) -> (Sess
             let pre = recv.preamble();
             let carrier = pre.is_pipe_carrier();
             let tlvs: Vec<(u64, Bytes)> = pre.tlvs().collect();
-            let s = Session::accept(PipeIo::from_stream(send, recv), Config::default())
-                .await
-                .unwrap();
+            let s = Session::start(
+                zmux::stream_pipe(send, recv),
+                zmux::Role::Server,
+                Config::default(),
+            )
+            .await
+            .unwrap();
             (s, carrier, tlvs)
         })
     };
@@ -110,9 +118,11 @@ async fn nested_over(oc: &Session, os: &Session, tlvs: &[(u64, &[u8])]) -> (Sess
         .iter()
         .fold(zmux::Preamble::new(), |p, (t, v)| p.with_tlv(*t, v));
     let pipe = oc.open_pipe_stream(&pre).await.unwrap();
-    let nc = Session::connect(pipe, Config::default()).await.unwrap();
+    let nc = Session::start(pipe, zmux::Role::Client, Config::default())
+        .await
+        .unwrap();
     let (ns, carrier, got) = accept.await.unwrap();
-    assert_eq!(carrier, !oc.is_plain_qmux_peer(), "PIPE_CARRIER");
+    assert_eq!(carrier, !oc.info().is_plain_qmux_peer, "PIPE_CARRIER");
     let want: Vec<(u64, Bytes)> = tlvs
         .iter()
         .map(|(t, v)| (*t, Bytes::copy_from_slice(v)))
@@ -131,14 +141,14 @@ fn a_nested_session_runs_over_a_stream_and_closes_it_cleanly() {
             watchdog(30, "echo", echo(&nc, &ns, 4 << 20)).await;
             // No carrier capability: RTT from the nested session's own
             // samples, never the kernel's.
-            let p = nc.pipe_stats().remove(0);
+            let p = nc.observation().pipe_stats().remove(0);
             assert_ne!(p.rtt_source, Some(RttSource::Kernel));
             // No lanes by default over an outer session on one ordered
             // pipe, whose streams share one byte stream.
             assert_eq!((p.lanes_out, p.lanes_in), (1, 1));
             // A graceful close ends the outer stream with a FIN each way:
             // both sides read everything written, nothing was reset.
-            nc.close().await;
+            nc.close(VarInt::ZERO, b"").await;
             watchdog(10, "nested closed", ns.closing()).await;
             eventually(10, "outer streams released", || {
                 oc.stats().streams_active == 0 && os.stats().streams_active == 0
@@ -147,7 +157,7 @@ fn a_nested_session_runs_over_a_stream_and_closes_it_cleanly() {
             assert_eq!(oc.meter().bytes_written(), os.meter().bytes_read());
             assert_eq!(os.meter().bytes_written(), oc.meter().bytes_read());
             assert!(oc.close_reason().is_none() && os.close_reason().is_none());
-            oc.close().await;
+            oc.close(VarInt::ZERO, b"").await;
         }
         settle(base, 10, "nested over a stream").await;
     });
@@ -257,9 +267,11 @@ impl Nested {
                 let _ = l.handle_pipe(b, PipeHint::default()).await;
             });
         }
-        let x = Session::connect(a, multipath()).await.unwrap();
+        let x = Session::start(a, zmux::Role::Client, multipath())
+            .await
+            .unwrap();
         let y = listener.accept().await.unwrap();
-        assert_eq!(x.multipath(), zmux::Multipath::InUse);
+        assert_eq!(x.info().multipath, zmux::Multipath::InUse);
         Self {
             oc,
             os,
@@ -276,7 +288,7 @@ impl Nested {
         tokio::spawn(async move {
             let (send, recv) = os.accept_bi().await.unwrap();
             let _ = l
-                .handle_pipe(PipeIo::from_stream(send, recv), PipeHint::default())
+                .handle_pipe(zmux::stream_pipe(send, recv), PipeHint::default())
                 .await;
         });
         let pipe = self
@@ -286,7 +298,7 @@ impl Nested {
             .unwrap();
         let p = self
             .x
-            .test_begin_join(pipe, PipeOptions::default())
+            .test_begin_join(pipe, &PipeOptions::default())
             .unwrap();
         self.until_active(&p).await;
         p
@@ -302,7 +314,7 @@ impl Nested {
             .unwrap();
         let p = self
             .x
-            .test_begin_join(pipe, PipeOptions::default())
+            .test_begin_join(pipe, &PipeOptions::default())
             .unwrap();
         let (send, recv) = self.os.accept_bi().await.unwrap();
         let (send, recv) = (Raw::new(send), Raw::new(recv));
@@ -345,8 +357,8 @@ fn a_nested_multipath_session_moves_between_stream_pipes_and_a_direct_carrier() 
             // stream pipe fails.
             p1.abort().unwrap();
             watchdog(30, "echo over the rest", echo(&n.x, &n.y, 1 << 20)).await;
-            n.x.close().await;
-            n.oc.close().await;
+            n.x.close(VarInt::ZERO, b"").await;
+            n.oc.close(VarInt::ZERO, b"").await;
             n.listener.close();
         }
         settle(base, 10, "nested multipath").await;
@@ -360,11 +372,12 @@ async fn single_raw(
     os: &Session,
 ) -> (Session, Session, Raw<SendStream>, Raw<RecvStream>) {
     let pipe = oc.open_pipe_stream(&zmux::Preamble::new()).await.unwrap();
-    let x = tokio::spawn(Session::connect(pipe, Config::default()));
+    let x = tokio::spawn(Session::start(pipe, zmux::Role::Client, Config::default()));
     let (send, recv) = os.accept_bi().await.unwrap();
     let (send, recv) = (Raw::new(send), Raw::new(recv));
-    let y = Session::accept(
+    let y = Session::start(
         PipeIo::from_halves(recv.clone(), send.clone()),
+        zmux::Role::Server,
         Config::default(),
     )
     .await
@@ -379,12 +392,13 @@ async fn single_muted(
     os: &Session,
 ) -> (Session, Session, Raw<RecvStream>, Arc<AtomicBool>) {
     let pipe = oc.open_pipe_stream(&zmux::Preamble::new()).await.unwrap();
-    let x = tokio::spawn(Session::connect(pipe, Config::default()));
+    let x = tokio::spawn(Session::start(pipe, zmux::Role::Client, Config::default()));
     let (send, recv) = os.accept_bi().await.unwrap();
     let (send, recv) = (Raw::new(send), Raw::new(recv));
     let mute = Arc::new(AtomicBool::new(false));
-    let y = Session::accept(
+    let y = Session::start(
         PipeIo::from_halves(Muted(recv.clone(), mute.clone()), send),
+        zmux::Role::Server,
         Config::default(),
     )
     .await
@@ -437,7 +451,7 @@ fn stream_events_map_to_pipe_events() {
                 }
             );
             assert!(oc.close_reason().is_none() && os.close_reason().is_none());
-            oc.close().await;
+            oc.close(VarInt::ZERO, b"").await;
 
             // In a multipath session: a pipe aborted locally resets and
             // stops its stream with ZMUX_CARRIER_FAILED (the reset keeps
@@ -463,7 +477,7 @@ fn stream_events_map_to_pipe_events() {
             })
             .await;
             watchdog(30, "echo on the direct carrier", echo(&n.x, &n.y, 64 << 10)).await;
-            n.x.close().await;
+            n.x.close(VarInt::ZERO, b"").await;
             n.listener.close();
         }
         settle(base, 10, "mapping").await;
@@ -482,7 +496,10 @@ fn a_stream_carrier_takes_no_exporter() {
         {
             let (oc, os) = outer(Config::default(), Config::default()).await;
             let mut tls = multipath();
-            tls.pipe_auth = PipeAuth::exporter();
+            tls.multipath.pipe_auth = PipeAuth {
+                exporter: true,
+                ..Default::default()
+            };
             let carrier = oc
                 .open_pipe_stream(&zmux::Preamble::new())
                 .await
@@ -492,10 +509,10 @@ fn a_stream_carrier_takes_no_exporter() {
                     true
                 });
             assert!(matches!(
-                Session::connect(carrier, tls).await,
+                Session::start(carrier, zmux::Role::Client, tls).await,
                 Err(zmux::ConnectError::InvalidConfig(_))
             ));
-            oc.close().await;
+            oc.close(VarInt::ZERO, b"").await;
             watchdog(10, "outer closed", os.closing()).await;
         }
         settle(base, 10, "stream carrier without exporter").await;
@@ -518,14 +535,14 @@ fn a_stream_carrier_reports_its_own_failure() {
             assert!(!carrier.with_reports_failure(false).reports_failure());
             let ((a, _), _) = duplex(1 << 10);
             assert!(!a.reports_failure());
-            oc.close().await;
+            oc.close(VarInt::ZERO, b"").await;
             watchdog(10, "outer closed", os.closing()).await;
         }
         settle(base, 10, "stream carrier reports failure").await;
     });
 }
 
-/// `PipeIo::from_stream` takes the two parts of one stream: the parts of two
+/// `zmux::stream_pipe` takes the two parts of one stream: the parts of two
 /// different streams are refused.
 #[test]
 fn a_stream_carrier_takes_the_parts_of_one_stream() {
@@ -533,14 +550,14 @@ fn a_stream_carrier_takes_the_parts_of_one_stream() {
         let base = snapshot();
         {
             let (oc, os) = outer(Config::default(), Config::default()).await;
-            let (s1, r1) = oc.open_bi().await.unwrap();
-            let (s2, r2) = oc.open_bi().await.unwrap();
+            let (s1, r1) = oc.open_bi(None).await.unwrap();
+            let (s2, r2) = oc.open_bi(None).await.unwrap();
             let mixed = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                PipeIo::from_stream(s1, r2)
+                zmux::stream_pipe(s1, r2)
             }));
             assert!(mixed.is_err(), "the parts of two streams");
             drop((s2, r1));
-            oc.close().await;
+            oc.close(VarInt::ZERO, b"").await;
             watchdog(10, "closed", os.closing()).await;
         }
         settle(base, 10, "mixed parts").await;
@@ -558,13 +575,13 @@ fn a_pipe_never_runs_over_its_own_session() {
             // nested session that runs over it.
             let looped = n.x.open_pipe_stream(&zmux::Preamble::new()).await.unwrap();
             assert!(matches!(
-                n.oc.test_begin_join(looped, PipeOptions::default()).err(),
+                n.oc.test_begin_join(looped, &PipeOptions::default()).err(),
                 Some(PipeError::CarrierLoop)
             ));
             // Nor a session a stream of its own.
             let own = n.x.open_pipe_stream(&zmux::Preamble::new()).await.unwrap();
             assert!(matches!(
-                n.x.test_begin_join(own, PipeOptions::default()).err(),
+                n.x.test_begin_join(own, &PipeOptions::default()).err(),
                 Some(PipeError::CarrierLoop)
             ));
             // Once the pipe over the outer session is gone, nothing runs
@@ -573,11 +590,12 @@ fn a_pipe_never_runs_over_its_own_session() {
             eventually(10, "the stream pipe retired", || p.stats().is_none()).await;
             let unlooped = n.x.open_pipe_stream(&zmux::Preamble::new()).await.unwrap();
             assert!(!matches!(
-                n.oc.test_begin_join(unlooped, PipeOptions::default()).err(),
+                n.oc.test_begin_join(unlooped, &PipeOptions::default())
+                    .err(),
                 Some(PipeError::CarrierLoop)
             ));
-            n.x.close().await;
-            n.oc.close().await;
+            n.x.close(VarInt::ZERO, b"").await;
+            n.oc.close(VarInt::ZERO, b"").await;
             n.listener.close();
         }
         settle(base, 10, "loop check").await;
@@ -599,13 +617,15 @@ fn the_listener_refuses_a_join_over_a_stream_of_its_own_session() {
                 let (y, l) = (n.y.clone(), n.listener.clone());
                 tokio::spawn(async move {
                     let (send, recv) = y.accept_bi().await.unwrap();
-                    l.handle_pipe(PipeIo::from_stream(send, recv), PipeHint::default())
+                    l.handle_pipe(zmux::stream_pipe(send, recv), PipeHint::default())
                         .await
                 })
             };
-            let (send, recv) = n.x.open_bi().await.unwrap();
+            let (send, recv) = n.x.open_bi(None).await.unwrap();
             let hidden = PipeIo::from_halves(Raw::new(recv), Raw::new(send));
-            let p = n.x.test_begin_join(hidden, PipeOptions::default()).unwrap();
+            let p =
+                n.x.test_begin_join(hidden, &PipeOptions::default())
+                    .unwrap();
             let handled = watchdog(10, "the join handled", handled).await.unwrap();
             assert_eq!(handled.err(), Some(zmux::HandleError::Refused));
             // ZMUX_PIPE_RESOURCE_LIMIT: a limit of the session.
@@ -616,9 +636,13 @@ fn the_listener_refuses_a_join_over_a_stream_of_its_own_session() {
             })
             .await;
             eventually(10, "the refused pipe retired", || p.stats().is_none()).await;
-            assert_eq!(n.y.pipe_stats().len(), 1, "only the direct carrier");
-            n.x.close().await;
-            n.oc.close().await;
+            assert_eq!(
+                n.y.observation().pipe_stats().len(),
+                1,
+                "only the direct carrier"
+            );
+            n.x.close(VarInt::ZERO, b"").await;
+            n.oc.close(VarInt::ZERO, b"").await;
             n.listener.close();
         }
         settle(base, 10, "looped join").await;
@@ -642,13 +666,13 @@ fn streams_of_a_connection_without_our_pipes_are_held_to_the_pending_limits() {
             let mut handled = Vec::new();
             for _ in 0..3 {
                 // A stream that never completes its first record.
-                let (mut send, recv) = oc.open_bi().await.unwrap();
+                let (mut send, recv) = oc.open_bi(None).await.unwrap();
                 send.write_all(&[0x40]).await.unwrap();
                 held.push((send, recv));
                 let (send, recv) = watchdog(10, "accept", os.accept_bi()).await.unwrap();
                 let l = listener.clone();
                 handled.push(tokio::spawn(async move {
-                    l.handle_pipe(PipeIo::from_stream(send, recv), PipeHint::default())
+                    l.handle_pipe(zmux::stream_pipe(send, recv), PipeHint::default())
                         .await
                 }));
             }
@@ -671,7 +695,7 @@ fn streams_of_a_connection_without_our_pipes_are_held_to_the_pending_limits() {
                 let _ = watchdog(10, "the held ones ended", h).await;
             }
             drop(held);
-            oc.close().await;
+            oc.close(VarInt::ZERO, b"").await;
             os.closing().await;
         }
         settle(base, 10, "pending streams").await;
@@ -698,13 +722,13 @@ fn a_connection_with_our_pipe_exempts_one_waiting_stream_per_pipe() {
             let handle = |send, recv| {
                 let l = listener.clone();
                 tokio::spawn(async move {
-                    l.handle_pipe(PipeIo::from_stream(send, recv), PipeHint::default())
+                    l.handle_pipe(zmux::stream_pipe(send, recv), PipeHint::default())
                         .await
                 })
             };
             // A stream that never completes its first record.
             let waiting = || async {
-                let (mut send, recv) = oc.open_bi().await.unwrap();
+                let (mut send, recv) = oc.open_bi(None).await.unwrap();
                 send.write_all(&[0x40]).await.unwrap();
                 let (s, r) = watchdog(10, "accept", os.accept_bi()).await.unwrap();
                 ((send, recv), handle(s, r))
@@ -726,9 +750,14 @@ fn a_connection_with_our_pipe_exempts_one_waiting_stream_per_pipe() {
             // C2 holds.
             drop(b);
             let _ = watchdog(10, "the exempt one ended", b_handled).await;
-            let (send, recv) = oc.open_bi().await.unwrap();
+            let (send, recv) = oc.open_bi(None).await.unwrap();
             let client = tokio::spawn(async move {
-                let _ = Session::connect(PipeIo::from_stream(send, recv), Config::default()).await;
+                let _ = Session::start(
+                    zmux::stream_pipe(send, recv),
+                    zmux::Role::Client,
+                    Config::default(),
+                )
+                .await;
             });
             let (s, r) = watchdog(10, "accept", os.accept_bi()).await.unwrap();
             let r = watchdog(10, "the new session refused", handle(s, r))
@@ -740,9 +769,9 @@ fn a_connection_with_our_pipe_exempts_one_waiting_stream_per_pipe() {
             let _ = watchdog(10, "the other slot holder ended", c2_handled).await;
             drop((c, c2, d));
             let _ = watchdog(10, "client", client).await;
-            nc.close().await;
+            nc.close(VarInt::ZERO, b"").await;
             ns.closing().await;
-            oc.close().await;
+            oc.close(VarInt::ZERO, b"").await;
             os.closing().await;
         }
         settle(base, 10, "exempt streams").await;
@@ -766,26 +795,26 @@ fn a_carrier_beyond_the_global_bound_is_closed_at_once() {
             let mut held = Vec::new();
             let mut handled = Vec::new();
             for _ in 0..2 {
-                let (mut send, recv) = oc.open_bi().await.unwrap();
+                let (mut send, recv) = oc.open_bi(None).await.unwrap();
                 send.write_all(&[0x40]).await.unwrap();
                 held.push((send, recv));
                 let (send, recv) = watchdog(10, "accept", os.accept_bi()).await.unwrap();
                 let l = listener.clone();
                 handled.push(tokio::spawn(async move {
-                    l.handle_pipe(PipeIo::from_stream(send, recv), PipeHint::default())
+                    l.handle_pipe(zmux::stream_pipe(send, recv), PipeHint::default())
                         .await
                 }));
                 tokio::time::sleep(Duration::from_millis(50)).await;
             }
             let second = handled.pop().unwrap();
             let r = watchdog(10, "the new one closed", second).await.unwrap();
-            assert_eq!(r.err(), Some(zmux::HandleError::Rejected));
-            assert_eq!(listener.stats().rejected, 1);
+            assert_eq!(r.err(), Some(zmux::HandleError::Refused));
+            assert_eq!(listener.stats().refused, 1);
             assert!(!handled[0].is_finished(), "the first keeps its slot");
             listener.close();
             let _ = watchdog(10, "the first ended", handled.remove(0)).await;
             drop(held);
-            oc.close().await;
+            oc.close(VarInt::ZERO, b"").await;
             os.closing().await;
         }
         settle(base, 10, "carriers beyond the bound").await;
@@ -810,7 +839,7 @@ fn an_outer_session_without_the_preamble_carries_a_pipe_from_offset_zero() {
                 ..TransportParameters::default()
             });
             let (oc, os) = outer(Config::default(), qmux).await;
-            assert!(oc.is_plain_qmux_peer());
+            assert!(oc.info().is_plain_qmux_peer);
             assert!(matches!(
                 oc.open_pipe_stream(&zmux::Preamble::new().with_tlv(0x1000, b"x"))
                     .await,
@@ -818,9 +847,9 @@ fn an_outer_session_without_the_preamble_carries_a_pipe_from_offset_zero() {
             ));
             let (nc, ns) = nested_over(&oc, &os, &[]).await;
             watchdog(30, "echo", echo(&nc, &ns, 1 << 20)).await;
-            nc.close().await;
+            nc.close(VarInt::ZERO, b"").await;
             watchdog(10, "nested closed", ns.closing()).await;
-            oc.close().await;
+            oc.close(VarInt::ZERO, b"").await;
         }
         settle(base, 10, "plain outer").await;
     });
@@ -836,7 +865,7 @@ fn an_unused_carrier_is_aborted_when_dropped() {
         drop(pipe);
         tokio::time::sleep(Duration::from_millis(50)).await;
         assert_eq!(os.stats().streams_opened_remote, 0);
-        oc.close().await;
+        oc.close(VarInt::ZERO, b"").await;
     });
 }
 
@@ -856,12 +885,13 @@ fn a_nested_session_spreads_its_pipe_over_lanes_of_the_outer_session() {
                 let os = os.clone();
                 tokio::spawn(async move {
                     let (send, recv) = os.accept_bi().await.unwrap();
-                    let io = PipeIo::from_stream(send, recv).with_lanes(true);
-                    let ns = Session::accept(io, Config::default()).await.unwrap();
+                    let io = zmux::stream_pipe(send, recv).with_lanes(true);
+                    let ns = Session::start(io, zmux::Role::Server, Config::default())
+                        .await
+                        .unwrap();
                     let lanes = tokio::spawn(async move {
                         while let Ok((send, recv)) = os.accept_bi().await {
-                            let _ =
-                                zmux::adapter::handle_lane(PipeIo::from_stream(send, recv)).await;
+                            let _ = zmux::adapter::handle_lane(zmux::stream_pipe(send, recv)).await;
                         }
                     });
                     (ns, lanes)
@@ -872,13 +902,15 @@ fn a_nested_session_spreads_its_pipe_over_lanes_of_the_outer_session() {
                 .await
                 .unwrap()
                 .with_lanes(true);
-            let nc = Session::connect(pipe, Config::default()).await.unwrap();
+            let nc = Session::start(pipe, zmux::Role::Client, Config::default())
+                .await
+                .unwrap();
             let (ns, lanes) = router.await.unwrap();
             // Bulk data: a lane opens and confirms, the stream binds to it.
             watchdog(30, "echo", echo(&nc, &ns, 1 << 20)).await;
             watchdog(30, "echo again", echo(&nc, &ns, 1 << 20)).await;
-            let out = nc.pipe_stats().remove(0);
-            let inp = ns.pipe_stats().remove(0);
+            let out = nc.observation().pipe_stats().remove(0);
+            let inp = ns.observation().pipe_stats().remove(0);
             assert!(out.lanes_out >= 2, "the client opened a lane: {out:?}");
             assert_eq!(out.lanes_refused, 0);
             assert_eq!(inp.lanes_in, out.lanes_out, "the server took every lane");
@@ -892,11 +924,11 @@ fn a_nested_session_spreads_its_pipe_over_lanes_of_the_outer_session() {
                 "data went on lane 1: {lane1:?}"
             );
             // A stream that names no pipe of a session is refused.
-            let (stray, _) = oc.open_bi().await.unwrap();
+            let (stray, _) = oc.open_bi(None).await.unwrap();
             drop(stray);
-            nc.close().await;
+            nc.close(VarInt::ZERO, b"").await;
             watchdog(10, "nested closed", ns.closing()).await;
-            oc.close().await;
+            oc.close(VarInt::ZERO, b"").await;
             watchdog(10, "outer closed", os.closing()).await;
             lanes.await.unwrap();
         }
@@ -920,7 +952,7 @@ fn a_listener_counts_accepted_lanes_as_joins() {
                 tokio::spawn(async move {
                     while let Ok((send, recv)) = os.accept_bi().await {
                         let l = l.clone();
-                        let io = PipeIo::from_stream(send, recv).with_lanes(true);
+                        let io = zmux::stream_pipe(send, recv).with_lanes(true);
                         tokio::spawn(async move { l.handle_pipe(io, PipeHint::default()).await });
                     }
                 })
@@ -930,10 +962,12 @@ fn a_listener_counts_accepted_lanes_as_joins() {
                 .await
                 .unwrap()
                 .with_lanes(true);
-            let nc = Session::connect(pipe, Config::default()).await.unwrap();
+            let nc = Session::start(pipe, zmux::Role::Client, Config::default())
+                .await
+                .unwrap();
             let ns = watchdog(10, "accepted", listener.accept()).await.unwrap();
             watchdog(30, "echo", echo(&nc, &ns, 1 << 20)).await;
-            let lanes_in = ns.pipe_stats().remove(0).lanes_in;
+            let lanes_in = ns.observation().pipe_stats().remove(0).lanes_in;
             assert!(lanes_in >= 2, "a lane besides lane 0");
             eventually(10, "lanes counted", || {
                 listener.stats().joins == lanes_in - 1
@@ -941,9 +975,9 @@ fn a_listener_counts_accepted_lanes_as_joins() {
             .await;
             let st = listener.stats();
             assert_eq!((st.sessions, st.rejected, st.refused), (1, 0, 0));
-            nc.close().await;
+            nc.close(VarInt::ZERO, b"").await;
             watchdog(10, "nested closed", ns.closing()).await;
-            oc.close().await;
+            oc.close(VarInt::ZERO, b"").await;
             watchdog(10, "outer closed", os.closing()).await;
             router.await.unwrap();
             listener.close();
@@ -968,12 +1002,13 @@ fn stream_carrier_lanes_keep_to_half_the_outer_streams() {
                 let os = os.clone();
                 tokio::spawn(async move {
                     let (send, recv) = os.accept_bi().await.unwrap();
-                    let io = PipeIo::from_stream(send, recv).with_lanes(true);
-                    let ns = Session::accept(io, Config::default()).await.unwrap();
+                    let io = zmux::stream_pipe(send, recv).with_lanes(true);
+                    let ns = Session::start(io, zmux::Role::Server, Config::default())
+                        .await
+                        .unwrap();
                     let lanes = tokio::spawn(async move {
                         while let Ok((send, recv)) = os.accept_bi().await {
-                            let _ =
-                                zmux::adapter::handle_lane(PipeIo::from_stream(send, recv)).await;
+                            let _ = zmux::adapter::handle_lane(zmux::stream_pipe(send, recv)).await;
                         }
                     });
                     (ns, lanes)
@@ -984,7 +1019,9 @@ fn stream_carrier_lanes_keep_to_half_the_outer_streams() {
                 .await
                 .unwrap()
                 .with_lanes(true);
-            let nc = Session::connect(pipe, Config::default()).await.unwrap();
+            let nc = Session::start(pipe, zmux::Role::Client, Config::default())
+                .await
+                .unwrap();
             let (ns, lanes) = router.await.unwrap();
             // Several bulk streams at once want a lane each.
             let mut echoes = Vec::new();
@@ -995,13 +1032,13 @@ fn stream_carrier_lanes_keep_to_half_the_outer_streams() {
             for e in echoes {
                 watchdog(30, "echo", e).await.unwrap();
             }
-            let out = nc.pipe_stats().remove(0);
+            let out = nc.observation().pipe_stats().remove(0);
             assert!(out.lanes_out <= 3, "lane 0 and at most two: {out:?}");
             assert_eq!(out.lanes_refused, 0);
             assert!(oc.stats().streams_opened_local <= 3);
-            nc.close().await;
+            nc.close(VarInt::ZERO, b"").await;
             watchdog(10, "nested closed", ns.closing()).await;
-            oc.close().await;
+            oc.close(VarInt::ZERO, b"").await;
             watchdog(10, "outer closed", os.closing()).await;
             lanes.await.unwrap();
         }
@@ -1037,7 +1074,7 @@ fn lanes_ended_at_any_point_wake_nothing_under_a_core_lock() {
                 let _ = send.finish();
             }
         });
-        let Ok((mut send, mut recv)) = client.open_bi().await else {
+        let Ok((mut send, mut recv)) = client.open_bi(None).await else {
             return;
         };
         tokio::spawn(async move {
@@ -1063,11 +1100,13 @@ fn lanes_ended_at_any_point_wake_nothing_under_a_core_lock() {
             let (oc, os) = outer(Config::default(), server).await;
             let router = tokio::spawn(async move {
                 let (send, recv) = os.accept_bi().await.ok()?;
-                let io = PipeIo::from_stream(send, recv).with_lanes(true);
-                let ns = Session::accept(io, Config::default()).await.ok()?;
+                let io = zmux::stream_pipe(send, recv).with_lanes(true);
+                let ns = Session::start(io, zmux::Role::Server, Config::default())
+                    .await
+                    .ok()?;
                 tokio::spawn(async move {
                     while let Ok((send, recv)) = os.accept_bi().await {
-                        let _ = zmux::adapter::handle_lane(PipeIo::from_stream(send, recv)).await;
+                        let _ = zmux::adapter::handle_lane(zmux::stream_pipe(send, recv)).await;
                     }
                 });
                 Some(ns)
@@ -1075,7 +1114,9 @@ fn lanes_ended_at_any_point_wake_nothing_under_a_core_lock() {
             let Ok(pipe) = oc.open_pipe_stream(&zmux::Preamble::new()).await else {
                 return;
             };
-            let Ok(nc) = Session::connect(pipe.with_lanes(true), Config::default()).await else {
+            let Ok(nc) =
+                Session::start(pipe.with_lanes(true), zmux::Role::Client, Config::default()).await
+            else {
                 return;
             };
             let Ok(Some(ns)) = router.await else {
@@ -1086,8 +1127,8 @@ fn lanes_ended_at_any_point_wake_nothing_under_a_core_lock() {
             }
             tokio::time::sleep(Duration::from_millis(5 + (i * 37) % 120)).await;
             match i % 3 {
-                0 => nc.close().await,
-                1 => oc.close().await,
+                0 => nc.close(VarInt::ZERO, b"").await,
+                1 => oc.close(VarInt::ZERO, b"").await,
                 _ => {}
             }
             tokio::time::sleep(Duration::from_millis((i * 13) % 7)).await;

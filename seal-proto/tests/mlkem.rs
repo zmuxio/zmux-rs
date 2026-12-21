@@ -11,8 +11,8 @@
 
 use serde_json::Value;
 use std::fmt::Write as _;
-use zmux::proto::seal::Error;
-use zmux::proto::seal::kex;
+use zmux::__private::seal::Error;
+use zmux::__private::seal::kex;
 
 fn generate(seed: &[u8]) -> (Vec<u8>, Vec<u8>) {
     let (dk, ek) = kex::mlkem768_generate(seed).unwrap();

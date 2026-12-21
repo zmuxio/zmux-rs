@@ -1,6 +1,6 @@
 [package]
 name = "zmux"
-version = "1.4.6"
+version = "1.4.7"
 edition = "2024"
 rust-version = "1.95"
 license = "Apache-2.0"
@@ -9,6 +9,9 @@ repository = "https://github.com/zmuxio/zmux-rs"
 readme = "README.md"
 keywords = ["multiplexing", "qmux", "quic", "streams", "multipath"]
 categories = ["network-programming"]
+
+[package.metadata.docs.rs]
+all-features = true
 
 [workspace]
 members = [
@@ -72,7 +75,7 @@ x25519-dalek = { version = "3", features = ["static_secrets"] }
 
 [target.'cfg(unix)'.dependencies]
 # getsockopt(TCP_INFO) and the low-water mark of TCP carriers (src/driver/tcp.rs).
-libc = { version = "0.2.191", optional = true }
+libc = { version = "0.2.192", optional = true }
 
 [dev-dependencies]
 criterion = { version = "0.8.2", default-features = false, features = ["cargo_bench_support"] }
@@ -80,11 +83,15 @@ proptest = { version = "1.12.0", default-features = false, features = ["std"] }
 serde = { version = "1.0.230", features = ["derive"] }
 serde_json = "1.0.157"
 tokio = { version = "1.54.2", features = ["full", "test-util"] }
-zmux = { path = ".", features = ["test-hooks", "blocking", "seal-chacha"] }
-# TLS-over-TCP carrier of the benches only; the library has no TLS dependency.
+zmux = { path = ".", default-features = false, features = ["test-hooks", "seal-chacha"] }
+# TLS-over-TCP carrier for the example and benches.
 zmux-testcert = { path = "testcert" }
 rustls = { version = "0.23.49", default-features = false, features = ["ring", "std"] }
 tokio-rustls = { version = "0.26.6", default-features = false, features = ["ring"] }
+
+[target.'cfg(unix)'.dev-dependencies]
+# The scheduler bench measures CPU time even without either IO driver.
+libc = "0.2.192"
 
 [target.'cfg(windows)'.dev-dependencies]
 # Queue an overlapped receive before exercising the blocking TCP closer.
@@ -114,11 +121,13 @@ harness = false
 [[bench]]
 name = "z19"
 harness = false
+required-features = ["tokio"]
 
 [workspace.lints.rust]
 missing_docs = "warn"
 unsafe_code = "deny"
 unreachable_pub = "warn"
+unused_qualifications = "warn"
 unexpected_cfgs = { level = "warn", check-cfg = ['cfg(loom)', 'cfg(shuttle)', 'cfg(zmux_dev_contracts)', 'cfg(zmux_dev_checkout)'] }
 
 [workspace.lints.clippy]
@@ -146,10 +155,12 @@ opt-level = 3
 [[bench]]
 name = "session"
 harness = false
+required-features = ["tokio"]
 
 [[bench]]
 name = "autotune"
 harness = false
+required-features = ["tokio"]
 
 [[bench]]
 name = "seal"
@@ -159,3 +170,348 @@ harness = false
 name = "chunk_write"
 harness = false
 required-features = ["tokio", "test-hooks"]
+
+[[test]]
+name = "admission"
+required-features = ["tokio"]
+
+[[test]]
+name = "admission_stages"
+required-features = ["tokio"]
+
+[[test]]
+name = "attempt_cause"
+required-features = ["tokio"]
+
+[[test]]
+name = "blocking_carriers"
+required-features = ["blocking"]
+
+[[test]]
+name = "blocking_context"
+required-features = ["blocking"]
+
+[[test]]
+name = "blocking_controller"
+required-features = ["blocking"]
+
+[[test]]
+name = "blocking_leaks"
+required-features = ["blocking"]
+
+[[test]]
+name = "blocking_present"
+required-features = ["blocking"]
+
+[[test]]
+name = "blocking_races"
+required-features = ["tokio", "blocking"]
+
+[[test]]
+name = "bootstrap_activation"
+required-features = ["tokio"]
+
+[[test]]
+name = "carrier_caps"
+required-features = ["tokio"]
+
+[[test]]
+name = "carrier_hooks"
+required-features = ["tokio"]
+
+[[test]]
+name = "carrier_kind"
+required-features = ["tokio"]
+
+[[test]]
+name = "carrier_release"
+required-features = ["tokio"]
+
+[[test]]
+name = "channel_driver"
+required-features = ["tokio"]
+
+[[test]]
+name = "close_handoff"
+required-features = ["tokio"]
+
+[[test]]
+name = "close_peer_close"
+required-features = ["tokio", "blocking"]
+
+[[test]]
+name = "close_peer_eof"
+required-features = ["tokio", "blocking"]
+
+[[test]]
+name = "close_races"
+required-features = ["tokio"]
+
+[[test]]
+name = "controller_group_rotation"
+required-features = ["tokio"]
+
+[[test]]
+name = "core_regressions"
+required-features = ["tokio"]
+
+[[test]]
+name = "datagram_limiter"
+required-features = ["tokio", "blocking"]
+
+[[test]]
+name = "drain"
+required-features = ["tokio"]
+
+[[test]]
+name = "driver_events"
+required-features = ["tokio"]
+
+[[test]]
+name = "driver_hooks"
+required-features = ["tokio", "blocking"]
+
+[[test]]
+name = "driver_leaks"
+required-features = ["tokio", "blocking"]
+
+[[test]]
+name = "driver_races"
+required-features = ["tokio"]
+
+[[test]]
+name = "duplicate"
+required-features = ["tokio"]
+
+[[test]]
+name = "early_carrier"
+required-features = ["tokio"]
+
+[[test]]
+name = "early_data"
+required-features = ["tokio"]
+
+[[test]]
+name = "fault_relay"
+required-features = ["tokio"]
+
+[[test]]
+name = "first_rtt"
+required-features = ["tokio"]
+
+[[test]]
+name = "footprint"
+required-features = ["tokio"]
+
+[[test]]
+name = "handle_setters"
+required-features = ["tokio"]
+
+[[test]]
+name = "handshake_payment"
+required-features = ["tokio"]
+
+[[test]]
+name = "host_callbacks"
+required-features = ["tokio", "blocking"]
+
+[[test]]
+name = "host_hooks"
+required-features = ["tokio"]
+
+[[test]]
+name = "input_pending"
+required-features = ["tokio"]
+
+[[test]]
+name = "join_activation"
+required-features = ["tokio"]
+
+[[test]]
+name = "join_attacks"
+required-features = ["tokio"]
+
+[[test]]
+name = "join_end"
+required-features = ["tokio"]
+
+[[test]]
+name = "lane_lifecycle"
+required-features = ["tokio"]
+
+[[test]]
+name = "leaks"
+required-features = ["tokio"]
+
+[[test]]
+name = "listener_account"
+required-features = ["tokio"]
+
+[[test]]
+name = "listener_backlog"
+required-features = ["tokio"]
+
+[[test]]
+name = "listener_clock"
+required-features = ["tokio", "blocking"]
+
+[[test]]
+name = "listener_early_join"
+required-features = ["tokio"]
+
+[[test]]
+name = "listener_inbound"
+required-features = ["tokio"]
+
+[[test]]
+name = "listener_outcome"
+required-features = ["tokio"]
+
+[[test]]
+name = "listener_ownership"
+required-features = ["tokio"]
+
+[[test]]
+name = "listener_pending_locator"
+required-features = ["tokio"]
+
+[[test]]
+name = "listener_setup"
+required-features = ["tokio"]
+
+[[test]]
+name = "listener_shaping"
+required-features = ["tokio"]
+
+[[test]]
+name = "listener_shutdown"
+required-features = ["tokio"]
+
+[[test]]
+name = "listener_stall"
+required-features = ["tokio"]
+
+[[test]]
+name = "lowat"
+required-features = ["tokio", "blocking"]
+
+[[test]]
+name = "mp_driver"
+required-features = ["tokio", "blocking"]
+
+[[test]]
+name = "mp_slowpath"
+required-features = ["tokio"]
+
+[[test]]
+name = "next_batch"
+required-features = ["tokio"]
+
+[[test]]
+name = "packet_capsules"
+required-features = ["tokio"]
+
+[[test]]
+name = "packet_stream"
+required-features = ["tokio"]
+
+[[test]]
+name = "pending_outage"
+required-features = ["tokio"]
+
+[[test]]
+name = "pipe_accounting"
+required-features = ["tokio"]
+
+[[test]]
+name = "pipe_max_record"
+required-features = ["tokio"]
+
+[[test]]
+name = "records_carrier"
+required-features = ["tokio"]
+
+[[test]]
+name = "relay"
+required-features = ["tokio"]
+
+[[test]]
+name = "runtime_settings"
+required-features = ["tokio", "blocking"]
+
+[[test]]
+name = "session"
+required-features = ["tokio", "blocking"]
+
+[[test]]
+name = "sim"
+required-features = ["tokio"]
+
+[[test]]
+name = "splice"
+required-features = ["tokio"]
+
+[[test]]
+name = "splice_progress"
+required-features = ["tokio"]
+
+[[test]]
+name = "split_bootstrap"
+required-features = ["tokio"]
+
+[[test]]
+name = "stream_pipe"
+required-features = ["tokio"]
+
+[[test]]
+name = "takeover"
+required-features = ["tokio"]
+
+[[test]]
+name = "timer_input"
+required-features = ["tokio"]
+
+[[test]]
+name = "trusted_source"
+required-features = ["tokio"]
+
+[[test]]
+name = "try_write"
+required-features = ["tokio"]
+
+[[test]]
+name = "usability"
+required-features = ["tokio"]
+
+[[test]]
+name = "wait_held"
+required-features = ["tokio"]
+
+[[test]]
+name = "zero_alloc"
+required-features = ["tokio"]
+
+[[example]]
+name = "multipath"
+required-features = ["tokio"]
+test = true
+
+[[example]]
+name = "tls"
+required-features = ["tokio"]
+test = true
+
+[[example]]
+name = "datagrams"
+required-features = ["tokio"]
+test = true
+
+[[example]]
+name = "relay"
+required-features = ["tokio"]
+test = true
+
+[[example]]
+name = "shutdown"
+required-features = ["tokio"]
+test = true

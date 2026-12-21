@@ -4,7 +4,8 @@
 
 use std::time::Duration;
 
-use zmux::{Directions, TargetCandidate};
+use zmux::Directions;
+use zmux::control::TargetCandidate;
 use zmux_shaping::{Bundle, Options};
 
 #[test]

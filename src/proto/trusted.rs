@@ -5,7 +5,9 @@
 //! of an HTTP carrier. A report from any other peer is ignored, so that
 //! a client cannot choose its own source.
 
-use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
+use std::net::{IpAddr, SocketAddr};
+#[cfg(any(test, all(feature = "tokio", not(loom))))]
+use std::net::{Ipv4Addr, Ipv6Addr};
 
 /// The intermediaries a listener trusts, and how they report the client:
 /// part of [`crate::ListenerConfig`]. Nothing is trusted by default.
@@ -153,6 +155,7 @@ impl TrustedProxies {
 /// assert!(zmux::adapter::forwarded_early_data(fields));
 /// assert!(!zmux::adapter::forwarded_early_data([("early-data", &b"0"[..])]));
 /// ```
+#[cfg(all(feature = "tokio", not(loom)))]
 pub fn forwarded_early_data<K: AsRef<str>, V: AsRef<[u8]>>(
     fields: impl IntoIterator<Item = (K, V)>,
 ) -> bool {
@@ -166,6 +169,7 @@ pub fn forwarded_early_data<K: AsRef<str>, V: AsRef<[u8]>>(
 /// ([`CarrierInfo::with_request_head`](crate::CarrierInfo::with_request_head))
 /// for any field type that gives its name as text and its value as bytes
 /// (`&http::HeaderMap` among them).
+#[cfg(all(feature = "tokio", not(loom)))]
 pub fn visit_fields<K: AsRef<str>, V: AsRef<[u8]>>(
     fields: impl IntoIterator<Item = (K, V)>,
     each: &mut dyn FnMut(&str, &[u8]),
@@ -318,14 +322,18 @@ impl std::fmt::Display for IpNet {
 
 /// The longest PROXY protocol version 1 header (its specification, Section
 /// 2.1): 107 bytes.
-pub const PROXY_V1_MAX: usize = 107;
+#[cfg(any(test, all(feature = "tokio", not(loom))))]
+pub(crate) const PROXY_V1_MAX: usize = 107;
 /// The fixed part of a PROXY protocol version 2 header: 16 bytes.
-pub const PROXY_V2_HEAD: usize = 16;
+#[cfg(any(test, all(feature = "tokio", not(loom))))]
+pub(crate) const PROXY_V2_HEAD: usize = 16;
+#[cfg(any(test, all(feature = "tokio", not(loom))))]
 const PROXY_V2_SIG: &[u8; 12] = b"\r\n\r\n\0\r\nQUIT\n";
 
 /// What the start of a connection holds of a PROXY protocol header.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum ProxyHeader {
+#[cfg(any(test, all(feature = "tokio", not(loom))))]
+pub(crate) enum ProxyHeader {
     /// More bytes are needed: at least this many in all.
     Incomplete(usize),
     /// Not a valid header.
@@ -345,7 +353,8 @@ pub enum ProxyHeader {
 /// `buf`. Never reads beyond the header: a caller that reads exactly the
 /// bytes [`ProxyHeader::Incomplete`] asks for consumes nothing after it.
 #[must_use]
-pub fn parse_proxy_header(buf: &[u8]) -> ProxyHeader {
+#[cfg(any(test, all(feature = "tokio", not(loom))))]
+pub(crate) fn parse_proxy_header(buf: &[u8]) -> ProxyHeader {
     // Enough to tell the versions apart: "PROXY " or the first bytes of
     // the version 2 signature.
     if buf.len() < 6 {
@@ -396,6 +405,7 @@ pub fn parse_proxy_header(buf: &[u8]) -> ProxyHeader {
     ProxyHeader::Complete { len, source }
 }
 
+#[cfg(any(test, all(feature = "tokio", not(loom))))]
 fn parse_v1(buf: &[u8]) -> ProxyHeader {
     let Some(end) = buf.windows(2).position(|w| w == b"\r\n") else {
         return if buf.len() >= PROXY_V1_MAX {

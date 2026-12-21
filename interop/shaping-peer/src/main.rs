@@ -68,12 +68,13 @@ fn shape(s: &Session) {
         budget.defaults[UnitClass::Cover.index()] = Some(charge);
         budget
     });
-    s.set_shaper(Some(Arc::new(factory)), Some(budget))
+    s.shaping()
+        .set_shaper(Some(Arc::new(factory)), Some(budget))
         .unwrap_or_else(|e| die(&e.to_string()));
 }
 
 fn report(s: &Session) {
-    let st = s.shaping_stats();
+    let st = s.shaping().stats();
     let consumed =
         |name| zmux::shaping::AccountStats::of(&st.accounts, name).map_or(0, |a| a.consumed_bytes);
     // The window pays every record increment and every cover.
@@ -96,7 +97,7 @@ async fn serve() {
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     println!("LISTEN {}", listener.local_addr().unwrap());
     let (tcp, _) = listener.accept().await.unwrap();
-    let s = Session::accept(PipeIo::new(tcp), Config::default())
+    let s = Session::start(PipeIo::new(tcp), zmux::Role::Server, Config::default())
         .await
         .unwrap();
     shape(&s);
@@ -120,7 +121,7 @@ async fn serve() {
 
 async fn dial(addr: &str) {
     let tcp = tokio::net::TcpStream::connect(addr).await.unwrap();
-    let s = Session::connect(PipeIo::new(tcp), Config::default())
+    let s = Session::start(PipeIo::new(tcp), zmux::Role::Client, Config::default())
         .await
         .unwrap();
     shape(&s);
@@ -128,7 +129,7 @@ async fn dial(addr: &str) {
     for i in 0..STREAMS {
         let s = s.clone();
         exchanges.push(tokio::spawn(async move {
-            let (mut send, mut recv) = s.open_bi().await.unwrap();
+            let (mut send, mut recv) = s.open_bi(None).await.unwrap();
             let want = payload(i);
             let out = want.clone();
             tokio::spawn(async move {
@@ -151,7 +152,7 @@ async fn dial(addr: &str) {
     // Let the shaper's last injections go out before the statistics.
     tokio::time::sleep(Duration::from_millis(300)).await;
     report(&s);
-    let _ = tokio::time::timeout(Duration::from_secs(5), s.close()).await;
+    let _ = tokio::time::timeout(Duration::from_secs(5), s.close(zmux::VarInt::ZERO, b"")).await;
     println!("OK");
 }
 

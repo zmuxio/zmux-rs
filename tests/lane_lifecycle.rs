@@ -16,17 +16,21 @@ use std::time::Duration;
 
 use common::{Carrier, eventually, multi_thread, settle, snapshot, watchdog};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
-use zmux::adapter::CarrierConnId;
-use zmux::proto::session::State;
-use zmux::test_hooks::lane_keys;
+use zmux::__private::session::State;
+use zmux::__private::test_hooks::lane_keys;
+use zmux::CarrierConnId;
 use zmux::{Config, PipeAuth, PipeIo, PipeOptions, Session};
 
 const KEY: [u8; 16] = [0x5a; 16];
 
 fn config(key: Option<[u8; 16]>) -> Config {
     let mut c = Config::default();
-    c.session_policy.limits.steady_attachments = 4;
-    c.pipe_auth = PipeAuth::psk(*b"lane-lifecycle--0123456789abcdef").with_end_to_end();
+    c.multipath.steady_attachments = 4;
+    c.multipath.pipe_auth = PipeAuth {
+        psk: Some(zmux::JoinSecret::new(*b"lane-lifecycle--0123456789abcdef")),
+        end_to_end: true,
+        ..Default::default()
+    };
     c.test_hooks().lane_key = key;
     c
 }
@@ -92,7 +96,6 @@ async fn lane_is_aborted(conn: &CarrierConnId, key: &[u8; 16]) {
 
 /// The bytes before and after a prefetched lane header reach the same live lane.
 #[test]
-// HS-31, HS-52, HS-58
 fn prefetched_lane_records_attach_and_replay_their_suffix() {
     // Once the underlying reader has yielded the suffix, its next poll
     // acknowledges that the owner loop has processed the preceding record.
@@ -136,7 +139,7 @@ fn prefetched_lane_records_attach_and_replay_their_suffix() {
         let (ca, sa) = (Arc::new(()), Arc::new(()));
         let (cid, sid) = (CarrierConnId::new(&ca), CarrierConnId::new(&sa));
         let mut settings = config(Some(KEY));
-        settings.max_lanes = 8u64.try_into().unwrap();
+        settings.multipath.max_lanes = 8u64.try_into().unwrap();
         let listener = zmux::Listener::new(settings, zmux::ListenerConfig::default()).unwrap();
         let (x, y) = tokio::io::duplex(8192);
         let (x, _) = Carrier::new(x);
@@ -148,10 +151,11 @@ fn prefetched_lane_records_attach_and_replay_their_suffix() {
                     .with_lane_opener(std::future::pending),
                 zmux::PipeHint::default()
             ),
-            Session::connect(
+            Session::start(
                 PipeIo::new(x)
                     .with_carrier_conn(cid)
                     .with_lane_opener(std::future::pending),
+                zmux::Role::Client,
                 config(None)
             )
         );
@@ -163,7 +167,7 @@ fn prefetched_lane_records_attach_and_replay_their_suffix() {
         // from reaching the client, which did not originate their headers.
         acknowledgements.stall(true);
         listener.drain(b"lane routing during drain");
-        // HS-58. The lane key and connection are genuine, but the other listener
+        // The lane key and connection are genuine, but the other listener
         // never admitted this session.
         let lane = || {
             PipeIo::reader(tokio::io::empty())
@@ -215,7 +219,7 @@ fn prefetched_lane_records_attach_and_replay_their_suffix() {
                 assert_eq!(lane.position_received, Some(record.len() as u64));
             }
         }
-        // HS-52. A fresh lane can retire before its second record without
+        // A fresh lane can retire before its second record without
         // involving the main pipe. Wait for the actual reader's destructor.
         let (dropped, released) = tokio::sync::oneshot::channel();
         let mut header = pipe_lane_record(&KEY);
@@ -225,7 +229,7 @@ fn prefetched_lane_records_attach_and_replay_their_suffix() {
             .with_prefix(header);
         zmux::adapter::handle_lane(io).await.unwrap();
         assert!(released.await.is_err());
-        let (mut send, _recv) = client.open_bi().await.unwrap();
+        let (mut send, _recv) = client.open_bi(None).await.unwrap();
         send.write_all(b"after lane EOF").await.unwrap();
         send.finish().unwrap();
         let (_, mut recv) = server.accept_bi().await.unwrap();
@@ -245,7 +249,7 @@ fn prefetched_lane_records_attach_and_replay_their_suffix() {
 async fn attach_fails(s: &Session) {
     let (a, mut b) = tokio::io::duplex(4096);
     assert!(
-        s.test_begin_join(PipeIo::new(a), PipeOptions::default())
+        s.test_begin_join(PipeIo::new(a), &PipeOptions::default())
             .is_err(),
         "a closing or closed session takes no pipe"
     );
@@ -268,12 +272,16 @@ fn a_closing_or_closed_session_takes_no_lanes_or_pipes_and_keeps_no_lane_state()
             lane_carrier(y, &sid, cid.clone()),
             config(Some(KEY)),
         ));
-        let client = Session::connect(lane_carrier(x, &cid, sid.clone()), config(None))
-            .await
-            .unwrap();
+        let client = Session::start(
+            lane_carrier(x, &cid, sid.clone()),
+            zmux::Role::Client,
+            config(None),
+        )
+        .await
+        .unwrap();
         let server = server.await.unwrap().unwrap();
         // Bulk data opens lanes toward the server.
-        let (mut send, crecv) = client.open_bi().await.unwrap();
+        let (mut send, crecv) = client.open_bi(None).await.unwrap();
         let writer = tokio::spawn(async move {
             send.write_all(&vec![7; 4 << 20]).await.unwrap();
             send.finish().unwrap();
@@ -288,15 +296,18 @@ fn a_closing_or_closed_session_takes_no_lanes_or_pipes_and_keeps_no_lane_state()
 
         // CLOSING: the server's close frame waits behind a stalled carrier.
         stall.stall(true);
-        drop(server.close());
-        assert_eq!(server.state(), State::Closing);
+        drop(server.close(zmux::VarInt::ZERO, b""));
+        assert_eq!(server.info().state, State::Closing);
         attach_fails(&server).await;
         lane_is_aborted(&sid, &KEY).await;
-        assert_eq!(server.state(), State::Closing, "still closing");
+        assert_eq!(server.info().state, State::Closing, "still closing");
 
         // CLOSED: lane state and the Lane Key entry are gone at once.
         stall.stall(false);
-        eventually(5, "the server closes", || server.state() == State::Closed).await;
+        eventually(5, "the server closes", || {
+            server.info().state == State::Closed
+        })
+        .await;
         assert_eq!(server.debug_tables().lane_state, 0);
         assert!(!lane_keys().contains(&KEY), "the Lane Key entry is gone");
         attach_fails(&server).await;
@@ -304,8 +315,11 @@ fn a_closing_or_closed_session_takes_no_lanes_or_pipes_and_keeps_no_lane_state()
         assert_eq!(server.debug_tables().lane_state, 0, "nothing recreated");
         assert!(!lane_keys().contains(&KEY));
 
-        drop(client.close());
-        eventually(5, "the client closes", || client.state() == State::Closed).await;
+        drop(client.close(zmux::VarInt::ZERO, b""));
+        eventually(5, "the client closes", || {
+            client.info().state == State::Closed
+        })
+        .await;
         assert_eq!(client.debug_tables().lane_state, 0);
         assert_eq!(lane_keys().len(), n);
         drop((client, server, srecv, crecv));
@@ -316,7 +330,6 @@ fn a_closing_or_closed_session_takes_no_lanes_or_pipes_and_keeps_no_lane_state()
 
 /// A retiring pipe wakes the pending opener before its public completion.
 #[test]
-// HS-52
 fn pipe_closed_waits_for_lane_worker_exit() {
     struct Worker {
         stopping: tokio::sync::oneshot::Sender<()>,
@@ -361,10 +374,12 @@ fn pipe_closed_waits_for_lane_worker_exit() {
                     std::future::pending::<std::io::Result<zmux::adapter::Lane>>().await
                 }
             });
-        let client = Session::connect(io, config(None)).await.unwrap();
+        let client = Session::start(io, zmux::Role::Client, config(None))
+            .await
+            .unwrap();
         let _server = server.await.unwrap().unwrap();
         let pipe = client.pipe(zmux::PipeId::new(0)).unwrap();
-        let (mut send, _recv) = client.open_bi().await.unwrap();
+        let (mut send, _recv) = client.open_bi(None).await.unwrap();
         // The opener needs an acknowledged position on lane zero. Keep
         // the sender alive: dropping an unfinished stream resets its queue
         // even if write_all already accepted the entire burst.
@@ -426,16 +441,18 @@ fn a_lane_openers_unsent_count_is_read() {
                     }))
                 }
             });
-        let client = Session::connect(io, config(None)).await.unwrap();
+        let client = Session::start(io, zmux::Role::Client, config(None))
+            .await
+            .unwrap();
         let server = server.await.unwrap().unwrap();
-        let (mut send, _r) = client.open_bi().await.unwrap();
+        let (mut send, _r) = client.open_bi(None).await.unwrap();
         let writer = tokio::spawn(async move {
             let _ = send.write_all(&vec![7; 4 << 20]).await;
             send
         });
         watchdog(30, "the lane's count is read", read.notified()).await;
-        drop(client.close());
-        drop(server.close());
+        drop(client.close(zmux::VarInt::ZERO, b""));
+        drop(server.close(zmux::VarInt::ZERO, b""));
         drop(writer);
     });
 }
@@ -465,7 +482,7 @@ fn accept_releases_the_bootstrap_pending_slot_before_opening_a_lane() {
 
     common::paused(async {
         let mut server_config = config(Some([0x6b; 16]));
-        server_config.max_lanes = 8u64.try_into().unwrap();
+        server_config.multipath.max_lanes = 8u64.try_into().unwrap();
         let mut limits = zmux::ListenerConfig::default();
         limits.limits.max_pending = Some(1);
         let listener = zmux::Listener::new(server_config, limits).unwrap();
@@ -486,9 +503,10 @@ fn accept_releases_the_bootstrap_pending_slot_before_opening_a_lane() {
         let connection = Arc::new(());
         let conn = CarrierConnId::new(&connection);
         let (client, handled) = tokio::join!(
-            Session::connect(
+            Session::start(
                 PipeIo::new(client).with_lane_opener(std::future::pending),
-                config(None),
+                zmux::Role::Client,
+                config(None)
             ),
             listener.handle_pipe(
                 PipeIo::new(server)

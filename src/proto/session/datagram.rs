@@ -167,7 +167,7 @@ impl SessionCore {
     }
 
     pub(super) fn advance_datagram_sequence(&mut self, sequence: u64) {
-        let width = self.config.datagram_config().dedup_window;
+        let width = self.config.datagram.dedup_window;
         self.dgram_mut()
             .window
             .get_or_insert_with(|| ReceiveWindow::new(width, sequence))
@@ -261,19 +261,59 @@ pub(crate) enum PacketRepresentation {
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum DatagramCopyPolicy {
     #[default]
+    /// Send a single copy.
     Single,
+    /// Request this total number of copies.
     Duplicate(std::num::NonZeroU8),
+    /// Choose replication using path evidence.
     Adaptive,
 }
 
 /// Local send options. Fields that are absent inherit the flow or session default.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct DatagramSendOptions {
+    /// Expiration policy for this datagram.
     pub deadline: Option<DatagramDeadline>,
+    /// Preferred transport.
     pub carrier: Option<DatagramCarrier>,
+    /// Replication policy.
     pub copies: Option<DatagramCopyPolicy>,
+    /// Override the urgency of the flow.
     pub urgent: Option<bool>,
+    /// Require independent failure domains for replicas.
     pub independent_fate: Option<bool>,
+}
+
+/// Immediate sends inherit under the admission lock. Waiters carry the
+/// resolved value across retries, including an absolute deadline.
+pub(crate) trait PacketSettings: Copy {
+    fn for_packet(
+        self,
+        core: &SessionCore,
+        key: Option<super::StreamKey>,
+        now: Instant,
+    ) -> ResolvedDatagramOptions;
+}
+
+impl PacketSettings for DatagramSendOptions {
+    fn for_packet(
+        self,
+        core: &SessionCore,
+        key: Option<super::StreamKey>,
+        now: Instant,
+    ) -> ResolvedDatagramOptions {
+        match key {
+            Some(key) => core.stream_datagram_options(key, self),
+            None => self.inherit(core.config.datagram.defaults),
+        }
+        .resolve(now)
+    }
+}
+
+impl PacketSettings for ResolvedDatagramOptions {
+    fn for_packet(self, _: &SessionCore, _: Option<super::StreamKey>, _: Instant) -> Self {
+        self
+    }
 }
 
 impl DatagramSendOptions {
@@ -287,33 +327,22 @@ impl DatagramSendOptions {
         }
     }
 
-    pub(super) fn deadline_at(self, now: Instant) -> Result<Option<Instant>, crate::InvalidConfig> {
-        match self.deadline.unwrap_or(DatagramDeadline::Never) {
-            DatagramDeadline::Never => Ok(None),
-            DatagramDeadline::After(ttl) => {
-                crate::util::checked_clock_deadline(now, ttl, "datagram_deadline").map(Some)
-            }
-            DatagramDeadline::At(at) => Ok(Some(at)),
-        }
-    }
-
-    pub(crate) fn resolve(
-        self,
-        now: Instant,
-    ) -> Result<ResolvedDatagramOptions, super::DatagramError> {
+    pub(crate) fn resolve(self, now: Instant) -> ResolvedDatagramOptions {
         let copies = match self.copies.unwrap_or_default() {
             DatagramCopyPolicy::Duplicate(n) if n.get() == 1 => DatagramCopyPolicy::Single,
             copies => copies,
         };
-        Ok(ResolvedDatagramOptions {
-            deadline: self
-                .deadline_at(now)
-                .map_err(super::DatagramError::InvalidOptions)?,
+        ResolvedDatagramOptions {
+            deadline: match self.deadline.unwrap_or(DatagramDeadline::Never) {
+                DatagramDeadline::Never => None,
+                DatagramDeadline::After(ttl) => now.checked_add(ttl),
+                DatagramDeadline::At(at) => Some(at),
+            },
             require_native: self.carrier == Some(DatagramCarrier::RequireNative),
             copies,
             urgent: self.urgent,
             independent_fate: self.independent_fate.unwrap_or_default(),
-        })
+        }
     }
 }
 
@@ -324,61 +353,6 @@ pub(crate) struct ResolvedDatagramOptions {
     copies: DatagramCopyPolicy,
     urgent: Option<bool>,
     independent_fate: bool,
-}
-
-/// Datagram queue limits and direction defaults.
-#[derive(Clone, Debug)]
-pub struct DatagramConfig {
-    /// Number of same-family receive sequences to remember (64 to 16,384).
-    pub dedup_window: usize,
-    /// Maximum payload bytes held for one stream in each direction
-    /// (default [`DEFAULT_DATAGRAM_STREAM_BYTES`](super::DEFAULT_DATAGRAM_STREAM_BYTES),
-    /// 512 KiB; `Some(0)` is the default; `None` for no per-stream bound,
-    /// unlimited). Receiving, the
-    /// stream's queued datagrams; sending, its queued and natively
-    /// submitted datagrams, its queued capsules and its committed capsule
-    /// bytes not yet sent. The oldest evictable entries make room; an
-    /// entry larger than the bound is taken alone.
-    pub stream_receive_bytes: Option<usize>,
-    /// Local lifetime of datagrams in a stream's receive queue.
-    /// `None` leaves expiry to the queue's delay policy.
-    pub receive_lifetime: Option<Duration>,
-    /// Maximum datagrams held while waiting for a peer to open their streams.
-    pub hold_packets: Option<usize>,
-    /// Holding lifetime. The default uses one smoothed RTT.
-    pub hold_time: Option<Duration>,
-    /// Maximum total copies of a logical datagram.
-    pub copy_limit: std::num::NonZeroU8,
-    /// Shared outgoing STREAM and datagram allowance, as a percentage of original bytes.
-    pub replica_percent: u8,
-    /// Permits standby paths to carry replicas.
-    pub replica_standby: bool,
-    /// Defaults for datagrams sent in this direction.
-    pub defaults: DatagramSendOptions,
-}
-
-pub(super) const DEFAULT_DATAGRAM_CONFIG: DatagramConfig = DatagramConfig {
-    dedup_window: 1024,
-    stream_receive_bytes: Some(super::config::DEFAULT_DATAGRAM_STREAM_BYTES),
-    receive_lifetime: None,
-    hold_packets: None,
-    hold_time: None,
-    copy_limit: std::num::NonZeroU8::new(2).expect("nonzero default"),
-    replica_percent: 20,
-    replica_standby: false,
-    defaults: DatagramSendOptions {
-        deadline: None,
-        carrier: None,
-        copies: None,
-        urgent: None,
-        independent_fate: None,
-    },
-};
-
-impl Default for DatagramConfig {
-    fn default() -> Self {
-        DEFAULT_DATAGRAM_CONFIG
-    }
 }
 
 impl super::DatagramState {
@@ -395,13 +369,13 @@ impl super::DatagramState {
         (items + self.capsules.items, bytes + self.capsules.bytes)
     }
 
-    /// Everything [`super::Config::datagram_send_queue`] bounds: queued and
+    /// Everything [`super::DatagramConfig::send_queue`] bounds: queued and
     /// natively submitted originals, copies and unsent capsules.
     pub(super) fn held_send_items(&self) -> usize {
         self.send.occupied() + self.reserved_charge().0
     }
 
-    /// Everything [`super::Config::datagram_send_bytes`] bounds: queued and
+    /// Everything [`super::DatagramConfig::send_bytes`] bounds: queued and
     /// natively submitted originals, copies and unsent capsules.
     pub(super) fn held_send_bytes(&self) -> usize {
         self.send.occupied_bytes() + self.reserved_charge().1
@@ -442,10 +416,18 @@ pub(crate) fn datagram_replica_credit(core: &mut SessionCore, bytes: u64) {
 }
 
 /// Payload capacity of eligible paths for the original copy of a datagram.
+///
+/// Read it with `Session::datagram_path` or `SendStream::datagram_path`.
+/// [`crate::SessionEvent::DatagramPathChanged`] reports changes. Use
+/// [`Self::native`] to detect channels that can carry only an empty packet.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct DatagramPath {
+    /// Structural limit, independent of temporary path availability.
+    pub max_payload: Option<usize>,
+    /// An eligible native channel can carry at least an empty packet.
+    pub native: bool,
     /// Largest payload supported by an eligible record or native path.
-    pub payload: Option<usize>,
+    pub path_payload: Option<usize>,
     /// Largest payload supported by an eligible native datagram channel.
     pub native_payload: Option<usize>,
     /// Largest payload that fits in an eligible channel's current room.
@@ -578,7 +560,10 @@ mod send_bound_tests {
     #[test]
     fn send_admission_evicts_the_oldest_original() {
         let config = super::super::Config {
-            datagram_send_queue: 2,
+            datagram: crate::DatagramConfig {
+                send_queue: 2,
+                ..Default::default()
+            },
             ..Default::default()
         };
         let now = Instant::now();
@@ -596,7 +581,10 @@ mod send_bound_tests {
     fn copies_fill_the_queue_and_their_exit_unblocks_it() {
         let now = Instant::now();
         let config = super::super::Config {
-            datagram_send_queue: 2,
+            datagram: crate::DatagramConfig {
+                send_queue: 2,
+                ..Default::default()
+            },
             ..Default::default()
         };
         let mut core = SessionCore::new(config, super::super::Role::Client, None, now).unwrap();
@@ -738,7 +726,10 @@ pub(super) struct SendDatagrams {
     deadline: Option<Instant>,
     next_tag: u64,
     protected: QueueCharge,
-    protected_flows: BTreeMap<Option<u64>, QueueCharge>,
+    // A replacement grant excludes other grants from taking its place,
+    // but cannot cause a concurrent commit to evict on its behalf.
+    replacements: QueueCharge,
+    protected_flows: BTreeMap<Option<u64>, (QueueCharge, QueueCharge)>,
 }
 
 impl crate::proto::memory::Ledger {
@@ -777,6 +768,7 @@ impl SendDatagrams {
             deadline: None,
             next_tag: 0,
             protected: QueueCharge::EMPTY,
+            replacements: QueueCharge::EMPTY,
             protected_flows: BTreeMap::new(),
         }
     }
@@ -789,15 +781,20 @@ impl SendDatagrams {
         self.bytes + self.protected.bytes
     }
 
-    pub(super) fn protect(&mut self, stream: Option<u64>, bytes: usize) {
+    pub(super) fn protect(&mut self, stream: Option<u64>, bytes: usize, replacement: bool) {
         if let Some(d) = &self.ledger {
             d.packet_change(true, 1, bytes, 0);
         }
         self.protected.add(bytes);
-        self.protected_flows.entry(stream).or_default().add(bytes);
+        let flow = self.protected_flows.entry(stream).or_default();
+        flow.0.add(bytes);
+        if replacement {
+            self.replacements.add(bytes);
+            flow.1.add(bytes);
+        }
     }
 
-    pub(super) fn unprotect(&mut self, stream: Option<u64>, bytes: usize) {
+    pub(super) fn unprotect(&mut self, stream: Option<u64>, bytes: usize, replacement: bool) {
         if let Some(d) = &self.ledger {
             d.packet_change(false, 1, bytes, 0);
         }
@@ -807,9 +804,24 @@ impl SendDatagrams {
         else {
             unreachable!("protected original has a charged Flow");
         };
-        flow.get_mut().remove(bytes);
-        if flow.get().items == 0 {
+        flow.get_mut().0.remove(bytes);
+        if replacement {
+            self.replacements.remove(bytes);
+            flow.get_mut().1.remove(bytes);
+        }
+        if flow.get().0.items == 0 {
             flow.remove();
+        }
+    }
+
+    pub(super) fn replacements(&self, stream: Option<u64>) -> QueueCharge {
+        match stream {
+            None => self.replacements,
+            Some(_) => self
+                .protected_flows
+                .get(&stream)
+                .map(|flow| flow.1)
+                .unwrap_or_default(),
         }
     }
 
@@ -820,7 +832,7 @@ impl SendDatagrams {
     pub(super) fn protected_flow(&self, stream: Option<u64>) -> QueueCharge {
         self.protected_flows
             .get(&stream)
-            .copied()
+            .map(|flow| flow.0)
             .unwrap_or_default()
     }
 
@@ -857,7 +869,7 @@ impl SendDatagrams {
 
     pub(super) fn heap_bytes(&self) -> usize {
         self.occupied_bytes()
-            + self.protected_flows.len() * size_of::<(Option<u64>, QueueCharge)>()
+            + self.protected_flows.len() * size_of::<(Option<u64>, (QueueCharge, QueueCharge))>()
             + self.flows.capacity() * size_of::<FlowQueue>()
             + (self.spare.capacity()
                 + self
@@ -930,7 +942,8 @@ impl SendDatagrams {
         (copy_items, copy_bytes): (usize, usize),
     ) -> bool {
         let slots = config
-            .datagram_send_queue
+            .datagram
+            .send_queue
             .saturating_sub(self.occupied() + copy_items)
             .min(
                 config
@@ -938,7 +951,8 @@ impl SendDatagrams {
                     .map_or(usize::MAX, |bound| bound.saturating_sub(stream_items)),
             );
         let room = config
-            .datagram_send_bytes
+            .datagram
+            .send_bytes
             .get()
             .saturating_sub(self.occupied_bytes() + copy_bytes)
             .min(
@@ -1225,7 +1239,12 @@ impl SessionCore {
         };
         let frame_header = 1 + prefix.encoded_len();
         let gate = self.path_gate();
-        let mut path = DatagramPath::default();
+        let mut path = DatagramPath {
+            max_payload: self
+                .max_datagram_frame()
+                .and_then(|frame| frame.checked_sub(frame_header)),
+            ..Default::default()
+        };
         let affinity = self.datagram_affinity(flow);
         for a in self
             .atts
@@ -1236,7 +1255,7 @@ impl SessionCore {
             let record = self
                 .datagram_record_limit(pipe)
                 .and_then(|limit| limit.checked_sub(frame_header));
-            path.payload = path.payload.max(record);
+            path.path_payload = path.path_payload.max(record);
             if matches!(affinity, Affinity::Any)
                 && let Some(ch) = self.channel_for(pipe)
             {
@@ -1251,7 +1270,8 @@ impl SessionCore {
                 path.native_room = path.native_room.max(payload(ch.room));
             }
         }
-        path.payload = path.payload.max(path.native_payload);
+        path.path_payload = path.path_payload.max(path.native_payload);
+        path.native = path.native_payload.is_some();
         path
     }
 
@@ -1261,7 +1281,7 @@ impl SessionCore {
         gate: Option<&Gate>,
         affinity: Affinity,
     ) -> bool {
-        // Rule S1a: never on a held pipe, the opening pipe included (S7).
+        // Never on a held pipe, the opening pipe included.
         super::hold::may_send(a.held(), super::hold::SendClass::Data)
             && a.out().is_some_and(super::pipes::OutPipe::takes_new_data)
             && match affinity {
@@ -1403,27 +1423,6 @@ impl SessionCore {
         }
     }
 
-    /// Supplies a local failure-domain identity for this pipe's outbound
-    /// carrier. A missing identity cannot establish independence.
-    pub fn set_pipe_replica_domain(
-        &mut self,
-        pipe: super::PipeId,
-        domain: Option<std::num::NonZeroU64>,
-    ) -> Result<(), super::PipeError> {
-        if self.mp.is_none() {
-            return Err(super::PipeError::NotNegotiated);
-        }
-        let attachment = self
-            .att_mut(pipe.0)
-            .filter(|a| a.out().is_some())
-            .ok_or(super::PipeError::UnknownPipe)?;
-        if attachment.replica_domain() != domain {
-            attachment.set_replica_domain(domain);
-            self.reset_datagram_pairings(pipe.0);
-        }
-        Ok(())
-    }
-
     fn queue_datagram_replicas(
         &mut self,
         route: DatagramRoute,
@@ -1447,7 +1446,7 @@ impl SessionCore {
             .map_or(0, |copies| copies.queue.len());
         let adaptive = packet.copy_policy == DatagramCopyPolicy::Adaptive;
         let independent = packet.independent_replicas();
-        let limit = usize::from(self.config.datagram_config().copy_limit.get());
+        let limit = usize::from(self.config.datagram.copy_limit.get());
         let count = requested.min(limit).saturating_sub(1);
         if count == 0 {
             return;
@@ -1475,12 +1474,12 @@ impl SessionCore {
         for i in 0..count {
             let target = if datagram_replica_charge(packet.data.len()) > self.replica_room()
                 // One entry bound for originals and copies together.
-                || self.dgram().held_send_items() >= self.config.datagram_send_queue
+                || self.dgram().held_send_items() >= self.config.datagram.send_queue
                 // One payload byte bound for originals and copies together.
                 || packet.data.len()
                     > self
                         .config
-                        .datagram_send_bytes
+                        .datagram.send_bytes
                         .get()
                         .saturating_sub(self.dgram().held_send_bytes())
             {
@@ -2151,7 +2150,12 @@ impl SessionCore {
         debug_assert_eq!(stream_id, id);
         let children = data
             .iter()
-            .map(|child| self.back_datagram(child.clone()))
+            .map(|child| {
+                self.back_datagram(
+                    child.clone(),
+                    &mut crate::proto::memory::WritePlan::default(),
+                )
+            })
             .collect::<Result<Vec<_>, _>>()?;
         for child in children {
             let mut packet = self.outgoing_datagram(Some((id, context)), child, options);

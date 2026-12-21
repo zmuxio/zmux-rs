@@ -307,7 +307,7 @@ impl SessionCore {
         if self.first_held.take().is_none() {
             return false;
         }
-        if self.state < State::Closing && !self.handshake_done() {
+        if self.state == State::Establishing {
             self.handshake_deadline = now.checked_add(self.config.handshake_wait());
         }
         true
@@ -374,6 +374,7 @@ impl SessionCore {
         let rtt_min = self.rtt_min(id);
         let window = self
             .config
+            .windows
             .latency_budget
             .saturating_mul(10)
             .max(rtt_min.unwrap_or_default());
@@ -458,7 +459,7 @@ impl SessionCore {
         if l.first_owed() {
             return true;
         }
-        if self.state == State::Establishing || !Self::lane_open(o, n) || !l.writable() {
+        if !self.peer_ready() || !Self::lane_open(o, n) || !l.is_writable() {
             return false;
         }
         !o.limiter_held() && (self.copies_queued(id, n) || self.data_for_lane(o, id, n))
@@ -479,7 +480,7 @@ impl SessionCore {
         let Some(o) = self.out_ref(id) else {
             return false;
         };
-        if !o.takes_new_data() || !o.writable() {
+        if !o.takes_new_data() || !o.is_writable() {
             return false;
         }
         let budget_left = self.mp().retained() < self.retransmit_budget();
@@ -534,7 +535,7 @@ impl SessionCore {
         let peer = self
             .send_tp()
             .map_or(DEFAULT_MAX_RECORD_SIZE, TpValues::max_record_size);
-        self.config.max_send_record.min(usize_sat(peer))
+        self.config.windows.max_send_record.min(usize_sat(peer))
     }
 
     /// Fills `out` with the next batch for a pipe (a lane of it) that can
@@ -652,8 +653,8 @@ impl SessionCore {
             if id == 0
                 && !self.boot_tp_only(id)
                 && self.carrier_rtt.is_none()
-                && self.config.hooks.rtt.is_none()
-                && !self.config.hooks.no_first_ping
+                && configured!(None::<std::time::Duration>, self.config.test_hooks.rtt).is_none()
+                && !configured!(false, self.config.test_hooks.no_first_ping)
                 && self.ping.outstanding.is_none()
             {
                 self.write_ping_request(&mut w, now);
@@ -770,9 +771,9 @@ impl SessionCore {
                     self.note_early_streams_sent();
                 }
             }
-        } else if held && self.state != State::Establishing {
+        } else if held && self.peer_ready() {
             self.write_held_frames(id, &mut w, now);
-        } else if self.state != State::Establishing {
+        } else if self.peer_ready() {
             self.write_path_frames(id, &mut w, now);
             self.write_datagram_acks(id, &mut w);
             let control = self.is_control_pipe(id);
@@ -791,11 +792,11 @@ impl SessionCore {
                 self.pace_left = None;
             }
             if control && self.control_pending() {
-                // Resets whose reliable data just went out, and credit
-                // that writing stream data released (a stream it
-                // completed).
-                self.write_control(&mut w, now);
+                // Resets whose reliable data just went out, then credit
+                // that writing stream data and these frames released (a
+                // stream they completed).
                 self.write_stream_controls(&mut w, now);
+                self.write_control(&mut w, now);
             }
             if w.shape.is_some() {
                 self.shape_inject(&mut w);
@@ -916,7 +917,7 @@ impl SessionCore {
             }
             return Transmit::Shutdown;
         }
-        if self.state == State::Establishing || !Self::lane_open(o, n) || !l.writable() {
+        if !self.peer_ready() || !Self::lane_open(o, n) || !l.is_writable() {
             return Transmit::Idle;
         }
         let mut w = Records::new(out, max_record);
@@ -950,8 +951,7 @@ impl SessionCore {
         if w.traffic {
             self.note_traffic(pipe, now);
         }
-        // The pacing bucket pays for every byte the carrier takes.
-        self.pace_sent(pipe, w.out.len() as u64, now);
+        self.pace_sent(pipe, w.out, now);
     }
 
     fn finish_sent_batch(
@@ -1049,6 +1049,7 @@ impl SessionCore {
                 off: o,
                 len: l,
                 fin: f,
+                ..
             },
         )) = m.txlog.last_mut()
             && m.txlog_new
@@ -1062,8 +1063,17 @@ impl SessionCore {
             return;
         }
         w.retain_frame();
-        m.txlog
-            .push((idx, pipes::SentFrame::Stream { key, off, len, fin }));
+        let copy = false;
+        m.txlog.push((
+            idx,
+            pipes::SentFrame::Stream {
+                key,
+                off,
+                len,
+                fin,
+                copy,
+            },
+        ));
         m.txlog_new = true;
     }
 
@@ -1596,6 +1606,7 @@ impl SessionCore {
                     off,
                     len,
                     fin: false,
+                    copy: false,
                 },
             );
             self.note_activity(w);
@@ -1825,6 +1836,7 @@ impl SessionCore {
                 Step::Blocked => {
                     self.streams.dequeue_at(u, i);
                     self.note_credit_blocked(key);
+                    self.sync_credit(key);
                 }
                 Step::SessionBlocked => {
                     // Report each blocked limit once. If what remains is
@@ -2056,7 +2068,7 @@ impl SessionCore {
     fn write_close_wait_lost(&mut self, id: u64, w: &mut Records<'_>) {
         if !self
             .out_ref(id)
-            .is_some_and(|o| o.is_live() && o.writable())
+            .is_some_and(|o| o.is_live() && o.is_writable())
         {
             return;
         }
@@ -2131,7 +2143,7 @@ impl SessionCore {
             // The frame at offset 0 carries the whole preamble, more than
             // the reinjection hold leaves: the hold is used up for now, and
             // new data goes on.
-            let chunk = self.config.spread_chunk as u64;
+            let chunk = self.config.scheduling.spread_chunk as u64;
             if let Some(o) = self.out_mut(self.tx) {
                 o.exhaust_reinject_hold(chunk);
             }
@@ -2285,6 +2297,7 @@ impl SessionCore {
                 off: start,
                 len: n,
                 fin,
+                copy: false,
             },
         );
         self.note_activity(w);
@@ -2419,7 +2432,7 @@ impl SessionCore {
             return Step::Done;
         };
         // Data of urgency 0 to 2 or of a small direction is an exchange.
-        let exchange = send.queued.is_some_and(|u| u <= 2) || !send.waits.holding;
+        let exchange = send.queued.is_some_and(|u| u <= 2) || !send.waits.bulk;
         let reliable = send.reset_reliable();
         if send.cold().reset.is_some() && reliable.is_none_or(|r| send.offset >= r) {
             // Only the reset is owed.
@@ -2572,9 +2585,9 @@ impl SessionCore {
         if lanes {
             self.note_lane_frame(key);
         }
+        self.batch_stream_bytes += n;
         if mp {
             self.replica_bytes(n, false);
-            self.batch_stream_bytes += n;
             self.flight_change((0, 0), (n, app));
             self.log_new_data(w, key, off, n, fin);
             self.note_activity(w);
@@ -2778,7 +2791,8 @@ impl SessionCore {
         reason = "takes 5-bit-spaced bytes of a random value"
     )]
     fn grease_tlv(&self) -> (u64, Vec<u8>) {
-        if let Some(g) = &self.config.hooks.grease_tlv {
+        #[cfg(feature = "test-hooks")]
+        if let Some(g) = &self.config.test_hooks.grease_tlv {
             return g.clone();
         }
         let r = super::random_u64();
@@ -2879,8 +2893,8 @@ pub(super) struct Records<'a> {
     split_write: bool,
     extra_start: usize,
     extra_len: usize,
-    pub(super) offered_quality: Option<super::peer_quality::OfferedBatch>,
-    pub(super) committed_quality: Option<super::peer_quality::OfferedBatch>,
+    pub(super) offered_quality: Option<Box<super::peer_quality::OfferedBatch>>,
+    pub(super) committed_quality: Option<Box<super::peer_quality::OfferedBatch>>,
     pub(super) record_cover_candidate: bool,
     pub(super) provisional: Option<u32>,
     pub(super) covers: Vec<super::shape::CoverOutcome>,
@@ -3102,7 +3116,7 @@ impl<'a> Records<'a> {
     pub(super) fn ensure(&mut self, n: usize) -> bool {
         if n > self.max_record {
             // Every frame that cannot be split is at most 8192 bytes and the record
-            // limit never falls below it (SPEC.md Section 3.2): a frame refused here
+            // limit never falls below it: a frame refused here
             // would wait for room forever.
             debug_assert!(
                 false,
@@ -3183,16 +3197,15 @@ impl<'a> Records<'a> {
         let Some(mut batch) = self.offered_quality.take() else {
             return 0;
         };
-        let fitting = batch.fitting(self.peer_quality_room(tail));
-        if fitting == 0 {
+        if !batch.fit(self.peer_quality_room(tail)) {
             // A later record of the batch may have the room.
             self.offered_quality = Some(batch);
             return 0;
         }
-        batch.entries.truncate(fitting);
         let frame = Frame::PipeQuality(crate::proto::frame::PipeQuality::new(
             batch.sequence,
             &batch.entries,
+            &batch.losses,
         ));
         let paid = if let Some(shape) = &mut self.shape {
             let len = frame.encoded_len();
@@ -3241,6 +3254,7 @@ impl<'a> Records<'a> {
             return false;
         }
         let _ = self.out.push_frame(f);
+        self.record_flags.reliable |= matches!(f, Frame::Stream(_) | Frame::ResetStreamAt(_));
         self.record_cover_candidate |= !matches!(
             f,
             Frame::PipeAck(_) | Frame::DatagramAck(_) | Frame::Padding(_)
@@ -3353,7 +3367,14 @@ impl<'a> Records<'a> {
         Some((fits - MAX_STREAM_HEADER, least))
     }
 
+    pub(super) fn note_paced(&mut self, n: usize) {
+        self.record_flags.paced += u32::try_from(n).expect("bounded frame");
+    }
+
     fn select_stream(&mut self, h: &StreamHeader, preamble: usize) {
+        if h.len != 0 {
+            self.note_paced(h.encoded_len() + usize_sat(h.len));
+        }
         if let Some(frame) = self.group.last_mut()
             && !(self.provisional.is_some() && h.offset == 0)
         {
@@ -3372,6 +3393,7 @@ impl<'a> Records<'a> {
     }
 
     fn stream_header(&mut self, h: &StreamHeader) {
+        self.record_flags.reliable = true;
         self.record_cover_candidate = true;
         self.activity = true;
         self.traffic = true;
@@ -3402,12 +3424,15 @@ mod receive_credit_tests {
         use crate::proto::session::{Config, UniCredit, memory, recv_store::ReceiveStore};
 
         let config = Config {
-            initial_connection_receive_window: memory::MIN_INITIAL,
+            windows: crate::WindowsConfig {
+                initial_connection_receive_window: memory::MIN_INITIAL,
+                ..Default::default()
+            },
             max_incoming_streams: 0,
             max_incoming_uni_streams: UniCredit::Limit(0),
             ..Config::default()
         };
-        let initial = config.initial_connection_receive_window;
+        let initial = config.windows.initial_connection_receive_window;
         let half = 100;
         let delta = 2 * half;
         let extra = ReceiveStore::cost(initial + delta) - ReceiveStore::cost(initial);

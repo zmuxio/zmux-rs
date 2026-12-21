@@ -11,6 +11,8 @@
 //! converts it. Times are microseconds of the session clock, which starts at 0.
 
 pub use super::accounts::*;
+#[doc(hidden)]
+pub use super::shape_accounts::{ChargeReceipt, EstablishReceipts, HandshakePayer};
 use std::fmt;
 use std::ops::BitOr;
 use std::panic::{AssertUnwindSafe, catch_unwind};
@@ -119,7 +121,7 @@ pub trait Factory: Send + Sync {
     }
 
     /// The budget of the direction an end of `role` sends, for a session
-    /// whose [`crate::Config::shaping_budget`] is unset; `None` (the
+    /// whose [`crate::ShapingConfig::budget`] is unset; `None` (the
     /// default) keeps the built-in budget ([`Budget::lightweight`]).
     fn direction_budget(&self, role: crate::Role) -> Option<ShapingBudget> {
         let _ = role;
@@ -958,7 +960,9 @@ pub enum InjectionAmount {
     Len(usize),
     /// Target total wire bytes within this observation window.
     To {
+        /// Bytes in the observation.
         bytes: u64,
+        /// Time range covered by this observation.
         window: ObservationWindow,
     },
 }
@@ -1027,40 +1031,6 @@ impl Gate {
 /// frame header and some data); a smaller nonzero one is raised to it and
 /// counted in [`Stats::clamped`].
 pub const MIN_MAX_LEN: usize = 64;
-
-/// One completed outbound Establish unit at the handoff boundary.
-#[derive(Debug, Clone, Copy)]
-pub struct EstablishReceipt {
-    /// Dispatch instant on the carrier's clock.
-    pub at: std::time::Instant,
-    /// Encoded unpadded bytes accepted.
-    pub baseline: u64,
-    /// The charge the unit's plan named.
-    pub charge: Option<ChargeId>,
-    /// Encoded padding bytes accepted.
-    pub extra: u64,
-    /// Shaping-induced wait before dispatch.
-    pub delay: Duration,
-}
-
-/// The initiator writes at most two Establish messages.
-pub type EstablishReceipts = [Option<EstablishReceipt>; 2];
-
-impl Budget {
-    /// What an Establish message may add under `charge` (`None`: the default of
-    /// handshake messages) with the local chains of `limits`, after the `earlier`
-    /// messages of the same Establish: the accounts of a session that does not exist
-    /// yet, as its new attachment starts them.
-    #[must_use]
-    pub fn establish_room(
-        &self,
-        limits: &Limits,
-        earlier: &[EstablishReceipt],
-        charge: Option<ChargeId>,
-    ) -> u64 {
-        super::shape_accounts::establish_room(self, limits, earlier, charge)
-    }
-}
 
 /// An immutable outbound Join layout and its settlement identity.
 #[derive(Debug)]

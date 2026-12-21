@@ -21,8 +21,8 @@ use std::time::Instant;
 
 use bytes::Buf;
 use tokio::io::{AsyncRead, ReadBuf};
+use zmux::__private::params::TransportParameters;
 use zmux::adapter::{ChunkBuf, ChunkWrite};
-use zmux::proto::params::TransportParameters;
 use zmux::{Chunk, ClockDomain, Config, MonotonicClock, PipeIo, RecvStream, SendStream, Session};
 
 #[derive(Clone, Copy, Default)]
@@ -195,32 +195,32 @@ async fn read_payload(recv: &mut RecvStream, payload: &Chunk) {
 async fn run() -> io::Result<()> {
     let (a, b) = carriers();
     let mut config = Config::default();
-    config.clock_domain = ClockDomain::with_source(FixedClock(Instant::now()));
-    config.max_idle_timeout = None;
-    config.liveness.keep_alive_period = None;
+    config.runtime.clock_domain = ClockDomain::with_source(FixedClock(Instant::now()));
+    config.timeouts.max_idle_timeout = None;
+    config.scheduling.liveness.keep_alive_period = None;
     config.test_hooks().no_first_ping = true;
     config.test_hooks().grease_tp = Some((27, vec![0; 8]));
     // This baseline isolates the owned write path from ACK timers and
     // multipath scheduling. Stream and connection credit remain in use.
     config.test_hooks().transport_parameters = Some(TransportParameters {
-        initial_max_data: Some(config.initial_connection_receive_window),
-        initial_max_stream_data_uni: Some(config.initial_stream_receive_window),
+        initial_max_data: Some(config.windows.initial_connection_receive_window),
+        initial_max_stream_data_uni: Some(config.windows.initial_stream_receive_window),
         initial_max_streams_bidi: Some(16),
         initial_max_streams_uni: Some(16),
         ..TransportParameters::default()
     });
     let (client, server) = tokio::join!(
-        Session::connect(a, config.clone()),
-        Session::accept(b, config)
+        Session::start(a, zmux::Role::Client, config.clone()),
+        Session::start(b, zmux::Role::Server, config)
     );
     let client = client?;
     let server = server?;
-    let mut send = client.open_uni().await?;
+    let mut send = client.open_uni(None).await?;
     let payload = Chunk::from(vec![0x35; LENGTH]);
     send.write_chunk(payload.clone()).await?;
     let mut recv = server.accept_uni().await?;
     read_payload(&mut recv, &payload).await;
-    assert!(!client.pipe_ack_in_use());
+    assert!(!client.info().pipe_ack_in_use);
     transfer(&mut send, &mut recv, &payload, WARMUP).await;
 
     #[cfg(target_os = "linux")]

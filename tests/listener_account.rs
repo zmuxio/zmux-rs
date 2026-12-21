@@ -34,10 +34,19 @@ fn dial(
 async fn backlog_refusal_returns_before_close_flush() {
     let mut limits = ListenerConfig::default();
     limits.max_unaccepted = Some(0);
-    let listener = Listener::new(Config::default(), limits).unwrap();
     let ((client, _), (server, writes)) = duplex(65536);
-    writes.stall(true);
-    let dialer = tokio::spawn(Session::connect(client, Config::default()));
+    // The session is known once the parameters are out: the close is stalled.
+    let stalled = writes.clone();
+    limits.session_config = Some(zmux::SessionConfigFn::new(move |_| {
+        stalled.stall(true);
+        Ok(None)
+    }));
+    let listener = Listener::new(Config::default(), limits).unwrap();
+    let dialer = tokio::spawn(Session::start(
+        client,
+        zmux::Role::Client,
+        Config::default(),
+    ));
     let result = watchdog(
         2,
         "backlog refusal",
@@ -53,7 +62,7 @@ async fn backlog_refusal_returns_before_close_flush() {
     };
     assert!(
         matches!(error, zmux::SessionError::TransportClosed { code, remote: true, .. }
-        if code == zmux::proto::TransportErrorCode::CONNECTION_REFUSED)
+        if code == zmux::TransportErrorCode::CONNECTION_REFUSED)
     );
 }
 
@@ -79,7 +88,7 @@ async fn a_full_budget_refuses_sessions_until_carrier_memory_returns() {
     assert!(entered.pressure);
     assert_eq!((entered.used, entered.limit), (budget, Some(budget)));
     let (io, _, handled) = dial(&listener);
-    let dialer = tokio::spawn(Session::connect(io, Config::default()));
+    let dialer = tokio::spawn(Session::start(io, zmux::Role::Client, Config::default()));
     assert_eq!(
         watchdog(30, "refused", handled).await.unwrap(),
         Err(HandleError::Refused)
@@ -91,7 +100,7 @@ async fn a_full_budget_refuses_sessions_until_carrier_memory_returns() {
     };
     assert!(
         matches!(error, zmux::SessionError::TransportClosed { code, remote: true, .. }
-        if code == zmux::proto::TransportErrorCode::CONNECTION_REFUSED)
+        if code == zmux::TransportErrorCode::CONNECTION_REFUSED)
     );
     drop(held);
     let left = watchdog(30, "pressure ended", pressure.recv())
@@ -102,7 +111,7 @@ async fn a_full_budget_refuses_sessions_until_carrier_memory_returns() {
     let _client = watchdog(
         30,
         "connect after release",
-        Session::connect(io, Config::default()),
+        Session::start(io, zmux::Role::Client, Config::default()),
     )
     .await
     .unwrap();
@@ -117,10 +126,14 @@ async fn a_full_budget_refuses_sessions_until_carrier_memory_returns() {
 
 fn mp_config() -> Config {
     let mut c = Config::default();
-    c.session_policy.limits.steady_attachments = 4;
-    c.pipe_auth = PipeAuth::psk(*b"account-test-psk-0123456789abcd!").with_end_to_end();
-    c.liveness.suspect_floor = Duration::from_millis(100);
-    c.resume_timeout = Some(Duration::from_secs(30));
+    c.multipath.steady_attachments = 4;
+    c.multipath.pipe_auth = PipeAuth {
+        psk: Some(zmux::JoinSecret::new(*b"account-test-psk-0123456789abcd!")),
+        end_to_end: true,
+        ..Default::default()
+    };
+    c.scheduling.liveness.suspect_floor = Duration::from_millis(100);
+    c.multipath.resume_timeout = Some(Duration::from_secs(30));
     c
 }
 
@@ -134,9 +147,13 @@ async fn the_oldest_suspended_session_beyond_the_limit_is_closed() {
     let mut pairs = Vec::new();
     for _ in 0..2 {
         let (io, ctl, _) = dial(&listener);
-        let client = watchdog(10, "connect", Session::connect(io, mp_config()))
-            .await
-            .expect("connect");
+        let client = watchdog(
+            10,
+            "connect",
+            Session::start(io, zmux::Role::Client, mp_config()),
+        )
+        .await
+        .expect("connect");
         let server = watchdog(10, "accept", listener.accept())
             .await
             .expect("accept");
@@ -155,7 +172,7 @@ async fn the_oldest_suspended_session_beyond_the_limit_is_closed() {
     }
     watchdog(30, "the oldest closed", pairs[0].1.closing()).await;
     assert_eq!(
-        pairs[1].1.state(),
+        pairs[1].1.info().state,
         State::Suspended,
         "the newer one was closed"
     );
@@ -165,19 +182,16 @@ async fn the_oldest_suspended_session_beyond_the_limit_is_closed() {
 
 /// Under memory pressure a join to a session that is not suspended is declined through
 /// the reject policy, like an unknown Locator, and not closed past it.
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[tokio::test]
 async fn a_join_under_pressure_goes_to_the_reject_policy() {
     let mut limits = ListenerConfig::default();
     let budget = 16 * 1024 * 1024;
-    limits.memory_budget = Some(zmux::MemoryBudget::new(Some(budget)));
+    let ledger = zmux::MemoryBudget::new(Some(budget));
+    limits.memory_budget = Some(ledger.clone());
     let (reported, mut pressure) = tokio::sync::mpsc::unbounded_channel();
-    limits
-        .memory_budget
-        .as_ref()
-        .unwrap()
-        .on_pressure(Some(std::sync::Arc::new(move |event| {
-            let _ = reported.send(event.pressure);
-        })));
+    ledger.on_pressure(Some(std::sync::Arc::new(move |event| {
+        let _ = reported.send(event.pressure);
+    })));
     let (rejected, mut reasons) = tokio::sync::mpsc::unbounded_channel();
     limits.on_reject = Some(zmux::OnReject::new(move |i| {
         let _ = rejected.send(i.reason);
@@ -185,34 +199,33 @@ async fn a_join_under_pressure_goes_to_the_reject_policy() {
     }));
     let listener = Listener::new(mp_config(), limits).expect("valid listener configuration");
     let (io, _ctl, _) = dial(&listener);
-    let client = watchdog(10, "connect", Session::connect(io, mp_config()))
-        .await
-        .expect("connect");
+    let client = watchdog(
+        10,
+        "connect",
+        Session::start(io, zmux::Role::Client, mp_config()),
+    )
+    .await
+    .expect("connect");
     let _server = watchdog(10, "accept", listener.accept())
         .await
         .expect("accept");
     watchdog(10, "established", client.established())
         .await
         .expect("established");
-    let adapter = listener.adapter();
-    let mut available = 0;
-    let mut refused = budget + 1;
-    while available + 1 < refused {
-        let mid = available.midpoint(refused);
-        if adapter.reserve_memory(mid).is_ok() {
-            available = mid;
-        } else {
-            refused = mid;
-        }
-    }
-    let _grant = adapter.reserve_memory(available).unwrap();
+    // Reserve once in the same runtime turn as the snapshot. Probing
+    // with temporary grants would publish an extra enter/leave pair
+    // that the asynchronous pressure callback can coalesce.
+    let _grant = listener
+        .adapter()
+        .reserve_memory(budget - ledger.used())
+        .unwrap();
     assert_eq!(
         watchdog(30, "pressure started", pressure.recv()).await,
         Some(true)
     );
     let (io, _, handled) = dial(&listener);
     let _pipe = client
-        .test_begin_join(io, zmux::PipeOptions::new())
+        .test_begin_join(io, &zmux::PipeOptions::new())
         .unwrap();
     assert_eq!(
         watchdog(30, "join handled", handled).await.unwrap(),
@@ -256,7 +269,9 @@ async fn a_new_limit_must_cover_live_reservations() {
 async fn closing_an_offered_bootstrap_keeps_the_session_count() {
     let listener = Listener::new(Config::default(), ListenerConfig::default()).unwrap();
     let (io, _, handled) = dial(&listener);
-    let client = Session::connect(io, Config::default()).await.unwrap();
+    let client = Session::start(io, zmux::Role::Client, Config::default())
+        .await
+        .unwrap();
     handled.await.unwrap().unwrap();
     let offered = listener.stats();
     assert_eq!(offered.sessions, 1);
@@ -274,19 +289,19 @@ async fn closing_an_offered_bootstrap_keeps_the_session_count() {
 /// draw from exactly the same 24 MiB, including at the last byte.
 #[tokio::test(start_paused = true)]
 async fn embedded_shared_budget_exhausts_and_wakes_both_diallers() {
-    use zmux::proto::frame::Dir;
-    use zmux::proto::session::{CoreEvent, Role, SessionCore};
+    use zmux::__private::frame::Dir;
+    use zmux::__private::session::{CoreEvent, Role, SessionCore};
     const LIMIT: u64 = 24 << 20;
     let budget = zmux::MemoryBudget::new(Some(LIMIT));
     let mut options = ListenerConfig::default();
     options.memory_budget = Some(budget.clone());
     let mut cfg = Config::default();
-    cfg.memory_budget = Some(budget.clone());
-    cfg.initial_connection_receive_window = 256 << 10;
+    cfg.windows.initial_connection_receive_window = 256 << 10;
     cfg.max_incoming_streams = 8;
     cfg.max_incoming_uni_streams = zmux::UniCredit::Limit(0);
     let one = Listener::new(cfg.clone(), options.clone()).unwrap();
     let two = Listener::new(cfg.clone(), options).unwrap();
+    cfg.memory_budget = Some(budget.clone());
     let now = tokio::time::Instant::now().into_std();
     let mut clients = [0, 1].map(|_| {
         let mut core = SessionCore::new(cfg.clone(), Role::Client, None, now).unwrap();

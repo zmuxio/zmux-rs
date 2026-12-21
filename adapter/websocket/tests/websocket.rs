@@ -7,6 +7,8 @@
     reason = "rustls deprecates its ring provider for lacking post-quantum groups; zmux tests use ring to avoid a C toolchain"
 )]
 
+#[path = "../../test-support/memory.rs"]
+mod memory;
 #[path = "../../test-support/ticket.rs"]
 mod ticket;
 
@@ -34,7 +36,7 @@ async fn server() -> (std::net::SocketAddr, Listener, tokio::task::JoinHandle<()
 
 /// A stream each way between the two sessions.
 async fn round_trip(client: &Session, server: &Session) {
-    let (mut send, mut recv) = client.open_bi().await.unwrap();
+    let (mut send, mut recv) = client.open_bi(None).await.unwrap();
     let data: Vec<u8> = (0..(256 << 10))
         .map(|i| u8::try_from(i % 251).unwrap())
         .collect();
@@ -58,19 +60,23 @@ async fn round_trip(client: &Session, server: &Session) {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn connect_and_serve() {
     let (addr, listener, serving) = server().await;
-    let client = zmux_websocket::connect(
-        format!("ws://{addr}/zmux"),
-        &zmux_websocket::Options::default(),
-        Config::default(),
-    )
+    let client = async {
+        let pipe = zmux_websocket::dial(
+            format!("ws://{addr}/zmux"),
+            &zmux_websocket::Options::default(),
+        )
+        .await
+        .map_err(|e| zmux::ConnectError::Io(std::sync::Arc::new(e)))?;
+        Session::start(pipe, zmux::Role::Client, Config::default()).await
+    }
     .await
     .unwrap();
     let server = listener.accept().await.unwrap();
     assert_kind([&client, &server], zmux::CarrierKind::WebSocket);
-    assert_eq!(client.protocol().as_deref(), Some("qmux-02"));
-    assert_eq!(server.protocol().as_deref(), Some("qmux-02"));
+    assert_eq!(client.info().protocol.as_deref(), Some("qmux-02"));
+    assert_eq!(server.info().protocol.as_deref(), Some("qmux-02"));
     round_trip(&client, &server).await;
-    client.close().await;
+    client.close(zmux::VarInt::ZERO, b"").await;
     assert!(matches!(
         server.closing().await,
         SessionError::ApplicationClosed { remote: true, .. }
@@ -115,19 +121,19 @@ async fn every_record_is_one_message() {
     // out as one message.
     let client = tokio::spawn(async move {
         let mut c = Config::default();
-        c.handshake_timeout = Some(Duration::from_millis(500));
-        Session::connect(io, c).await
+        c.timeouts.handshake_timeout = Some(Duration::from_millis(500));
+        Session::start(io, zmux::Role::Client, c).await
     });
     let first = raw.await.unwrap();
     assert!(
-        first.starts_with(&zmux::proto::ident::SESSION_PREFIX),
+        first.starts_with(&zmux::__private::ident::SESSION_PREFIX),
         "{:02x?}",
         &first[..first.len().min(16)]
     );
     // The message is the Frames field alone (no Size before it), and holds
     // the whole QX_TRANSPORT_PARAMETERS frame: its Length lies within it.
-    let rest = &first[zmux::proto::ident::SESSION_PREFIX.len()..];
-    let (len, w) = zmux::proto::varint::decode(rest).unwrap();
+    let rest = &first[zmux::__private::ident::SESSION_PREFIX.len()..];
+    let (len, w) = zmux::__private::varint::decode(rest).unwrap();
     assert!(w as u64 + len <= rest.len() as u64, "a split record");
     let _ = client.await;
 }
@@ -149,11 +155,15 @@ async fn proxy(to: std::net::SocketAddr) -> (std::net::SocketAddr, tokio::task::
 async fn a_lost_connection_is_a_failure_not_a_clean_end() {
     let (addr, listener, _serving) = server().await;
     let (front, proxy) = proxy(addr).await;
-    let client = zmux_websocket::connect(
-        format!("ws://{front}/zmux"),
-        &zmux_websocket::Options::default(),
-        Config::default(),
-    )
+    let client = async {
+        let pipe = zmux_websocket::dial(
+            format!("ws://{front}/zmux"),
+            &zmux_websocket::Options::default(),
+        )
+        .await
+        .map_err(|e| zmux::ConnectError::Io(std::sync::Arc::new(e)))?;
+        Session::start(pipe, zmux::Role::Client, Config::default()).await
+    }
     .await
     .unwrap();
     let server = listener.accept().await.unwrap();
@@ -205,14 +215,18 @@ async fn application_subprotocols() {
         let tcp = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let addr = tcp.local_addr().unwrap();
         let serving = tokio::spawn(zmux_websocket::serve(listener.clone(), tcp, server_opts));
-        let client =
-            zmux_websocket::connect(format!("ws://{addr}/zmux"), &client_opts, Config::default())
+        let client = async {
+            let pipe = zmux_websocket::dial(format!("ws://{addr}/zmux"), &client_opts)
                 .await
-                .unwrap();
+                .map_err(|e| zmux::ConnectError::Io(std::sync::Arc::new(e)))?;
+            Session::start(pipe, zmux::Role::Client, Config::default()).await
+        }
+        .await
+        .unwrap();
         let server = listener.accept().await.unwrap();
-        assert_eq!(client.protocol().as_deref(), expect);
-        assert_eq!(server.protocol().as_deref(), expect);
-        client.close().await;
+        assert_eq!(client.info().protocol.as_deref(), expect);
+        assert_eq!(server.info().protocol.as_deref(), expect);
+        client.close(zmux::VarInt::ZERO, b"").await;
         listener.close();
         serving.await.unwrap();
     }
@@ -293,11 +307,15 @@ async fn empty_messages_count_in_pipe_positions() {
     // acknowledges past them; many more would take the relay longer than
     // the server's idle timeout on a loaded host.
     let (front, relay) = empty_injector(addr, 8192).await;
-    let client = zmux_websocket::connect(
-        format!("ws://{front}/zmux"),
-        &zmux_websocket::Options::default(),
-        Config::default(),
-    )
+    let client = async {
+        let pipe = zmux_websocket::dial(
+            format!("ws://{front}/zmux"),
+            &zmux_websocket::Options::default(),
+        )
+        .await
+        .map_err(|e| zmux::ConnectError::Io(std::sync::Arc::new(e)))?;
+        Session::start(pipe, zmux::Role::Client, Config::default()).await
+    }
     .await
     .unwrap();
     let e = tokio::time::timeout(Duration::from_secs(60), client.closing())
@@ -307,7 +325,7 @@ async fn empty_messages_count_in_pipe_positions() {
         matches!(
             &e,
             SessionError::TransportClosed { code, remote: false, .. }
-                if *code == zmux::proto::TransportErrorCode::PROTOCOL_VIOLATION
+                if *code == zmux::TransportErrorCode::PROTOCOL_VIOLATION
         ),
         "{e:?}"
     );
@@ -315,12 +333,7 @@ async fn empty_messages_count_in_pipe_positions() {
     listener.close();
 }
 
-/// wss://: `connect_tls` against `serve_tls`, admitted by a prefix
-/// authentication token in the request header, bound to the TLS
-/// connection: the client's credential takes the binding from its
-/// connection, the server's admission from the connection's exporter.
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn connect_over_tls() {
+fn tls_pair() -> (tokio_rustls::TlsAcceptor, tokio_rustls::TlsConnector) {
     use rustls::pki_types::{CertificateDer, PrivateKeyDer, PrivatePkcs8KeyDer};
     use std::sync::Arc;
     let provider = Arc::new(rustls::crypto::ring::default_provider());
@@ -343,6 +356,17 @@ async fn connect_over_tls() {
     let acceptor = tokio_rustls::TlsAcceptor::from(Arc::new(server_tls));
     let connector = tokio_rustls::TlsConnector::from(Arc::new(client_tls));
 
+    (acceptor, connector)
+}
+
+/// wss://: `connect_tls` against `serve_tls`, admitted by a prefix
+/// authentication token in the request header, bound to the TLS
+/// connection: the client's credential takes the binding from its
+/// connection, the server's admission from the connection's exporter.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn connect_over_tls() {
+    use std::sync::Arc;
+    let (acceptor, connector) = tls_pair();
     let (auth, verifier) = ticket::fixture(zmux::PrefixBinding::Bound);
     let mut limits = ListenerConfig::default();
     limits.admission = Some(zmux::Admission::prefix_auth(
@@ -369,18 +393,23 @@ async fn connect_over_tls() {
     assert!(refused.is_err());
     // Unbound tokens do not verify where bound ones are configured.
     let unbound = ticket::fixture(zmux::PrefixBinding::AllowCleartext).0;
-    let options = zmux_websocket::Options::default().with_carrier_credential(Arc::new(unbound));
+    let options = zmux_websocket::Options::default().with_credential(Arc::new(unbound));
     assert!(
         zmux_websocket::dial_tls(url.as_str(), &connector, &options)
             .await
             .is_err()
     );
-    let options = zmux_websocket::Options::default().with_carrier_credential(Arc::new(auth));
-    let client = zmux_websocket::connect_tls(url.as_str(), &connector, &options, Config::default())
-        .await
-        .unwrap();
+    let options = zmux_websocket::Options::default().with_credential(Arc::new(auth));
+    let client = async {
+        let pipe = zmux_websocket::dial_tls(url.as_str(), &connector, &options)
+            .await
+            .map_err(|e| zmux::ConnectError::Io(Arc::new(e)))?;
+        Session::start(pipe, zmux::Role::Client, Config::default()).await
+    }
+    .await
+    .unwrap();
     let server = listener.accept().await.unwrap();
-    assert_eq!(client.protocol().as_deref(), Some("qmux-02"));
+    assert_eq!(client.info().protocol.as_deref(), Some("qmux-02"));
     round_trip(&client, &server).await;
     let tcp = TcpStream::connect(("127.0.0.1", port)).await.unwrap();
     let name = rustls::pki_types::ServerName::try_from("localhost").unwrap();
@@ -392,12 +421,17 @@ async fn connect_over_tls() {
     let pipe = zmux_websocket::dial_over(tls, url.as_str(), &options, &info)
         .await
         .unwrap();
-    let hosted = Session::connect(pipe, Config::default()).await.unwrap();
+    let hosted = Session::start(pipe, zmux::Role::Client, Config::default())
+        .await
+        .unwrap();
     let accepted = listener.accept().await.unwrap();
-    assert_eq!(accepted.bound_prefix_principal(), Some(ticket::ID));
+    assert_eq!(
+        accepted.security().bound_prefix_principal(),
+        Some(ticket::ID)
+    );
     round_trip(&hosted, &accepted).await;
-    hosted.close().await;
-    client.close().await;
+    hosted.close(zmux::VarInt::ZERO, b"").await;
+    client.close(zmux::VarInt::ZERO, b"").await;
     listener.close();
     serving.await.unwrap();
 }
@@ -508,8 +542,12 @@ async fn ticket_record_refusal_replays_complete_messages_and_closes_failed_reads
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_second_connection_joins() {
     let mut config = Config::default();
-    config.pipe_auth = zmux::PipeAuth::psk(vec![7u8; 32]).with_end_to_end();
-    config.session_policy.limits.steady_attachments = 8;
+    config.multipath.pipe_auth = zmux::PipeAuth {
+        psk: Some(zmux::JoinSecret::new(vec![7u8; 32])),
+        end_to_end: true,
+        ..Default::default()
+    };
+    config.multipath.steady_attachments = 8;
     let listener = Listener::new(config.clone(), ListenerConfig::default())
         .expect("valid listener configuration");
     let tcp = TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -519,11 +557,15 @@ async fn a_second_connection_joins() {
         tcp,
         zmux_websocket::Options::default(),
     ));
-    let client = zmux_websocket::connect(
-        format!("ws://{addr}/zmux"),
-        &zmux_websocket::Options::default(),
-        config,
-    )
+    let client = async {
+        let pipe = zmux_websocket::dial(
+            format!("ws://{addr}/zmux"),
+            &zmux_websocket::Options::default(),
+        )
+        .await
+        .map_err(|e| zmux::ConnectError::Io(std::sync::Arc::new(e)))?;
+        Session::start(pipe, zmux::Role::Client, config).await
+    }
     .await
     .unwrap();
     let server = listener.accept().await.unwrap();
@@ -532,14 +574,14 @@ async fn a_second_connection_joins() {
         .await
         .unwrap();
     let pipe = client
-        .test_begin_join(io, zmux::PipeOptions::new())
+        .test_begin_join(io, &zmux::PipeOptions::new())
         .unwrap();
-    tokio::time::timeout(Duration::from_secs(5), pipe.joined())
+    tokio::time::timeout(Duration::from_secs(5), pipe.wait_joined())
         .await
         .unwrap()
         .unwrap();
     round_trip(&client, &server).await;
-    client.close().await;
+    client.close(zmux::VarInt::ZERO, b"").await;
     serving.abort();
 }
 
@@ -632,16 +674,20 @@ async fn a_refused_request_reaches_the_fallback_with_every_byte() {
         assert!(response.ends_with(&request), "the request replayed in full");
     }
     // An accepted upgrade still makes a session.
-    let client = zmux_websocket::connect(
-        format!("ws://{addr}/zmux"),
-        &zmux_websocket::Options::default(),
-        Config::default(),
-    )
+    let client = async {
+        let pipe = zmux_websocket::dial(
+            format!("ws://{addr}/zmux"),
+            &zmux_websocket::Options::default(),
+        )
+        .await
+        .map_err(|e| zmux::ConnectError::Io(std::sync::Arc::new(e)))?;
+        Session::start(pipe, zmux::Role::Client, Config::default()).await
+    }
     .await
     .unwrap();
     let server = listener.accept().await.unwrap();
     round_trip(&client, &server).await;
-    client.close().await;
+    client.close(zmux::VarInt::ZERO, b"").await;
     listener.close();
     serving.await.unwrap();
 }
@@ -685,16 +731,17 @@ async fn an_admission_decides_on_the_request_head() {
     request
         .headers_mut()
         .insert("x-pass", http::HeaderValue::from_static("1"));
-    let client = zmux_websocket::connect(
-        request,
-        &zmux_websocket::Options::default(),
-        Config::default(),
-    )
+    let client = async {
+        let pipe = zmux_websocket::dial(request, &zmux_websocket::Options::default())
+            .await
+            .map_err(|e| zmux::ConnectError::Io(std::sync::Arc::new(e)))?;
+        Session::start(pipe, zmux::Role::Client, Config::default()).await
+    }
     .await
     .unwrap();
     let server = listener.accept().await.unwrap();
     round_trip(&client, &server).await;
-    client.close().await;
+    client.close(zmux::VarInt::ZERO, b"").await;
     listener.close();
     serving.await.unwrap();
 }
@@ -728,8 +775,7 @@ async fn prefix_auth_in_a_cleartext_request_header_is_refused() {
             .await
             .is_err()
     );
-    let options =
-        zmux_websocket::Options::default().with_carrier_credential(std::sync::Arc::new(auth));
+    let options = zmux_websocket::Options::default().with_credential(std::sync::Arc::new(auth));
     assert_eq!(
         zmux_websocket::dial(format!("ws://{addr}/zmux").as_str(), &options)
             .await
@@ -857,17 +903,21 @@ async fn wss_with_the_feature() {
     let mut roots = rustls::RootCertStore::empty();
     roots.add(der).unwrap();
     let connector = zmux_websocket::tls_connector(roots);
-    let client = zmux_websocket::connect_tls(
-        url.as_str(),
-        &connector,
-        &zmux_websocket::Options::default(),
-        Config::default(),
-    )
+    let client = async {
+        let pipe = zmux_websocket::dial_tls(
+            url.as_str(),
+            &connector,
+            &zmux_websocket::Options::default(),
+        )
+        .await
+        .map_err(|e| zmux::ConnectError::Io(Arc::new(e)))?;
+        Session::start(pipe, zmux::Role::Client, Config::default()).await
+    }
     .await
     .unwrap();
     let server = listener.accept().await.unwrap();
     round_trip(&client, &server).await;
-    client.close().await;
+    client.close(zmux::VarInt::ZERO, b"").await;
     listener.close();
     serving.abort();
 }
@@ -889,7 +939,7 @@ async fn wss_without_the_feature_is_invalid_input() {
 mod close_delivery;
 use close_delivery::{close_delivery, lingering};
 
-/// N16 over WebSocket, through the adapter's `connect` and `serve`.
+/// Over WebSocket, through the adapter's `connect` and `serve`.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_close_is_delivered_with_its_code() {
     for (code, reason, slow) in [
@@ -898,11 +948,15 @@ async fn a_close_is_delivered_with_its_code() {
         (0x2a, &b"bye"[..], true),
     ] {
         let (addr, listener, serving) = server().await;
-        let client = zmux_websocket::connect(
-            format!("ws://{addr}/zmux"),
-            &zmux_websocket::Options::default(),
-            lingering(Config::default()),
-        )
+        let client = async {
+            let pipe = zmux_websocket::dial(
+                format!("ws://{addr}/zmux"),
+                &zmux_websocket::Options::default(),
+            )
+            .await
+            .map_err(|e| zmux::ConnectError::Io(std::sync::Arc::new(e)))?;
+            Session::start(pipe, zmux::Role::Client, lingering(Config::default())).await
+        }
         .await
         .unwrap();
         let server = listener.accept().await.unwrap();
@@ -975,11 +1029,15 @@ async fn a_deferred_decision_on_the_first_message_accepts_or_takes_over() {
     ));
 
     // A zmux client: accepted on its first record.
-    let client = zmux_websocket::connect(
-        format!("ws://{addr}/zmux"),
-        &zmux_websocket::Options::default(),
-        Config::default(),
-    )
+    let client = async {
+        let pipe = zmux_websocket::dial(
+            format!("ws://{addr}/zmux"),
+            &zmux_websocket::Options::default(),
+        )
+        .await
+        .map_err(|e| zmux::ConnectError::Io(Arc::new(e)))?;
+        Session::start(pipe, zmux::Role::Client, Config::default()).await
+    }
     .await
     .unwrap();
     let server = listener.accept().await.unwrap();
@@ -1020,7 +1078,7 @@ async fn a_deferred_decision_on_the_first_message_accepts_or_takes_over() {
     );
     let ip = std::net::IpAddr::from([127, 0, 0, 1]);
     assert_eq!(per_source.lock().unwrap()[&ip], 2);
-    client.close().await;
+    client.close(zmux::VarInt::ZERO, b"").await;
     listener.close();
     serving.await.unwrap();
 }
@@ -1313,4 +1371,107 @@ async fn deferred_upgrade_uses_the_peek_deadline_for_write_and_flush() {
         let stats = listener.stats().admission;
         assert_eq!((stats.peek_timed_out, stats.closed), (1, 0));
     }
+}
+
+/// An upgrade the listener has no memory for is refused at a limit, with an
+/// admission or without.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn an_upgrade_without_memory_is_refused() {
+    for listener in memory::exhausted() {
+        let tcp = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("ws://{}/zmux", tcp.local_addr().unwrap());
+        let options = zmux_websocket::Options::default();
+        let serving = tokio::spawn(zmux_websocket::serve(
+            listener.clone(),
+            tcp,
+            options.clone(),
+        ));
+        let client = async {
+            let pipe = zmux_websocket::dial(url, &options)
+                .await
+                .map_err(|e| zmux::ConnectError::Io(std::sync::Arc::new(e)))?;
+            Session::start(pipe, zmux::Role::Client, Config::default()).await
+        };
+        assert!(client.await.is_err());
+        memory::refused(&listener, 1).await;
+        listener.close();
+        serving.await.unwrap();
+    }
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn timer_reads_websocket_before_reactor_wake() {
+    use futures_util::SinkExt;
+    use std::task::{Context, Poll, Waker};
+
+    let tcp = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let url = format!("ws://{}/", tcp.local_addr().unwrap());
+    let options = zmux_websocket::Options::default().with_no_subprotocol(true);
+    let (pipe, mut server) = tokio::join!(zmux_websocket::dial(url, &options), async {
+        let (socket, _) = tcp.accept().await.unwrap();
+        socket.set_nodelay(true).unwrap();
+        tokio_tungstenite::accept_async(socket).await.unwrap()
+    });
+    let mut pipe = pipe.unwrap();
+    let mut buf = Vec::new();
+    let mut read = std::pin::pin!(pipe.read_handshake(&mut buf));
+    let mut cx = Context::from_waker(Waker::noop());
+    assert!(read.as_mut().poll(&mut cx).is_pending());
+    server
+        .send(Message::binary(b"reply".to_vec()))
+        .await
+        .unwrap();
+    assert!(read.as_mut().poll(&mut cx).is_pending());
+    assert!(matches!(
+        zmux::__private::with_timer_input(|| read.as_mut().poll(&mut cx)),
+        Poll::Ready(Ok(5))
+    ));
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn timer_reads_wss_server_before_reactor_wake() {
+    use futures_util::SinkExt;
+    use std::task::{Context, Poll, Waker};
+    use zmux_rustls::TlsConnection;
+    let (acceptor, connector) = tls_pair();
+    let listener = Listener::new(Config::default(), ListenerConfig::default()).unwrap();
+    let tcp = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = tcp.local_addr().unwrap();
+    let (mut pipe, mut peer) = tokio::join!(
+        async {
+            let (socket, addr) = tcp.accept().await.unwrap();
+            let entry = listener.adapter().enter(addr, None).unwrap();
+            let tls = TlsConnection::new(acceptor.accept(socket).await.unwrap());
+            let opts = zmux_websocket::Options::default().with_no_subprotocol(true);
+            let upgrade = zmux_websocket::accept(tls, entry, TlsConnection::info, &listener, &opts)
+                .await
+                .unwrap();
+            let zmux_websocket::Upgrade::Upgraded(up) = upgrade else {
+                panic!("upgrade failed")
+            };
+            up.admit().await.unwrap().0
+        },
+        async {
+            let socket = TcpStream::connect(addr).await.unwrap();
+            socket.set_nodelay(true).unwrap();
+            let name = rustls::pki_types::ServerName::try_from("localhost").unwrap();
+            let tls = connector.connect(name, socket).await.unwrap();
+            tokio_tungstenite::client_async("wss://localhost/zmux", tls)
+                .await
+                .unwrap()
+                .0
+        }
+    );
+    let mut buf = Vec::new();
+    let mut read = std::pin::pin!(pipe.read_handshake(&mut buf));
+    let mut cx = Context::from_waker(Waker::noop());
+    assert!(read.as_mut().poll(&mut cx).is_pending());
+    peer.send(Message::binary(b"reply".to_vec())).await.unwrap();
+    assert!(read.as_mut().poll(&mut cx).is_pending());
+    assert!(matches!(
+        zmux::__private::with_timer_input(|| read.as_mut().poll(&mut cx)),
+        Poll::Ready(Ok(5))
+    ));
 }

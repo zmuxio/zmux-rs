@@ -67,12 +67,17 @@ async fn server(addr: &str, tls: bool) {
 }
 
 async fn client(kind: &str, addr: &str, key: &[u8]) {
-    let options = Options::default().with_carrier_credential(Arc::new(common::auth(key)));
+    let options = Options::default().with_credential(Arc::new(common::auth(key)));
     let config = zmux::Config::default();
     let session = match kind {
-        "stream" => zmux_http::connect_http1(addr, &options, config)
-            .await
-            .map_err(std::io::Error::from),
+        "stream" => async {
+            let pipe = zmux_http::dial_http1(addr, &options)
+                .await
+                .map_err(|e| zmux::ConnectError::Io(Arc::new(e)))?;
+            Session::start(pipe, zmux::Role::Client, config).await
+        }
+        .await
+        .map_err(std::io::Error::from),
         "split" => {
             let address = addr.to_owned();
             let pipe = zmux_http::dial_http1_split_with(
@@ -85,26 +90,42 @@ async fn client(kind: &str, addr: &str, key: &[u8]) {
             )
             .await;
             match pipe {
-                Ok(pipe) => Session::connect(pipe, config)
+                Ok(pipe) => Session::start(pipe, zmux::Role::Client, config)
                     .await
                     .map_err(std::io::Error::from),
                 Err(e) => Err(e),
             }
         }
-        "stream2" => match Http2Connection::connect(addr, options).await {
-            Ok(h2) => h2
-                .connect_session(config)
+        "stream2" => match Http2Connection::dial(addr, options).await {
+            Ok(h2) => async {
+                Session::start(
+                    h2.open_pipe(&zmux::DialRequest::bidi())
+                        .await
+                        .map_err(|e| zmux::ConnectError::Io(Arc::new(e)))?,
+                    zmux::Role::Client,
+                    config,
+                )
                 .await
-                .map_err(std::io::Error::from),
+            }
+            .await
+            .map_err(std::io::Error::from),
             Err(e) => Err(e),
         },
         "split2" => match tls_conn(addr, b"h2").await {
             Ok(tls) => {
                 match Http2Connection::handshake(tls, addr, options.with_https(true)).await {
-                    Ok(h2) => h2
-                        .connect_split_session(config)
+                    Ok(h2) => async {
+                        Session::start(
+                            h2.open_split()
+                                .await
+                                .map_err(|e| zmux::ConnectError::Io(Arc::new(e)))?,
+                            zmux::Role::Client,
+                            config,
+                        )
                         .await
-                        .map_err(std::io::Error::from),
+                    }
+                    .await
+                    .map_err(std::io::Error::from),
                     Err(e) => Err(e),
                 }
             }
@@ -123,7 +144,7 @@ async fn client(kind: &str, addr: &str, key: &[u8]) {
         Ok(got) => println!("OK {got}"),
         Err(e) => println!("REFUSED {e}"),
     }
-    session.close().await;
+    session.close(zmux::VarInt::ZERO, b"").await;
 }
 
 async fn mp_server(addr: &str, tls: bool) {
@@ -185,7 +206,7 @@ async fn ws_h2(addr: &str) -> std::io::Result<zmux::PipeIo> {
         .header("sec-websocket-version", "13")
         .header(
             "sec-websocket-protocol",
-            String::from_utf8_lossy(zmux::proto::ident::DEFAULT_ALPN).as_ref(),
+            String::from_utf8_lossy(zmux::__private::ident::DEFAULT_ALPN).as_ref(),
         )
         .body(zmux_http::PipeBody::empty())
         .map_err(std::io::Error::other)?;
@@ -227,10 +248,10 @@ async fn mp_client(kind: &str, addr: &str) {
         )
     };
     let dial = async || match &h2 {
-        Some(h2) => h2.open_pipe().await,
+        Some(h2) => h2.open_pipe(&zmux::DialRequest::bidi()).await,
         None => zmux_http::dial_http1_over(tls_conn(addr, b"http/1.1").await?, addr, &https).await,
     };
-    let session = Session::connect(dial().await.expect("dial"), config)
+    let session = Session::start(dial().await.expect("dial"), zmux::Role::Client, config)
         .await
         .expect("session");
     println!("OK {}", common::ping(&session).await.expect("ping"));
@@ -271,7 +292,7 @@ async fn mp_client(kind: &str, addr: &str) {
         Ok(got) => println!("OK {got}"),
         Err(e) => println!("ERROR {e}"),
     }
-    session.close().await;
+    session.close(zmux::VarInt::ZERO, b"").await;
 }
 
 /// Joins `io` in `mode`; `None` when a refused join holds joins back.
@@ -290,7 +311,7 @@ async fn join(
         Err(e) => return Some(Err(e.to_string())),
     };
 
-    let mut request = ChangeRequest::new(session.capacity(), Duration::from_secs(30));
+    let mut request = ChangeRequest::new(&session.membership().capacity(), Duration::from_secs(30));
     request.add.push(MemberSpec {
         candidate: None,
         attachments: vec![AttachmentSpec::new(
@@ -298,7 +319,7 @@ async fn join(
             zmux::PipeOptions::default().with_record_mode(mode),
         )],
     });
-    let change = match session.begin_change(request) {
+    let change = match session.membership().begin_change(request) {
         Ok(change) => change,
         Err(ChangeError::Capacity) => return None,
         Err(error) => return Some(Err(error.to_string())),
@@ -332,9 +353,13 @@ async fn join(
 /// the contract.
 #[must_use]
 pub fn mp_config() -> zmux::Config {
-    let mut c = zmux::Config::multipath(zmux::PipeAuth::psk([7u8; 32]).with_end_to_end());
-    c.session_policy.limits.steady_attachments = 4;
-    c.allow_record_mode = Some(zmux::AllowRecordMode::new(|c, mode, _| {
+    let mut c = zmux::Config::multipath(zmux::PipeAuth {
+        psk: Some(zmux::JoinSecret::new([7u8; 32])),
+        end_to_end: true,
+        ..Default::default()
+    });
+    c.multipath.steady_attachments = 4;
+    c.security.allow_record_mode = Some(zmux::AllowRecordMode::new(|c, mode, _| {
         mode == zmux::RecordMode::Sealed
             || mode == zmux::RecordMode::Bound && c.secure && c.has_exporter
     }));
@@ -358,7 +383,7 @@ pub async fn echo_all(session: Session) {
             let _ = send.finish();
         }
         println!("SESSION {}", String::from_utf8_lossy(&data));
-        for s in session.pipe_stats() {
+        for s in session.observation().pipe_stats() {
             if s.pipe != zmux::PipeId::new(0) {
                 println!("MODE {}", mode_name(s.record_mode));
             }

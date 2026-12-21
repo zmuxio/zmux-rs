@@ -11,12 +11,16 @@
 use std::sync::LazyLock;
 
 use proptest::prelude::*;
-use zmux::proto::frame::{Frame, Frames};
-use zmux::proto::ident::{Classifier, Verdict};
-use zmux::proto::params::TransportParameters;
-use zmux::proto::payload::{Flow, WirePreamble};
-use zmux::proto::record::{Event, RecordReader};
-use zmux::proto::{Error, Gates, TransportErrorCode, oob, varint};
+use zmux::__private::error::Error;
+use zmux::__private::frame::Gates;
+use zmux::__private::frame::{Frame, Frames};
+use zmux::__private::ident::{Classifier, Verdict};
+use zmux::__private::oob;
+use zmux::__private::params::TransportParameters;
+use zmux::__private::payload::{Flow, WirePreamble};
+use zmux::__private::record::{Event, RecordReader};
+use zmux::__private::varint;
+use zmux::TransportErrorCode;
 
 use crate::support::{hex, read, read_ndjson};
 

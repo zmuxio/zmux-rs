@@ -38,14 +38,14 @@ impl TransportParameters {
 
 impl Config {
     pub(super) fn local_stream_windows(&self) -> [u64; 3] {
-        self.hooks.transport_parameters.as_ref().map_or(
-            [self.initial_stream_receive_window; 3],
+        self.replay_parameters().map_or(
+            [self.windows.initial_stream_receive_window; 3],
             TransportParameters::stream_windows,
         )
     }
 
     pub(super) fn local_frame_limits(&self) -> (bool, u32) {
-        self.hooks.transport_parameters.as_ref().map_or_else(
+        self.replay_parameters().map_or_else(
             || {
                 (
                     true,
@@ -150,19 +150,19 @@ impl TpValues {
     /// ([`Config::transport_parameters`], whose test hook's parameters
     /// stand for all of them when set) with the session's own `own`.
     pub(super) fn local(config: &Config, own: &LocalTp) -> Self {
-        if let Some(tp) = &config.hooks.transport_parameters {
+        if let Some(tp) = config.replay_parameters() {
             let mut values = Self::of(tp);
             values.streams_bidi = own.receive_streams[super::BIDI];
             return values;
         }
         let (reset_stream_at, max_datagram_frame_size) = config.local_frame_limits();
-        let window = config.initial_stream_receive_window;
+        let window = config.windows.initial_stream_receive_window;
         Self {
             window_bidi_local: window,
             window_bidi_remote: window,
             window_uni: window,
             streams_bidi: own.receive_streams[super::BIDI],
-            max_idle_timeout: config.max_idle_timeout,
+            max_idle_timeout: config.timeouts.max_idle_timeout,
             role_nonce: own.role_nonce,
             multipath: own.multipath.as_ref().map(MultipathValues::of),
             lane_key: Some(own.lane_key),
@@ -170,7 +170,7 @@ impl TpValues {
             max_datagram_frame_size,
             preamble: narrow(config.preamble_limit()),
             ack_threshold: narrow(DEFAULT_ACK_THRESHOLD),
-            max_lanes: narrow(config.max_lanes.get()),
+            max_lanes: narrow(config.multipath.max_lanes.get()),
             max_ack_delay: u16::try_from(DEFAULT_MAX_ACK_DELAY_MS).unwrap_or(u16::MAX),
             reset_stream_at,
             pipe_ack: true,
@@ -257,11 +257,14 @@ mod tests {
         for (mp, datagrams, window) in [(false, false, 256 * 1024), (true, true, 1000)] {
             let mut c = Config::default();
             if mp {
-                c.session_policy.limits.steady_attachments = 4;
-                c.pipe_auth = super::super::PipeAuth::psk([7; 32]);
+                c.multipath.steady_attachments = 4;
+                c.multipath.pipe_auth = super::super::PipeAuth {
+                    psk: Some(crate::JoinSecret::new([7; 32])),
+                    ..Default::default()
+                };
             }
             c.enable_datagrams = datagrams;
-            c.initial_stream_receive_window = window;
+            c.windows.initial_stream_receive_window = window;
             let tp = c.transport_parameters(Some(5), [1; 16], [2; 16]);
             let own = LocalTp::of(&tp);
             assert_eq!(TpValues::local(&c, &own), TpValues::of(&tp));

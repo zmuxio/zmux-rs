@@ -59,12 +59,12 @@ impl Hop {
 
     /// A's leg, R's inbound and outbound legs and B's leg, all open.
     async fn legs(&self) -> (Leg, Leg, Leg, Leg) {
-        let a = self.a.open_bi().await.unwrap();
+        let a = self.a.open_bi(None).await.unwrap();
         a.0.pin_id().unwrap();
         let ra = watchdog(10, "R accepts", self.ra.accept_bi())
             .await
             .unwrap();
-        let rb = self.rb.open_bi().await.unwrap();
+        let rb = self.rb.open_bi(None).await.unwrap();
         rb.0.pin_id().unwrap();
         let b = watchdog(10, "B accepts", self.b.accept_bi()).await.unwrap();
         (a, ra, rb, b)
@@ -283,7 +283,7 @@ fn p_return_waits_for_the_observer_and_holds_no_session_lock() {
             .await
             .unwrap();
         // The observer is blocked: the same sessions still carry a stream.
-        let (mut s, mut r) = hop.a.open_bi().await.unwrap();
+        let (mut s, mut r) = hop.a.open_bi(None).await.unwrap();
         s.write_all(b"ping").await.unwrap();
         let (mut fs, mut fr) = watchdog(10, "R accepts", hop.ra.accept_bi()).await.unwrap();
         assert_eq!(read_exact(&mut fr, 4).await, b"ping");
@@ -315,20 +315,35 @@ fn p_capsule_fallback_counts_payload_once_as_datagrams() {
             o.max_packet_payload = 2000;
         });
         let relay = tokio::spawn(async move { splice_packets(ra, rb, opts).await.unwrap() });
-        let mut p = PacketStream::new(a, ar);
-        let mut q = PacketStream::new(bw, br);
-        p.send(Bytes::from(vec![9; 3000])).await.unwrap();
+        let mut p = PacketStream::wrap(a, ar, zmux::helpers::PacketOptions::default());
+        let mut q = PacketStream::wrap(bw, br, zmux::helpers::PacketOptions::default());
+        p.send_packet(
+            0,
+            Bytes::from(vec![9; 3000]),
+            zmux::DatagramSendOptions::default(),
+        )
+        .await
+        .unwrap();
         for i in 0..3u8 {
-            p.send(Bytes::from(vec![i; 1000])).await.unwrap();
+            p.send_packet(
+                0,
+                Bytes::from(vec![i; 1000]),
+                zmux::DatagramSendOptions::default(),
+            )
+            .await
+            .unwrap();
         }
         for i in 0..3u8 {
-            let got = watchdog(10, "packet", q.recv()).await.unwrap().unwrap();
+            let got = watchdog(10, "packet", q.receive_packet())
+                .await
+                .unwrap()
+                .unwrap();
             assert_eq!(got.payload, Bytes::from(vec![i; 1000]));
         }
         p.close().await.unwrap();
-        assert_eq!(watchdog(10, "end", q.recv()).await, Ok(None));
+        assert_eq!(watchdog(10, "end", q.receive_packet()).await, Ok(None));
         q.close().await.unwrap();
-        assert_eq!(watchdog(10, "end", p.recv()).await, Ok(None));
+        assert_eq!(watchdog(10, "end", p.receive_packet()).await, Ok(None));
         let r = watchdog(10, "relay", relay).await.unwrap();
         let ab = &r.a_to_b;
         assert_eq!(
@@ -435,7 +450,7 @@ fn p_order_and_event_detach_in_the_controlled_relay() {
                 panic!("the A to B event observer fails");
             }
         }));
-        let (control, run) = zmux::helpers::controlled_splice(ra, rb, opts).unwrap();
+        let (control, run) = zmux::helpers::start_splice(ra, rb, opts).unwrap();
         let relay = tokio::spawn(run);
         control
             .a_to_b
@@ -475,31 +490,35 @@ fn a_reinjected_copy_counts_once() {
     const PREFIX: [u8; 1024] = [7; 1024];
     paused(async {
         let mut mp = Config::default();
-        mp.session_policy.limits.steady_attachments = 4;
-        mp.pipe_auth = PipeAuth::psk(*b"progress-psk----0123456789abcdef").with_end_to_end();
+        mp.multipath.steady_attachments = 4;
+        mp.multipath.pipe_auth = PipeAuth {
+            psk: Some(zmux::JoinSecret::new(*b"progress-psk----0123456789abcdef")),
+            end_to_end: true,
+            ..Default::default()
+        };
         let listener = Listener::new(mp.clone(), ListenerConfig::default()).unwrap();
         let ((x, cut), (y, primary_acks)) = duplex(1 << 16);
         let l = listener.clone();
         tokio::spawn(async move { l.handle_pipe(y, PipeHint::default()).await });
-        let rb = Session::connect(x, mp).await.unwrap();
+        let rb = Session::start(x, zmux::Role::Client, mp).await.unwrap();
         let primary = rb.pipe(PipeId::new(0)).unwrap();
         let b = watchdog(10, "accept", listener.accept()).await.unwrap();
         let ((x, _), (y, backup_acks)) = duplex(1 << 16);
         let l = listener.clone();
         tokio::spawn(async move { l.handle_pipe(y, PipeHint::default()).await });
         let backup = rb
-            .test_begin_join(x, PipeOptions::default().with_send_standby(true))
+            .test_begin_join(x, &PipeOptions::default().with_send_standby(true))
             .unwrap();
-        watchdog(10, "backup attached", backup.attached())
+        watchdog(10, "backup attached", backup.wait_attached())
             .await
             .unwrap();
 
         let ((x, _), (y, _)) = duplex(1 << 20);
         let (a, ra) = connect(x, y, config(false), config(false)).await;
-        let (mut aw, _ar) = a.open_bi().await.unwrap();
+        let (mut aw, _ar) = a.open_bi(None).await.unwrap();
         aw.pin_id().unwrap();
         let inbound = watchdog(10, "R accepts", ra.accept_bi()).await.unwrap();
-        let outbound = rb.open_bi().await.unwrap();
+        let outbound = rb.open_bi(None).await.unwrap();
         outbound.0.pin_id().unwrap();
         let (mut bw, mut br) = watchdog(10, "B accepts", b.accept_bi()).await.unwrap();
         let log = Log::default();
@@ -591,7 +610,7 @@ fn p_order_fin_and_final_before_return_in_the_controlled_relay() {
                 o.lock().unwrap().push(format!("finished {route:?}"));
             }
         }));
-        let (_control, run) = zmux::helpers::controlled_splice(ra, rb, opts).unwrap();
+        let (_control, run) = zmux::helpers::start_splice(ra, rb, opts).unwrap();
         let relay = tokio::spawn(run);
         for piece in [&b"one"[..], b"two", b"three"] {
             a.write_all(piece).await.unwrap();

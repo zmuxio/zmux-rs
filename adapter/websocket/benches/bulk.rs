@@ -49,11 +49,15 @@ async fn pair() -> (Session, Session) {
         tcp,
         zmux_websocket::Options::default(),
     ));
-    let c = zmux_websocket::connect(
-        format!("ws://{addr}/zmux"),
-        &zmux_websocket::Options::default(),
-        Config::default(),
-    )
+    let c = async {
+        let pipe = zmux_websocket::dial(
+            format!("ws://{addr}/zmux"),
+            &zmux_websocket::Options::default(),
+        )
+        .await
+        .map_err(|e| zmux::ConnectError::Io(std::sync::Arc::new(e)))?;
+        Session::start(pipe, zmux::Role::Client, Config::default()).await
+    }
     .await
     .unwrap();
     let s = listener.accept().await.unwrap();
@@ -76,7 +80,7 @@ async fn bulk(client: Session, server: Session, zero_copy: bool) {
         }
         (n, server)
     });
-    let mut s = client.open_uni().await.unwrap();
+    let mut s = client.open_uni(None).await.unwrap();
     let data = vec![1u8; 64 * 1024];
     let chunk = Chunk::from(data.clone());
     let (mut sent, mut t, mut allocs, mut records) = (0u64, Instant::now(), 0, 0);

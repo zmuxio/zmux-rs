@@ -47,7 +47,7 @@ async fn echo(client: &Session, server: &Session) {
         send.write_all(&data).await.unwrap();
         send.finish().unwrap();
     });
-    let (mut send, mut recv) = client.open_bi().await.unwrap();
+    let (mut send, mut recv) = client.open_bi(None).await.unwrap();
     let data: Vec<u8> = (0..(64 << 10))
         .map(|i| u8::try_from(i % 251).unwrap())
         .collect();
@@ -62,8 +62,12 @@ async fn echo(client: &Session, server: &Session) {
 /// configuration allows only on a carrier declared secure.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_bound_join_over_wss() {
-    let mut config = Config::multipath(PipeAuth::exporter().with_end_to_end());
-    config.allow_record_mode = Some(zmux::AllowRecordMode::new(|c, mode, _| {
+    let mut config = Config::multipath(PipeAuth {
+        exporter: true,
+        end_to_end: true,
+        ..Default::default()
+    });
+    config.security.allow_record_mode = Some(zmux::AllowRecordMode::new(|c, mode, _| {
         mode != zmux::RecordMode::Bound || c.secure
     }));
     let (acceptor, connector) = tls();
@@ -78,13 +82,22 @@ async fn a_bound_join_over_wss() {
     ));
     let url = format!("wss://localhost:{port}/zmux");
     let options = zmux_websocket::Options::default();
-    let cs = zmux_websocket::connect_tls(url.as_str(), &connector, &options, config)
-        .await
-        .unwrap();
+    let cs = async {
+        let pipe = zmux_websocket::dial_tls(url.as_str(), &connector, &options)
+            .await
+            .map_err(|e| zmux::ConnectError::Io(Arc::new(e)))?;
+        Session::start(pipe, zmux::Role::Client, config).await
+    }
+    .await
+    .unwrap();
     let ss = listener.accept().await.unwrap();
     assert_eq!(
-        cs.export_keying_material("app", b"", 16).unwrap(),
-        ss.export_keying_material("app", b"", 16).unwrap()
+        cs.security()
+            .export_keying_material("app", b"", 16)
+            .unwrap(),
+        ss.security()
+            .export_keying_material("app", b"", 16)
+            .unwrap()
     );
     let io = zmux_websocket::dial_tls(url.as_str(), &connector, &options)
         .await
@@ -92,15 +105,15 @@ async fn a_bound_join_over_wss() {
     let pipe = cs
         .test_begin_join(
             io,
-            PipeOptions::new().with_record_mode(zmux::RecordMode::Bound),
+            &PipeOptions::new().with_record_mode(zmux::RecordMode::Bound),
         )
         .unwrap();
-    tokio::time::timeout(Duration::from_secs(10), pipe.joined())
+    tokio::time::timeout(Duration::from_secs(10), pipe.wait_joined())
         .await
         .expect("joined in time")
         .unwrap();
     echo(&cs, &ss).await;
-    cs.close().await;
+    cs.close(zmux::VarInt::ZERO, b"").await;
     listener.close();
     serving.await.unwrap();
 }
@@ -175,11 +188,15 @@ fn redirect_error(e: &std::io::Error) -> &zmux_websocket::RedirectError {
 async fn a_same_host_redirect_is_followed() {
     let (backend, listener, serving) = ws_server().await;
     let (addr, count, front) = front(backend, &[("/old", "/zmux")]).await;
-    let cs = zmux_websocket::connect(
-        format!("ws://{addr}/old"),
-        &zmux_websocket::Options::default(),
-        Config::default(),
-    )
+    let cs = async {
+        let pipe = zmux_websocket::dial(
+            format!("ws://{addr}/old"),
+            &zmux_websocket::Options::default(),
+        )
+        .await
+        .map_err(|e| zmux::ConnectError::Io(Arc::new(e)))?;
+        Session::start(pipe, zmux::Role::Client, Config::default()).await
+    }
     .await
     .unwrap();
     let ss = listener.accept().await.unwrap();
@@ -191,7 +208,7 @@ async fn a_same_host_redirect_is_followed() {
         .await
         .unwrap_err();
     assert_eq!(redirect_error(&e).reason, "too many redirects");
-    cs.close().await;
+    cs.close(zmux::VarInt::ZERO, b"").await;
     front.abort();
     serving.abort();
 }
@@ -262,13 +279,26 @@ async fn a_candidate_starts_at_the_redirected_url() {
     );
     let mut sessions = Vec::new();
     for _ in 0..2 {
-        let io = candidate.dial().await.unwrap();
-        let (cs, ss) = tokio::join!(Session::connect(io, Config::default()), listener.accept());
+        let io = candidate
+            .opener()
+            .open(zmux::OpenRequest::bootstrap(
+                zmux::AttemptId(1),
+                std::time::Instant::now() + zmux::DEFAULT_HANDSHAKE_TIMEOUT,
+                None,
+            ))
+            .await
+            .carriers
+            .pop()
+            .unwrap();
+        let (cs, ss) = tokio::join!(
+            Session::start(io, zmux::Role::Client, Config::default()),
+            listener.accept()
+        );
         sessions.push((cs.unwrap(), ss.unwrap()));
     }
     assert_eq!(count.load(Ordering::SeqCst), 1);
     for (cs, _) in &sessions {
-        cs.close().await;
+        cs.close(zmux::VarInt::ZERO, b"").await;
     }
     front.abort();
     serving.abort();
@@ -280,7 +310,7 @@ async fn a_candidate_starts_at_the_redirected_url() {
 async fn a_carrier_mode_caches_the_redirected_url() {
     let (backend, listener, serving) = ws_server().await;
     let (addr, count, front) = front(backend, &[("/old", "/zmux")]).await;
-    let cache = zmux::CarrierCache::default();
+    let cache = zmux::control::CarrierCache::default();
     let mut sessions = Vec::new();
     for index in 0..2 {
         let candidate = zmux_websocket::candidate(
@@ -288,13 +318,13 @@ async fn a_carrier_mode_caches_the_redirected_url() {
             &format!("ws://{addr}/old"),
             &zmux_websocket::Options::default(),
         )
-        .with_identity("redirect", "server");
+        .with_cache_key("server");
         let mut options =
-            zmux::ControllerOptions::new(format!("ws-redirect-{index}"), vec![candidate]);
+            zmux::control::ControllerOptions::new(format!("ws-redirect-{index}"), vec![candidate]);
         options.cache = Some(cache.clone());
-        let controller = zmux::SessionController::new(options).unwrap();
+        let controller = zmux::control::SessionController::new(options).unwrap();
         let (client, peer) = tokio::join!(
-            controller.open(Config::default(), zmux::SessionTarget::default()),
+            controller.open(Config::default(), zmux::control::SessionTarget::default()),
             listener.accept()
         );
         let (client, control) = client.unwrap();
@@ -307,7 +337,7 @@ async fn a_carrier_mode_caches_the_redirected_url() {
     // The second candidate started at the cached URL: one redirect in all.
     assert_eq!(count.load(Ordering::SeqCst), 1);
     for (cs, _) in &sessions {
-        cs.close().await;
+        cs.close(zmux::VarInt::ZERO, b"").await;
     }
     front.abort();
     serving.abort();

@@ -12,7 +12,7 @@ mod budgets;
 mod mp_net;
 
 use mp_net::{A, B, MpNet};
-use zmux::proto::session::{Config, PipeAuth, PipeOptions, State};
+use zmux::__private::session::{Config, PipeAuth, PipeOptions, State};
 use zmux::shaping::{
     Balance, Budget, Caps, Effects, Event, EventKind, Factory, Injection, InjectionAmount,
     Placement, ShapedPipe, Shaper,
@@ -71,16 +71,20 @@ fn budget(initial: u64) -> Budget {
 
 fn config() -> Config {
     let mut c = Config::default();
-    c.session_policy.limits.steady_attachments = 4;
-    c.pipe_auth = PipeAuth::psk(*b"0123456789abcdef0123456789abcdef").with_end_to_end();
-    c.max_idle_timeout = None;
-    c.resume_timeout = Some(Duration::from_secs(60));
+    c.multipath.steady_attachments = 4;
+    c.multipath.pipe_auth = PipeAuth {
+        psk: Some(zmux::JoinSecret::new(*b"0123456789abcdef0123456789abcdef")),
+        end_to_end: true,
+        ..Default::default()
+    };
+    c.timeouts.max_idle_timeout = None;
+    c.multipath.resume_timeout = Some(Duration::from_secs(60));
     let mut limits = zmux::shaping::Limits::default();
     budgets::local_cover(
         &mut limits,
         Balance::new(1 << 40, 1 << 40).with_per_sec(1 << 40),
     );
-    c.shaping_limits = Some(Box::new(limits));
+    c.shaping.limits = Some(Box::new(limits));
     c
 }
 

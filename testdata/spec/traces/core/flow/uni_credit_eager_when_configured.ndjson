@@ -6,5 +6,5 @@
 {"step": 5, "op": "peer_send", "pipe": 0, "records": [[{"type": "STREAM", "id": 2, "off": 0, "data": "006561726c79", "fin": true}]], "hex": "090b0206006561726c79"}
 {"step": 6, "op": "expect_open"}
 {"step": 7, "op": "api", "call": "accept_uni", "args": {}, "bind": "u", "expect": {"stream": 2}}
-{"step": 8, "op": "api", "call": "read", "args": {"stream": "u", "max": 10}, "expect": {"data": "6561726c79", "fin": true}}
-{"step": 9, "op": "expect_no_frames", "pipe": 0, "types": ["MAX_STREAMS"]}
+{"step": 8, "op": "expect_no_frames", "pipe": 0, "types": ["MAX_STREAMS"]}
+{"step": 9, "op": "api", "call": "read", "args": {"stream": "u", "max": 10}, "expect": {"data": "6561726c79", "fin": true}}

@@ -33,7 +33,7 @@ async fn a_later_session_config_is_awaited() {
     limits.session_config = Some(SessionConfigFn::new_async(move |c| {
         a.fetch_add(1, Ordering::Relaxed);
         async move {
-            assert!(c.peer.is_some());
+            assert!(c.carrier.info.peer.is_some());
             tokio::task::yield_now().await;
             Ok(None)
         }
@@ -42,7 +42,7 @@ async fn a_later_session_config_is_awaited() {
     let tcp = TcpStream::connect(&addr).await.unwrap();
     let session = tokio::time::timeout(
         LIMIT,
-        zmux::Session::connect(PipeIo::from_tcp(tcp), Config::default()),
+        zmux::Session::start(PipeIo::from_tcp(tcp), zmux::Role::Client, Config::default()),
     )
     .await
     .unwrap()
@@ -59,21 +59,22 @@ async fn a_later_session_config_is_awaited() {
 }
 
 #[tokio::test]
-async fn a_session_config_past_the_handshake_deadline_rejects() {
+async fn a_session_config_past_the_handshake_deadline_times_out() {
     tokio::time::timeout(LIMIT, async {
         let wait = Duration::from_secs(90);
         let (clock, domain) = ManualClock::domain(Duration::from_secs(120));
         let mut timers = clock.registrations();
         let deadline = domain.now() + wait;
         let mut limits = ListenerConfig::default();
-        limits.handshake_timeout = wait;
+        limits.limits.handshake_timeout = Some(wait);
         limits.session_config = Some(SessionConfigFn::new_async(|_| std::future::pending()));
         let mut config = Config::default();
-        config.clock_domain = domain;
+        config.runtime.clock_domain = domain;
         let listener = Listener::new(config, limits).unwrap();
         let (client, server) = tokio::io::duplex(64 * 1024);
-        let client = tokio::spawn(zmux::Session::connect(
+        let client = tokio::spawn(zmux::Session::start(
             PipeIo::new(client),
+            zmux::Role::Client,
             Config::default(),
         ));
         let accepting = listener.clone();
@@ -85,9 +86,12 @@ async fn a_session_config_past_the_handshake_deadline_rejects() {
         // The first-record read can also register before the client writes.
         while timers.recv().await.unwrap() != deadline {}
         clock.advance(wait);
-        assert_eq!(handled.await.unwrap(), Err(HandleError::Rejected));
-        assert!(client.await.unwrap().is_err());
-        assert_eq!(listener.stats().rejected, 1);
+        assert_eq!(handled.await.unwrap(), Err(HandleError::TimedOut));
+        // The client holds the parameters, so it may have established already.
+        if let Ok(session) = client.await.unwrap() {
+            session.closing().await;
+        }
+        assert_eq!(listener.stats().timed_out, 1);
         listener.close();
     })
     .await
@@ -102,11 +106,11 @@ async fn events_report_a_session_from_start_to_end() {
     let events = client.events();
     let (listener, addr) = serve(Config::default(), ListenerConfig::default()).await;
     let tcp = TcpStream::connect(&addr).await.unwrap();
-    let session = zmux::Session::connect(PipeIo::from_tcp(tcp), client.clone())
+    let session = zmux::Session::start(PipeIo::from_tcp(tcp), zmux::Role::Client, client.clone())
         .await
         .unwrap();
     let tcp = TcpStream::connect(&addr).await.unwrap();
-    let other = zmux::Session::connect(PipeIo::from_tcp(tcp), client)
+    let other = zmux::Session::start(PipeIo::from_tcp(tcp), zmux::Role::Client, client)
         .await
         .unwrap();
     assert_ne!(session.id(), other.id());
@@ -123,7 +127,7 @@ async fn events_report_a_session_from_start_to_end() {
     let established = |e: &HostEvent| matches!(e, HostEvent::Trace { session, record: TraceRecord::Established } if *session == id);
     while !established(&next(&events).await) {}
     while !established(&next(&first).await) {}
-    let () = session.close().await;
+    let () = session.close(zmux::VarInt::ZERO, b"").await;
     let closed = |e: &HostEvent| matches!(e, HostEvent::Trace { session, record: TraceRecord::Closed(_) } if *session == id);
     while !closed(&next(&events).await) {}
     // Closed by the reader: nothing more, at once.
@@ -163,13 +167,13 @@ async fn an_exporter_answering_later_gives_the_session_secret_input() {
         true
     });
     let (client, server) = tokio::join!(
-        zmux::Session::connect(later, Config::default()),
-        zmux::Session::accept(now, Config::default())
+        zmux::Session::start(later, zmux::Role::Client, Config::default()),
+        zmux::Session::start(now, zmux::Role::Server, Config::default())
     );
     let (client, server) = (client.unwrap(), server.unwrap());
     // Both read the same exporter input: the session is established and
     // carries streams.
-    let (mut send, _) = client.open_bi().await.unwrap();
+    let (mut send, _) = client.open_bi(None).await.unwrap();
     send.write_all(b"hi").await.unwrap();
     let (_, mut recv) = server.accept_bi().await.unwrap();
     let mut buf = [0u8; 2];
@@ -190,15 +194,16 @@ async fn a_later_reject_policy_ends_with_close_or_timeout() {
             let mut timers = clock.registrations();
             let deadline = domain.now() + wait;
             let mut config = Config::default();
-            config.clock_domain = domain;
+            config.runtime.clock_domain = domain;
             let mut limits = ListenerConfig::default();
-            limits.handshake_timeout = wait;
+            limits.limits.handshake_timeout = Some(wait);
             limits.on_reject = Some(zmux::OnReject::new_async(|_| std::future::pending()));
+            limits.inbound_transform = Some(zmux::InboundTransform::new(|pipe, _: &PipeHint| {
+                let error = zmux::RejectError::new(Some(1), None, "auth");
+                std::future::ready(Err(zmux::__private::listener::Refused::error(error, pipe)))
+            }));
             let listener = Listener::new(config, limits).unwrap();
-            let (mut client, server) = tokio::io::duplex(64);
-            tokio::io::AsyncWriteExt::write_all(&mut client, &[0xff; 64])
-                .await
-                .unwrap();
+            let (_client, server) = tokio::io::duplex(64);
             let accepting = listener.clone();
             let handled = tokio::spawn(async move {
                 accepting

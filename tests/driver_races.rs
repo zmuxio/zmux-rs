@@ -103,7 +103,7 @@ fn serve(server: Session) -> tokio::task::JoinHandle<()> {
 
 /// Writes `len` bytes and reads them back in full.
 async fn echo_once(session: &Session, len: usize, seed: u8) {
-    let (mut send, mut recv) = session.open_bi().await.expect("open");
+    let (mut send, mut recv) = session.open_bi(None).await.expect("open");
     let data: Vec<u8> = (0..len).map(|i| (i as u8).wrapping_add(seed)).collect();
     let w = {
         let data = data.clone();
@@ -124,7 +124,8 @@ async fn random_op(session: &Session, rng: &mut Rng, kept: &mut Vec<(SendStream,
     match rng.below(9) {
         0 => {
             // Open, write, read some of the echo; each step cancellable.
-            if let Poll::Ready(Ok((mut send, mut recv))) = poll_once(pin!(session.open_bi())).await
+            if let Poll::Ready(Ok((mut send, mut recv))) =
+                poll_once(pin!(session.open_bi(None))).await
             {
                 let data = vec![7u8; 1 + rng.below(48 * 1024) as usize];
                 let _ = poll_once(pin!(send.write_all(&data))).await;
@@ -139,14 +140,14 @@ async fn random_op(session: &Session, rng: &mut Rng, kept: &mut Vec<(SendStream,
             }
         }
         1 => {
-            if let Ok((mut send, mut recv)) = session.try_open_bi() {
+            if let Ok((mut send, mut recv)) = session.try_open_bi(None) {
                 let _ = send.write_all(b"try").await;
                 let _ = send.finish();
                 let _ = poll_once(pin!(recv.read_to_end(1 << 16))).await;
             }
         }
         2 => {
-            if let Poll::Ready(Ok(mut send)) = poll_once(pin!(session.open_uni())).await {
+            if let Poll::Ready(Ok(mut send)) = poll_once(pin!(session.open_uni(None))).await {
                 let chunk = Chunk::from(vec![1u8; 1 + rng.below(32 * 1024) as usize]);
                 let _ = poll_once(pin!(send.write_chunk(chunk))).await;
                 if rng.below(2) == 0 {
@@ -243,13 +244,14 @@ async fn carrier_eof_mid_batch() {
     let target = l.local_addr().unwrap();
     let server = tokio::spawn(async move {
         let (c, _) = l.accept().await.unwrap();
-        Session::accept(PipeIo::from_tcp(c), Config::default())
+        Session::start(PipeIo::from_tcp(c), zmux::Role::Server, Config::default())
             .await
             .unwrap()
     });
     let (addr, cut) = relay(target).await;
-    let client = Session::connect(
+    let client = Session::start(
         PipeIo::from_tcp(TcpStream::connect(addr).await.unwrap()),
+        zmux::Role::Client,
         Config::default(),
     )
     .await
@@ -262,7 +264,7 @@ async fn carrier_eof_mid_batch() {
             let s = client.clone();
             let transferred = transferred.clone();
             tokio::spawn(async move {
-                let (mut send, mut recv) = s.open_bi().await.unwrap();
+                let (mut send, mut recv) = s.open_bi(None).await.unwrap();
                 let w = tokio::spawn(async move {
                     let data = vec![i as u8; 64 * 1024];
                     while send.write_all(&data).await.is_ok() {}
@@ -359,7 +361,7 @@ async fn carrier_write_error_mid_batch() {
         .map(|i| {
             let s = client.clone();
             tokio::spawn(async move {
-                let Ok((mut send, mut recv)) = s.open_bi().await else {
+                let Ok((mut send, mut recv)) = s.open_bi(None).await else {
                     return;
                 };
                 let w = tokio::spawn(async move {
@@ -401,18 +403,18 @@ fn session_task_dropped_with_its_runtime() {
     let addr = l.local_addr().unwrap();
     let server = main.spawn(async move {
         let (c, _) = l.accept().await.unwrap();
-        Session::accept(PipeIo::from_tcp(c), Config::default())
+        Session::start(PipeIo::from_tcp(c), zmux::Role::Server, Config::default())
             .await
             .unwrap()
     });
     let client = side.block_on(async {
         let c = TcpStream::connect(addr).await.unwrap();
-        Session::connect(PipeIo::from_tcp(c), Config::default())
+        Session::start(PipeIo::from_tcp(c), zmux::Role::Client, Config::default())
             .await
             .unwrap()
     });
     let server = main.block_on(server).unwrap();
-    let (send, mut recv) = main.block_on(client.open_bi()).unwrap();
+    let (send, mut recv) = main.block_on(client.open_bi(None)).unwrap();
     let (waiting, registered) = oneshot::channel();
     let waits = {
         let c = client.clone();
@@ -452,10 +454,14 @@ fn session_task_dropped_with_its_runtime() {
 
 fn mp_config() -> Config {
     let mut c = small_windows(Config::default());
-    c.session_policy.limits.steady_attachments = 4;
-    c.pipe_auth = PipeAuth::psk(*b"driver-race-psk-0123456789abcdef").with_end_to_end();
-    c.scheduler = Scheduler::SpreadEta;
-    c.liveness.suspect_floor = Duration::from_millis(100);
+    c.multipath.steady_attachments = 4;
+    c.multipath.pipe_auth = PipeAuth {
+        psk: Some(zmux::JoinSecret::new(*b"driver-race-psk-0123456789abcdef")),
+        end_to_end: true,
+        ..Default::default()
+    };
+    c.scheduling.scheduler = Scheduler::SpreadEta;
+    c.scheduling.liveness.suspect_floor = Duration::from_millis(100);
     c
 }
 
@@ -489,31 +495,32 @@ async fn multipath_pipe_loss_under_concurrency() {
             s
         })
     };
-    let client = Session::connect(
+    let client = Session::start(
         PipeIo::from_tcp(TcpStream::connect(target).await.unwrap()),
+        zmux::Role::Client,
         mp_config(),
     )
     .await
     .unwrap();
-    assert_eq!(client.multipath(), zmux::Multipath::InUse);
+    assert_eq!(client.info().multipath, zmux::Multipath::InUse);
     let server = watchdog(5, "listener accepts", accepted).await.unwrap();
     let (raddr, cut) = relay(target).await;
     let relayed = client
         .test_begin_join(
             PipeIo::from_tcp(TcpStream::connect(raddr).await.unwrap()),
-            PipeOptions::default(),
+            &PipeOptions::default(),
         )
         .unwrap();
     let third = client
         .test_begin_join(
             PipeIo::from_tcp(TcpStream::connect(target).await.unwrap()),
-            PipeOptions::default(),
+            &PipeOptions::default(),
         )
         .unwrap();
-    watchdog(30, "relayed pipe attached", relayed.attached())
+    watchdog(30, "relayed pipe attached", relayed.wait_attached())
         .await
         .unwrap();
-    watchdog(30, "third pipe attached", third.attached())
+    watchdog(30, "third pipe attached", third.wait_attached())
         .await
         .unwrap();
 
@@ -551,10 +558,10 @@ async fn multipath_pipe_loss_under_concurrency() {
     let replacement = client
         .test_begin_join(
             PipeIo::from_tcp(TcpStream::connect(target).await.unwrap()),
-            PipeOptions::default(),
+            &PipeOptions::default(),
         )
         .unwrap();
-    watchdog(30, "replacement attached", replacement.attached())
+    watchdog(30, "replacement attached", replacement.wait_attached())
         .await
         .unwrap();
     recovered.store(true, Ordering::SeqCst);
@@ -564,7 +571,7 @@ async fn multipath_pipe_loss_under_concurrency() {
         }
     })
     .await;
-    client.close().await;
+    client.close(VarInt::ZERO, b"").await;
     watchdog(10, "server sees the close", server.closing()).await;
 }
 
@@ -576,7 +583,7 @@ async fn multipath_pipe_loss_under_concurrency() {
 async fn send_capacity_waits_end_on_credit_stop_close_and_cancellation() {
     watchdog(20, "send capacity", async {
         let (client, server) = tcp_pair(Config::default(), small_windows(Config::default())).await;
-        let (mut send, _recv) = client.open_bi().await.unwrap();
+        let (mut send, _recv) = client.open_bi(None).await.unwrap();
         let window = send.send_capacity();
         assert_eq!(window, 16 * 1024, "the peer's stream window");
         send.write_all(&vec![1; window as usize]).await.unwrap();
@@ -605,11 +612,11 @@ async fn send_capacity_waits_end_on_credit_stop_close_and_cancellation() {
         sr.stop(VarInt::from_u32(9)).unwrap();
         assert!(stopped.await.is_err());
 
-        let (mut send2, _recv2) = client.open_bi().await.unwrap();
+        let (mut send2, _recv2) = client.open_bi(None).await.unwrap();
         send2.write_all(&vec![3; window as usize]).await.unwrap();
         let mut closed = pin!(send2.wait_send_capacity(1));
         assert!(is_pending(closed.as_mut()).await);
-        server.close().await;
+        server.close(VarInt::ZERO, b"").await;
         assert!(closed.await.is_err());
     })
     .await;
@@ -637,7 +644,7 @@ async fn application_bytes_read_concurrently_are_monotonic_and_exact() {
             })
         };
         let len = 4 << 20;
-        let (mut send, mut recv) = client.open_bi().await.unwrap();
+        let (mut send, mut recv) = client.open_bi(None).await.unwrap();
         let meter = send.meter().clone();
         let writer = tokio::spawn(async move {
             send.write_all(&vec![7; len]).await.unwrap();
@@ -654,7 +661,7 @@ async fn application_bytes_read_concurrently_are_monotonic_and_exact() {
         let s = server.meter().get();
         assert_eq!((s.bytes_written, s.bytes_read), (len as u64, len as u64));
         assert_eq!(client.meter().bytes_written(), len as u64);
-        client.close().await;
+        client.close(VarInt::ZERO, b"").await;
     })
     .await;
 }

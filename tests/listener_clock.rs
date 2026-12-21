@@ -41,7 +41,7 @@ async fn peek_timeout_replays_the_partial_prefix_to_fallback() {
             }
         }));
         let mut config = Config::default();
-        config.clock_domain = domain;
+        config.runtime.clock_domain = domain;
         let listener = Listener::new(config, limits).unwrap();
         let (mut peer, carrier) = duplex(64);
         peer.write_all(b"ab").await.unwrap();
@@ -77,7 +77,7 @@ async fn without_a_peek_timeout_a_partial_prefix_waits() {
         let mut limits = ListenerConfig::default();
         limits.admission = Some(admission);
         let mut config = Config::default();
-        config.clock_domain = domain;
+        config.runtime.clock_domain = domain;
         let listener = Listener::new(config, limits).unwrap();
         let (mut peer, carrier) = duplex(64);
         peer.write_all(b"ab").await.unwrap();
@@ -105,11 +105,11 @@ async fn blocking_listener_interrupts_carrier_io_on_its_clock() {
     let mut timers = clock.registrations();
     let deadline = domain.now() + wait;
     let mut config = Config::default();
-    config.clock_domain = domain;
+    config.runtime.clock_domain = domain;
     let mut limits = ListenerConfig::default();
     limits.limits.first_record_timeout = wait;
     let listener = b::Listener::new(config, limits, None).unwrap();
-    let (_peer, carrier) = UnixStream::pair().unwrap();
+    let (peer, carrier) = UnixStream::pair().unwrap();
     let reader = carrier.try_clone().unwrap();
     let interrupt = carrier.try_clone().unwrap();
     let pipe = b::PipeIo::from_halves(reader, carrier).with_closer(move |how| {
@@ -118,11 +118,17 @@ async fn blocking_listener_interrupts_carrier_io_on_its_clock() {
     let (done, result) = tokio::sync::oneshot::channel();
     let accepting = listener.clone();
     let thread = std::thread::spawn(move || {
-        let _ = done.send(accepting.handle_pipe(pipe, b::PipeHint::default()));
+        let _ = done.send(accepting.handle_pipe(pipe, b::adapter::PipeHint::default()));
     });
     let handled = tokio::time::timeout(Duration::from_secs(30), async {
         while timers.recv().await.unwrap() != deadline {}
         clock.advance(wait);
+        // Counted while the close behind the parameters waits for the
+        // peer's end.
+        while listener.stats().timed_out == 0 {
+            tokio::task::yield_now().await;
+        }
+        drop(peer);
         result.await.unwrap()
     })
     .await;
@@ -142,7 +148,7 @@ async fn admission_transform_and_classification_share_one_record_deadline() {
     let (clock, domain) = ManualClock::domain(Duration::ZERO);
     let mut timers = clock.registrations();
     let mut config = Config::default();
-    config.clock_domain = domain.clone();
+    config.runtime.clock_domain = domain.clone();
     let mut limits = ListenerConfig::default();
     let wait = Duration::from_secs(4);
     limits.limits.first_record_timeout = wait;
@@ -164,11 +170,13 @@ async fn admission_transform_and_classification_share_one_record_deadline() {
         },
     ));
     let listener = Listener::new(config, limits).unwrap();
-    let (_peer, carrier) = duplex(4096);
+    let (peer, carrier) = duplex(4096);
     let mut setup = pin!(listener.handle_pipe(PipeIo::new(carrier), PipeHint::default()));
     pending(setup.as_mut());
     assert_eq!(timers.try_recv().unwrap(), expected);
     clock.advance(Duration::from_secs(1));
+    // The close behind the parameters waits for the peer's end.
+    drop(peer);
     assert_eq!(setup.await, Err(zmux::HandleError::TimedOut));
 }
 
@@ -177,18 +185,19 @@ async fn plain_stream_dispatch_only_consumes_the_first_record_budget() {
     let (clock, domain) = ManualClock::domain(Duration::ZERO);
     let mut timers = clock.registrations();
     let mut limits = ListenerConfig::default();
-    limits.handshake_timeout = Duration::from_secs(1);
+    limits.limits.handshake_timeout = Some(Duration::from_secs(1));
     let wait = limits.limits.first_record_timeout;
     let expected = domain.now() + wait;
     let mut config = Config::default();
-    config.clock_domain = domain;
+    config.runtime.clock_domain = domain;
     let listener = Listener::new(config, limits).unwrap();
-    let (_peer, carrier) = duplex(4096);
+    let (peer, carrier) = duplex(4096);
     let mut setup = pin!(listener.handle_pipe(PipeIo::new(carrier), PipeHint::default()));
     clock.advance(Duration::from_secs(1));
     pending(setup.as_mut());
     assert_eq!(timers.try_recv().unwrap(), expected);
     clock.advance(wait.checked_sub(Duration::from_secs(1)).unwrap());
+    drop(peer);
     assert_eq!(setup.await, Err(zmux::HandleError::TimedOut));
 }
 
@@ -196,16 +205,16 @@ async fn plain_stream_dispatch_only_consumes_the_first_record_budget() {
 async fn exporter_timeout_cannot_fall_through_to_classification() {
     let (clock, domain) = ManualClock::domain(Duration::ZERO);
     let mut limits = ListenerConfig::default();
-    limits.handshake_timeout = Duration::from_secs(1);
+    limits.limits.first_record_timeout = Duration::from_secs(1);
     let mut config = Config::default();
-    config.clock_domain = domain;
+    config.runtime.clock_domain = domain;
     let listener = Listener::new(config, limits).unwrap();
     let (_peer, carrier) = duplex(4096);
     let io = PipeIo::new(carrier).with_exporter_async(|_| std::future::pending());
     let mut setup = pin!(listener.handle_pipe(io, PipeHint::default()));
     pending(setup.as_mut());
     clock.advance(Duration::from_secs(1));
-    assert_eq!(setup.await, Err(zmux::HandleError::SetupFailed));
+    assert_eq!(setup.await, Err(zmux::HandleError::TimedOut));
 }
 
 #[test]
@@ -213,7 +222,7 @@ fn blocking_transform_consumes_first_record_budget() {
     use zmux::blocking as b;
     let (clock, domain) = ManualClock::domain(Duration::ZERO);
     let mut config = Config::default();
-    config.clock_domain = domain;
+    config.runtime.clock_domain = domain;
     let limits = ListenerConfig::default();
     let wait = limits.limits.first_record_timeout;
     let transform = b::InboundTransform::new(move |io, _| {
@@ -223,7 +232,7 @@ fn blocking_transform_consumes_first_record_budget() {
     let listener = b::Listener::new(config, limits, Some(transform)).unwrap();
     let pipe = b::PipeIo::reader(std::io::empty()).with_closer(|_| {});
     assert_eq!(
-        listener.handle_pipe(pipe, b::PipeHint::default()),
+        listener.handle_pipe(pipe, b::adapter::PipeHint::default()),
         Err(zmux::HandleError::TimedOut)
     );
 }
@@ -233,12 +242,12 @@ async fn quic_first_stream_peek_starts_at_handshake_completion() {
     let (clock, domain) = ManualClock::domain(Duration::ZERO);
     let mut timers = clock.registrations();
     let mut limits = ListenerConfig::default();
-    limits.handshake_timeout = Duration::from_secs(10);
+    limits.limits.handshake_timeout = Some(Duration::from_secs(10));
     limits.admission = Some(
         Admission::new(0, |_, _| AdmissionVerdict::Close).with_peek_timeout(Duration::from_secs(5)),
     );
     let mut config = Config::default();
-    config.clock_domain = domain.clone();
+    config.runtime.clock_domain = domain.clone();
     let listener = Listener::new(config, limits).unwrap();
     let mut entry = listener
         .adapter()
@@ -264,7 +273,7 @@ async fn quic_without_peek_has_no_residual_setup_bound() {
     limits.admission =
         Some(Admission::new(0, |_, _| AdmissionVerdict::Close).without_peek_timeout());
     let mut config = Config::default();
-    config.clock_domain = domain;
+    config.runtime.clock_domain = domain;
     let listener = Listener::new(config, limits).unwrap();
     let mut entry = listener
         .adapter()
@@ -287,7 +296,7 @@ async fn stalled_request_finish_is_bounded_with_a_frozen_listener_clock() {
     let mut limits = ListenerConfig::default();
     limits.admission = Some(Admission::new(0, |_, _| AdmissionVerdict::Stall));
     let mut config = Config::default();
-    config.clock_domain = domain;
+    config.runtime.clock_domain = domain;
     let listener = Listener::new(config, limits).unwrap();
     let mut entry = listener
         .adapter()
@@ -299,4 +308,96 @@ async fn stalled_request_finish_is_bounded_with_a_frozen_listener_clock() {
         .await
         .unwrap();
     assert!(start.elapsed() >= zmux::adapter::DRAIN_LIMIT);
+}
+
+/// How an outer handshake of a test ends.
+#[derive(Debug, Clone, Copy)]
+enum Outer {
+    /// Still running in its entry, or before it, at the deadline.
+    Entered,
+    Unentered,
+    /// Failed within the time.
+    Failed,
+}
+
+/// An outer handshake the accept loop runs counts as timed out when its
+/// deadline cut it off, and as a failed setup when it failed; with an
+/// admission, either counts there.
+#[tokio::test]
+async fn an_outer_handshake_past_its_deadline_is_a_timeout() {
+    for (outer, admission, counted) in [
+        (Outer::Entered, false, (1, 0, 0)),
+        (Outer::Unentered, false, (1, 0, 0)),
+        (Outer::Failed, false, (0, 1, 0)),
+        (Outer::Entered, true, (0, 0, 1)),
+        (Outer::Unentered, true, (0, 0, 1)),
+        (Outer::Failed, true, (0, 0, 1)),
+    ] {
+        tokio::time::timeout(Duration::from_secs(30), async {
+            let (clock, domain) = ManualClock::domain(Duration::from_secs(120));
+            let mut timers = clock.registrations();
+            let mut config = Config::default();
+            config.runtime.clock_domain = domain;
+            let mut limits = ListenerConfig::default();
+            if admission {
+                limits.admission = Some(Admission::new(0, |_, _| AdmissionVerdict::accept(0)));
+            }
+            let listener = Listener::new(config, limits).unwrap();
+            let wait = listener.adapter().handshake_timeout().unwrap();
+            let mut pending = Some(());
+            let host = listener.clone();
+            let serving = tokio::spawn(async move {
+                host.adapter()
+                    .serve_connections(
+                        move || {
+                            let next = pending.take();
+                            async move {
+                                match next {
+                                    Some(()) => Some(Ok(())),
+                                    None => std::future::pending().await,
+                                }
+                            }
+                        },
+                        move |(), guard| async move {
+                            let peer = ([127, 0, 0, 1], 1).into();
+                            let held = match outer {
+                                Outer::Unentered => Err(guard),
+                                _ => Ok(guard.enter(peer, None).unwrap()),
+                            };
+                            if !matches!(outer, Outer::Failed) {
+                                std::future::pending::<()>().await;
+                            }
+                            drop(held);
+                            Err::<(), ()>(())
+                        },
+                        |_, ()| async {},
+                    )
+                    .await;
+            });
+            if !matches!(outer, Outer::Failed) {
+                timers.recv().await.unwrap();
+                clock.advance(wait);
+            }
+            let stats = loop {
+                let stats = listener.stats();
+                if stats.timed_out + stats.setup_failures + stats.admission.handshake_failed > 0 {
+                    break stats;
+                }
+                tokio::task::yield_now().await;
+            };
+            assert_eq!(
+                (
+                    stats.timed_out,
+                    stats.setup_failures,
+                    stats.admission.handshake_failed
+                ),
+                counted,
+                "{outer:?}, {admission}"
+            );
+            listener.close();
+            serving.await.unwrap();
+        })
+        .await
+        .expect("in time");
+    }
 }

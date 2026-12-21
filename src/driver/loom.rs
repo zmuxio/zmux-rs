@@ -298,7 +298,7 @@ fn read_task<'a>(
     poll_fn(move |cx| {
         let waker = checked(cx);
         loop {
-            let polled = path.poll_task(core, &waker, deliver);
+            let polled = path.poll_task(core, &waker, |s, cx| s.poll_read(cx, usize::MAX), deliver);
             skipped |= polled == Polled::Busy;
             let mut c = Locked::lock(core);
             if c.done {
@@ -337,8 +337,14 @@ fn read_message<'a>(
             }
             if through {
                 through = false;
-                let (again, unlocked) =
-                    path.read_through(core, c, &waker, deliver, repoll_read, |c| c.task.clone());
+                let (again, unlocked) = path.read_through(
+                    core,
+                    c,
+                    &waker,
+                    |s, o, c, _| deliver(s, o, c),
+                    repoll_read,
+                    |c| c.task.clone(),
+                );
                 c = again;
                 if unlocked {
                     continue;
@@ -804,7 +810,7 @@ fn read_until_closed(m: &Mutex<Sess>, key: u32) -> impl Future<Output = ()> + Un
 }
 
 /// `SendStream::writable` on stream 1 through a shared handle.
-fn writable(m: &Mutex<Sess>) -> impl Future<Output = ()> + Unpin + '_ {
+fn wait_writable(m: &Mutex<Sess>) -> impl Future<Output = ()> + Unpin + '_ {
     Wait::new(m, List::Writable(1), |s: &mut Sess| {
         s.core.room.then_some(())
     })
@@ -886,11 +892,11 @@ fn loom_shared_write_waits_survive_a_cancelled_one() {
         let m = Arc::new(Mutex::new(Sess::default()));
         let a = {
             let m = m.clone();
-            thread::spawn(move || block_on(writable(&m)))
+            thread::spawn(move || block_on(wait_writable(&m)))
         };
         let b = {
             let m = m.clone();
-            thread::spawn(move || block_on(writable(&m)))
+            thread::spawn(move || block_on(wait_writable(&m)))
         };
         let room = {
             let m = m.clone();
@@ -898,10 +904,10 @@ fn loom_shared_write_waits_survive_a_cancelled_one() {
                 let mut s = Locked::lock(&m);
                 s.core.room = true;
                 let Sess { waiters, wakes, .. } = &mut *s;
-                waiters.writable(1, wakes);
+                waiters.wake_writable(1, wakes);
             })
         };
-        let mut cancelled = writable(&m);
+        let mut cancelled = wait_writable(&m);
         let _ = poll_once(&mut cancelled);
         drop(cancelled);
         room.join().unwrap();

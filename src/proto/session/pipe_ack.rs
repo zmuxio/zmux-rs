@@ -101,6 +101,7 @@ impl SessionCore {
         &mut self,
         eliciting: bool,
         records: &[super::transmit::RecordWrite],
+        marks: super::delivery::Marks,
         now: Instant,
     ) {
         if self.pipe_ack.is_none()
@@ -119,6 +120,7 @@ impl SessionCore {
             if let Some(ledger) = domain.as_ref() {
                 o.fund_batches(ledger, false);
             }
+            o.mark_batch(marks);
             o.record_single_batch(lane, eliciting, SAMPLE_ENTRIES, now);
             if eliciting {
                 o.record_prefixes(records, domain.as_ref());
@@ -268,7 +270,7 @@ impl SessionCore {
                 let delay = Duration::from_micros(e.ack_delay.min(u64::MAX >> 2));
                 let mut sample =
                     o.sample_ack(cum, delay, peer_mad, true, false, |_| true, |_| true, now);
-                self.forward_sample(&mut sample, f.ack_time(), delay);
+                self.stamp_sample(&mut sample, f.ack_time(), delay);
                 self.single_pipe_acked(sample, now);
                 self.activity_acked(cum, now);
             }
@@ -343,6 +345,7 @@ impl SessionCore {
             self.independent_min.sample(now, rtt.latest, LOOP_SPAN);
             self.loop_min.sample(now, rtt.latest, LOOP_SPAN);
         }
+        self.sample_carrier(PIPE, now);
         self.pace_ack(PIPE, &sample, now);
     }
 
@@ -352,10 +355,11 @@ impl SessionCore {
     /// to send is an application-limited moment.
     pub(super) fn single_pipe_bubble(&mut self) {
         let waiting = self.data_waiting();
-        if let Some(o) = self.out_mut(PIPE).filter(|o| o.writable()) {
+        let credit = !waiting && self.credit_holds(PIPE);
+        if let Some(o) = self.out_mut(PIPE).filter(|o| o.is_writable()) {
             // Ending the opportunity while data waits (the limiter holding
             // the pipe, the batch full) makes the pipe the bottleneck.
-            o.opportunity_ended(waiting);
+            o.opportunity_ended(waiting, credit);
         }
     }
 

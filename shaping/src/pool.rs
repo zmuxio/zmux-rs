@@ -183,11 +183,12 @@ impl PoolSpec {
     pub(crate) fn session_group(
         &self,
         id: String,
-        candidates: Vec<zmux::TargetCandidate>,
+        candidates: Vec<zmux::control::TargetCandidate>,
         options: &Options,
-    ) -> zmux::GroupTarget {
+    ) -> zmux::control::GroupTarget {
         use std::time::Duration;
-        use zmux::{Directions, GroupTarget, MemberQuota, RotationPolicy};
+        use zmux::Directions;
+        use zmux::control::{GroupTarget, MemberQuota, RotationPolicy};
 
         let mut sampler = options.sampler();
         let count = self.count.as_ref().map_or(1, |count| sampler.draw(count));

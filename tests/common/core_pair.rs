@@ -9,8 +9,10 @@
 
 use std::time::Instant;
 
-use zmux::proto::record::Framing;
-use zmux::proto::session::{Config, CoreEvent, PipeId, Role, SessionCore, Transmit, TransmitBuf};
+use zmux::__private::record::Framing;
+use zmux::__private::session::{
+    Config, CoreEvent, PipeId, Role, SessionCore, Transmit, TransmitBuf,
+};
 
 pub const P0: PipeId = PipeId::new(0);
 
@@ -108,7 +110,7 @@ impl CorePair {
                     let (body, tail) = rest.split_at(n);
                     to.receive_message(
                         P0,
-                        zmux::proto::ReceivedRecord::copy_from_slice(body),
+                        zmux::__private::ReceivedRecord::copy_from_slice(body),
                         self.now,
                     );
                     rest = tail;

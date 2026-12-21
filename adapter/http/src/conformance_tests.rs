@@ -1,4 +1,4 @@
-//! The carrier contract (`zmux::test_hooks::carrier_conformance`) on a
+//! The carrier contract (`zmux::__private::test_hooks::carrier_conformance`) on a
 //! client's HTTP/2 request pipes and the server's halves of their requests.
 
 use std::sync::Arc;
@@ -21,7 +21,8 @@ async fn http2_request_pipes_keep_the_carrier_contract() {
     let service = service_fn(move |req: Request<Incoming>| {
         let pipes = pipes.clone();
         async move {
-            let reader = BodyReader::new(req.into_body());
+            let (head, body) = req.into_parts();
+            let reader = BodyReader::new(body, &head.extensions);
             let (writer, resp, abort) = body::body();
             let io = PipeIo::from_chunk_halves(reader, writer).with_abort(move || abort.run());
             let _ = pipes.send(io);
@@ -37,10 +38,10 @@ async fn http2_request_pipes_keep_the_carrier_contract() {
         .await
         .unwrap();
     let served = Arc::new(Mutex::new(served));
-    zmux::test_hooks::carrier_conformance("http2", || {
+    zmux::__private::test_hooks::carrier_conformance("http2", || {
         let (client, served) = (client.clone(), served.clone());
         async move {
-            let a = client.open_pipe().await.unwrap();
+            let a = client.open_pipe(&zmux::DialRequest::bidi()).await.unwrap();
             let b = served.lock().await.recv().await.unwrap();
             (a, b, 0)
         }

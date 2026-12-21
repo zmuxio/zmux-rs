@@ -9,7 +9,7 @@ use qpack::HeaderField;
 use quinn::RecvStream;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use url::{Position, Url};
-use zmux::proto::varint;
+use zmux::__private::varint;
 
 pub(super) const CONTROL: u64 = 0x00;
 pub(super) const QPACK_ENCODER: u64 = 0x02;

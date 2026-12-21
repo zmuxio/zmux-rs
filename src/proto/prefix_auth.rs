@@ -1,4 +1,4 @@
-//! First-message carrier admission under secure-carrier Section 3.4.
+//! First-message carrier admission by an authenticated prefix.
 
 mod store;
 
@@ -195,6 +195,12 @@ fn ticket_mac<'a>(
 }
 
 /// A ticket presenter and its locally installed outer key schedule.
+///
+/// Present a ticket at a protected entry that uses `Admission::prefix_auth`
+/// and shares one authority across its entry points. The bound form uses
+/// the completed TLS 1.3 or QUIC connection's exporter. After bootstrap,
+/// the ticket ID is available as `Security::bound_prefix_principal`.
+/// Head-stage tickets require an encrypted connection.
 #[derive(Clone)]
 pub struct PrefixAuth {
     ticket: PrefixTicket,
@@ -349,6 +355,12 @@ impl Drop for CancelAttempt {
 }
 
 /// Verifies and redeems presentations using a shared admission-domain authority.
+///
+/// Use a durable store if tickets must survive a restart. If a commit
+/// returns without a receipt, the verifier queries the operation with an
+/// independent one-second deadline. A single-use ticket may already be
+/// spent even when the carrier was not admitted. Issue a fresh ticket ID
+/// when replacing it.
 #[cfg(all(feature = "tokio", not(loom)))]
 pub struct PrefixAuthVerifier {
     store: Arc<dyn PrefixStore>,

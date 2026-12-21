@@ -22,7 +22,7 @@ use tokio::time::Sleep;
 use super::attachment::Attachment;
 use super::engine::{self, Calls, Outbound, Progress};
 use super::handle::{self, CarrierInfo, Driver, Lock, Shared, State, Written};
-use super::lanes::{CarrierConnId, ConnClaim, LaneOpener, LaneWriter};
+use super::lanes::{ConnClaim, LaneOpener, LaneWriter};
 use super::resources::{Kind, Live};
 use super::stream_pipe::{StreamReader, StreamWriter, claim_carrier, release_carriers, runs_over};
 use super::sync::TryMutexGuard;
@@ -30,6 +30,7 @@ use super::tcp::{Probe, TcpSocket};
 use super::through::{Carrier, Outbox, Polled, ReadPath, WritePath};
 use super::unsent::{Unsent, UnsentQuery};
 use super::{Event, IDLE_READ, IDLE_RELEASE, MAX_SLICES, READ_BUFFER};
+use crate::CarrierConnId;
 use crate::error::{ConnectError, ReadExactError, ReadToEndError};
 use crate::proto::VarInt;
 use crate::proto::memory::Reservation;
@@ -42,6 +43,69 @@ use crate::proto::session::{
 
 type BoxRead = Pin<Box<dyn AsyncRead + Send>>;
 type BoxWrite = Pin<Box<dyn AsyncWrite + Send>>;
+
+// The budget belongs to this synchronous poll, including any nested
+// framing and TLS decoders. Never charge wire bytes as application bytes.
+tokio::task_local! {
+    static TIMER_INPUT: std::cell::Cell<usize>;
+}
+
+#[doc(hidden)]
+pub fn with_timer_input<T>(poll: impl FnOnce() -> T) -> T {
+    TIMER_INPUT.sync_scope(std::cell::Cell::new(READ_BUFFER), poll)
+}
+
+#[doc(hidden)]
+#[must_use]
+pub fn checking_input() -> bool {
+    TIMER_INPUT.try_with(|_| ()).is_ok()
+}
+
+/// Nonblocking input for a TCP decoder whose normal poll returned pending.
+/// Only the decoder that owns the socket may consume it.
+#[doc(hidden)]
+#[derive(Debug)]
+pub struct TimerInput<'a>(&'a TcpStream);
+
+#[doc(hidden)]
+#[must_use]
+pub fn timer_input(socket: &TcpStream) -> Option<TimerInput<'_>> {
+    checking_input().then_some(TimerInput(socket))
+}
+
+impl io::Read for TimerInput<'_> {
+    fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+        #[cfg(any(unix, windows))]
+        if let Ok(result) = TIMER_INPUT.try_with(|left| {
+            let room = left.get().min(buf.len());
+            if room == 0 {
+                return Err(io::ErrorKind::WouldBlock.into());
+            }
+            let n = TcpSocket::read_now(self.0, &mut buf[..room])?;
+            left.set(left.get() - n);
+            Ok(n)
+        }) {
+            return result;
+        }
+        Err(io::ErrorKind::WouldBlock.into())
+    }
+}
+
+impl TimerInput<'_> {
+    /// Read into the decoder's output without waiting for reactor readiness.
+    pub fn poll_into(mut self, out: &mut ReadBuf<'_>) -> Poll<io::Result<()>> {
+        use io::Read;
+        let room = out.remaining().min(READ_BUFFER);
+        match self.read(out.initialize_unfilled_to(room)) {
+            Ok(n) => {
+                out.advance(n);
+                Poll::Ready(Ok(()))
+            }
+            Err(e) if e.kind() == io::ErrorKind::WouldBlock => Poll::Pending,
+            Err(e) => Poll::Ready(Err(e)),
+        }
+    }
+}
 
 /// A carrier's receiving half: any reader, or the receiving part of a
 /// stream of another session, read in chunks.
@@ -76,7 +140,12 @@ impl AsyncRead for Reader {
     ) -> Poll<io::Result<()>> {
         match self.get_mut() {
             Self::Io(r) => r.as_mut().poll_read(cx, buf),
-            Self::Tcp(r) => Pin::new(r).poll_read(cx, buf),
+            Self::Tcp(r) => match Pin::new(&mut *r).poll_read(cx, buf) {
+                Poll::Pending => {
+                    timer_input(r.as_ref()).map_or(Poll::Pending, |input| input.poll_into(buf))
+                }
+                result @ Poll::Ready(_) => result,
+            },
             Self::Stream(r) => Pin::new(r).poll_read(cx, buf),
             Self::Sealed(r) => r.as_mut().poll_read(cx, buf),
         }
@@ -360,8 +429,6 @@ pub type StreamHandle = handle::StreamHandle<Tokio>;
 pub use handle::TryRead;
 
 impl Session {
-    handle::session_api!(Tokio, PipeIo);
-
     /// Test barrier for measuring a quiet session. The driver acknowledges
     /// only after draining its output and returning the idle workspaces.
     #[cfg(feature = "test-hooks")]
@@ -379,7 +446,8 @@ impl Session {
     }
 }
 
-handle::session_adapter!(Tokio);
+/// Carrier operations borrowing a session.
+pub type SessionAdapter<'a> = handle::SessionAdapter<'a, Tokio>;
 
 /// Seeds the next sequence under the same lock used by the writers.
 #[cfg(feature = "test-hooks")]
@@ -437,7 +505,7 @@ pub fn inject_stall_evidence(
     })
 }
 
-/// Feeds one outbound ACK-delivery interval from `start` to the fixture
+/// Publishes one outbound delivery window from `start` to the fixture
 /// clock's current cut through the delivery owner, which classifies its
 /// load and offers backlogged capacity to the controller's cache.
 #[cfg(feature = "test-hooks")]
@@ -655,7 +723,7 @@ pub fn expire_blocked_datagram(
         let sequence = core.datagram_sequence();
         let drops = core.datagram_stats().drops.deadline;
         let deadline = now + Duration::from_micros(1);
-        let queued = core.send_datagram_with(
+        let queued = core.try_send_datagram(
             Bytes::from_static(&[1]),
             crate::DatagramSendOptions {
                 deadline: Some(crate::DatagramDeadline::At(deadline)),
@@ -677,32 +745,6 @@ pub fn expire_blocked_datagram(
         report_fixture_writability(core, pipes, deadline, true);
         result
     })
-}
-
-impl Pipe {
-    handle::pipe_api!(Tokio, PipeIo);
-}
-
-impl SendStream {
-    handle::sendstream_api!(Tokio, PipeIo);
-    /// Waits for physical funding, cancelling the wait when dropped.
-    pub async fn send_datagram(&self, context: u64, data: Bytes) -> Result<(), crate::PacketError> {
-        self.reserve_datagram(context, data.len())
-            .await?
-            .commit_bytes(data)
-    }
-    /// Waits for funding without retaining any input bytes.
-    pub async fn reserve_datagram(
-        &self,
-        context: u64,
-        len: usize,
-    ) -> Result<crate::DatagramReservation, crate::PacketError> {
-        self.reserve_datagram_op(context, len).await
-    }
-}
-
-impl RecvStream {
-    handle::recvstream_api!(Tokio, PipeIo);
 }
 
 /// A carrier for a pipe: a readable half, a writable half, or both. Shutting
@@ -734,7 +776,7 @@ pub struct PipeIo {
     /// The carrier's unsent count ([`PipeIo::with_unsent`]).
     pub(crate) unsent: Option<Unsent>,
     carrier_stats: Option<Box<super::carrier_stats::Source>>,
-    pub(super) accounting_sources: Option<Box<crate::CarrierHalfSources>>,
+    pub(super) accounting_sources: Option<Box<crate::adapter::CarrierHalfSources>>,
     /// The padding of a handshake run on the carrier before this pipe
     /// ([`PipeIo::with_establish_receipts`]).
     pub(crate) establish_receipts: crate::shaping::EstablishReceipts,
@@ -782,12 +824,6 @@ pub struct PipeIo {
     /// Run after the carrier's graceful end ([`PipeIo::with_drain`]).
     pub(crate) drain: Option<Box<Drain>>,
     pub(crate) attachment: Option<Arc<Attachment>>,
-    /// The session a listener presented on the carrier before it was handed
-    /// over ([`PipeIo::with_presenter`]).
-    pub(crate) presenter: Option<Box<std::sync::Mutex<super::listen::Presenter>>>,
-    /// The PSK identity of the Establish the carrier ran
-    /// ([`PipeIo::with_psk_identity`]).
-    pub(crate) psk_identity: Option<Vec<u8>>,
 }
 
 /// How long a [`PipeIo::with_drain`] future may run at most when the
@@ -955,7 +991,7 @@ impl PipeIo {
 }
 
 pub(crate) type EarlyRestart =
-    Box<dyn FnMut() -> io::Result<Option<crate::CarrierHalfSources>> + Send>;
+    Box<dyn FnMut() -> io::Result<Option<crate::adapter::CarrierHalfSources>> + Send>;
 
 pub(crate) enum CarrierEarlyIo {
     Out {
@@ -1117,7 +1153,9 @@ impl PipeIo {
         self
     }
 
-    /// Carries the outbound Establish receipts into the session's initial accounting.
+    /// The payments of a handshake this end wrote on the carrier: the session attaching it
+    /// takes them over.
+    #[doc(hidden)]
     #[must_use]
     pub fn with_establish_receipts(mut self, receipts: crate::shaping::EstablishReceipts) -> Self {
         self.establish_receipts = receipts;
@@ -1157,7 +1195,7 @@ impl PipeIo {
     /// until another read finds nothing, which the driver tries before it
     /// builds its next write call. A plain socket needs no declaration: a
     /// read that did not fill its room drained it. Message carriers
-    /// ([`PipeIo::records`]) and stream carriers ([`PipeIo::from_stream`])
+    /// ([`PipeIo::records`]) and stream carriers ([`stream_pipe`])
     /// are read this way anyway.
     #[must_use]
     pub fn with_partial_reads(mut self) -> Self {
@@ -1192,7 +1230,7 @@ impl PipeIo {
             carrier_stats: None,
             accounting_sources: None,
             write_overhead: 0,
-            establish_receipts: [None; 2],
+            establish_receipts: crate::shaping::EstablishReceipts::default(),
             admission_evidence: None,
             low_water: false,
             partial_reads: false,
@@ -1205,8 +1243,6 @@ impl PipeIo {
             close_code: None,
             drain: None,
             attachment: None,
-            presenter: None,
-            psk_identity: None,
             max_record: None,
             secure: false,
             split: false,
@@ -1227,93 +1263,11 @@ impl PipeIo {
         io
     }
 
-    /// A carrier from a bidirectional stream of another session, the two parts of one stream: an
-    /// accepted stream that carries `PIPE_CARRIER` ([`Preamble::is_pipe_carrier`]), or any the
-    /// application knows to be a carrier;
-    /// [`Session::open_pipe_stream`](Session#method.open_pipe_stream) opens one. It is used like
-    /// any carrier: to bootstrap a nested session, to join one
-    /// ([`Session::begin_change`](Session#method.begin_change)), or with the nested session's
-    /// [`crate::Listener::handle_pipe`].
-    ///
-    /// The pipe's records pass as owned buffers in both directions, without
-    /// copying: the nested session's referenced payloads are written to the
-    /// stream as shared chunks, and the stream's chunks are taken as they
-    /// are and parsed by the nested session where they lie, which copies
-    /// only the stream data it delivers (as from any carrier) and the
-    /// bytes of a record split across two chunks. A graceful end of the
-    /// sending half finishes the stream; any other end resets it with
-    /// `ZMUX_CARRIER_FAILED`, and closing the receiving half before its end
-    /// stops it with that code. A received
-    /// FIN ends the inbound pipe gracefully; a reset, a `STOP_SENDING` or the
-    /// end of the stream's session fails the pipe. The carrier declares no
-    /// capability (unsent bytes, low-water mark, RTT): the nested session
-    /// paces it with its carrier queue limiter.
-    /// A session refuses a stream carrier whose session runs over it,
-    /// directly or through other sessions of the process: adding it fails
-    /// ([`PipeError::CarrierLoop`]), and a listener refuses such a
-    /// join with `PIPE_ABANDON(ZMUX_PIPE_RESOURCE_LIMIT)`.
-    ///
-    /// # Panics
-    ///
-    /// If `send` and `recv` are not the two parts of one stream.
-    #[must_use]
-    pub fn from_stream(send: SendStream, recv: RecvStream) -> Self {
-        assert!(
-            send.same_stream(&recv),
-            "PipeIo::from_stream: the parts of two different streams"
-        );
-        let outer = Arc::downgrade(send.shared());
-        let conn = CarrierConnId::new(send.shared());
-        Self {
-            reader: Some(Reader::Stream(StreamReader::new(recv))),
-            writer: Some(Writer::Stream(StreamWriter::new(send))),
-            framing: Framing::ByteStream,
-            abort: None,
-            exporter: None,
-            exporter_ready: None,
-            variant: None,
-            tls: None,
-            protocol: None,
-            carrier: None,
-            prefix: Vec::new(),
-            socket: None,
-            unsent: None,
-            carrier_stats: None,
-            accounting_sources: None,
-            write_overhead: 0,
-            establish_receipts: [None; 2],
-            admission_evidence: None,
-            low_water: false,
-            partial_reads: false,
-            lanes: Some(Box::new(LaneCaps {
-                conn: Some(conn),
-                opener: Some(super::lanes::stream_opener(outer.clone(), Preamble::new())),
-                on: None,
-                channel: None,
-            })),
-            outer: Some(outer),
-            conn_memory: 0,
-            early: None,
-            taken: None,
-            split_bootstrap: false,
-            close_code: None,
-            drain: None,
-            attachment: None,
-            presenter: None,
-            psk_identity: None,
-            max_record: None,
-            secure: false,
-            split: false,
-            reports_failure: true,
-            first_mode: None,
-        }
-    }
-
     /// The carrier is a stream of a multi-stream connection whose identity
     /// is `conn`: the streams the peer opens on that
     /// connection may be lanes of its pipe ([`crate::adapter::handle_lane`],
     /// [`crate::Listener::handle_pipe`]), checked against it. A stream
-    /// carrier ([`PipeIo::from_stream`]) reports its session.
+    /// carrier ([`stream_pipe`]) reports its session.
     #[must_use]
     pub fn with_carrier_conn(mut self, conn: CarrierConnId) -> Self {
         self.lanes.get_or_insert_default().conn = Some(conn);
@@ -1335,7 +1289,7 @@ impl PipeIo {
     /// connection's stream credit allows (waiting for it is not an error). Offer lanes only where
     /// the connection delivers its streams independently (QUIC, SCTP); together with
     /// [`PipeIo::with_carrier_conn`]. A stream carrier
-    /// ([`PipeIo::from_stream`]) has its own.
+    /// ([`stream_pipe`]) has its own.
     #[must_use]
     pub fn with_lane_opener<F, Fut>(mut self, open: F) -> Self
     where
@@ -1413,7 +1367,7 @@ impl PipeIo {
     /// halves are one (32 bytes), the uplink's and the downlink's concatenated for two
     /// connections (64 bytes), and the one half's when only one has an exporter. A listener
     /// pairs the carriers itself ([`crate::PipeHint::pair`]); a dialer combines its two with
-    /// this. It establishes a session only: [`Session::begin_change`](Session#method.begin_change)
+    /// this. It establishes a session only: `Membership::begin_change`
     /// refuses it (join a split carrier with [`PipeIo::paired_join`] instead).
     #[must_use]
     pub fn split_bootstrap(uplink: PipeIo, downlink: PipeIo) -> PipeIo {
@@ -1424,7 +1378,7 @@ impl PipeIo {
 
     /// One carrier of two one-way ones, the local endpoint's uplink and downlink: one Join runs
     /// across them with
-    /// [`Session::begin_change`](Session#method.begin_change), and the attachment fails as one.
+    /// `Membership::begin_change`, and the attachment fails as one.
     #[must_use]
     pub fn paired_join(uplink: PipeIo, downlink: PipeIo) -> PipeIo {
         Self::paired(uplink, downlink)
@@ -1442,7 +1396,7 @@ impl PipeIo {
     /// Declares whether the carrier reports its own failure: when the path
     /// under it fails, its reads or writes fail (an error, a reset, an
     /// unexpected end), as a stream of an outer session does when that
-    /// session's liveness ends it ([`PipeIo::from_stream`] sets it). The
+    /// session's liveness ends it ([`stream_pipe`] sets it). The
     /// pipe's stall then never fails it: a carrier queued behind a rate
     /// limit stalls without being dead, and its own end is the failure
     /// signal. The stalled pipe still turns suspect, is avoided and probed.
@@ -1483,7 +1437,7 @@ impl PipeIo {
     /// floor; there is no upper bound, the peer's `max_record_size` and the record limit of
     /// the implementation reduce it); it is never clamped. A pipe whose limit, less a Sealed
     /// transform's overhead, is below 8192 is refused when it is added or joined
-    /// ([`PipeError::InvalidOptions`](PipeError::InvalidOptions); a listener's join
+    /// ([`PipeError::InvalidOptions`]; a listener's join
     /// is refused).
     pub fn with_max_record(mut self, max: usize) -> Result<Self, crate::InvalidConfig> {
         self.max_record = handle::checked_max_record(self.max_record, max)?;
@@ -1570,7 +1524,7 @@ impl PipeIo {
     }
 
     pub(crate) fn paired(mut up: PipeIo, mut down: PipeIo) -> PipeIo {
-        let sources = crate::CarrierHalfSources {
+        let sources = crate::adapter::CarrierHalfSources {
             send: if up.writer.is_some() {
                 up.record_sources().send
             } else {
@@ -1626,7 +1580,6 @@ impl PipeIo {
             (a, b) => a.or(b).map(|f| TellCloseCode(Some(f), VarInt::ZERO)),
         };
         // The PSK identity of an Establish that ran on a half goes with the pair.
-        up.psk_identity = up.psk_identity.take().or_else(|| down.psk_identity.take());
         up.drain = match (up.drain.take(), down.drain.take()) {
             (Some(a), Some(b)) => Some(Box::new(Drain::join(*a, *b))),
             (a, b) => a.or(b),
@@ -1691,7 +1644,7 @@ impl PipeIo {
 
     /// Message framing, for carriers such as a WebSocket: every read
     /// returns one whole message and every write call carries one. A stream
-    /// carrier ([`PipeIo::from_stream`]) is a byte stream and stays one: it
+    /// carrier ([`stream_pipe`]) is a byte stream and stays one: it
     /// ignores this.
     #[must_use]
     pub fn records(mut self) -> Self {
@@ -1711,8 +1664,8 @@ impl PipeIo {
 
     /// The exporter of the innermost end-to-end handshake of the carrier (RFC
     /// 5705, RFC 8446 Section 7.5): the one source of
-    /// [`crate::PipeAuth::exporter`], of the Binding of Bound joins and of
-    /// `Session::export_keying_material`. `export` fills its buffer for a label
+    /// [`crate::PipeAuth#structfield.exporter`], of the Binding of Bound joins and of
+    /// `Security::export_keying_material`. `export` fills its buffer for a label
     /// and a context, returning `false` while the handshake is incomplete: it is
     /// read when a value is needed, for the session secret when the carrier's
     /// first bytes arrive (they carry the peer's parameters), never earlier, from
@@ -1721,7 +1674,7 @@ impl PipeIo {
     /// transform with its own handshake gives its own, not the one below it.
     /// Never give an early exporter.
     ///
-    /// A stream carrier ([`PipeIo::from_stream`]) ignores it: a stream of
+    /// A stream carrier ([`stream_pipe`]) ignores it: a stream of
     /// a multiplexed session never has Bound joins and never vouches for
     /// the session secret with the exporter of a connection below it,
     /// which the multiplexer's other carriers share.
@@ -1742,13 +1695,13 @@ impl PipeIo {
     /// gone. The values zmux reads are fetched outside every lock before the
     /// carrier's session, join or Establish needs them, bounded by its
     /// handshake (or join) deadline; other labels of
-    /// `Session::export_keying_material` give nothing (a host reads them
+    /// `Security::export_keying_material` give nothing (a host reads them
     /// from its own TLS layer). Not for carrier early data: such a carrier
     /// gives the exporter that answers in the call.
     #[must_use]
     pub fn with_exporter_async<F>(
         mut self,
-        export: impl Fn(crate::ExportRequest) -> F + Send + Sync + 'static,
+        export: impl Fn(crate::adapter::ExportRequest) -> F + Send + Sync + 'static,
     ) -> Self
     where
         F: Future<Output = io::Result<Vec<u8>>> + Send + 'static,
@@ -1844,7 +1797,7 @@ impl PipeIo {
     #[must_use]
     pub fn with_early_restart(
         mut self,
-        restart: impl FnMut() -> io::Result<Option<crate::CarrierHalfSources>> + Send + 'static,
+        restart: impl FnMut() -> io::Result<Option<crate::adapter::CarrierHalfSources>> + Send + 'static,
     ) -> Self {
         self.early.get_or_insert_default().restart = Some(Box::new(restart));
         self
@@ -1857,7 +1810,7 @@ impl PipeIo {
     /// The exporter ([`Self::with_exporter`]) gives its value from then on,
     /// and none when the handshake failed. Nothing the carrier delivers
     /// reaches the session, or a listener's classification and pairing,
-    /// before then (SPEC.md Section 6.1, carrier handshake completion): the
+    /// before then: the
     /// bytes wait, the session's own parameters still leave, and a failed
     /// handshake ends the session with
     /// [`SessionError::HandshakeFailed`].
@@ -1884,7 +1837,7 @@ impl PipeIo {
 
     /// With [`Self::with_early_data_in`]: the carrier accepted the early data
     /// bound to a plain QMux resumption context, its evidence that a plain
-    /// QMux peer may open streams in it (SPEC.md Section 6.1). Without it the
+    /// QMux peer may open streams in it. Without it the
     /// context is unknown and early data carries no application frame.
     #[must_use]
     pub fn with_plain_qmux_early_context(mut self) -> Self {
@@ -1897,7 +1850,7 @@ impl PipeIo {
     }
 
     /// The completion of the carrier's handshake, when the carrier delivers
-    /// bytes before it (SPEC.md Section 6.1, carrier handshake completion):
+    /// bytes before it:
     /// taken out. After it resolves, a carrier with an exporter whose
     /// handshake failed gives no value.
     pub(crate) fn carrier_complete(&mut self) -> Option<HandshakeGate> {
@@ -1905,9 +1858,9 @@ impl PipeIo {
     }
 
     /// What of this carrier the core of a session on it takes
-    /// ([`super::present::bootstrap_core`]), read without holding the carrier.
-    pub(crate) fn bootstrap_pipe(&self) -> super::present::BootstrapPipe {
-        super::present::BootstrapPipe {
+    /// ([`super::bootstrap::bootstrap_core`]), read without holding the carrier.
+    pub(crate) fn bootstrap_pipe(&self) -> super::bootstrap::BootstrapPipe {
+        super::bootstrap::BootstrapPipe {
             shape: handle::BootstrapShape {
                 exporter: self.exporter.is_some(),
                 max_record: self.max_record,
@@ -1919,7 +1872,7 @@ impl PipeIo {
                     },
                 ),
                 first_mode: self.first_mode,
-                establish_receipts: self.establish_receipts,
+                messages: self.establish_receipts.clone(),
                 inbound: self.reader.is_some().then_some(self.framing),
                 outbound: self.writer.is_some().then_some(self.framing),
             },
@@ -1934,39 +1887,30 @@ impl PipeIo {
         }
     }
 
-    /// For carrier adapters: the carrier with the session a listener
-    /// presented on it before it was handed over ([`Presenter`](crate::adapter::Presenter)), whose first
-    /// flight the carrier carries already. [`Listener::handle_pipe`](crate::Listener::handle_pipe) starts
-    /// a new session on it without writing its parameters again; a carrier
-    /// that turns out a join, or is refused, drops it. A presenter of another
-    /// listener, or one whose carrier no longer matches what it was presented
-    /// for, fails the carrier's setup.
-    #[must_use]
-    pub fn with_presenter(mut self, presenter: super::listen::Presenter) -> Self {
-        self.presenter = Some(Box::new(std::sync::Mutex::new(presenter)));
-        self
-    }
-
-    /// For secure-carrier transforms: the PSK identity (the Handle) of the
-    /// Establish the carrier ran, which a listener's session configuration
-    /// sees ([`crate::SessionCarrier::psk_identity`]).
-    #[must_use]
-    pub fn with_psk_identity(mut self, identity: Vec<u8>) -> Self {
-        self.psk_identity = Some(identity);
-        self
-    }
-
-    /// The presenter of [`Self::with_presenter`], taken out.
-    pub(crate) fn take_presenter(&mut self) -> Option<super::listen::Presenter> {
-        self.presenter.take().map(|p| {
-            p.into_inner()
-                .unwrap_or_else(std::sync::PoisonError::into_inner)
-        })
-    }
-
-    /// Whether the carrier holds a presenter ([`Self::with_presenter`]).
-    pub(crate) fn has_presenter(&self) -> bool {
-        self.presenter.is_some()
+    /// Plans the parameters of the session this carrier would start, for a
+    /// handshake that takes them along: the units to write, in order, which
+    /// `CarrierSetup` is told of. With a
+    /// `layer`, the secure handshake that runs on the carrier takes them in
+    /// its answer. `None` when the listener offers none.
+    ///
+    /// # Errors
+    ///
+    /// `ListenerConfig::offer_config`
+    /// failed, which refuses the carrier.
+    #[doc(hidden)]
+    pub fn offer_parameters(
+        &self,
+        setup: &super::bootstrap::CarrierSetup,
+        layer: Option<crate::SecureLayer>,
+    ) -> Result<Option<Vec<Vec<u8>>>, crate::HandleError> {
+        let mut pipe = self.bootstrap_pipe();
+        if let Some(layer) = &layer {
+            pipe = pipe.established(
+                layer.record_mode,
+                crate::proto::memory::WriteWorkspace::COST,
+            );
+        }
+        setup.offer(pipe, layer)
     }
 
     /// Whether the carrier delivers bytes before its handshake completed
@@ -2088,7 +2032,7 @@ impl PipeIo {
     }
 
     /// The application protocol the carrier negotiated (for example the
-    /// ALPN identifier), reported by `Session::protocol`.
+    /// ALPN identifier), reported by `SessionInfo::protocol`.
     #[must_use]
     pub fn with_protocol(mut self, protocol: impl Into<String>) -> Self {
         self.protocol = Some(protocol.into());
@@ -2096,9 +2040,9 @@ impl PipeIo {
     }
 
     /// The host's short label of the transform the carrier runs (the
-    /// label a [`crate::Candidate`] or an admission gives; about 32 bytes at
+    /// label a [`crate::control::Candidate`] or an admission gives; about 32 bytes at
     /// most). zmux only reports it: in pipe statistics and events, to the
-    /// shaper factory and in the [`crate::CarrierCache`] keys.
+    /// shaper factory and in the [`crate::control::CarrierCache`] keys.
     #[must_use]
     pub fn with_variant(mut self, variant: impl Into<Arc<str>>) -> Self {
         self.variant = Some(variant.into());
@@ -2113,7 +2057,7 @@ impl PipeIo {
 
     /// Supplies source attribution for ownership of each local half.
     #[must_use]
-    pub fn with_accounting_sources(mut self, sources: crate::CarrierHalfSources) -> Self {
+    pub fn with_accounting_sources(mut self, sources: crate::adapter::CarrierHalfSources) -> Self {
         self.accounting_sources = Some(Box::new(sources));
         self
     }
@@ -2123,11 +2067,13 @@ impl PipeIo {
     /// kinds and routes and pass them to [`Self::with_accounting_sources`]
     /// to keep those connection identities.
     #[must_use]
-    pub fn record_sources(&self) -> crate::CarrierHalfSources {
+    pub fn record_sources(&self) -> crate::adapter::CarrierHalfSources {
         self.accounting_sources
             .as_deref()
             .cloned()
-            .unwrap_or_else(|| crate::CarrierHalfSources::from_carrier(self.carrier, self.conn()))
+            .unwrap_or_else(|| {
+                crate::adapter::CarrierHalfSources::from_carrier(self.carrier, self.conn())
+            })
     }
 
     /// The carrier's kind: the [`ShapedPipe::carrier`] a shaper factory
@@ -2207,17 +2153,17 @@ impl std::fmt::Debug for PipeIo {
 // A test-only field in a session or driver would bias the allocator gate.
 #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
 const _: () = if option_env!("ZMUX_CHECK_LAYOUT").is_some() || cfg!(test) {
-    type Inner = handle::State<Tokio>;
+    type Inner = State<Tokio>;
     // Tokio's rt-multi-thread feature adds a discriminant to Handle.
     let runtime = size_of::<tokio::runtime::Handle>();
     assert!(size_of::<crate::proto::session::SessionCore>() == 2856);
     assert!(size_of::<Io>() == 136 + runtime);
-    assert!(size_of::<handle::State<Tokio>>() == 3928 + runtime);
+    assert!(size_of::<State<Tokio>>() == 3928 + runtime);
     // Shuttle replaces the mutex around State. Compare the rest of
     // Shared against the same production layout in every build.
     let production = size_of::<std::sync::Mutex<Inner>>();
     let actual = size_of::<super::sync::Mutex<Inner>>();
-    assert!(size_of::<handle::Shared<Tokio>>() - actual == 4008 + runtime - production);
+    assert!(size_of::<Shared<Tokio>>() - actual == 4008 + runtime - production);
     assert!(size_of::<Session>() == 8);
     assert!(size_of::<StreamHandle>() == 24);
     assert!(size_of::<SendStream>() == 40);
@@ -2226,7 +2172,7 @@ const _: () = if option_env!("ZMUX_CHECK_LAYOUT").is_some() || cfg!(test) {
 
 /// The tokio driver: one task per session runs the pipes' I/O and the
 /// core's timers (feature `tokio`).
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Copy)]
 pub enum Tokio {}
 
 /// The tokio driver's part of the session state.
@@ -2256,6 +2202,8 @@ pub struct Io {
     /// Acknowledgements and credit that a read took whole leave nothing
     /// pending, so that a bulk sender writes whole batches.
     input_pending: bool,
+    /// Read-through results claimed at the current verdict, never refilled.
+    input_holds: u32,
     /// The sides of the pipes added to a multipath session, for the
     /// application's fast paths (the bootstrap pipe's are
     /// [`Shared::paths`]): an application command writes or reads through
@@ -2382,12 +2330,19 @@ fn read_through_on<'a>(
         &shared.inner,
         locked,
         reader,
-        |rs, outcome, st| {
+        |rs, outcome, st, claimed| {
             rs.apply(outcome, id.into(), st, st.now());
             // Bytes a read-through leaves in the carrier are pending input,
             // as the session task's are (which recomputes the flag).
             st.io.input_pending |= rs.left_more;
             st.dispatch();
+            if claimed {
+                st.io.input_holds -= 1;
+                if st.io.input_holds == 0 {
+                    st.fire_timers_after_input(st.now());
+                    st.repoll_task();
+                }
+            }
         },
         State::repoll_task,
         |st| st.io.task.clone(),
@@ -2597,7 +2552,7 @@ impl Driver for Tokio {
     /// multipath session, each pipe with output in turn.
     fn finish_write<'a>(shared: &'a Shared<Self>, mut locked: Lock<'a, Self>) {
         #[cfg(feature = "test-hooks")]
-        if locked.core.config().hooks.disable_write_through {
+        if locked.core.config().test_hooks.disable_write_through {
             locked.after_command();
             return;
         }
@@ -2740,10 +2695,10 @@ impl Driver for Tokio {
         let Some(session) = session.upgrade() else {
             return false;
         };
-        session.launch_recovery(crate::CarrierOpener::new(move |_| {
+        session.launch_recovery(crate::CarrierOpener::new(move |request| {
             let dial = dial.clone();
             async move {
-                dial.dial(super::DialRequest::bidi())
+                dial.dial(super::DialRequest::from(&request))
                     .await
                     .map(|pipe| vec![pipe])
             }
@@ -2769,6 +2724,14 @@ impl State<Tokio> {
     pub(crate) fn wake_task(&mut self) {
         if let Some(w) = self.io.task.take() {
             self.wakes.push(w);
+        }
+    }
+
+    fn timer_deadline(&self) -> Option<Instant> {
+        if self.io.input_holds == 0 {
+            self.core.poll_timeout()
+        } else {
+            None // The last claimed result runs the timers.
         }
     }
 
@@ -2860,7 +2823,7 @@ async fn join_carrier(shared: Arc<Shared<Tokio>>, id: PipeId, mut pipe: PipeIo) 
     pipe.resolve_lanes();
     let mut pipe = Some(pipe);
     let shared_ref = &shared;
-    let clock = shared.lock().core.config().clock_domain.clone();
+    let clock = shared.lock().core.config().runtime.clock_domain.clone();
     let stop = handle::join_failed_wait(shared_ref, id);
     let work = async move {
         let mut io = pipe.take().expect("present");
@@ -2906,7 +2869,10 @@ async fn join_carrier(shared: Arc<Shared<Tokio>>, id: PipeId, mut pipe: PipeIo) 
         if let Some((s, o)) = records {
             io = seal_carrier(io, s, o);
         }
-        let Some((inbound, outbound)) = dial.limits(io.max_record, io.write_overhead) else {
+        let Some((inbound, outbound)) = dial.take_over(
+            (io.max_record, io.write_overhead),
+            std::mem::take(&mut io.establish_receipts),
+        ) else {
             return;
         };
         io.release_unused(inbound, outbound);
@@ -3061,42 +3027,29 @@ impl Shared<Tokio> {
         listener_budget: Option<Arc<crate::proto::memory::Ledger>>,
         before_start: impl FnOnce(&Arc<Self>) -> Option<Weak<super::listen::ListenShared>>,
     ) -> Result<Arc<Self>, ConnectError> {
-        Self::create_on(
-            pending,
+        let pipe = pending.as_ref().expect("bootstrap carrier owned by setup");
+        let now = config.runtime.clock_domain.now_with(<Tokio as Driver>::now);
+        let core = super::bootstrap::bootstrap_core(
+            &pipe.bootstrap_pipe(),
             config,
-            role,
-            transport,
+            (role, transport),
             locator,
             listener_budget,
             None,
-            before_start,
-        )
+            now,
+        )?;
+        Self::create_on(pending, core, transport, before_start)
     }
 
-    /// [`Self::create`], on the core `presented` made for the pipe
-    /// ([`super::present::bootstrap_core`]) when it is given.
-    #[allow(clippy::too_many_arguments)]
+    /// Spawns the session task of `core`, made for the pipe
+    /// ([`super::bootstrap::bootstrap_core`]).
     pub(super) fn create_on(
         pending: &mut Option<PipeIo>,
-        config: Arc<Config>,
-        role: Role,
+        core: crate::proto::session::SessionCore,
         transport: Option<Role>,
-        locator: Option<&[u8]>,
-        listener_budget: Option<Arc<crate::proto::memory::Ledger>>,
-        presented: Option<crate::proto::session::SessionCore>,
         before_start: impl FnOnce(&Arc<Self>) -> Option<Weak<super::listen::ListenShared>>,
     ) -> Result<Arc<Self>, ConnectError> {
         let pipe = pending.as_mut().expect("bootstrap carrier owned by setup");
-        let presented = match presented {
-            Some(core) => core,
-            None => super::present::bootstrap_core::<Tokio>(
-                &pipe.bootstrap_pipe(),
-                config,
-                (role, transport),
-                locator,
-                listener_budget,
-            )?,
-        };
         pipe.register_carrier_stats();
         let carrier = Tokio::carrier_info(pipe);
         let conn = pipe.conn().cloned();
@@ -3110,6 +3063,7 @@ impl Shared<Tokio> {
             task_ended: false,
             released: false,
             input_pending: false,
+            input_holds: 0,
             through: Vec::new(),
             account: None,
             activation: None,
@@ -3121,8 +3075,8 @@ impl Shared<Tokio> {
             }),
         };
         let writer_memory = carrier.writer_memory;
-        let mut state: State<Tokio> = State::with_core(presented, transport, carrier, io)?;
-        if role == Role::Server && state.core.config().before_active.is_some() {
+        let mut state: State<Tokio> = State::with_core(core, transport, carrier, io)?;
+        if transport == Some(Role::Server) && state.core.config().hooks.before_active.is_some() {
             state.core.arm_bootstrap_hold();
         }
         let mut pipe = pending.take().expect("admitted bootstrap carrier");
@@ -3628,6 +3582,8 @@ pub(crate) struct ReadSide {
     /// the reads in a row each within [`BURST`] of the last.
     active: Instant,
     large: bool,
+    /// Short bursts fit the prepaid record buffer across task polls.
+    short_read: bool,
     streak: u8,
     /// The last read took all the room it had: the carrier may hold more.
     filled: bool,
@@ -3743,6 +3699,7 @@ impl ReadSide {
             },
             active: now(),
             large: false,
+            short_read: false,
             streak: 0,
             filled: false,
             left_more: false,
@@ -3794,11 +3751,22 @@ impl ReadSide {
             return None;
         }
         let due = self.active + IDLE_RELEASE;
-        if now < due && (self.backing.size == 0 || !self.pressured()) {
+        if now < due && self.optional().is_none() && (self.backing.size == 0 || !self.pressured()) {
             return Some(due);
         }
-        self.return_empty();
-        self.retired = VecDeque::new();
+        // While active keep the empty directory, never a paid spare
+        // root. A short read may also keep its prepaid record buffer.
+        let trim = now >= due || self.pressured();
+        if !trim && self.backing.size == READ_BUFFER {
+            for retired in self.retired.drain(..) {
+                retired.give();
+            }
+        } else {
+            self.return_empty();
+        }
+        if trim {
+            self.retired = VecDeque::new();
+        }
         // A peer can pause in the middle of a record. Keep its bytes
         // in the guaranteed class and return the optional grant.
         if self.backing.size > READ_BUFFER && self.buf.len() < READ_BUFFER {
@@ -3815,14 +3783,34 @@ impl ReadSide {
         self.update_sealed(before);
         // The core's idle pass may have run before the last reader
         // relinquished its workspace and paid root identities.
-        if let Some(owner) = self.memory() {
+        // Keep the prepaid bookkeeping warm across active task polls.
+        if trim && let Some(owner) = self.memory() {
             owner.domain().release_idle_index();
         }
-        None
+        (!trim && self.retired.capacity() != 0).then_some(due)
     }
 
+    /// The budget needs the storage kept between reads: it is exhausted, or
+    /// a request waits for more than the room left.
     fn pressured(&self) -> bool {
-        self.memory().is_some_and(|owner| owner.domain().pressure())
+        self.memory()
+            .is_some_and(|owner| owner.domain().pressure() || owner.domain().starved())
+    }
+
+    /// The ledger of the storage kept beyond the admission grant, if there
+    /// is any that [`Self::release_idle`] can return.
+    fn optional(&self) -> Option<&Arc<crate::proto::memory::Ledger>> {
+        let spare = self.backing.size > READ_BUFFER && self.buf.len() < READ_BUFFER;
+        (spare || !self.retired.is_empty()).then(|| self.memory().map(Reservation::domain))?
+    }
+
+    /// Storage beyond the admission grant, never ahead of a waiting request.
+    fn reserve_optional(&self, bytes: usize) -> Option<Reservation> {
+        let domain = self.memory()?.domain();
+        if domain.pressure() || domain.starved() {
+            return None;
+        }
+        domain.reserve_growth(bytes as u64)
     }
 
     fn replace_backing(&mut self, next: Backing) -> usize {
@@ -3868,11 +3856,9 @@ impl ReadSide {
     /// The admission grant covers one framed record. Only grow on
     /// demand, and keep that difference paid across root rotations.
     fn read_capacity(&mut self) -> usize {
-        if matches!(self.staging, ReadStaging::Empty)
-            && let Some(owner) = self.memory()
-            && let Some(grant) = owner
-                .domain()
-                .reserve_growth((MAX_CLASS - READ_BUFFER) as u64)
+        if !self.short_read
+            && matches!(self.staging, ReadStaging::Empty)
+            && let Some(grant) = self.reserve_optional(MAX_CLASS - READ_BUFFER)
         {
             // A tight budget may have allowed only the single-record
             // class on the previous turn. Its spare roots are too small.
@@ -3928,8 +3914,7 @@ impl ReadSide {
         let grant = if self.retired.len() == RETIRED_HANDLES {
             self.retired.pop_front().and_then(RetiredRead::give)
         } else if self.backing.size == capacity {
-            self.memory()
-                .and_then(|r| r.domain().reserve_growth(capacity as u64))
+            self.reserve_optional(capacity)
         } else {
             None
         };
@@ -4011,6 +3996,7 @@ impl ReadSide {
         {
             if self.backing.size == 0
                 && let Reader::Tcp(tcp) = sealed.lower()
+                && !checking_input()
                 && let Err(error) = std::task::ready!(tcp.as_ref().poll_read_ready(cx))
             {
                 return Poll::Ready(ReadOutcome::Error(error.kind()));
@@ -4086,11 +4072,22 @@ impl ReadSide {
         // Register interest before borrowing and charging another root.
         if self.backing.size == 0
             && let Reader::Tcp(tcp) = reader
+            && !checking_input()
             && let Err(error) = std::task::ready!(tcp.as_ref().poll_read_ready(cx))
         {
             return Poll::Ready(ReadOutcome::Error(error.kind()));
         }
-        self.make_room(READ_ROOM);
+        // A speculative poll can race the application releasing its last
+        // view. Use the prepaid suffix while it is pinned and reclaim the
+        // whole root on the next poll. A full read still triggers growth.
+        let remaining = self.buf.capacity() - self.buf.len();
+        if remaining < READ_ROOM {
+            if self.short_read && self.backing.size == READ_BUFFER && remaining != 0 {
+                let _ = self.buf.try_reclaim(READ_BUFFER - self.buf.len());
+            } else {
+                self.make_room(READ_ROOM);
+            }
+        }
         let Some(reader) = self.reader.as_mut() else {
             return Poll::Pending;
         };
@@ -4157,6 +4154,10 @@ impl ReadSide {
         }
     }
 
+    fn poll_for_timer(&mut self, cx: &mut Context<'_>) -> Poll<ReadOutcome> {
+        with_timer_input(|| self.poll_read(cx, READ_BUFFER))
+    }
+
     /// One read that goes on waiting, past other tasks' reads: the bytes in
     /// the shared scratch buffer move to the pipe's own.
     fn keep(&mut self, outcome: ReadOutcome) -> ReadOutcome {
@@ -4199,8 +4200,7 @@ impl ReadSide {
                 unreachable!();
             };
             // The carrier's first bytes wait for its handshake, whether or
-            // not the exporter has a value already (SPEC.md Section 6.1,
-            // carrier handshake completion).
+            // not the exporter has a value already.
             let Some(ready) = ready else {
                 *late = LateExporter::Read(exporter.session_value());
                 return Poll::Ready(read);
@@ -4248,6 +4248,8 @@ impl ReadSide {
             1
         };
         self.active = now;
+        self.short_read = matches!(&outcome,ReadOutcome::Data(n) if *n < READ_ROOM && !self.filled)
+            || matches!(outcome, ReadOutcome::Idle(_));
         self.large = match &outcome {
             ReadOutcome::Data(n) => *n >= IDLE_READ,
             ReadOutcome::Chunk(c) | ReadOutcome::Sealed(c) => c.bytes.len() >= IDLE_READ,
@@ -4334,10 +4336,12 @@ impl Carrier for ReadSide {
     fn poll_read(&mut self, cx: &mut Context<'_>, max: usize) -> Poll<ReadOutcome> {
         if self.verdict.is_none() {
             let poll = self.poll_exporter(cx, max);
-            // A drained socket is routine in a burst. Keep the funded
-            // working set until the read deadline, unless the budget is tight.
-            // Return a fallback buffer so the next burst can retry growth.
-            if poll.is_pending() && (self.backing.size <= READ_BUFFER || self.pressured()) {
+            // A short burst can reuse the prepaid class. A full fallback
+            // buffer should retry growth next time. Paid growth is always
+            // returned before the session sleeps.
+            if poll.is_pending()
+                && ((!self.short_read && self.backing.size <= READ_BUFFER) || self.pressured())
+            {
                 self.return_empty();
             }
             return poll;
@@ -4654,6 +4658,21 @@ impl LaneTask {
     }
 }
 
+/// Releases what the pipes keep idle before the session task sleeps:
+/// `deadline`, or the earlier end of what they go on keeping.
+fn release_pipes(
+    pipes: &mut [PipeTask],
+    now: Instant,
+    mut deadline: Option<Instant>,
+) -> Option<Instant> {
+    for p in pipes {
+        if let Some(release) = p.release_idle(now) {
+            deadline = Some(deadline.map_or(release, |d| d.min(release)));
+        }
+    }
+    deadline
+}
+
 impl PipeTask {
     fn account_sealed_reads(
         &self,
@@ -4926,25 +4945,39 @@ impl PipeTask {
         if held && self.id == PipeId(0) {
             return (false, false);
         }
-        self.poll_read(shared, cx)
+        self.poll_read(shared, cx, false)
     }
 
-    fn poll_read(&mut self, shared: &Shared<Tokio>, cx: &mut Context<'_>) -> (bool, bool) {
+    fn poll_read(
+        &mut self,
+        shared: &Shared<Tokio>,
+        cx: &mut Context<'_>,
+        verdict: bool,
+    ) -> (bool, bool) {
         let id = self.id;
         let mut datagrams = false;
         let (mut read, mut left, mut bytes) = (false, false, 0);
         for _ in 0..PARTIAL_READS {
             let mut again = false;
-            let polled = self
-                .read
-                .poll_task(&shared.inner, cx.waker(), |rs, outcome, st| {
+            let polled = self.read.poll_task(
+                &shared.inner,
+                cx.waker(),
+                |rs, cx| {
+                    if verdict {
+                        rs.poll_for_timer(cx)
+                    } else {
+                        rs.poll_read(cx, usize::MAX)
+                    }
+                },
+                |rs, outcome, st| {
                     bytes += outcome.len();
                     rs.apply(outcome, id.into(), st, st.now());
                     st.dispatch();
                     datagrams |= st.core.has_received_datagrams();
                     left = rs.left_more;
-                    again = left && rs.partial && bytes < READ_BUFFER;
-                });
+                    again = (verdict || left && rs.partial) && bytes < READ_BUFFER;
+                },
+            );
             match polled {
                 Polled::Read => read = true,
                 // Found empty (or closed): nothing is left in the carrier.
@@ -5311,6 +5344,58 @@ struct LaneWork {
 }
 
 impl Task {
+    /// A pause after polling a carrier can make that poll stale. Take
+    /// one bounded input turn at the verdict, without moving its cutoff.
+    fn fire_timers<'a>(
+        shared: &'a Shared<Tokio>,
+        mut st: Lock<'a, Tokio>,
+        pipes: &mut [PipeTask],
+        held: bool,
+        cx: &mut Context<'_>,
+        mut now: Instant,
+    ) -> (Lock<'a, Tokio>, bool) {
+        if st.io.input_holds != 0 {
+            return (st, false);
+        }
+        let host = st.verdict_pending();
+        if !host && st.core.poll_timeout().is_none_or(|at| at > now) {
+            return (st, false);
+        }
+        let mut progress = false;
+        if host || st.core.input_timeout_due(now) {
+            drop(st);
+            let mut input = false;
+            for p in &mut *pipes {
+                if held && p.id == PipeId(0) {
+                    continue;
+                }
+                p.read_skipped = false;
+                let (read, left) = p.poll_read(shared, cx, true);
+                progress |= read;
+                input |= left;
+                let id = p.id;
+                for lane in p.lanes_mut() {
+                    let (read, left) = lane.poll_read(id.lane(lane.lane), shared, cx);
+                    progress |= read;
+                    input |= left;
+                }
+            }
+            st = shared.lock();
+            st.io.input_pending |= input;
+            // A direct reader can publish between our poll and this lock.
+            // Only those results precede the verdict. The last applies it.
+            st.io.input_holds =
+                u32::try_from(pipes.iter().filter(|p| p.read.claim_input()).count())
+                    .expect("pipe count fits in u32");
+            if st.io.input_holds != 0 {
+                return (st, progress);
+            }
+            now = now.max(st.now());
+        }
+        progress |= st.fire_timers_after_input(now);
+        (st, progress)
+    }
+
     /// Queries periodic TCP and carrier-unsent samples without the core lock.
     fn probe_carriers(pipes: &mut [PipeTask], now: Instant) -> (bool, u64) {
         let mut tcp = false;
@@ -5348,7 +5433,7 @@ impl Task {
     }
 
     fn new(shared: Arc<Shared<Tokio>>, first: PipeTask) -> Self {
-        let clock = shared.lock().core.config().clock_domain.clone();
+        let clock = shared.lock().core.config().runtime.clock_domain.clone();
         let active = Some(clock.now_with(now));
         Self {
             shared,
@@ -5758,7 +5843,9 @@ impl Future for Task {
                 }
             }
             take_activation(&this.shared, &mut st, &mut this.boot_reads_held);
-            progress |= st.fire_timers_after_input(now);
+            let (mut st, fired) =
+                Self::fire_timers(shared, st, &mut this.pipes, this.boot_reads_held, cx, now);
+            progress |= fired;
             progress |= housekeeping(&mut this.pipes, &mut this.closes, &mut st);
             {
                 // The listener's account: the charge, allowance, pressure
@@ -5840,7 +5927,7 @@ impl Future for Task {
                     Some(w) => w.clone_from(cx.waker()),
                     none => *none = Some(cx.waker().clone()),
                 }
-                deadline = st.core.poll_timeout();
+                deadline = st.timer_deadline();
                 // The core's empty queues go once the session has been idle
                 // as long as a pipe's buffers: one timer per active period.
                 if let Some(active) = this.active {
@@ -5927,11 +6014,7 @@ impl Future for Task {
                     cx.waker().wake_by_ref();
                 }
             }
-            for p in &mut this.pipes {
-                if let Some(release) = p.release_idle(now) {
-                    deadline = Some(deadline.map_or(release, |d| d.min(release)));
-                }
-            }
+            let deadline = release_pipes(&mut this.pipes, now, deadline);
             let deadline = engine::timer_deadline(deadline, now);
             // One timer per session, re-armed only when the deadline moved
             // earlier or the armed one passed: a deadline that moves later
@@ -5974,63 +6057,19 @@ impl Future for Task {
 // ---- the application's calls ------------------------------------------------------------
 
 impl Session {
-    /// Establishes a session as the dialling side of `pipe`. Returns once
-    /// the peer's transport parameters were processed.
+    /// Establishes a session over an owned carrier. Auto negotiates the role.
+    /// Use a listener to accept sessions offering multipath.
     ///
     /// # Errors
-    ///
-    /// [`ConnectError`] when the configuration is invalid, the carrier fails
-    /// or the handshake does not complete (the peer closed, refused or timed out).
-    pub async fn connect(
+    /// Returns an error on invalid configuration or failed establishment.
+    pub async fn start(
         pipe: PipeIo,
-        config: impl Into<Arc<Config>>,
-    ) -> Result<Session, ConnectError> {
-        Self::start(pipe, config, Role::Client, Some(Role::Client)).await
-    }
-
-    /// Establishes a session as the accepting side of `pipe`, without a
-    /// listener: such a session cannot accept joins, so a configuration
-    /// that offers multipath (steady attachment limit above 1, or resume) is refused
-    /// ([`ConnectError::InvalidConfig`]). Accept
-    /// multipath sessions with a [`crate::Listener`].
-    ///
-    /// # Errors
-    ///
-    /// [`ConnectError`] when the configuration is invalid, the carrier fails
-    /// or the handshake does not complete.
-    pub async fn accept(
-        pipe: PipeIo,
-        config: impl Into<Arc<Config>>,
-    ) -> Result<Session, ConnectError> {
-        let config = config.into();
-        super::check_accept(&config)?;
-        Self::start(pipe, config, Role::Server, Some(Role::Server)).await
-    }
-
-    /// Establishes a session over a symmetric carrier: the roles are
-    /// negotiated with `zmux_role`.
-    ///
-    /// # Errors
-    ///
-    /// [`ConnectError`] when the configuration is invalid, the carrier fails
-    /// or the handshake does not complete.
-    pub async fn peer(
-        pipe: PipeIo,
-        config: impl Into<Arc<Config>>,
-    ) -> Result<Session, ConnectError> {
-        let config = config.into();
-        super::check_peer(&config)?;
-        Self::start(pipe, config, Role::Auto, None).await
-    }
-
-    async fn start(
-        pipe: PipeIo,
-        config: impl Into<Arc<Config>>,
         role: Role,
-        transport: Option<Role>,
+        config: impl Into<Arc<Config>>,
     ) -> Result<Session, ConnectError> {
         let config = config.into();
-        let clock = &config.clock_domain;
+        let transport = super::start_role(&config, role)?;
+        let clock = &config.runtime.clock_domain;
         let deadline = clock.now().checked_add(config.handshake_wait());
         let _ = super::deadline::timeout(clock, deadline, pipe.resolve_exporter()).await;
         let session = Shared::create(
@@ -6047,29 +6086,6 @@ impl Session {
         Ok(session)
     }
 
-    /// Opens a bidirectional stream, waiting for stream credit; waiting
-    /// openers get credit first come, first served. Nothing is sent until
-    /// the first write or [`SendStream::pin_id`](SendStream#method.pin_id). Cancel-safe: a cancelled
-    /// opener gives up its place.
-    ///
-    /// The peer can accept this stream only after its first frame is sent:
-    /// data, FIN, or an explicit flush (`AsyncWriteExt::flush` on the send
-    /// part sends the opening frame even with nothing written, as does
-    /// [`SendStream::pin_id`](SendStream#method.pin_id)). A stream that is opened but never written
-    /// stays invisible to the peer.
-    ///
-    /// The two parts are one connection for tokio's I/O traits:
-    /// `tokio::io::join(recv, send)` is an `AsyncRead + AsyncWrite` whose
-    /// shutdown finishes the stream.
-    ///
-    /// # Errors
-    ///
-    /// [`OpenError::SessionLost`] when the session ended, and the other
-    /// [`OpenError`] variants when no stream can be opened (GOAWAY, limits).
-    pub async fn open_bi(&self) -> Result<(SendStream, RecvStream), OpenError> {
-        self.open_bi_wait(None).await
-    }
-
     // Public through the `Session` and `Pipe` aliases; the example runs.
     #[allow(rustdoc::private_doc_tests)]
     /// Opens a bidirectional stream with `preamble` (open info, application TLVs, `PIPE_CARRIER`),
@@ -6084,41 +6100,28 @@ impl Session {
     ///
     /// const DEST: u64 = 0x1000;
     /// let pre = Preamble::new().with_info("GET /video").with_tlv(DEST, b"10.0.0.7:443");
-    /// let (mut send, mut recv) = session.open_bi_with(&pre).await?;
+    /// let (mut send, mut recv) = session.open_bi(Some(&pre)).await?;
     /// send.set_priority(Priority::URGENT)?;
     /// recv.set_peer_priority(Priority::URGENT)?;
     ///
     /// // A relay passes the preamble of the stream it accepted on whole.
     /// let (s_in, r_in) = inbound.accept_bi().await?;
-    /// let out = session.open_bi_with(&r_in.preamble()).await?;
+    /// let out = session.open_bi(Some(&r_in.preamble())).await?;
     /// zmux::helpers::splice((s_in, r_in), out, Default::default()).await?;
     /// # Ok(())
     /// # }
     /// ```
-    pub async fn open_bi_with(
+    pub async fn open_bi(
         &self,
-        preamble: &Preamble,
+        preamble: Option<&Preamble>,
     ) -> Result<(SendStream, RecvStream), OpenError> {
-        self.open_bi_wait(Some(preamble)).await
-    }
-
-    /// Opens a unidirectional stream, waiting for stream credit (see
-    /// [`Session::open_bi`](Session#method.open_bi), including when the peer
-    /// can accept it: only after the stream's first frame is sent).
-    /// Cancel-safe.
-    ///
-    /// # Errors
-    ///
-    /// [`OpenError::SessionLost`] when the session ended, and the other
-    /// [`OpenError`] variants when no stream can be opened (GOAWAY, limits).
-    pub async fn open_uni(&self) -> Result<SendStream, OpenError> {
-        self.open_uni_wait(None).await
+        self.open_bi_wait(preamble).await
     }
 
     /// Opens a unidirectional stream with `preamble` (see
-    /// [`Session::open_bi_with`](Session#method.open_bi_with)). Cancel-safe.
-    pub async fn open_uni_with(&self, preamble: &Preamble) -> Result<SendStream, OpenError> {
-        self.open_uni_wait(Some(preamble)).await
+    /// [`Session::open_bi`](Session#method.open_bi)). Cancel-safe.
+    pub async fn open_uni(&self, preamble: Option<&Preamble>) -> Result<SendStream, OpenError> {
+        self.open_uni_wait(preamble).await
     }
 
     /// Accepts the next bidirectional stream the peer opened, in
@@ -6142,20 +6145,14 @@ impl Session {
         self.accept_uni_wait().await
     }
 
-    /// Queues a session datagram, waiting while the queue is full.
-    /// Cancel-safe: a cancelled call queued nothing.
-    pub async fn send_datagram_wait(&self, data: Bytes) -> Result<(), DatagramError> {
-        self.send_datagram_wait_op(data).await
-    }
-
     /// Receives the next session datagram. Cancel-safe.
-    pub async fn read_datagram(&self) -> Result<Bytes, SessionError> {
-        self.read_datagram_op().await
+    pub async fn receive_datagram(&self) -> Result<Bytes, SessionError> {
+        self.receive_datagram_op().await
     }
 
     /// Closes the session gracefully with an application close of `code`
     /// and `reason` (`CONNECTION_CLOSE` 0x1d, the reason cut to the length
-    /// SPEC.md allows): the data the streams have written and not yet sent
+    /// the protocol allows): the data the streams have written and not yet sent
     /// goes out first, as far as flow control and the carriers allow, then
     /// `CONNECTION_CLOSE` is handed to the carrier of every usable outbound
     /// pipe (written to it; for a socket, taken into the kernel's send
@@ -6180,21 +6177,9 @@ impl Session {
     /// the close at once. On an ended session it completes at once. The
     /// close starts when this is called; dropping the future does not undo
     /// it.
-    pub fn close_with_error(
-        &self,
-        code: VarInt,
-        reason: &[u8],
-    ) -> impl Future<Output = ()> + Send + '_ {
+    pub fn close(&self, code: VarInt, reason: &[u8]) -> impl Future<Output = ()> + Send + '_ {
         self.begin_close(code, reason);
         self.close_handoff_op()
-    }
-
-    /// [`Session::close_with_error`](Session#method.close_with_error) with
-    /// code 0 and an empty reason, the one plain close. Dropping the last
-    /// handle of the session starts the same close without waiting:
-    /// `CONNECTION_CLOSE` then leaves only while the runtime keeps running.
-    pub fn close(&self) -> impl Future<Output = ()> + Send + '_ {
-        self.close_with_error(VarInt::ZERO, b"")
     }
 
     /// Ends the session at once with an application close of `code` and
@@ -6203,20 +6188,16 @@ impl Session {
     /// is written on each usable outbound pipe whose carrier takes it,
     /// in the background; the carriers are then shut down there too.
     /// Returns at once. Code 0 is allowed; an abort differs from
-    /// [`Session::close_with_error`](Session#method.close_with_error) with
+    /// [`Session::close`](Session#method.close) with
     /// the same code only in what is drained. The carriers still end as a
     /// close's do: after the peer ended their input, or the linger timeout.
     pub fn abort(&self, code: VarInt, reason: &[u8]) {
         self.abort_op(code, reason);
     }
 
-    /// Waits for the capacity watermark to change.
-    pub async fn capacity_changed(&self, observed: u64) -> crate::CapacitySnapshot {
-        self.capacity_changed_op(observed).await
-    }
-
     /// Adds a carrier to the session and returns its attachment once the peer confirms it.
-    /// The attachment can be used to wait for its first protocol RTT.
+    /// Set [`PipeOptions::return_on_reply`] to return after verified Reply and
+    /// use `wait_attached` on the handle to observe confirmation or failure.
     ///
     /// # Errors
     ///
@@ -6233,9 +6214,12 @@ impl Session {
     }
 
     /// Closes gracefully: GOAWAY, then `CONNECTION_CLOSE` once no stream
-    /// remains. Resolves after the close is handed to the usable carriers
-    /// or the hand-off deadline passes. Returns `Ok` for the requested
-    /// close, otherwise the error that ended the session first. Cancelled
+    /// remains. Resolves at session termination. Returns `Ok` only after stream drain
+    /// and confirmed local handoff. An incomplete or unconfirmed local drain
+    /// returns [`SessionError::DrainIncomplete`]. A normal peer close
+    /// also succeeds when all local sends finished. A terminal failure is
+    /// preserved, wrapped in [`SessionError::WithDrainIncomplete`] only if
+    /// local output was lost or remains unconfirmed. Cancelled
     /// (the future dropped after its first poll, for example by
     /// `tokio::time::timeout`), it starts the close of
     /// [`Session::close`](Session#method.close) with the same code and
@@ -6244,9 +6228,10 @@ impl Session {
         self.shutdown_op(code, reason).await
     }
 
-    /// Resolves once the peer's parameters arrived (the session is
-    /// established: with early data it is usable before), or with the
-    /// error that ended the session first. Cancel-safe.
+    /// Resolves once the session is established: the carrier took the local
+    /// parameters and the peer's arrived (with early data the session is
+    /// usable before), or with the error that ended the session first.
+    /// Cancel-safe.
     pub async fn established(&self) -> Result<(), SessionError> {
         self.established_op().await
     }
@@ -6274,7 +6259,7 @@ impl Session {
     /// # async fn f(session: zmux::Session) {
     /// use std::time::Duration;
     ///
-    /// session.close_with_error(zmux::VarInt::from_u32(0x2a), b"replaced").await;
+    /// session.close(zmux::VarInt::from_u32(0x2a), b"replaced").await;
     /// match tokio::time::timeout(Duration::from_secs(5), session.closed()).await {
     ///     Ok(end) => println!("ended: {end}"),
     ///     Err(_) => println!("not confirmed within 5 s; the linger goes on"),
@@ -6283,23 +6268,6 @@ impl Session {
     /// ```
     pub async fn closed(&self) -> SessionError {
         self.wait_op().await
-    }
-
-    /// Sends a `QX_PING` request, or joins the one outstanding, and returns
-    /// the round-trip time it measured; the sample
-    /// also updates [`Session::rtt`](Session#method.rtt) and the statistics. Works with every
-    /// peer, plain QMux peers included: it is how a session whose peer
-    /// gives no acknowledgements refreshes its RTT. Cancel-safe.
-    pub async fn ping(&self) -> Result<Duration, SessionError> {
-        self.ping_op().await
-    }
-
-    /// Starts buffering health transitions for the session's event reader.
-    ///
-    /// Reading the first event starts this subscription as well. Read
-    /// current pipe health when starting or after a sequence gap.
-    pub fn subscribe_pipe_health(&self) {
-        self.observe_pipe_health_events();
     }
 
     /// The next session event (pipe states and reports, GOAWAY,
@@ -6317,12 +6285,12 @@ impl Session {
     /// stream's sending part is the pipe's up direction. Nothing is sent
     /// until the nested session writes its first record, which travels with
     /// the preamble. Use the result as
-    /// [`PipeIo::from_stream`] describes.
+    /// [`stream_pipe`] describes.
     ///
     /// The carrier loop check runs where the carrier meets the session it is for, not here: opening
     /// does not know which session the carrier is for. The nested session refuses the carrier when
     /// this session runs over it, directly or through other sessions of the process:
-    /// [`Session::begin_change`](Session#method.begin_change) fails ([`PipeError::CarrierLoop`]), and
+    /// `Membership::begin_change` fails ([`PipeError::CarrierLoop`]), and
     /// [`crate::Listener::handle_pipe`] refuses the join in its Reply, so that a joiner that cannot
     /// see the loop backs off. A session bootstrapped over the carrier is new, so nothing can run
     /// over it yet.
@@ -6334,14 +6302,14 @@ impl Session {
     /// call opened nothing.
     pub async fn open_pipe_stream(&self, preamble: &Preamble) -> Result<PipeIo, OpenError> {
         let carrier = self.carrier_preamble(preamble);
-        let (send, recv) = self.open_bi_with(&carrier).await?;
+        let (send, recv) = self.open_bi(Some(&carrier)).await?;
         Ok(pipe_stream(send, recv, preamble))
     }
 
     /// The preamble of a carrier stream: `preamble` with `PIPE_CARRIER`,
     /// unless the session does not use preambles and it is empty.
     pub(crate) fn carrier_preamble(&self, preamble: &Preamble) -> Preamble {
-        if preamble.is_empty() && self.is_plain_qmux_peer() {
+        if preamble.is_empty() && self.info().is_plain_qmux_peer {
             return Preamble::new();
         }
         preamble.clone().with_pipe_carrier()
@@ -6352,7 +6320,7 @@ impl Session {
 /// its lanes are opened with the same preamble.
 pub(crate) fn pipe_stream(send: SendStream, recv: RecvStream, preamble: &Preamble) -> PipeIo {
     let outer = Arc::downgrade(send.shared());
-    let mut io = PipeIo::from_stream(send, recv);
+    let mut io = stream_pipe(send, recv);
     if !preamble.is_empty()
         && let Some(caps) = io.lanes.as_deref_mut()
     {
@@ -6370,9 +6338,9 @@ impl Pipe {
         self.first_rtt_op().await
     }
 
-    /// Waits for the local Join handshake. Use [`Pipe::attached`] to wait
+    /// Waits for the local Join handshake. Use [`Pipe::wait_attached`] to wait
     /// for peer confirmation. Cancel-safe.
-    pub async fn joined(&self) -> Result<(), PipeError> {
+    pub async fn wait_joined(&self) -> Result<(), PipeError> {
         self.joined_op().await
     }
 
@@ -6380,19 +6348,19 @@ impl Pipe {
     /// session even if every other pipe goes. Pipe 0 is attached once
     /// the session is established, a pipe the peer joined from the
     /// start. One of our joins is attached once
-    /// [`Pipe::joined`](Pipe#method.joined) resolved and the peer
+    /// [`Pipe::wait_joined`](Pipe#method.wait_joined) resolved and the peer
     /// acknowledged a byte of its outbound pipe (on any lane) or, for an
     /// inbound-only pipe, once a record arrived on it: a joiner is ACTIVE
     /// once it wrote Confirm, the acceptor attaches only when Confirm
     /// arrives. Closing the pipe a new one replaces before then could
-    /// leave the peer with none. Fails as `joined` does, or with
+    /// leave the peer with none. Fails as `wait_joined` does, or with
     /// [`PipeError::Failed`] when the pipe's direction ends first.
     /// Cancel-safe; bound it with a timeout (`tokio::time::timeout`).
-    pub async fn attached(&self) -> Result<(), PipeError> {
-        self.attached_op().await
+    pub async fn wait_attached(&self) -> Result<(), PipeError> {
+        self.wait_attached_op().await
     }
 
-    /// Waits until this end's hold of the pipe ([`Pipe::set_hold`]) settled:
+    /// Waits until this end's hold of the pipe ([`Pipe::update`]) settled:
     /// the peer applied the hold (it acknowledged the status carrying it,
     /// confirmed a held join, or has no outbound direction left on the
     /// attachment) and every stream record already sent on the pipe was
@@ -6423,15 +6391,11 @@ impl Pipe {
 
 impl SendStream {
     /// Accepts a funded prefix and waits only for temporary shortage.
-    pub async fn write_prefix(&self, data: &[u8]) -> Result<usize, StreamError> {
-        self.write_op(data).await
-    }
-    /// Accepts a funded prefix and waits only for temporary shortage.
-    pub async fn write_vectored_prefix(&self, data: &[IoSlice<'_>]) -> Result<usize, StreamError> {
+    pub async fn write_vectored(&self, data: &[IoSlice<'_>]) -> Result<usize, StreamError> {
         self.vectored_prefix_op(data).await
     }
     /// Writes some of `buf`, waiting for room. Cancel-safe.
-    pub async fn write(&mut self, buf: &[u8]) -> Result<usize, StreamError> {
+    pub async fn write(&self, buf: &[u8]) -> Result<usize, StreamError> {
         self.write_op(buf).await
     }
 
@@ -6486,7 +6450,7 @@ impl SendStream {
     /// bytes [`try_write`](Self::try_write) takes now (see
     /// [`poll_writable`](Self::poll_writable)); resolves at once with the
     /// error that ended the part. Cancel-safe: it consumes nothing.
-    pub async fn writable(&self) -> Result<u64, StreamError> {
+    pub async fn wait_writable(&self) -> Result<u64, StreamError> {
         self.writable_op().await
     }
 }
@@ -6498,7 +6462,9 @@ impl AsyncWrite for SendStream {
         buf: &[u8],
     ) -> Poll<io::Result<usize>> {
         self.get_mut()
-            .with_slot(|s, slot| s.poll_write_buf(cx.waker(), slot, buf))
+            .with_slot(|s, slot| {
+                s.poll_write_buf(cx.waker(), slot, buf, handle::WriteInterest::Observer)
+            })
             .map_err(io::Error::from)
     }
 
@@ -6509,8 +6475,7 @@ impl AsyncWrite for SendStream {
     /// the frame goes as soon as the stream may open, in early data if
     /// that is in use; while the first flight is held it returns at once
     /// and the frames leave with the flight. A flush that is cancelled leaves
-    /// the frame owed. It is the stream's one flush: the inherent API has no
-    /// other (`AsyncWriteExt::flush` calls it).
+    /// the frame owed. The inherent flush uses the same handoff.
     ///
     /// A `STOP_SENDING` from the peer fails the flush only if it arrives
     /// before all that left; once it left, the flush succeeds and the next
@@ -6570,7 +6535,7 @@ impl RecvStream {
     /// form. Consumes nothing, is cancel-safe, and any number may wait at
     /// once. With [`try_read`](Self::try_read) it is a read that can be
     /// cancelled without losing data.
-    pub async fn readable(&self) {
+    pub async fn wait_readable(&self) {
         self.readable_op().await;
     }
 
@@ -6582,16 +6547,16 @@ impl RecvStream {
 
     /// Receives the next datagram of this stream: its context and payload.
     /// Cancel-safe.
-    pub async fn read_datagram(&self) -> Result<StreamDatagram, StreamError> {
-        self.read_datagram_op().await
+    pub async fn receive_datagram(&self) -> Result<StreamDatagram, StreamError> {
+        self.receive_datagram_op().await
     }
 
-    /// [`Self::read_datagram`] as a future that borrows nothing of the part, for a host
+    /// [`Self::receive_datagram`] as a future that borrows nothing of the part, for a host
     /// that reads the stream while it waits from another task.
-    pub fn read_datagram_owned(
+    pub fn receive_datagram_owned(
         &self,
     ) -> impl Future<Output = Result<StreamDatagram, StreamError>> + Send + 'static {
-        self.read_datagram_owned_op()
+        self.receive_datagram_owned_op()
     }
 }
 
@@ -6640,10 +6605,10 @@ impl std::fmt::Debug for Deferred {
 
 #[cfg(test)]
 mod tests {
-    use super::in_turn;
     #[cfg(debug_assertions)]
-    use super::{Arc, Session};
-    use super::{ChunkBuf, IoSlice, PipeIo};
+    use super::Arc;
+    use super::in_turn;
+    use super::{ChunkBuf, IoSlice, PipeIo, Session};
 
     /// A pairing keeps what describes the half that writes, and the uplink's variant,
     /// whichever half is the local uplink.
@@ -6681,6 +6646,176 @@ mod tests {
             panic!("expected a message");
         };
         assert_eq!(record.as_ref(), b"message");
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn timer_waits_for_read_through_with_input() {
+        use super::{PipeId, PipeTask, Task, handle, read_through_on};
+        use std::sync::{Arc, Barrier};
+        use std::task::{Context, Waker};
+        use tokio::io::{AsyncWriteExt, duplex};
+
+        let (a, b) = duplex(4096);
+        let (c, s) = tokio::join!(
+            Session::start(
+                PipeIo::new(a),
+                crate::Role::Client,
+                crate::Config::default()
+            ),
+            Session::start(
+                PipeIo::new(b),
+                crate::Role::Server,
+                crate::Config::default()
+            )
+        );
+        let (client, _server) = (c.unwrap(), s.unwrap());
+        let shared = client.shared();
+        let (a, mut b) = duplex(4096);
+        b.write_all(&[1]).await.unwrap();
+        let mut pipe = PipeTask::new(PipeId(0), PipeIo::new(a), 0);
+        let pause = Arc::new(Barrier::new(2));
+        let reader = pause.clone();
+        let path = Arc::downgrade(&pipe.read);
+        let mut verdict = std::pin::pin!(handle::after_input(shared));
+        let mut cx = Context::from_waker(Waker::noop());
+        assert!(verdict.as_mut().poll(&mut cx).is_pending());
+        std::thread::scope(|scope| {
+            let runtime = tokio::runtime::Handle::current();
+            scope.spawn(move || {
+                let _enter = runtime.enter();
+                crate::driver::through::BEFORE_APPLY.set(Some(reader));
+                drop(read_through_on(
+                    shared,
+                    shared.lock(),
+                    Waker::noop(),
+                    PipeId(0),
+                    &path,
+                ));
+            });
+            pause.wait();
+            let st = shared.lock();
+            let now = st.now();
+            drop(Task::fire_timers(
+                shared,
+                st,
+                std::slice::from_mut(&mut pipe),
+                false,
+                &mut cx,
+                now,
+            ));
+            let pending = verdict.as_mut().poll(&mut cx).is_pending();
+            pause.wait();
+            assert!(pending, "verdict overtook input waiting for the core lock");
+        });
+        assert!(verdict.as_mut().poll(&mut cx).is_ready());
+    }
+
+    #[test]
+    fn timer_skips_busy_read_through() {
+        use crate::Config;
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .start_paused(true)
+            .build()
+            .unwrap();
+        let (client, _server) = runtime.block_on(async {
+            let (a, b) = tokio::io::duplex(4096);
+            let (c, s) = tokio::join!(
+                Session::start(PipeIo::new(a), crate::Role::Client, Config::default()),
+                Session::start(PipeIo::new(b), crate::Role::Server, Config::default())
+            );
+            (c.unwrap(), s.unwrap())
+        });
+        // Keep the application's side busy for the entire timer turn.
+        let shared = client.shared();
+        let path = shared.paths.read.upgrade().unwrap();
+        let _held = path.try_side().unwrap();
+        runtime.block_on(async {
+            tokio::time::advance(std::time::Duration::from_secs(3600)).await;
+            for _ in 0..4 {
+                tokio::task::yield_now().await;
+            }
+        });
+        assert!(shared.lock().core.state() >= super::CoreState::Closing);
+    }
+
+    /// Waits for loopback delivery, which can lag behind the peer's write.
+    #[cfg(unix)]
+    fn arrived(socket: &std::net::TcpStream, n: usize) {
+        let mut queued = vec![0; n];
+        loop {
+            match socket.peek(&mut queued) {
+                Ok(got) if got == n => return,
+                Err(e) if e.kind() != std::io::ErrorKind::WouldBlock => panic!("{e}"),
+                _ => std::thread::yield_now(),
+            }
+        }
+    }
+
+    // Stay in this poll so the reactor cannot publish a new ready bit.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn timer_reads_tcp_before_reactor_wake() {
+        use super::{Carrier, Framing, ReadSide, Reader};
+        use std::io::Write;
+        use std::task::{Context, Poll, Waker};
+
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let mut peer = std::net::TcpStream::connect(listener.local_addr().unwrap()).unwrap();
+        let (socket, _) = listener.accept().unwrap();
+        socket.set_nonblocking(true).unwrap();
+        let check = socket.try_clone().unwrap();
+        let (r, _w) = tokio::net::TcpStream::from_std(socket)
+            .unwrap()
+            .into_split();
+        let mut side = ReadSide::new(Some(Reader::Tcp(r)), Framing::ByteStream, vec![], false);
+        let mut cx = Context::from_waker(Waker::noop());
+        assert!(side.poll_read(&mut cx, usize::MAX).is_pending());
+        peer.write_all(&[1]).unwrap();
+        arrived(&check, 1);
+        let Poll::Ready(outcome) = side.poll_for_timer(&mut cx) else {
+            panic!("timer missed queued TCP input");
+        };
+        assert_eq!(outcome.len(), 1);
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn timer_reads_sealed_tcp_without_waiting_for_a_fragment() {
+        use super::{Carrier, ReadOutcome, ReadSide};
+        use crate::proto::seal::{Opener, Sealer, aes_256_gcm};
+        use std::io::Write;
+        use std::task::{Context, Poll, Waker};
+
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let mut peer = std::net::TcpStream::connect(listener.local_addr().unwrap()).unwrap();
+        let (socket, _) = listener.accept().unwrap();
+        socket.set_nonblocking(true).unwrap();
+        let check = socket.try_clone().unwrap();
+        let key = vec![7; 32];
+        let mut sender = Sealer::new(aes_256_gcm(), key.clone());
+        let pipe = PipeIo::from_tcp(tokio::net::TcpStream::from_std(socket).unwrap()).seal_records(
+            Sealer::new(aes_256_gcm(), key.clone()),
+            Opener::new(aes_256_gcm(), key),
+        );
+        let mut read = ReadSide::new(pipe.reader, pipe.framing, vec![], true);
+        let mut cx = Context::from_waker(Waker::noop());
+        assert!(read.poll_read(&mut cx, usize::MAX).is_pending());
+        let ciphertext = sender.seal(b"reply").unwrap();
+        let mut wire = u16::try_from(ciphertext.len())
+            .unwrap()
+            .to_be_bytes()
+            .to_vec();
+        wire.extend_from_slice(&ciphertext);
+        peer.write_all(&wire[..3]).unwrap();
+        arrived(&check, 3);
+        assert!(read.poll_for_timer(&mut cx).is_pending());
+        peer.write_all(&wire[3..]).unwrap();
+        arrived(&check, wire.len() - 3);
+        let Poll::Ready(ReadOutcome::Message(record)) = read.poll_for_timer(&mut cx) else {
+            panic!("timer missed a complete sealed record");
+        };
+        assert_eq!(record.as_ref(), b"reply");
     }
 
     #[tokio::test(start_paused = true)]
@@ -6729,8 +6864,8 @@ mod tests {
     }
 
     #[tokio::test(start_paused = true)]
-    async fn paid_read_roots_survive_pending_until_read_idle() {
-        use super::{Carrier, Framing, IDLE_RELEASE, MAX_CLASS, READ_BUFFER, ReadSide, Reader};
+    async fn paid_read_roots_rotate_within_burst_and_return_before_sleep() {
+        use super::{Carrier, Framing, MAX_CLASS, READ_BUFFER, ReadSide, Reader};
         use std::task::{Context, Waker};
 
         let (input, _peer) = tokio::io::duplex(256);
@@ -6749,11 +6884,9 @@ mod tests {
         read.make_room(READ_BUFFER);
         let second = read.backing;
         assert_ne!(first, second);
-        let due = read.active + IDLE_RELEASE;
         let mut cx = Context::from_waker(Waker::noop());
         for _ in 0..3 {
             assert!(read.poll_read(&mut cx, MAX_CLASS).is_pending());
-            assert_eq!(read.release_idle(read.active), Some(due));
             assert_eq!(read.backing, second);
             assert_eq!(read.retired[0].backing, first);
             assert_eq!(budget.used(), 2 * MAX_CLASS as u64);
@@ -6765,6 +6898,11 @@ mod tests {
         read.make_room(READ_BUFFER);
         assert_eq!(read.backing, first);
         assert_eq!(view[0], 2);
+        let due = read.active + super::IDLE_RELEASE;
+        assert_eq!(read.release_idle(read.active), Some(due));
+        assert!(read.retired.is_empty());
+        assert_eq!(budget.used(), READ_BUFFER as u64);
+        assert_eq!(view[0], 2);
         drop(view);
         assert_eq!(read.release_idle(due), None);
         assert_eq!(read.buf.capacity(), 0);
@@ -6773,6 +6911,37 @@ mod tests {
         assert_eq!(budget.used(), READ_BUFFER as u64);
         drop(read);
         assert_eq!(budget.used(), 0);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn short_read_reclaims_a_pinned_suffix_without_a_spare_grant() {
+        use super::{Carrier, Framing, MAX_CLASS, READ_BUFFER, ReadSide, Reader};
+        use std::task::{Context, Waker};
+
+        let (input, _peer) = tokio::io::duplex(256);
+        let mut read = ReadSide::new(
+            Some(Reader::Io(Box::pin(input))),
+            Framing::ByteStream,
+            Vec::new(),
+            false,
+        );
+        let budget = crate::MemoryBudget::new(Some(3 * MAX_CLASS as u64));
+        read.lane_reader_memory = budget.0.session().reserve(READ_BUFFER as u64);
+        read.short_read = true;
+        read.make_room(READ_BUFFER);
+        let first = read.backing;
+        read.buf.resize(READ_BUFFER - 8, 1);
+        let view = read.buf.split().freeze();
+        let mut cx = Context::from_waker(Waker::noop());
+        assert!(read.poll_read(&mut cx, MAX_CLASS).is_pending());
+        assert_eq!(read.backing, first);
+        assert_eq!(budget.used(), READ_BUFFER as u64);
+        assert_eq!(view[0], 1);
+        drop(view);
+        assert!(read.poll_read(&mut cx, MAX_CLASS).is_pending());
+        assert_eq!(read.backing, first);
+        assert!(read.buf.capacity() >= READ_BUFFER);
+        assert!(read.retired.is_empty());
     }
 
     #[tokio::test(start_paused = true)]
@@ -6837,6 +7006,62 @@ mod tests {
         assert_eq!(budget.snapshot().workspace_in_use, 0);
         assert_eq!(budget.used(), 0);
         assert_eq!(tokio::time::Instant::now(), start);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_waiting_request_gets_the_growth_of_an_idle_read() {
+        use super::{Carrier, Framing, MAX_CLASS, READ_BUFFER, ReadSide, Reader};
+        use crate::proto::memory::BudgetWait;
+        use std::task::{Context, Waker};
+        let (input, _peer) = tokio::io::duplex(256);
+        let mut read = ReadSide::new(
+            Some(Reader::Io(Box::pin(input))),
+            Framing::ByteStream,
+            vec![],
+            false,
+        );
+        let budget = crate::MemoryBudget::new(Some(MAX_CLASS as u64 + 100));
+        let ledger = budget.0.session();
+        read.lane_reader_memory = ledger.reserve(READ_BUFFER as u64);
+        read.make_room(READ_BUFFER);
+        let mut cx = Context::from_waker(Waker::noop());
+        assert!(read.poll_read(&mut cx, MAX_CLASS).is_pending());
+        assert!(read.optional().is_some());
+
+        let mut request = None;
+        assert!(ledger.reserve(1000).is_none());
+        assert!(!ledger.watch(
+            ledger.release_epoch(),
+            1000,
+            &mut request,
+            Waker::noop(),
+            false
+        ));
+        assert!(!budget.pressure());
+        assert_eq!(read.release_idle(read.active), None);
+        assert!(read.optional().is_none());
+        let grant = BudgetWait::attempt(request.as_deref(), || ledger.reserve(1000));
+        assert!(grant.is_some());
+
+        // Growth does not overtake a request that still waits.
+        let need = MAX_CLASS as u64;
+        assert!(!ledger.watch(
+            ledger.release_epoch(),
+            need,
+            &mut request,
+            Waker::noop(),
+            false
+        ));
+        read.make_room(READ_BUFFER);
+        assert_eq!(read.backing.size, READ_BUFFER);
+        drop(request);
+        assert!(read.poll_read(&mut cx, MAX_CLASS).is_pending());
+        read.make_room(READ_BUFFER);
+        assert_eq!(read.backing.size, READ_BUFFER);
+        drop(grant);
+        read.return_empty();
+        read.make_room(READ_BUFFER);
+        assert_eq!(read.backing.size, MAX_CLASS);
     }
 
     #[tokio::test(start_paused = true)]
@@ -7216,19 +7441,305 @@ mod tests {
                 true
             })
         };
-        let c = crate::Config::multipath(crate::PipeAuth::exporter());
+        let c = crate::Config::multipath(crate::PipeAuth {
+            exporter: true,
+            ..Default::default()
+        });
         let listener = crate::Listener::new(c.clone(), crate::ListenerConfig::default())
             .expect("valid listener configuration");
         let serving = listener.clone();
         let pipe = carrier(b, reads.clone());
         tokio::spawn(async move { serving.handle_pipe(pipe, crate::PipeHint::default()).await });
-        let client = Session::connect(carrier(a, reads.clone()), c)
+        let client = Session::start(carrier(a, reads.clone()), crate::Role::Client, c)
             .await
             .unwrap();
         let server = listener.accept().await.unwrap();
         client.established().await.unwrap();
         server.established().await.unwrap();
         assert_eq!(reads.load(Ordering::SeqCst), 2);
-        assert_eq!(client.multipath(), crate::Multipath::InUse);
+        assert_eq!(client.info().multipath, crate::Multipath::InUse);
+    }
+}
+
+impl SendStream {
+    /// Reserves space for a payload without evicting any queued packet.
+    pub async fn reserve_datagram(
+        &self,
+        context: u64,
+        len: usize,
+        options: crate::DatagramSendOptions,
+        mode: crate::DatagramWait,
+    ) -> Result<crate::DatagramReservation, crate::PacketError> {
+        self.packet_grant(context, len, options, mode, None)
+            .await
+            .map_err(Into::into)
+    }
+    /// Reserves storage for an immutable payload.
+    pub async fn reserve_datagram_chunk(
+        &self,
+        context: u64,
+        input: &crate::Chunk,
+        options: crate::DatagramSendOptions,
+        mode: crate::DatagramWait,
+    ) -> Result<crate::DatagramReservation, crate::PacketError> {
+        self.packet_grant(context, input.len(), options, mode, Some(input))
+            .await
+            .map_err(Into::into)
+    }
+    /// Waits for both queue room and physical funding without eviction.
+    pub async fn send_datagram_wait(
+        &self,
+        context: u64,
+        data: Bytes,
+        options: crate::DatagramSendOptions,
+    ) -> Result<(), DatagramError> {
+        self.send_wait_op(context, data, options, crate::DatagramWait::QueueAndMemory)
+            .await
+    }
+    /// Waits only for physical funding. May replace older packets at commit.
+    pub async fn send_datagram_wait_memory(
+        &self,
+        context: u64,
+        data: Bytes,
+        options: crate::DatagramSendOptions,
+    ) -> Result<(), DatagramError> {
+        self.send_wait_op(context, data, options, crate::DatagramWait::MemoryOnly)
+            .await
+    }
+}
+
+impl Session {
+    /// Reserves space for a payload without evicting any queued packet.
+    pub async fn reserve_datagram(
+        &self,
+        len: usize,
+        options: crate::DatagramSendOptions,
+        mode: crate::DatagramWait,
+    ) -> Result<crate::DatagramReservation, crate::PacketError> {
+        self.packet_grant(len, options, mode, None)
+            .await
+            .map_err(Into::into)
+    }
+    /// Reserves storage for an immutable payload.
+    pub async fn reserve_datagram_chunk(
+        &self,
+        input: &crate::Chunk,
+        options: crate::DatagramSendOptions,
+        mode: crate::DatagramWait,
+    ) -> Result<crate::DatagramReservation, crate::PacketError> {
+        self.packet_grant(input.len(), options, mode, Some(input))
+            .await
+            .map_err(Into::into)
+    }
+    /// Waits for both queue room and physical funding without eviction.
+    pub async fn send_datagram_wait(
+        &self,
+        data: Bytes,
+        options: crate::DatagramSendOptions,
+    ) -> Result<(), DatagramError> {
+        self.send_wait_op(data, options, crate::DatagramWait::QueueAndMemory)
+            .await
+    }
+    /// Waits only for physical funding. May replace older packets at commit.
+    pub async fn send_datagram_wait_memory(
+        &self,
+        data: Bytes,
+        options: crate::DatagramSendOptions,
+    ) -> Result<(), DatagramError> {
+        self.send_wait_op(data, options, crate::DatagramWait::MemoryOnly)
+            .await
+    }
+}
+
+/// A carrier from a bidirectional stream of another session, the two parts of one stream: an
+/// accepted stream that carries `PIPE_CARRIER` ([`Preamble::is_pipe_carrier`]), or any the
+/// application knows to be a carrier;
+/// [`Session::open_pipe_stream`](Session#method.open_pipe_stream) opens one. It is used like
+/// any carrier: to bootstrap a nested session, to join one
+/// (`Membership::begin_change`), or with the nested session's
+/// [`crate::Listener::handle_pipe`].
+///
+/// The pipe's records pass as owned buffers in both directions, without
+/// copying: the nested session's referenced payloads are written to the
+/// stream as shared chunks, and the stream's chunks are taken as they
+/// are and parsed by the nested session where they lie, which copies
+/// only the stream data it delivers (as from any carrier) and the
+/// bytes of a record split across two chunks. A graceful end of the
+/// sending half finishes the stream; any other end resets it with
+/// `ZMUX_CARRIER_FAILED`, and closing the receiving half before its end
+/// stops it with that code. A received
+/// FIN ends the inbound pipe gracefully; a reset, a `STOP_SENDING` or the
+/// end of the stream's session fails the pipe. The carrier declares no
+/// capability (unsent bytes, low-water mark, RTT): the nested session
+/// paces it with its carrier queue limiter.
+/// A session refuses a stream carrier whose session runs over it,
+/// directly or through other sessions of the process: adding it fails
+/// ([`PipeError::CarrierLoop`]), and a listener refuses such a
+/// join with `PIPE_ABANDON(ZMUX_PIPE_RESOURCE_LIMIT)`.
+///
+/// # Panics
+///
+/// If `send` and `recv` are not the two parts of one stream.
+#[must_use]
+pub fn stream_pipe(send: SendStream, recv: RecvStream) -> PipeIo {
+    assert!(
+        send.same_stream(&recv),
+        "crate::stream_pipe: the parts of two different streams"
+    );
+    let outer = Arc::downgrade(send.shared());
+    let conn = CarrierConnId::new(send.shared());
+    PipeIo {
+        reader: Some(Reader::Stream(StreamReader::new(recv))),
+        writer: Some(Writer::Stream(StreamWriter::new(send))),
+        framing: Framing::ByteStream,
+        abort: None,
+        exporter: None,
+        exporter_ready: None,
+        variant: None,
+        tls: None,
+        protocol: None,
+        carrier: None,
+        prefix: Vec::new(),
+        socket: None,
+        unsent: None,
+        carrier_stats: None,
+        accounting_sources: None,
+        write_overhead: 0,
+        establish_receipts: crate::shaping::EstablishReceipts::default(),
+        admission_evidence: None,
+        low_water: false,
+        partial_reads: false,
+        lanes: Some(Box::new(LaneCaps {
+            conn: Some(conn),
+            opener: Some(super::lanes::stream_opener(outer.clone(), Preamble::new())),
+            on: None,
+            channel: None,
+        })),
+        outer: Some(outer),
+        conn_memory: 0,
+        early: None,
+        taken: None,
+        split_bootstrap: false,
+        close_code: None,
+        drain: None,
+        attachment: None,
+        max_record: None,
+        secure: false,
+        split: false,
+        reports_failure: true,
+        first_mode: None,
+    }
+}
+
+/// Presents a credential on an existing raw carrier before transfer.
+/// On failure the caller still owns the carrier and should close it.
+///
+/// # Errors
+/// Rejects missing writers, credential failures and transport errors.
+pub async fn present_pipe(
+    pipe: &mut PipeIo,
+    credential: &dyn crate::CarrierCredential,
+) -> io::Result<()> {
+    if pipe.writer.is_none() {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "credential requires a sending half",
+        ));
+    }
+    if pipe.early.is_some() {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "credential requires a completed handshake",
+        ));
+    }
+    pipe.resolve_exporter().await;
+    let mut info = crate::CarrierInfo::new()
+        .with_framing(pipe.framing)
+        .with_alpn(pipe.protocol.as_deref().map(str::as_bytes));
+    if pipe.secure || pipe.terminated_tls().is_some() {
+        info = info.with_encrypted();
+    }
+    if let Some(exporter) = &pipe.exporter {
+        info = if pipe.secure && pipe.terminated_tls().is_some() {
+            info.with_prefix_binding(exporter.clone())
+        } else {
+            info.with_exporter(exporter.clone())
+        };
+    }
+    let prefix = credential.prefix(&info)?;
+    pipe.write_handshake(&prefix).await
+}
+
+/// TCP carrier establishment.
+pub mod tcp {
+    /// Opens a TCP carrier, presenting any configured prefix before delivery.
+    ///
+    /// # Errors
+    /// Address resolution, transport or credential failure.
+    pub async fn dial(
+        addr: impl tokio::net::ToSocketAddrs,
+        options: crate::DialOptions,
+    ) -> std::io::Result<super::PipeIo> {
+        let stream = crate::dial::connect_tcp(addr).await?;
+        let mut pipe = super::PipeIo::from_tcp(stream);
+        if let Some(credential) = options.credential {
+            super::present_pipe(&mut pipe, credential.as_ref()).await?;
+        }
+        Ok(pipe)
+    }
+}
+
+impl SendStream {
+    /// Reserves an exact payload and its metadata.
+    pub async fn reserve(
+        &self,
+        len: usize,
+        overhead: usize,
+        attribution: crate::Attribution,
+        options: &crate::WriteOptions,
+    ) -> Result<crate::WriteReservation, crate::ReserveError> {
+        self.reserve_op(len, overhead, attribution, options).await
+    }
+
+    /// Reserves a known immutable payload and its metadata.
+    pub async fn reserve_chunk(
+        &self,
+        input: &crate::Chunk,
+        overhead: usize,
+        attribution: crate::Attribution,
+        options: &crate::WriteOptions,
+    ) -> Result<crate::WriteReservation, crate::ReserveError> {
+        self.reserve_chunk_op(input, overhead, attribution, options)
+            .await
+    }
+
+    /// Opens the stream and waits for the carrier handoff.
+    pub async fn flush(&self) -> Result<(), StreamError> {
+        self.flush_op().await
+    }
+}
+
+impl handle::Membership<'_, Tokio> {
+    /// Waits for the capacity watermark to change.
+    pub async fn capacity_changed(self, observed: u64) -> crate::CapacitySnapshot {
+        self.0.capacity_changed_op(observed).await
+    }
+}
+
+impl handle::Observation<'_, Tokio> {
+    /// Sends a `QX_PING` request, or joins the one outstanding, and returns
+    /// the round-trip time it measured; the sample
+    /// also updates `SessionInfo::rtt` and the statistics. Works with every
+    /// peer, plain QMux peers included: it is how a session whose peer
+    /// gives no acknowledgements refreshes its RTT. Cancel-safe.
+    pub async fn ping(self) -> Result<Duration, SessionError> {
+        self.0.ping_op().await
+    }
+    /// Starts buffering health transitions for the session's event reader.
+    ///
+    /// Reading the first event starts this subscription as well. Read
+    /// current pipe health when starting or after a sequence gap.
+    pub fn subscribe_pipe_health(self) {
+        self.0.observe_pipe_health_events();
     }
 }

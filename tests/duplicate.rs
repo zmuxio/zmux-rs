@@ -73,8 +73,8 @@ fn both_ends(
     let r2 = resolve_duplicate(&e2.theirs, &e2.mine, o2).unwrap();
     e1.links.iter().for_each(|l| l.stall(false));
     assert_eq!((r1.rule, r2.rule), (rule, rule));
-    let kept_1s = r1.survivor.stable_id() == e1.mine.stable_id();
-    let kept_1s_at_2 = r2.survivor.stable_id() == e2.theirs.stable_id();
+    let kept_1s = r1.survivor.id() == e1.mine.id();
+    let kept_1s_at_2 = r2.survivor.id() == e2.theirs.id();
     assert_eq!(kept_1s, kept_1s_at_2, "both ends keep the same session");
     assert!(!r2.rejoin_started, "endpoint 2 has no dial function");
     (kept_1s, r1.rejoin_started)
@@ -102,14 +102,18 @@ async fn drained(e1: &End, e2: &End, kept_1s: bool) {
         );
     }
     for s in keep {
-        s.close().await;
+        s.close(VarInt::ZERO, b"").await;
     }
 }
 
 fn multipath(nonce: u8) -> Config {
     let mut c = Config::default();
-    c.session_policy.limits.steady_attachments = 4;
-    c.pipe_auth = PipeAuth::psk(*b"duplicate-psk---0123456789abcdef").with_end_to_end();
+    c.multipath.steady_attachments = 4;
+    c.multipath.pipe_auth = PipeAuth {
+        psk: Some(zmux::JoinSecret::new(*b"duplicate-psk---0123456789abcdef")),
+        end_to_end: true,
+        ..Default::default()
+    };
     c.test_hooks().session_nonce = Some([nonce; 16]);
     c
 }
@@ -136,7 +140,7 @@ fn session_nonces_decide_between_multipath_sessions() {
         let base = snapshot();
         for (n1, n2) in [(1, 2), (9, 3)] {
             let (e1, e2) = race(multipath(n1), multipath(n2)).await;
-            assert_eq!(e1.mine.multipath(), zmux::Multipath::InUse);
+            assert_eq!(e1.mine.info().multipath, zmux::Multipath::InUse);
             let none = DuplicateOptions::default();
             let (dials, o1) = failing_rejoin();
             let (kept, rejoin) = both_ends(&e1, &e2, &o1, &none, DuplicateRule::SessionNonce);
@@ -175,18 +179,18 @@ fn a_rejoin_without_room_is_not_started() {
         {
             let one_pipe = |n| {
                 let mut c = multipath(n);
-                c.session_policy.limits.steady_attachments = 1;
+                c.multipath.steady_attachments = 1;
                 c.test_hooks().locator = vec![n];
-                c.resume_timeout = Some(std::time::Duration::from_secs(5));
+                c.multipath.resume_timeout = Some(std::time::Duration::from_secs(5));
                 c
             };
             let (e1, e2) = race(one_pipe(9), one_pipe(3)).await;
-            assert_eq!(e1.mine.multipath(), zmux::Multipath::InUse);
+            assert_eq!(e1.mine.info().multipath, zmux::Multipath::InUse);
             assert_eq!(e1.theirs.adapter().join_room(), 1);
             let ((local, _), (remote, _)) = duplex(1 << 16);
             let pending = e1
                 .theirs
-                .test_begin_join(local, PipeOptions::new())
+                .test_begin_join(local, &PipeOptions::new())
                 .unwrap();
             assert_eq!(e1.theirs.adapter().join_room(), 0);
             let none = DuplicateOptions::default();
@@ -214,8 +218,8 @@ fn role_nonces_decide_between_symmetric_sessions() {
             c2.test_hooks().role_nonce = Some(r2);
             // Symmetric carriers: each endpoint designates the dialer.
             let peer = |a, b, x: Config, y: Config| async move {
-                let other = tokio::spawn(Session::peer(b, y));
-                let s = Session::peer(a, x).await.unwrap();
+                let other = tokio::spawn(Session::start(b, zmux::Role::Auto, y));
+                let s = Session::start(a, zmux::Role::Auto, x).await.unwrap();
                 (s, other.await.unwrap().unwrap())
             };
             let ((a, l1), (b, l2)) = duplex(1 << 20);
@@ -243,7 +247,7 @@ fn role_nonces_decide_between_symmetric_sessions() {
                 (&e2.mine, true),
                 (&e2.theirs, false),
             ] {
-                s.set_dialer(d);
+                s.membership().designate_dialer(d);
             }
             let (kept, rejoin) = both_ends(&e1, &e2, &none, &none, DuplicateRule::RoleNonce);
             assert!(!rejoin, "single-pipe survivor");
@@ -261,17 +265,17 @@ fn the_loser_opens_nothing_new_and_closes_once_its_streams_ended() {
         {
             let (e1, e2) = race(Config::default(), Config::default()).await;
             // A stream in use on the session that will lose.
-            let (mut send, mut recv) = e1.theirs.open_bi().await.unwrap();
+            let (mut send, mut recv) = e1.theirs.open_bi(None).await.unwrap();
             send.write_all(b"in flight").await.unwrap();
             let (mut far_send, mut far_recv) = e2.mine.accept_bi().await.unwrap();
             let o1 = DuplicateOptions::with_identities(*b"a", *b"b");
             let o2 = DuplicateOptions::with_identities(*b"b", *b"a");
             assert!(both_ends(&e1, &e2, &o1, &o2, DuplicateRule::Identity).0);
             assert!(matches!(
-                e1.theirs.open_bi().await,
+                e1.theirs.open_bi(None).await,
                 Err(OpenError::GoingAway)
             ));
-            eventually(5, "GOAWAY received", || e1.theirs.goaway().is_some()).await;
+            eventually(5, "GOAWAY received", || e1.theirs.info().goaway.is_some()).await;
             assert!(
                 e1.theirs.close_reason().is_none(),
                 "kept while its stream lives"
@@ -313,11 +317,11 @@ fn the_rule_does_not_apply_without_a_race_or_a_deciding_value() {
         // Nothing changed.
         let all = [&e1.mine, &e1.theirs, &e2.mine, &e2.theirs];
         for s in all {
-            assert!(s.goaway().is_none() && s.close_reason().is_none());
-            assert!(s.open_bi().await.is_ok());
+            assert!(s.info().goaway.is_none() && s.close_reason().is_none());
+            assert!(s.open_bi(None).await.is_ok());
         }
         for s in all {
-            s.close().await;
+            s.close(VarInt::ZERO, b"").await;
         }
     });
 }

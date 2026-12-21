@@ -19,12 +19,11 @@ use http::{Method, StatusCode, header};
 use hyper::client::conn::http1;
 use hyper_util::rt::TokioIo;
 use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
-use tokio::net::TcpStream;
 use tokio::sync::{Notify, watch};
 use tokio::task::{AbortHandle, JoinSet};
 use tokio::time::Instant;
+use zmux::PipeIo;
 use zmux::adapter::redirect::{self, RedirectError};
-use zmux::{ConnectError, PipeIo, Session};
 
 use super::ExchangeOptions;
 use super::wire::{self, BUSY, CarrierId, FIN, GONE, Key, Kind, Outgoing, REQ_FIN, RESPONSE_HEAD};
@@ -65,7 +64,7 @@ pub fn dial_exchange(addr: &str, options: &ExchangeOptions) -> io::Result<PipeIo
 ///     "example.com",
 ///     &options,
 /// )?;
-/// let session = zmux::Session::connect(pipe, zmux::Config::default()).await?;
+/// let session = zmux::Session::start(pipe, zmux::Role::Client, zmux::Config::default()).await?;
 /// # drop(session);
 /// # Ok(())
 /// # }
@@ -131,7 +130,7 @@ impl ExchangeEndpoint {
             move || {
                 let target = target.clone();
                 async move {
-                    let tcp = TcpStream::connect(target).await?;
+                    let tcp = zmux::__private::connect_tcp(target).await?;
                     let _ = tcp.set_nodelay(true);
                     Ok(tcp)
                 }
@@ -166,7 +165,7 @@ pub fn dial_exchange_split(
     options: &ExchangeOptions,
 ) -> io::Result<PipeIo> {
     if options
-        .carrier_credential
+        .credential
         .as_ref()
         .is_some_and(|c| c.prefix_ticket_header().is_some())
     {
@@ -177,7 +176,7 @@ pub fn dial_exchange_split(
     }
     let psk = options.mac_psk()?;
     let mut cid: CarrierId = [0; 16];
-    zmux::proto::seal::fill_random(&mut cid).map_err(io::Error::other)?;
+    zmux::__private::seal::fill_random(&mut cid).map_err(io::Error::other)?;
     let o = options;
     let (alive, _) = watch::channel(());
     let alive = Arc::new(alive);
@@ -193,9 +192,9 @@ pub fn dial_exchange_split(
     let up_http = http(up, o.up_requests + 1);
     let down_http = http(down, o.down_requests);
     let mut token = [0u8; 8];
-    zmux::proto::seal::fill_random(&mut token).map_err(io::Error::other)?;
+    zmux::__private::seal::fill_random(&mut token).map_err(io::Error::other)?;
     let credential = o
-        .carrier_credential
+        .credential
         .as_ref()
         .map(|c| {
             let info = zmux::CarrierInfo::new().with_stage(zmux::AdmissionStage::Head);
@@ -250,22 +249,6 @@ pub fn dial_exchange_split(
         driver.run().await;
     });
     Ok(io)
-}
-
-/// Establishes a session over an exchange carrier to `addr`
-/// ([`dial_exchange`]).
-///
-/// # Errors
-///
-/// [`ConnectError::Io`] with an error of [`dial_exchange`], and the errors
-/// of [`Session::connect`].
-pub async fn connect_exchange(
-    addr: &str,
-    options: &ExchangeOptions,
-    config: impl Into<Arc<zmux::Config>>,
-) -> Result<Session, ConnectError> {
-    let pipe = dial_exchange(addr, options).map_err(|e| ConnectError::Io(Arc::new(e)))?;
-    Session::connect(pipe, config).await
 }
 
 // ---- the halves ------------------------------------------------------------------------

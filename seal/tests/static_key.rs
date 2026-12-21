@@ -68,7 +68,7 @@ impl Gate for KeyedGate {
         &'a self,
         admission: Admission<'a>,
         _: Option<SocketAddr>,
-    ) -> BoxFuture<'a, Result<AdmittedValue, VerifyError>> {
+    ) -> BoxFuture<'a, Result<AdmittedValue, zmux::RefusalError>> {
         self.commits
             .lock()
             .unwrap()
@@ -82,7 +82,7 @@ fn listener(gate: Arc<KeyedGate>, default: Option<StaticKey>) -> Listener {
     let mut lc = ListenerConfig::default();
     lc.inbound_transform = Some(server.transform());
     let mut c = Config::default();
-    c.pipe_auth = PipeAuth::none();
+    c.multipath.pipe_auth = PipeAuth::default();
     Listener::new(c, lc).unwrap()
 }
 

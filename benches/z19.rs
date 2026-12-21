@@ -22,7 +22,7 @@ use network::Net;
 use std::alloc::{GlobalAlloc, Layout, System};
 use std::sync::atomic::{AtomicUsize, Ordering::Relaxed};
 use std::time::Duration;
-use zmux::proto::session::Scheduler;
+use zmux::__private::session::Scheduler;
 
 // H-7 shares one finite host budget across both ends.
 const H7_BUDGET: u64 = 1 << 30;
@@ -250,7 +250,7 @@ fn main() {
     println!();
 }
 
-/// TESTING S1. Count the whole process from first write to EOF, excluding
+/// Count the whole process from first write to EOF, excluding
 /// connection setup and application buffers. One op is one 64 KiB write.
 #[cfg(feature = "tokio")]
 #[tokio::main(flavor = "current_thread")]
@@ -260,22 +260,28 @@ async fn s1() {
     const OPS: usize = 10_000;
     const SIZE: usize = 64 << 10;
     let mut cfg = Config::default();
-    cfg.session_policy.limits.steady_attachments = 2;
-    cfg.pipe_auth = PipeAuth::psk(*b"0123456789abcdef0123456789abcdef").with_end_to_end();
-    cfg.scheduler = Scheduler::SpreadRoundRobin;
+    cfg.multipath.steady_attachments = 2;
+    cfg.multipath.pipe_auth = PipeAuth {
+        psk: Some(zmux::JoinSecret::new(*b"0123456789abcdef0123456789abcdef")),
+        end_to_end: true,
+        ..Default::default()
+    };
+    cfg.scheduling.scheduler = Scheduler::SpreadRoundRobin;
     let tcp = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let addr = tcp.local_addr().unwrap();
     let listener = Listener::new(cfg.clone(), ListenerConfig::default()).unwrap();
     let serving = tokio::spawn(listener.clone().serve(tcp));
     let connect = async || PipeIo::from_tcp(TcpStream::connect(addr).await.unwrap());
-    let client = Session::connect(connect().await, cfg).await.unwrap();
+    let client = Session::start(connect().await, zmux::Role::Client, cfg)
+        .await
+        .unwrap();
     let server = listener.accept().await.unwrap();
     let pipe = client
         .add_pipe(connect().await, PipeOptions::default())
         .await
         .unwrap();
-    pipe.joined().await.unwrap();
-    let mut send = client.open_uni().await.unwrap();
+    pipe.wait_joined().await.unwrap();
+    let mut send = client.open_uni(None).await.unwrap();
     let data = vec![0x5a; SIZE];
     let mut buf = vec![0; SIZE];
     #[cfg(windows)]

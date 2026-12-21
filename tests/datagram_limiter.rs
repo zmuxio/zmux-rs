@@ -100,10 +100,10 @@ impl Limiter for CallsSession {
 fn configs(send: &Arc<CallsSession>, receive: &Arc<CallsSession>) -> (Config, Config) {
     let mut client = Config::default();
     client.enable_datagrams = true;
-    client.datagram_limiter.send = Some(send.clone());
+    client.datagram.limiter.send = Some(send.clone());
     let mut server = Config::default();
     server.enable_datagrams = true;
-    server.datagram_limiter.receive = Some(receive.clone());
+    server.datagram.limiter.receive = Some(receive.clone());
     (client, server)
 }
 
@@ -112,8 +112,10 @@ async fn datagram_limiters_run_outside_the_session_lock() {
     let (send, receive) = (Arc::<CallsSession>::default(), Arc::default());
     let (c, s) = configs(&send, &receive);
     let (a, b) = tokio::io::duplex(256 * 1024);
-    let server = tokio::spawn(Session::accept(PipeIo::new(b), s));
-    let client = Session::connect(PipeIo::new(a), c).await.unwrap();
+    let server = tokio::spawn(Session::start(PipeIo::new(b), zmux::Role::Server, s));
+    let client = Session::start(PipeIo::new(a), zmux::Role::Client, c)
+        .await
+        .unwrap();
     let server = server.await.unwrap().unwrap();
     let helpers = [
         send.attach({
@@ -130,13 +132,23 @@ async fn datagram_limiters_run_outside_the_session_lock() {
         }),
     ];
 
-    client.send_datagram(Bytes::from_static(b"one")).unwrap();
-    assert_eq!(server.read_datagram().await.unwrap(), &b"one"[..]);
-    let (mut tx, _rx) = client.open_bi().await.unwrap();
+    client
+        .try_send_datagram(
+            Bytes::from_static(b"one"),
+            zmux::DatagramSendOptions::default(),
+        )
+        .unwrap();
+    assert_eq!(server.receive_datagram().await.unwrap(), &b"one"[..]);
+    let (mut tx, _rx) = client.open_bi(None).await.unwrap();
     tx.write_all(b"open").await.unwrap();
-    tx.try_send_datagram(1, Bytes::from_static(b"two")).unwrap();
+    tx.try_send_datagram(
+        1,
+        Bytes::from_static(b"two"),
+        zmux::DatagramSendOptions::default(),
+    )
+    .unwrap();
     let (_stx, srx) = server.accept_bi().await.unwrap();
-    let d = srx.read_datagram().await.unwrap();
+    let d = srx.receive_datagram().await.unwrap();
     assert_eq!((d.context, d.payload), (1, Bytes::from_static(b"two")));
 
     send.detach();
@@ -157,8 +169,9 @@ fn blocking_datagram_limiters_run_outside_the_session_lock() {
     let l = TcpListener::bind("127.0.0.1:0").unwrap();
     let a = TcpStream::connect(l.local_addr().unwrap()).unwrap();
     let (b, _) = l.accept().unwrap();
-    let server = thread::spawn(move || Session::accept(PipeIo::from_tcp(b), s).unwrap());
-    let client = Session::connect(PipeIo::from_tcp(a), c).unwrap();
+    let server =
+        thread::spawn(move || Session::start(PipeIo::from_tcp(b), zmux::Role::Server, s).unwrap());
+    let client = Session::start(PipeIo::from_tcp(a), zmux::Role::Client, c).unwrap();
     let server = server.join().unwrap();
     let helpers = [
         send.attach({
@@ -175,13 +188,23 @@ fn blocking_datagram_limiters_run_outside_the_session_lock() {
         }),
     ];
 
-    client.send_datagram(Bytes::from_static(b"one")).unwrap();
-    assert_eq!(server.read_datagram().unwrap(), &b"one"[..]);
-    let (mut tx, _rx) = client.open_bi().unwrap();
+    client
+        .try_send_datagram(
+            Bytes::from_static(b"one"),
+            zmux::DatagramSendOptions::default(),
+        )
+        .unwrap();
+    assert_eq!(server.receive_datagram().unwrap(), &b"one"[..]);
+    let (mut tx, _rx) = client.open_bi(None).unwrap();
     tx.write_all(b"open").unwrap();
-    tx.try_send_datagram(1, Bytes::from_static(b"two")).unwrap();
+    tx.try_send_datagram(
+        1,
+        Bytes::from_static(b"two"),
+        zmux::DatagramSendOptions::default(),
+    )
+    .unwrap();
     let (_stx, srx) = server.accept_bi().unwrap();
-    let d = srx.read_datagram().unwrap();
+    let d = srx.receive_datagram().unwrap();
     assert_eq!((d.context, d.payload), (1, Bytes::from_static(b"two")));
 
     send.detach();

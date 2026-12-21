@@ -70,13 +70,14 @@ fn hint() -> PipeHint {
     PipeHint::from_peer(([192, 0, 2, 1], 7000).into())
 }
 
-/// Lets library tasks that still hold the carrier finish.
+/// Lets library tasks that still hold the carrier finish, a close that waits
+/// for the peer's end included.
 async fn released(live: &AtomicUsize) {
     for _ in 0..1000 {
         if live.load(Ordering::SeqCst) == 0 {
             return;
         }
-        tokio::task::yield_now().await;
+        tokio::time::sleep(Duration::from_millis(10)).await;
     }
     panic!("the carrier was not released");
 }
@@ -170,13 +171,13 @@ async fn closing_the_listener_keeps_handed_over_streams() {
         let (near, far) = tokio::io::duplex(64 * 1024);
         let l = listener.clone();
         let handled = tokio::spawn(async move { l.handle_pipe(PipeIo::new(far), hint()).await });
-        let client = Session::connect(PipeIo::new(near), Config::default())
+        let client = Session::start(PipeIo::new(near), zmux::Role::Client, Config::default())
             .await
             .unwrap();
         let server = listener.accept().await.unwrap();
         handled.await.unwrap().unwrap();
 
-        let (mut send, mut recv) = client.open_bi().await.unwrap();
+        let (mut send, mut recv) = client.open_bi(None).await.unwrap();
         send.write_all(b"first half ").await.unwrap();
         let (mut back, mut got) = server.accept_bi().await.unwrap();
 
@@ -201,7 +202,7 @@ async fn closing_the_listener_keeps_handed_over_streams() {
             Err(HandleError::Refused)
         ));
         released(&live).await;
-        let (mut send, _recv) = client.open_bi().await.unwrap();
+        let (mut send, _recv) = client.open_bi(None).await.unwrap();
         send.write_all(b"again").await.unwrap();
         send.finish().unwrap();
         let (_s, mut recv) = server.accept_bi().await.unwrap();
@@ -220,24 +221,28 @@ async fn handle_pipe_releases_an_unknown_suite_join() {
     use zmux::{AllowRecordMode, PipeAuth, PipeOptions};
     tokio::time::timeout(Duration::from_secs(60), async {
         let config = || {
-            let mut c = Config::multipath(
-                PipeAuth::psk(*b"a pre-shared key of 32 bytes....").with_end_to_end(),
-            );
-            c.allow_record_mode = Some(AllowRecordMode::new(|_, _, _| true));
+            let mut c = Config::multipath(PipeAuth {
+                psk: Some(zmux::JoinSecret::new(*b"a pre-shared key of 32 bytes....")),
+                end_to_end: true,
+                ..Default::default()
+            });
+            c.security.allow_record_mode = Some(AllowRecordMode::new(|_, _, _| true));
             c
         };
         let mut narrow = config();
-        narrow.session_crypto.suites = vec![1];
+        narrow.security.session_crypto.suites = vec![1];
         let listener = Listener::new(narrow, ListenerConfig::default()).unwrap();
         let (a, b) = tokio::io::duplex(1 << 20);
         let l = listener.clone();
         tokio::spawn(async move { l.handle_pipe(PipeIo::new(b), hint()).await });
-        let client = Session::connect(PipeIo::new(a), config()).await.unwrap();
+        let client = Session::start(PipeIo::new(a), zmux::Role::Client, config())
+            .await
+            .unwrap();
         let server = listener.accept().await.unwrap();
         client.established().await.unwrap();
         let (cnear, mut cfar) = tokio::io::duplex(1 << 16);
         let _join = client
-            .test_begin_join(PipeIo::new(cnear).records(), PipeOptions::new())
+            .test_begin_join(PipeIo::new(cnear).records(), &PipeOptions::new())
             .unwrap();
         let mut hello = vec![0u8; 1 << 16];
         let n = cfar.read(&mut hello).await.unwrap();
@@ -257,7 +262,10 @@ async fn handle_pipe_releases_an_unknown_suite_join() {
         assert!(matches!(error, HandleError::Rejected), "{error:?}");
         released(&live).await;
         drop(far);
-        assert!(server.ping().await.is_ok(), "the named session survives");
+        assert!(
+            server.observation().ping().await.is_ok(),
+            "the named session survives"
+        );
     })
     .await
     .unwrap();

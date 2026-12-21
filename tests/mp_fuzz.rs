@@ -44,14 +44,15 @@ use basics::small_windows;
 use mp_net::{A, B, Joined, MpNet, Observe};
 use proptest::prelude::*;
 use proptest::test_runner::FileFailurePersistence;
-use zmux::Chunk;
-use zmux::proto::frame::{Dir, Frame, Frames, Gates};
-use zmux::proto::session::{
+use zmux::__private::frame::{Dir, Frame, Frames, Gates};
+use zmux::__private::session::{
     Config, CoreEvent, FrameInfo, InboundState, OutboundState, Pick, PickAnswer, PipeAuth, PipeId,
     PipeOptions, PipeSnapshot, Scheduler, SessionCore, SessionError, SessionStats, State,
     StreamError, StreamKey,
 };
-use zmux::proto::{TransportErrorCode, VarInt, varint};
+use zmux::__private::varint;
+use zmux::Chunk;
+use zmux::{TransportErrorCode, VarInt};
 
 const MIB: u64 = 1 << 20;
 /// The retransmit budget's cap.
@@ -150,7 +151,7 @@ impl Half {
         }
     }
 
-    fn readable(&self) -> bool {
+    fn wait_readable(&self) -> bool {
         self.stopped.is_none() && !self.fin_read && !self.reset_read
     }
 }
@@ -274,22 +275,26 @@ struct Setup {
 impl Setup {
     fn config(&self, side: usize) -> Config {
         let mut c = Config::default();
-        c.session_policy.limits.steady_attachments = self.max_pipes;
-        c.pipe_auth = PipeAuth::psk(*b"0123456789abcdef0123456789abcdef").with_end_to_end();
-        c.scheduler = self.policies[side].clone();
-        c.max_idle_timeout = Some(Duration::from_secs(60));
-        c.liveness.suspect_floor = self.suspect_floor;
-        c.probation = match self.probation {
+        c.multipath.steady_attachments = self.max_pipes;
+        c.multipath.pipe_auth = PipeAuth {
+            psk: Some(zmux::JoinSecret::new(*b"0123456789abcdef0123456789abcdef")),
+            end_to_end: true,
+            ..Default::default()
+        };
+        c.scheduling.scheduler = self.policies[side].clone();
+        c.timeouts.max_idle_timeout = Some(Duration::from_secs(60));
+        c.scheduling.liveness.suspect_floor = self.suspect_floor;
+        c.scheduling.probation = match self.probation {
             None => Some(zmux::Cap::Auto),
             Some(p) if p.is_zero() => None,
             Some(p) => Some(zmux::Cap::Fixed(p)),
         };
-        c.spread_chunk = self.spread_chunk;
-        c.liveness.dead_timeout = self
+        c.scheduling.spread_chunk = self.spread_chunk;
+        c.scheduling.liveness.dead_timeout = self
             .dead_timeout
             .map_or(zmux::DeadTimeout::Auto, zmux::DeadTimeout::After);
         if self.resume {
-            c.resume_timeout = Some(Duration::from_secs(30));
+            c.multipath.resume_timeout = Some(Duration::from_secs(30));
         }
         if self.tight_windows {
             c = small_windows(c);
@@ -314,7 +319,7 @@ impl Setup {
         // The first preamble's GREASE TLV (type 0x1f N + 0x21, 0 to 8
         // bytes); unpinned, every call draws another one.
         hooks.grease_tlv = Some((
-            zmux::proto::payload::grease_tlv_type(seed % 1024).unwrap_or(0x21),
+            zmux::__private::payload::grease_tlv_type(seed % 1024).unwrap_or(0x21),
             seed.to_be_bytes()[..(seed >> 10) as usize % 9].to_vec(),
         ));
         c
@@ -370,7 +375,7 @@ fn net(setup: &Setup) -> Net {
     let configs = [setup.config(A), setup.config(B)];
     let limits = configs.each_ref().map(|c| {
         // An automatic cap grows within the memory budget.
-        let window = match c.max_connection_receive_window {
+        let window = match c.windows.max_connection_receive_window {
             zmux::Cap::Fixed(w) => w,
             zmux::Cap::Auto => c
                 .memory_budget
@@ -379,7 +384,7 @@ fn net(setup: &Setup) -> Net {
                     budget.limit().unwrap_or(u64::MAX)
                 }),
         };
-        (c.send_buffer, window)
+        (c.windows.send_buffer, window)
     });
     let [ca, cb] = configs;
     let fuzz = Fuzz {
@@ -533,7 +538,9 @@ impl Net {
 
     /// Halves end `side` can still read from.
     fn receivable(&self, side: usize) -> Vec<(usize, usize)> {
-        self.halves(|s, h| s.writer(h) != side && s.keys[side].is_some() && s.halves[h].readable())
+        self.halves(|s, h| {
+            s.writer(h) != side && s.keys[side].is_some() && s.halves[h].wait_readable()
+        })
     }
 
     /// The writer of a half saw `STOP_SENDING`.
@@ -658,7 +665,7 @@ impl Net {
                         reliable: half.boundary.unwrap_or(0),
                     };
                 }
-            } else if half.readable() {
+            } else if half.wait_readable() {
                 half.stopped = Some(0);
             }
         }
@@ -694,7 +701,7 @@ impl Net {
         };
         let mut buf = vec![0u8; max.clamp(1, 64 * 1024)];
         let mut left = max;
-        while left > 0 && self.s.streams[tag].halves[h].readable() {
+        while left > 0 && self.s.streams[tag].halves[h].wait_readable() {
             let want = left.min(buf.len());
             match self.ends[r].read(key, &mut buf[..want]) {
                 Ok(Some((n, fin))) => {
@@ -1084,7 +1091,7 @@ enum Op {
         per_tick: usize,
     },
     Add {
-        opts: PipeOptions,
+        opts: Box<PipeOptions>,
         cap: usize,
         rst: bool,
     },
@@ -1214,7 +1221,7 @@ fn op() -> impl Strategy<Value = Op> {
         4 => (1u64..600, prop_oneof![1usize..8_000, 8_000usize..200_000])
             .prop_map(|(ms, per_tick)| Op::Run { ms, per_tick }),
         3 => (pipe_options(), cap(), any::<bool>())
-            .prop_map(|(opts, cap, rst)| Op::Add { opts, cap, rst }),
+            .prop_map(|(opts, cap, rst)| Op::Add { opts:Box::new(opts), cap, rst }),
         1 => (side(), sel(), any::<bool>())
             .prop_map(|(side, sel, graceful)| Op::Remove { side, sel, graceful }),
         2 => (sel(), prop_oneof![
@@ -1408,7 +1415,9 @@ impl Net {
                     }
                 }
             }
-            Op::SetPolicy { side, ref policy } => self.ends[side].set_scheduler(policy.clone()),
+            Op::SetPolicy { side, ref policy } => {
+                self.ends[side].set_scheduler(zmux::Direction::Send, policy.clone());
+            }
             Op::StreamPolicy {
                 side,
                 sel,
@@ -1432,11 +1441,41 @@ impl Net {
                     let now = self.now;
                     let s = &mut self.ends[side];
                     let _ = match *change {
-                        TierChange::SendPriority(p) => s.set_pipe_send_priority(pipe, p),
-                        TierChange::ReceivePriority(p) => s.set_pipe_receive_priority(pipe, p),
-                        TierChange::SendStandby(v) => s.set_pipe_send_standby(pipe, v),
-                        TierChange::ReceiveStandby(v) => s.set_pipe_receive_standby(pipe, v),
-                        TierChange::Weight(w) => s.set_pipe_weight(pipe, w),
+                        TierChange::SendPriority(p) => s.update_pipe(
+                            pipe,
+                            &zmux::PipeUpdate {
+                                send_priority: p.map_or(zmux::Change::Clear, zmux::Change::Set),
+                                ..Default::default()
+                            },
+                        ),
+                        TierChange::ReceivePriority(p) => s.update_pipe(
+                            pipe,
+                            &zmux::PipeUpdate {
+                                receive_priority: zmux::Change::Set(p),
+                                ..Default::default()
+                            },
+                        ),
+                        TierChange::SendStandby(v) => s.update_pipe(
+                            pipe,
+                            &zmux::PipeUpdate {
+                                send_standby: v.map_or(zmux::Change::Clear, zmux::Change::Set),
+                                ..Default::default()
+                            },
+                        ),
+                        TierChange::ReceiveStandby(v) => s.update_pipe(
+                            pipe,
+                            &zmux::PipeUpdate {
+                                receive_standby: zmux::Change::Set(v),
+                                ..Default::default()
+                            },
+                        ),
+                        TierChange::Weight(w) => s.update_pipe(
+                            pipe,
+                            &zmux::PipeUpdate {
+                                weight: zmux::Change::Set(w),
+                                ..Default::default()
+                            },
+                        ),
                         TierChange::Probation(p) => s.update_pipe(
                             pipe,
                             &zmux::PipeUpdate {
@@ -1890,7 +1929,9 @@ fn opportunistic_copy_of_a_reset_stream() {
     };
     let ops = vec![
         Op::Add {
-            opts: po! { fate_group: 0, send_priority: None, receive_priority: 0, send_standby: None, weight: 1, probation: None, suspect_floor: None, dead_timeout: None, },
+            opts: Box::new(
+                po! { fate_group: 0, send_priority: None, receive_priority: 0, send_standby: None, weight: 1, probation: None, suspect_floor: None, dead_timeout: None, },
+            ),
             cap: 16384,
             rst: false,
         },
@@ -1914,12 +1955,16 @@ fn opportunistic_copy_of_a_reset_stream() {
             commit: false,
         },
         Op::Add {
-            opts: po! { fate_group: 0, send_priority: None, receive_priority: 0, send_standby: None, weight: 1, probation: Some( Duration::from_millis(300), ), suspect_floor: Some( Duration::from_millis(50), ), dead_timeout: None, },
+            opts: Box::new(
+                po! { fate_group: 0, send_priority: None, receive_priority: 0, send_standby: None, weight: 1, probation: Some( Duration::from_millis(300), ), suspect_floor: Some( Duration::from_millis(50), ), dead_timeout: None, },
+            ),
             cap: 16384,
             rst: false,
         },
         Op::Add {
-            opts: po! { fate_group: 0, send_priority: None, receive_priority: 0, send_standby: Some( true, ), receive_standby: true, weight: 1, probation: None, suspect_floor: None, dead_timeout: None, },
+            opts: Box::new(
+                po! { fate_group: 0, send_priority: None, receive_priority: 0, send_standby: Some( true, ), receive_standby: true, weight: 1, probation: None, suspect_floor: None, dead_timeout: None, },
+            ),
             cap: 16384,
             rst: true,
         },
@@ -1932,7 +1977,9 @@ fn opportunistic_copy_of_a_reset_stream() {
             boundary: false,
         },
         Op::Add {
-            opts: po! { fate_group: 0, send_priority: None, receive_priority: 0, send_standby: None, weight: 1, probation: Some( Duration::from_millis(300), ), suspect_floor: None, dead_timeout: None, },
+            opts: Box::new(
+                po! { fate_group: 0, send_priority: None, receive_priority: 0, send_standby: None, weight: 1, probation: Some( Duration::from_millis(300), ), suspect_floor: None, dead_timeout: None, },
+            ),
             cap: 1_048_576,
             rst: true,
         },
@@ -1997,7 +2044,7 @@ fn reset_then_session_loss() -> (Net, usize) {
             chunk: false,
         },
         Op::Add {
-            opts: PipeOptions::default(),
+            opts: Box::default(),
             cap: 16 * 1024,
             rst: false,
         },
@@ -2113,7 +2160,7 @@ fn session_credit_after_a_pipe_is_replaced() {
             chunk: false,
         },
         Op::Add {
-            opts: po!(probation: Some(Duration::ZERO)),
+            opts: Box::new(po!(probation: Some(Duration::ZERO))),
             cap: 16 * 1024,
             rst: false,
         },
@@ -2156,7 +2203,7 @@ fn unilateral_retirement_after_stretched_rtt() {
         Op::Advance(308),
         Op::Advance(282),
         Op::Add {
-            opts: PipeOptions::default(),
+            opts: Box::default(),
             cap: 16 * 1024,
             rst: false,
         },
@@ -2216,7 +2263,7 @@ fn takeover_follows_the_reinjection_penalty() {
     };
     let ops = [
         Op::Add {
-            opts: po!(probation: Some(Duration::ZERO)),
+            opts: Box::new(po!(probation: Some(Duration::ZERO))),
             cap: 16 * 1024,
             rst: false,
         },
@@ -2226,7 +2273,7 @@ fn takeover_follows_the_reinjection_penalty() {
             graceful: false,
         },
         Op::Add {
-            opts: po!(send_standby: Some(true), receive_standby: true),
+            opts: Box::new(po!(send_standby: Some(true), receive_standby: true)),
             cap: 16 * 1024,
             rst: false,
         },
@@ -2272,7 +2319,7 @@ fn graceful_removal_during_a_delayed_join_keeps_the_session() {
     };
     let ops = [
         Op::Add {
-            opts: PipeOptions::default(),
+            opts: Box::default(),
             cap: 16 * 1024,
             rst: false,
         },

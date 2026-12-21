@@ -17,9 +17,9 @@ mod mp_net;
 use mp_net::{A, B, MpNet};
 use proptest::prelude::*;
 use proptest::test_runner::FileFailurePersistence;
-use zmux::proto::frame::{Dir, Frame, Padding, Priority, Stream};
-use zmux::proto::record::RecordBuilder;
-use zmux::proto::session::{
+use zmux::__private::frame::{Dir, Frame, Padding, Priority, Stream};
+use zmux::__private::record::RecordBuilder;
+use zmux::__private::session::{
     Config, CoreEvent, DirectionState, OutboundState, PipeAuth, PipeEnd, PipeHalf, PipeId,
     PipeOptions, QualityBand, Scheduler, State, StreamKey,
 };
@@ -39,12 +39,16 @@ type Net = MpNet<(), Book>;
 
 fn config(policy: Scheduler, resume: bool) -> Config {
     let mut c = Config::default();
-    c.session_policy.limits.steady_attachments = 4;
-    c.pipe_auth = PipeAuth::psk(*b"0123456789abcdef0123456789abcdef").with_end_to_end();
-    c.scheduler = policy;
-    c.max_idle_timeout = Some(Duration::from_secs(60));
+    c.multipath.steady_attachments = 4;
+    c.multipath.pipe_auth = PipeAuth {
+        psk: Some(zmux::JoinSecret::new(*b"0123456789abcdef0123456789abcdef")),
+        end_to_end: true,
+        ..Default::default()
+    };
+    c.scheduling.scheduler = policy;
+    c.timeouts.max_idle_timeout = Some(Duration::from_secs(60));
     if resume {
-        c.resume_timeout = Some(Duration::from_secs(30));
+        c.multipath.resume_timeout = Some(Duration::from_secs(30));
     }
     c
 }
@@ -327,7 +331,7 @@ fn a_ping_lost_with_its_pipe_asks_again() {
 #[test]
 fn a_new_keep_alive_counts_from_the_last_activity() {
     let mut n = net(Scheduler::SpreadEta, false);
-    let mut l = n.ends[A].config().liveness;
+    let mut l = n.ends[A].config().scheduling.liveness;
     l.keep_alive_period = None;
     l.probe_interval = None;
     l.probe_jitter = 0.0;
@@ -344,7 +348,7 @@ fn a_new_keep_alive_counts_from_the_last_activity() {
 #[test]
 fn a_suspect_pipe_keeps_its_dead_timeout() {
     let mut n = net(Scheduler::SpreadEta, false);
-    let mut l = n.ends[A].config().liveness;
+    let mut l = n.ends[A].config().scheduling.liveness;
     l.dead_timeout = zmux::DeadTimeout::After(Duration::from_secs(50));
     n.ends[A].set_liveness(&l).unwrap();
     n.open_and_write(200_000, true);
@@ -518,7 +522,10 @@ fn a_carrier_verdict_fails_the_pipe_at_once() {
 fn the_exporter_flag_needs_an_exporter() {
     for exporter in [false, true] {
         let mut a = config(Scheduler::SpreadEta, false);
-        a.pipe_auth = PipeAuth::exporter();
+        a.multipath.pipe_auth = PipeAuth {
+            exporter: true,
+            ..Default::default()
+        };
         let mut b = a.clone();
         b.test_hooks().locator = b"server".to_vec();
         let mut n = Net::new(a, b, Book::default());
@@ -587,7 +594,6 @@ fn an_aborted_pipe_is_never_shut_down_gracefully() {
 }
 
 #[test]
-// HS-56
 fn resume_after_losing_every_pipe() {
     let mut n = net(Scheduler::SpreadEta, true);
     n.open_and_write(20_000, false);
@@ -598,7 +604,7 @@ fn resume_after_losing_every_pipe() {
     let id = n.add_pipe(&PipeOptions::default()).unwrap();
     let _ = id;
     n.settle();
-    // HS-56. Deliver the pending pressure eviction after the selected
+    // Deliver the pending pressure eviction after the selected
     // suspended session has resumed, precisely before the next data write.
     assert!(n.ends[A].suspended_since().is_none());
     n.ends[A].close_suspended(n.now);
@@ -641,10 +647,20 @@ fn a_resumed_session_samples_its_new_pipe() {
     );
 }
 
-// A round trip takes nonzero logical time, so ACKs give both RTT and
-// delivery-rate samples even when data and control become ready together.
+// A round trip takes nonzero logical time, so ACKs give RTT samples even
+// when data and control become ready together.
 fn exchange_with_one_ms_steps(n: &mut Net) {
     for _ in 0..100 {
+        n.pump(4);
+        n.advance(1);
+    }
+}
+
+// The same with data written all along: a delivery window spans a whole
+// round trip and the peer's ACK delay, which a short burst does not.
+fn exchange_with_traffic(n: &mut Net) {
+    for _ in 0..100 {
+        n.write_more(0, 4_000);
         n.pump(4);
         n.advance(1);
     }
@@ -669,6 +685,7 @@ fn scheduler_views_follow_acks_after_reconnect() {
     for flow in &mut n.links.get_mut(&replacement).unwrap().flows {
         flow.delay = Duration::from_millis(1);
     }
+    exchange_with_traffic(&mut n);
     exchange_with_one_ms_steps(&mut n);
 
     let replacement = PipeId::new(replacement);
@@ -706,7 +723,8 @@ fn scheduler_views_follow_acks_after_inbound_join_handoff() {
     let before = n.ends[A].pipe_info(uplink).unwrap();
     assert_eq!(before.min_rtt, Some(Duration::from_millis(20)));
     n.fail(0);
-    n.open_and_write(100_000, true);
+    n.open_and_write(100_000, false);
+    exchange_with_traffic(&mut n);
     exchange_with_one_ms_steps(&mut n);
 
     assert_eq!(n.s.recv[&0], n.s.sent[&0]);
@@ -976,8 +994,8 @@ fn paced_writes(
     urgent: usize,
     deliver: bool,
 ) -> Vec<(u64, usize)> {
-    use zmux::proto::frame::{Frame, Gates};
-    use zmux::proto::record::{Event, RecordReader};
+    use zmux::__private::frame::{Frame, Gates};
+    use zmux::__private::record::{Event, RecordReader};
     let ids: Vec<u64> = n.links.keys().copied().collect();
     let mut readers: BTreeMap<u64, RecordReader> = ids
         .iter()
@@ -1091,8 +1109,8 @@ fn deliberate_fragmentation_is_bounded_by_the_span() {
         let mut n = net_with_b(Scheduler::SpreadEta, false, |c| {
             // A quarter window must fund all four bidi slots before
             // the first batch of deliberately out-of-order frames.
-            c.initial_stream_receive_window = 4 * 512 * STREAMS;
-            c.initial_connection_receive_window = WINDOW * STREAMS;
+            c.windows.initial_stream_receive_window = 4 * 512 * STREAMS;
+            c.windows.initial_connection_receive_window = WINDOW * STREAMS;
         });
         let p1 = n.add_pipe(&PipeOptions::default()).expect("second pipe");
         n.pump(10);
@@ -1208,8 +1226,8 @@ fn the_end_of_the_bootstrap_pair_is_no_failed_join() {
 #[test]
 fn held_joins_are_judged_one_by_one_at_the_cap() {
     let mut a_cfg = config(Scheduler::SpreadEta, true);
-    a_cfg.session_policy.limits.steady_attachments = 1;
-    a_cfg.session_policy.limits.join_headroom = 1;
+    a_cfg.multipath.steady_attachments = 1;
+    a_cfg.multipath.join_headroom = 1;
     let mut b_cfg = config(Scheduler::SpreadEta, true);
     b_cfg.test_hooks().locator = b"server".to_vec();
     let mut n = Net::new(a_cfg, b_cfg, Book::default());
@@ -1246,14 +1264,14 @@ fn held_joins_are_judged_one_by_one_at_the_cap() {
 
 /// `PIPE_ABANDON` frames A wrote, by Pipe ID.
 struct Abandons {
-    reader: zmux::proto::record::RecordReader,
+    reader: zmux::__private::record::RecordReader,
     sent: Vec<u64>,
 }
 
 impl Default for Abandons {
     fn default() -> Self {
         Self {
-            reader: zmux::proto::record::RecordReader::new(1 << 20),
+            reader: zmux::__private::record::RecordReader::new(1 << 20),
             sent: Vec::new(),
         }
     }
@@ -1261,8 +1279,8 @@ impl Default for Abandons {
 
 impl mp_net::Observe for Abandons {
     fn a_batch(&mut self, mut input: &[u8]) {
-        use zmux::proto::frame::Gates;
-        use zmux::proto::record::Event as Rec;
+        use zmux::__private::frame::Gates;
+        use zmux::__private::record::Event as Rec;
         while let Ok(Some(ev)) = self.reader.read(&mut input, &Gates::ALL) {
             if let Rec::Frame(Frame::PipeAbandon(f)) = ev {
                 self.sent.push(f.pipe_id);
@@ -1276,13 +1294,13 @@ impl mp_net::Observe for Abandons {
 /// inbound pipe and owes `PIPE_ABANDON(0)`, which it may write only on pipe 1.
 /// `hold` keeps pipe 1 from taking it (queued); otherwise pipe 1 takes it and
 /// loses it in flight (sent, awaiting acknowledgement). An inbound join then
-/// displaces the failed pair (MULTIPATH.md Section 5.4), or, with `displace`
+/// displaces the failed pair, or, with `displace`
 /// false, finds room under a cap of 3. Returns the `PIPE_ABANDON(0)` frames A
 /// wrote in all.
 fn abandons_written(hold: bool, displace: bool) -> usize {
     let mut a_cfg = config(Scheduler::SpreadEta, true);
-    a_cfg.session_policy.limits.steady_attachments = 1;
-    a_cfg.session_policy.limits.join_headroom = if displace { 1 } else { 2 };
+    a_cfg.multipath.steady_attachments = 1;
+    a_cfg.multipath.join_headroom = if displace { 1 } else { 2 };
     let mut b_cfg = config(Scheduler::SpreadEta, true);
     b_cfg.test_hooks().locator = b"server".to_vec();
     let mut n = MpNet::<Abandons, Book>::new(a_cfg, b_cfg, Book::default());
@@ -1405,7 +1423,7 @@ fn an_application_close_waits_for_data_in_flight_on_every_pipe() {
     // The data leaves on both pipes, then the close follows at once.
     n.step(usize::MAX);
     let now = n.now;
-    n.ends[A].close(zmux::proto::VarInt::from_u32(0x10), b"", now);
+    n.ends[A].close(zmux::VarInt::from_u32(0x10), b"", now);
     for _ in 0..200 {
         n.step(usize::MAX);
         n.read_b();
@@ -1443,7 +1461,7 @@ fn a_pipe_failing_during_the_close_wait_ends_its_wait() {
     }
     n.step(usize::MAX);
     let now = n.now;
-    n.ends[A].close(zmux::proto::VarInt::from_u32(0x10), b"", now);
+    n.ends[A].close(zmux::VarInt::from_u32(0x10), b"", now);
     for _ in 0..20 {
         n.step(usize::MAX);
         n.advance(5);
@@ -1501,8 +1519,8 @@ fn a_simultaneous_close_ends_both_waits_within_a_round_trip() {
     // The data leaves on both ends, then both close at once.
     n.step(usize::MAX);
     let start = n.now;
-    n.ends[A].close(zmux::proto::VarInt::from_u32(0x10), b"", start);
-    n.ends[B].close(zmux::proto::VarInt::from_u32(0x11), b"", start);
+    n.ends[A].close(zmux::VarInt::from_u32(0x10), b"", start);
+    n.ends[B].close(zmux::VarInt::from_u32(0x11), b"", start);
     while n.now - start < Duration::from_secs(2)
         && (n.ends[A].state() != State::Closed || n.ends[B].state() != State::Closed)
     {
@@ -1536,7 +1554,7 @@ fn a_pipe_stalling_during_the_close_wait_fails_and_is_reinjected() {
     }
     n.step(usize::MAX);
     let start = n.now;
-    n.ends[A].close(zmux::proto::VarInt::from_u32(0x10), b"", start);
+    n.ends[A].close(zmux::VarInt::from_u32(0x10), b"", start);
     while n.ends[B].state() != State::Closed && n.now - start < Duration::from_secs(25) {
         n.step(usize::MAX);
         n.read_b();
@@ -1580,7 +1598,7 @@ fn the_close_wait_may_outlast_the_hand_off_limit() {
     }
     n.step(usize::MAX);
     let start = n.now;
-    n.ends[A].close(zmux::proto::VarInt::from_u32(0x10), b"", start);
+    n.ends[A].close(zmux::VarInt::from_u32(0x10), b"", start);
     while n.ends[B].state() != State::Closed && n.now - start < Duration::from_secs(4) {
         n.step(usize::MAX);
         n.read_b();
@@ -1692,7 +1710,7 @@ fn a_stalled_pipe_fails_by_default() {
 /// pipe 0, and it never fails; once its path delivers again it recovers.
 #[test]
 fn dead_timeout_off_never_fails_a_stalled_pipe() {
-    let off = |c: &mut Config| c.liveness.dead_timeout = zmux::DeadTimeout::Off;
+    let off = |c: &mut Config| c.scheduling.liveness.dead_timeout = zmux::DeadTimeout::Off;
     let (mut n, id, suspect, s) = stall_case(off, off, &PipeOptions::default(), false, 120_000);
     assert!(suspect, "it still turns suspect");
     assert_eq!(s, Some(OutboundState::Suspect));
@@ -1730,9 +1748,9 @@ fn a_carrier_reporting_failure_turns_it_off_unless_the_pipe_says() {
     assert!(failed(s), "own Auto: {s:?}");
     // And a pipe's own Off beats the session's fixed value (B, which
     // follows its own session, has it off).
-    let off = |c: &mut Config| c.liveness.dead_timeout = zmux::DeadTimeout::Off;
+    let off = |c: &mut Config| c.scheduling.liveness.dead_timeout = zmux::DeadTimeout::Off;
     let short = |c: &mut Config| {
-        c.liveness.dead_timeout = zmux::DeadTimeout::After(Duration::from_secs(1));
+        c.scheduling.liveness.dead_timeout = zmux::DeadTimeout::After(Duration::from_secs(1));
     };
     let (_, _, _, s) = stall_case(
         short,
@@ -1749,7 +1767,9 @@ fn a_carrier_reporting_failure_turns_it_off_unless_the_pipe_says() {
 /// still applies.
 #[test]
 fn a_huge_dead_timeout_is_safe() {
-    let huge = |c: &mut Config| c.liveness.dead_timeout = zmux::DeadTimeout::After(Duration::MAX);
+    let huge = |c: &mut Config| {
+        c.scheduling.liveness.dead_timeout = zmux::DeadTimeout::After(Duration::MAX);
+    };
     let opts = pipe_dead(zmux::DeadTimeout::After(Duration::MAX));
     let (n, _, suspect, s) = stall_case(huge, huge, &opts, false, 60_000);
     assert!(suspect && failed(s), "{s:?}");
@@ -1779,11 +1799,11 @@ fn a_dead_timeout_below_one_second_is_invalid() {
 fn ack_capacity_requires_continuous_unrestricted_demand() {
     for unpaced in [true, false] {
         let mut a = config(Scheduler::Affinity, false);
-        a.max_send_record = 8192;
+        a.windows.max_send_record = 8192;
         a.test_hooks().unpaced = unpaced;
         let mut b = config(Scheduler::Affinity, false);
-        b.initial_stream_receive_window = 4 * 1024 * 1024;
-        b.initial_connection_receive_window = 8 * 1024 * 1024;
+        b.windows.initial_stream_receive_window = 4 * 1024 * 1024;
+        b.windows.initial_connection_receive_window = 8 * 1024 * 1024;
         b.test_hooks().locator = b"server".to_vec();
         let mut n = Net::new(a, b, Book::default());
         n.pump(10);
@@ -1850,11 +1870,11 @@ fn embedded_shared_budget() {
     a.memory_budget = Some(budget.clone());
     a.max_incoming_streams = 8;
     a.max_incoming_uni_streams = zmux::UniCredit::Limit(0);
-    a.initial_stream_receive_window = 32 << 10;
-    a.initial_connection_receive_window = 256 << 10;
-    a.max_connection_receive_window = zmux::Cap::Fixed(8 << 20);
-    a.max_stream_receive_window = zmux::Cap::Fixed(4 << 20);
-    a.send_buffer = 1 << 20;
+    a.windows.initial_stream_receive_window = 32 << 10;
+    a.windows.initial_connection_receive_window = 256 << 10;
+    a.windows.max_connection_receive_window = zmux::Cap::Fixed(8 << 20);
+    a.windows.max_stream_receive_window = zmux::Cap::Fixed(4 << 20);
+    a.windows.send_buffer = 1 << 20;
     let mut b = a.clone();
     b.test_hooks().locator = b"server".to_vec();
     let mut n = Net::new(a, b, Book::default());
@@ -1922,4 +1942,54 @@ fn embedded_shared_budget() {
     println!("embedded sent={sent:?} used={}", budget.used());
     drop(n);
     assert_eq!(budget.used(), 0);
+}
+
+#[test]
+fn peer_close_distinguishes_lost_output_from_successful_reinjection() {
+    use zmux::{DrainOutcome, VarInt};
+    for _ in 0..200 {
+        for size in [0, 32] {
+            for recover in [false, true] {
+                let mut n = net(Scheduler::SpreadEta, false);
+                let second = n.add_pipe(&PipeOptions::default()).unwrap();
+                n.pump(10);
+                n.links.get_mut(&0).unwrap().flows[A].stalled = true;
+                n.links.get_mut(&second).unwrap().flows[A].stalled = true;
+                let k = n.ends[A].open(Dir::Uni).unwrap();
+                if size != 0 {
+                    n.ends[A].write(k, &[1; 32]).unwrap();
+                }
+                n.ends[A].finish(k).unwrap();
+                n.step(usize::MAX);
+                let lost = if n.links[&0].flows[A].queued > 0 {
+                    0
+                } else {
+                    second
+                };
+                assert!(n.links[&lost].flows[A].queued > 0);
+                let live = second - lost;
+                n.ends[A].close(VarInt::ZERO, b"", n.now);
+                n.fail(lost);
+                assert_eq!(n.ends[A].drain_outcome(), DrainOutcome::Pending);
+                let flow = &mut n.links.get_mut(&live).unwrap().flows[A];
+                flow.stalled = false;
+                if !recover {
+                    flow.takes = false;
+                    n.ends[B].close(VarInt::ZERO, b"", n.now);
+                }
+                for _ in 0..20 {
+                    n.step(usize::MAX);
+                    n.advance(5);
+                }
+                assert_eq!(
+                    n.ends[A].drain_outcome(),
+                    if recover {
+                        DrainOutcome::HandedOff
+                    } else {
+                        DrainOutcome::Incomplete
+                    }
+                );
+            }
+        }
+    }
 }

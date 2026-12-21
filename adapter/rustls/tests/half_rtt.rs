@@ -19,7 +19,7 @@ use std::time::Duration;
 
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream};
-use zmux::{Config, Listener, ListenerConfig, PipeAuth, PipeOptions, RecordMode, TlsState};
+use zmux::{Config, Listener, ListenerConfig, PipeAuth, PipeOptions, RecordMode};
 
 /// A client and a server configuration for "localhost", with `alpn`.
 fn configs(alpn: &[&[u8]]) -> (Arc<rustls::ClientConfig>, Arc<rustls::ServerConfig>) {
@@ -29,9 +29,13 @@ fn configs(alpn: &[&[u8]]) -> (Arc<rustls::ClientConfig>, Arc<rustls::ServerConf
 
 fn config() -> Config {
     let mut c = Config::default();
-    c.session_policy.limits.steady_attachments = 4;
-    c.pipe_auth = PipeAuth::exporter().with_end_to_end();
-    c.allow_record_mode = Some(zmux::AllowRecordMode::new(|_, _, _| true));
+    c.multipath.steady_attachments = 4;
+    c.multipath.pipe_auth = PipeAuth {
+        exporter: true,
+        end_to_end: true,
+        ..Default::default()
+    };
+    c.security.allow_record_mode = Some(zmux::AllowRecordMode::new(|_, _, _| true));
     c
 }
 
@@ -61,13 +65,12 @@ async fn connect_to(
     tls: Arc<rustls::ClientConfig>,
     options: &zmux_rustls::Options,
 ) -> Result<zmux::Session, zmux::ConnectError> {
-    bounded(Box::pin(zmux_rustls::connect(
-        addr,
-        "localhost",
-        tls,
-        options,
-        config(),
-    )))
+    bounded(Box::pin(async {
+        let pipe = zmux_rustls::dial(addr, "localhost", tls, options)
+            .await
+            .map_err(|e| zmux::ConnectError::Io(Arc::new(e)))?;
+        zmux::Session::start(pipe, zmux::Role::Client, config()).await
+    }))
     .await
 }
 
@@ -115,16 +118,22 @@ async fn parameters_arrive_before_the_server_completes() {
     serve.await.unwrap();
 }
 
-/// The session configuration sees the client's server name and the
-/// protocol the server chose; the session it configures runs.
+/// The offered configuration and the session configuration each see the
+/// client's server name and the protocol the server chose, once.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn the_session_configuration_sees_sni_and_alpn() {
     let (client_tls, server_tls) = configs(&[b"other", b"zmux"]);
-    let seen: Arc<Mutex<Vec<Option<TlsState>>>> = Arc::default();
+    let seen: Arc<Mutex<Vec<zmux::CarrierInfo>>> = Arc::default();
     let mut limits = ListenerConfig::default();
     let s = seen.clone();
-    limits.session_config = Some(zmux::SessionConfigFn::new(move |carrier| {
-        s.lock().unwrap().push(carrier.tls.clone());
+    limits.offer_config = Some(zmux::OfferConfigFn::new(move |request| {
+        assert!(request.layer.is_none());
+        s.lock().unwrap().push(request.carrier.info.clone());
+        Ok(None)
+    }));
+    let s = seen.clone();
+    limits.session_config = Some(zmux::SessionConfigFn::new(move |request| {
+        s.lock().unwrap().push(request.carrier.info.clone());
         Ok(None)
     }));
     let listener = Listener::new(config(), limits).unwrap();
@@ -135,13 +144,14 @@ async fn the_session_configuration_sees_sni_and_alpn() {
         .await
         .unwrap();
     let server = bounded(listener.accept()).await.unwrap();
-    assert_eq!(server.protocol().as_deref(), Some("zmux"));
+    assert_eq!(server.info().protocol.as_deref(), Some("zmux"));
     {
         let seen = seen.lock().unwrap();
-        assert_eq!(seen.len(), 1);
-        let tls = seen[0].as_ref().expect("the carrier's TLS");
-        assert_eq!(tls.alpn.as_deref(), Some(&b"zmux"[..]));
-        assert_eq!(tls.server_name.as_deref(), Some("localhost"));
+        assert_eq!(seen.len(), 2);
+        for tls in seen.iter() {
+            assert_eq!(tls.alpn.as_deref(), Some(&b"zmux"[..]));
+            assert_eq!(tls.server_name.as_deref(), Some("localhost"));
+        }
     }
     let echo = tokio::spawn(async move {
         let (mut send, mut recv) = server.accept_bi().await.unwrap();
@@ -150,7 +160,7 @@ async fn the_session_configuration_sees_sni_and_alpn() {
         send.finish().unwrap();
         server
     });
-    let (mut send, mut recv) = client.open_bi().await.unwrap();
+    let (mut send, mut recv) = client.open_bi(None).await.unwrap();
     send.write_all(b"half-rtt").await.unwrap();
     send.finish().unwrap();
     assert_eq!(
@@ -158,7 +168,7 @@ async fn the_session_configuration_sees_sni_and_alpn() {
         b"half-rtt"
     );
     drop(bounded(echo).await.unwrap());
-    client.close().await;
+    client.close(zmux::VarInt::ZERO, b"").await;
     listener.close();
     serve.await.unwrap();
 }
@@ -181,56 +191,14 @@ async fn a_join_discards_the_parameters() {
     let pipe = client
         .test_begin_join(
             carrier,
-            PipeOptions::default().with_record_mode(RecordMode::Bound),
+            &PipeOptions::default().with_record_mode(RecordMode::Bound),
         )
         .unwrap();
-    bounded(pipe.attached()).await.unwrap();
+    bounded(pipe.wait_attached()).await.unwrap();
     assert_eq!(listener.stats().joins, 1);
     assert_eq!(listener.stats().sessions, 1);
     drop(server);
-    client.close().await;
-    listener.close();
-    serve.await.unwrap();
-}
-
-/// A configuration waiting on the host still sees the negotiated ALPN.
-#[tokio::test]
-async fn pending_configuration_completes_once_after_the_tls_flight() {
-    let (client_tls, server_tls) = configs(&[b"zmux"]);
-    let (seen, mut received) = tokio::sync::mpsc::unbounded_channel();
-    let release = Arc::new(tokio::sync::Notify::new());
-    let mut limits = ListenerConfig::default();
-    limits.session_config = Some(zmux::SessionConfigFn::new_async({
-        let release = release.clone();
-        move |carrier| {
-            let release = release.clone();
-            seen.send(carrier.tls.unwrap()).unwrap();
-            async move {
-                release.notified().await;
-                Ok(None)
-            }
-        }
-    }));
-    let listener = Listener::new(config(), limits).unwrap();
-    let (addr, serve) = serving(&listener, server_tls).await;
-    let tls = bounded(tokio_rustls::TlsConnector::from(client_tls).connect(
-        "localhost".try_into().unwrap(),
-        TcpStream::connect(addr).await.unwrap(),
-    ))
-    .await
-    .unwrap();
-    assert_eq!(
-        received.try_recv().unwrap().alpn.as_deref(),
-        Some(b"zmux".as_slice())
-    );
-    release.notify_one();
-    let client = bounded(zmux::Session::connect(zmux_rustls::over_tcp(tls), config()))
-        .await
-        .unwrap();
-    let server = bounded(listener.accept()).await.unwrap();
-    assert_eq!(server.protocol().as_deref(), Some("zmux"));
-    assert!(received.try_recv().is_err());
-    client.close().await;
+    client.close(zmux::VarInt::ZERO, b"").await;
     listener.close();
     serve.await.unwrap();
 }
@@ -256,6 +224,14 @@ async fn a_refused_carrier_drops_the_presented_session() {
     // The parameters, then the end: the carrier is closed.
     let _ = bounded(tls.read_to_end(&mut read)).await;
     assert_ne!(read, b"");
+    // The carrier's handler returns once this end is gone too.
+    drop(tls);
+    bounded(async {
+        while listener.stats().rejected == 0 {
+            tokio::task::yield_now().await;
+        }
+    })
+    .await;
     let stats = listener.stats();
     assert_eq!((stats.sessions, stats.rejected), (0, 1));
     let client = connect_to(addr, client_tls, &zmux_rustls::Options::new())
@@ -264,37 +240,39 @@ async fn a_refused_carrier_drops_the_presented_session() {
     let server = bounded(listener.accept()).await.unwrap();
     assert_eq!(listener.stats().sessions, 1);
     drop(server);
-    client.close().await;
+    client.close(zmux::VarInt::ZERO, b"").await;
     listener.close();
     serve.await.unwrap();
 }
 
-/// A listener that refuses new sessions presents none: a drained listener
-/// writes its refusal once the carrier is classified, as without
-/// half-RTT data, and takes sessions again once undrained.
+/// A drain keeps the early offer and refuses the session at classification.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn a_draining_listener_presents_nothing() {
+async fn a_draining_listener_refuses_after_its_parameters() {
     let (client_tls, server_tls) = configs(&[b"zmux"]);
     let listener = Listener::new(config(), ListenerConfig::default()).unwrap();
     let (addr, serve) = serving(&listener, server_tls).await;
     listener.drain(b"maintenance");
     let options = zmux_rustls::Options::new();
     let refused = connect_to(addr, client_tls.clone(), &options).await;
-    // Refused at once, or ended by the refusal right after its parameters.
-    if let Ok(session) = refused {
-        drop(bounded(session.closing()).await);
-    }
+    let error = match refused {
+        Ok(session) => bounded(session.closing()).await,
+        Err(zmux::ConnectError::SessionLost(error)) => error,
+        Err(error) => panic!("unexpected error {error:?}"),
+    };
+    assert!(
+        matches!(error, zmux::SessionError::TransportClosed {code, reason, remote:true,..} if code == zmux::TransportErrorCode::CONNECTION_REFUSED && reason.as_ref() == b"maintenance")
+    );
     assert_eq!(listener.stats().sessions, 0);
     listener.undrain();
     let client = connect_to(addr, client_tls, &options).await.unwrap();
     let server = bounded(listener.accept()).await.unwrap();
     drop(server);
-    client.close().await;
+    client.close(zmux::VarInt::ZERO, b"").await;
     listener.close();
     serve.await.unwrap();
 }
 
-/// A `HelloRetryRequest` leaves session configuration to the completed carrier.
+/// A `HelloRetryRequest` leaves the offer to the completed carrier.
 #[tokio::test]
 async fn hello_retry_defers_the_parameters_until_the_actual_alpn_is_available() {
     use rustls::HandshakeKind;
@@ -303,8 +281,8 @@ async fn hello_retry_defers_the_parameters_until_the_actual_alpn_is_available() 
     let (client_tls, server_tls) = name_configs(&["localhost"], &[SECP256R1]);
     let (seen, mut chosen) = tokio::sync::mpsc::unbounded_channel();
     let mut limits = ListenerConfig::default();
-    limits.session_config = Some(zmux::SessionConfigFn::new(move |carrier| {
-        seen.send(carrier.tls.clone().unwrap()).unwrap();
+    limits.offer_config = Some(zmux::OfferConfigFn::new(move |request| {
+        seen.send(request.carrier.info.clone()).unwrap();
         Ok(None)
     }));
     let listener = Listener::new(config(), limits).unwrap();
@@ -346,16 +324,20 @@ async fn hello_retry_defers_the_parameters_until_the_actual_alpn_is_available() 
         tls.get_ref().1.handshake_kind(),
         Some(HandshakeKind::FullWithHelloRetryRequest)
     );
-    let client = bounded(zmux::Session::connect(zmux_rustls::over_tcp(tls), config()))
-        .await
-        .unwrap();
+    let client = bounded(zmux::Session::start(
+        zmux_rustls::over_tcp(tls),
+        zmux::Role::Client,
+        config(),
+    ))
+    .await
+    .unwrap();
     let server = bounded(listener.accept()).await.unwrap();
-    assert_eq!(server.protocol().as_deref(), Some("zmux"));
+    assert_eq!(server.info().protocol.as_deref(), Some("zmux"));
     let state = chosen.try_recv().unwrap();
     assert_eq!(state.alpn.as_deref(), Some(b"zmux".as_slice()));
     assert_eq!(state.server_name.as_deref(), Some("localhost"));
     assert!(chosen.try_recv().is_err());
-    client.close().await;
+    client.close(zmux::VarInt::ZERO, b"").await;
     listener.close();
     serve.await.unwrap();
 }
@@ -390,7 +372,7 @@ fn name_configs(
     )
 }
 
-/// A per-peer session configuration that selects by server name: the half-RTT
+/// An offered configuration that selects by server name: the half-RTT
 /// parameters are the chosen configuration's (the second name's session offers no
 /// multipath), and they still leave before the client's Finished.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -400,15 +382,13 @@ async fn the_parameters_follow_the_configuration_chosen_by_sni() {
         rustls::crypto::ring::DEFAULT_KX_GROUPS,
     );
     let mut limits = ListenerConfig::default();
-    limits.session_config = Some(zmux::SessionConfigFn::new(|carrier| {
-        let name = carrier.tls.as_ref().and_then(|t| t.server_name.as_deref());
-        if name == Some("b.test") {
+    limits.offer_config = Some(zmux::OfferConfigFn::new(|request| {
+        let single = request.carrier.info.server_name.as_deref() == Some("b.test");
+        Ok(single.then(|| {
             let mut single = config();
-            single.session_policy.limits.steady_attachments = 1;
-            Ok(Some(single))
-        } else {
-            Ok(None)
-        }
+            single.multipath.steady_attachments = 1;
+            single
+        }))
     }));
     let listener = Listener::new(config(), limits).unwrap();
     let (addr, serve) = serving(&listener, server_tls).await;
@@ -440,19 +420,19 @@ async fn the_parameters_follow_the_configuration_chosen_by_sni() {
         assert!(conn.wants_write());
         drop((tcp, conn));
         // The parameters are the chosen configuration's.
-        let client = bounded(Box::pin(zmux_rustls::connect(
-            addr,
-            name,
-            client_tls.clone(),
-            &zmux_rustls::Options::new(),
-            config(),
-        )))
+        let client = bounded(Box::pin(async {
+            let pipe =
+                zmux_rustls::dial(addr, name, client_tls.clone(), &zmux_rustls::Options::new())
+                    .await
+                    .map_err(|e| zmux::ConnectError::Io(Arc::new(e)))?;
+            zmux::Session::start(pipe, zmux::Role::Client, config()).await
+        }))
         .await
         .unwrap();
         let server = bounded(listener.accept()).await.unwrap();
-        assert_eq!(client.multipath(), expected, "{name}");
+        assert_eq!(client.info().multipath, expected, "{name}");
         drop(server);
-        client.close().await;
+        client.close(zmux::VarInt::ZERO, b"").await;
     }
     listener.close();
     serve.await.unwrap();

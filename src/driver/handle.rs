@@ -15,6 +15,7 @@
 //! threads), the tokio driver's write-through and read-through fast paths
 //! (`super::through`), and how a carrier is attached.
 
+use crate::proto::memory::WritePlan;
 use std::collections::VecDeque;
 use std::future::Future;
 use std::pin::Pin;
@@ -45,9 +46,9 @@ use crate::proto::meter::Meter;
 use crate::proto::record::Framing;
 use crate::proto::session::TraceRecord;
 use crate::proto::session::{
-    self as core, CapacityFloor, Config, CoreEvent, DatagramError, LaneId, Multipath, OpenError,
-    PipeError, PipeHalf, PipeId, PipeOptions, PipeStats, Preamble, QualityBand, ReceivedDatagram,
-    Role, Scheduler, SendOutcomeKind, SessionError, SessionStats, State as CoreState, StreamError,
+    self as core, CapacityFloor, Config, CoreEvent, DatagramError, LaneId, OpenError, PipeError,
+    PipeHalf, PipeId, PipeOptions, PipeStats, Preamble, QualityBand, ReceivedDatagram, Role,
+    Scheduler, SendOutcomeKind, SessionError, SessionStats, State as CoreState, StreamError,
     StreamKey, StreamStats,
 };
 use crate::proto::session::{DirectionState, InboundState, LogLevel, Logger, OutboundState};
@@ -57,7 +58,7 @@ use crate::proto::session::{Piece, PieceCursor, TransmitBuf};
 /// A driver of sessions: the tokio driver (`Tokio`, feature `tokio`) or the
 /// std driver (`Blocking`, feature `blocking`). Sealed: its items are the
 /// drivers' internals.
-pub trait Driver: std::fmt::Debug + Clone + sealed::Sealed + Sized + Send + Sync + 'static {
+pub trait Driver: std::fmt::Debug + Copy + sealed::Sealed + Sized + Send + Sync + 'static {
     /// The driver's part of the session state, under the core lock.
     #[doc(hidden)]
     type Io: Send;
@@ -237,7 +238,7 @@ mod sealed {
 pub struct CarrierInfo {
     #[cfg(feature = "tokio")]
     pub(crate) writer_memory: u64,
-    pub(crate) accounting_sources: crate::CarrierHalfSources,
+    pub(crate) accounting_sources: crate::adapter::CarrierHalfSources,
     pub(crate) attachment: Arc<Attachment>,
     pub(crate) inbound: Option<Framing>,
     pub(crate) outbound: Option<Framing>,
@@ -262,17 +263,72 @@ pub struct CarrierInfo {
 }
 
 /// What of a bootstrap carrier its session's core takes at creation
-/// ([`State::bootstrap_core`]).
-#[derive(Clone, Copy)]
+/// ([`bootstrap_core`]).
 pub(crate) struct BootstrapShape {
     pub(crate) exporter: bool,
     pub(crate) max_record: Option<usize>,
     /// The carrier's memory for the session; `None` when it overflows.
     pub(crate) memory: Option<u64>,
     pub(crate) first_mode: Option<crate::proto::seal::RecordMode>,
-    pub(crate) establish_receipts: crate::shaping::EstablishReceipts,
+    /// What the carrier's own handshake wrote.
+    pub(crate) messages: crate::shaping::EstablishReceipts,
     pub(crate) inbound: Option<Framing>,
     pub(crate) outbound: Option<Framing>,
+}
+
+/// The core of a session on a bootstrap carrier, with the carrier attached
+/// and before any I/O: everything its parameters announce is fixed here.
+/// With an `offer`, they are the parameters the peer was sent.
+pub(crate) fn bootstrap_core(
+    config: Arc<Config>,
+    (role, transport): (Role, Option<Role>),
+    locator: Option<&[u8]>,
+    carrier: &BootstrapShape,
+    listener_budget: Option<Arc<crate::proto::memory::Ledger>>,
+    mut offer: Option<&mut core::Offer>,
+    now: Instant,
+) -> Result<core::SessionCore, ConnectError> {
+    if carrier.first_mode.is_none() && config.multipath.pipe_auth.exporter && !carrier.exporter {
+        return Err(ConnectError::InvalidConfig(crate::InvalidConfig::new(
+            "pipe_auth",
+            "the exporter on a carrier without an exporter",
+        )));
+    }
+    check_pipe_record_limit(carrier.max_record).map_err(ConnectError::InvalidConfig)?;
+    let carrier_memory = carrier.memory.ok_or(ConnectError::MemoryBudget)?;
+    let mut core = match &mut offer {
+        Some(offer) => core::SessionCore::resume_offer(config, offer, now)?,
+        None => core::SessionCore::new_in(
+            config,
+            role,
+            transport,
+            now,
+            listener_budget,
+            carrier_memory,
+        )?,
+    };
+    if let Some(l) = locator {
+        core.set_locator(l).map_err(ConnectError::InvalidConfig)?;
+    }
+    if carrier.exporter {
+        core.announce_bootstrap_exporter();
+    }
+    core.config()
+        .check_source(carrier.first_mode.is_some())
+        .map_err(ConnectError::InvalidConfig)?;
+    if let Some(mode) = carrier.first_mode {
+        core.set_secure_first_pipe(mode);
+    }
+    let written = offer.as_ref().and_then(|o| o.written());
+    let payment = core::CarrierPayment::new(carrier.messages.clone(), written);
+    let reserved = core
+        .admit_carrier(0, &payment)
+        .map_err(ConnectError::InvalidConfig)?;
+    if let Some(offer) = offer {
+        offer.fund(reserved);
+    }
+    core.attach_bootstrap(carrier.inbound, carrier.outbound, now);
+    Ok(core)
 }
 
 #[cfg(test)]
@@ -385,10 +441,10 @@ fn session_logger(
     dropped: &Arc<std::sync::atomic::AtomicU64>,
 ) -> Option<Logger> {
     if config.subscriptions.is_empty() {
-        return config.logger.clone();
+        return config.hooks.logger.clone();
     }
     let (direct, subs, dropped) = (
-        config.logger.clone(),
+        config.hooks.logger.clone(),
         config.subscriptions.clone(),
         dropped.clone(),
     );
@@ -594,7 +650,7 @@ impl<T> LocatorTable<T> {
     }
 
     /// Any live session, for tests.
-    #[cfg(test)]
+    #[cfg(all(test, feature = "tokio"))]
     pub(crate) fn any(&self) -> Option<Arc<T>> {
         self.lock().0.values().find_map(Weak::upgrade)
     }
@@ -786,7 +842,7 @@ impl<D: Driver> State<D> {
 
     pub(super) fn advance_controller_epoch(&mut self, stamp: (u64, u64), policy: u64) -> bool {
         self.controller_current(stamp)
-            && self.core.session_policy().revision == policy
+            && self.core.config().multipath.revision == policy
             && self.core.advance_epoch(self.now()).is_ok()
     }
 
@@ -803,9 +859,8 @@ impl<D: Driver> State<D> {
             return;
         }
         let capacity = self.capacity();
-        let policy = self.core.session_policy();
         if let Some(demand) = self.control.as_mut().and_then(|pool| pool.demand.as_mut()) {
-            demand.refresh(capacity, policy);
+            demand.refresh(capacity, &self.core);
         }
     }
 
@@ -841,16 +896,36 @@ impl<D: Driver> State<D> {
         }
     }
 
-    // A stream wake and a budget wake can race. The ticket still owns
-    // its offer until its poll consumes it, or its cancellation removes it.
-    fn begin_write(
+    // Only operations with a cancellation owner may keep the turn.
+    fn writer_turn(&mut self, key: StreamKey, slot: &mut Option<Ticket>, w: &Waker) -> bool {
+        if self
+            .waiters
+            .writer(key)
+            .is_none_or(|head| Some(head) == *slot)
+        {
+            return true;
+        }
+        self.wait_stream(List::Writer(key), slot, w);
+        false
+    }
+
+    fn finish_writer(&mut self, key: StreamKey, slot: &mut Option<Ticket>, cancelled: bool) {
+        if let Some(ticket) = slot.take()
+            && self.waiters.leave_writer(key, ticket, &mut self.wakes)
+        {
+            self.core.end_write_wait(key, cancelled);
+        }
+    }
+
+    #[cfg(feature = "tokio")]
+    fn begin_transfer(
         &mut self,
         key: StreamKey,
         slot: &mut Option<Ticket>,
     ) -> Option<Arc<crate::proto::memory::BudgetWait>> {
-        let offer = slot.and_then(|t| self.waiters.take_offer(t));
+        let request = slot.and_then(|t| self.waiters.take_offer(t));
         self.leave_stream(List::Writable(key), slot);
-        offer
+        request
     }
 
     fn park_write(
@@ -859,17 +934,57 @@ impl<D: Driver> State<D> {
         slot: &mut Option<Ticket>,
         w: &Waker,
         mut request: Option<Arc<crate::proto::memory::BudgetWait>>,
+        interest: WriteInterest,
     ) {
-        self.wait_stream(List::Writable(key), slot, w);
+        self.wait_stream(
+            if interest == WriteInterest::Writer {
+                List::Writer(key)
+            } else {
+                List::Writable(key)
+            },
+            slot,
+            w,
+        );
         if let Some((epoch, need)) = self.core.take_write_dependency(key)
             && let Some(domain) = self.core.write_domain()
         {
-            if domain.watch(epoch, need, &mut request, w) {
+            if domain.watch(
+                epoch,
+                need,
+                &mut request,
+                w,
+                interest == WriteInterest::Observer,
+            ) {
                 self.wakes.push(w.clone());
             }
             if let Some(request) = request {
-                self.waiters.park_offer(slot.unwrap(), request);
+                self.waiters.park_offer(key, slot.unwrap(), request);
             }
+        }
+    }
+
+    /// `Ready` with the bytes a write of `key` takes now, or with what ended
+    /// the part; `Pending` parks `waker` for credit, queue space or memory,
+    /// whichever the write lacks.
+    fn poll_room(
+        &mut self,
+        key: StreamKey,
+        waker: &Waker,
+        slot: &mut Option<Ticket>,
+    ) -> Poll<Result<u64, StreamError>> {
+        self.leave_stream(List::Writable(key), slot);
+        if self.waiters.writer(key).is_some() {
+            self.core.send_capacity(key)?;
+            self.wait_stream(List::Writable(key), slot, waker);
+            return Poll::Pending;
+        }
+        match self.core.poll_write_room(key) {
+            Ok(0) => {
+                self.park_write(key, slot, waker, None, WriteInterest::Observer);
+                self.after_command();
+                Poll::Pending
+            }
+            r => Poll::Ready(r),
         }
     }
 
@@ -921,55 +1036,7 @@ impl<D: Driver> State<D> {
         })
     }
 
-    /// The core of a session on a bootstrap carrier, with the carrier
-    /// attached and before any I/O: everything its parameters announce is
-    /// fixed here, so that a listener may write them before it classifies
-    /// the carrier (SPEC.md Section 13.2 rule 7) and start the session on
-    /// this core ([`Self::with_core`]).
-    pub(crate) fn bootstrap_core(
-        config: Arc<Config>,
-        role: Role,
-        transport: Option<Role>,
-        locator: Option<&[u8]>,
-        carrier: BootstrapShape,
-        listener_budget: Option<Arc<crate::proto::memory::Ledger>>,
-    ) -> Result<core::SessionCore, ConnectError> {
-        let now = config.clock_domain.now_with(D::now);
-        if carrier.first_mode.is_none() && config.pipe_auth.exporter && !carrier.exporter {
-            return Err(ConnectError::InvalidConfig(crate::InvalidConfig::new(
-                "pipe_auth",
-                "the exporter on a carrier without an exporter",
-            )));
-        }
-        check_pipe_record_limit(carrier.max_record).map_err(ConnectError::InvalidConfig)?;
-        let carrier_memory = carrier.memory.ok_or(ConnectError::MemoryBudget)?;
-        let mut core = core::SessionCore::new_in(
-            config,
-            role,
-            transport,
-            now,
-            listener_budget,
-            carrier_memory,
-        )?;
-        if let Some(l) = locator {
-            core.set_locator(l).map_err(ConnectError::InvalidConfig)?;
-        }
-        if carrier.exporter {
-            core.announce_bootstrap_exporter();
-        }
-        core.config()
-            .check_source(carrier.first_mode.is_some())
-            .map_err(ConnectError::InvalidConfig)?;
-        if let Some(mode) = carrier.first_mode {
-            core.set_secure_first_pipe(mode);
-        }
-        core.complete_establish(carrier.establish_receipts)
-            .map_err(ConnectError::InvalidConfig)?;
-        core.attach_bootstrap(carrier.inbound, carrier.outbound, now);
-        Ok(core)
-    }
-
-    /// A session on `core`, made by [`Self::bootstrap_core`] for `carrier`.
+    /// A session on `core`, made by [`bootstrap_core`] for `carrier`.
     pub(crate) fn with_core(
         mut core: core::SessionCore,
         transport: Option<Role>,
@@ -986,7 +1053,7 @@ impl<D: Driver> State<D> {
         if start_hook {
             window_hook.mark_started();
         }
-        let datagram_limiter = config.datagram_limiter.clone();
+        let datagram_limiter = config.datagram.limiter.clone();
         let log_dropped = Arc::new(std::sync::atomic::AtomicU64::new(0));
         let logger = session_logger(config, id, &log_dropped);
         carrier
@@ -1048,18 +1115,21 @@ impl<D: Driver> State<D> {
     }
 
     pub(super) fn now(&self) -> Instant {
-        self.core.config().clock_domain.now_with(D::now)
+        self.core.config().runtime.clock_domain.now_with(D::now)
     }
 
-    pub(super) fn capacity(&self) -> crate::CapacitySnapshot {
+    pub(super) fn capacity(&self) -> crate::CapacitySnapshot<()> {
+        self.snapshot(())
+    }
+    fn snapshot<M>(&self, members: M) -> crate::CapacitySnapshot<M> {
         let (authorizing, joined_carriers) = self.join_resources.as_ref().map_or_else(
             || (0, 0),
             |resources| (resources.authorizing.used(), resources.carriers.used()),
         );
         let bootstrap = usize::from(self.bootstrap.strong_count() != 0);
-        let mut snapshot = self
-            .core
-            .capacity_snapshot(authorizing, joined_carriers + bootstrap);
+        let mut snapshot =
+            self.core
+                .capacity_snapshot(authorizing, joined_carriers + bootstrap, members);
         snapshot.reserved_attachments = self.reserved_joins();
         snapshot.observed = self.capacity_observed();
         snapshot
@@ -1111,7 +1181,7 @@ impl<D: Driver> State<D> {
         &mut self,
         attachment: &Attachment,
         pipe: PipeId,
-        sources: crate::CarrierHalfSources,
+        sources: crate::adapter::CarrierHalfSources,
     ) -> Result<(), crate::InvalidConfig> {
         attachment.enable_accounting(&mut self.core, self.id, pipe, sources)
     }
@@ -1246,8 +1316,13 @@ impl<D: Driver> State<D> {
                     self.trace(&TraceRecord::Established);
                 }
                 CoreEvent::StreamOpened(d) => w.wake_list(List::Accept(di(d)), wakes),
-                CoreEvent::StreamReadable(k) => w.readable(k, wakes),
-                CoreEvent::StreamWritable(k) => w.writable(k, wakes),
+                CoreEvent::StreamReadable(k) => w.wake_readable(k, wakes),
+                CoreEvent::StreamWritable(k) if self.core.send_capacity(k).is_err() => {
+                    w.wake_list(List::DatagramSend, wakes);
+                    w.forget_send(k, wakes);
+                    self.core.end_write_wait(k, true);
+                }
+                CoreEvent::StreamWritable(k) => w.wake_writable(k, wakes),
                 CoreEvent::StreamDatagram(k) => w.stream_datagram(k, wakes),
                 CoreEvent::StreamsAvailable(d) => w.open[di(d)].credit(wakes),
                 CoreEvent::DatagramReceived => w.wake_list(List::DatagramRecv, wakes),
@@ -1448,6 +1523,9 @@ impl<D: Driver> State<D> {
                     self.transfer_controller_feedback(None);
                     let (w, wakes) = (&mut self.waiters, &mut self.wakes);
                     self.pipe_ends.close(&e);
+                    if let Some(domain) = self.core.write_domain() {
+                        domain.close_waits();
+                    }
                     w.close(wakes);
                     // From CLOSED on nothing enters the queue, and the
                     // tracer's `closed` is the last call.
@@ -1622,8 +1700,8 @@ fn stream_command<D: Driver, R>(
 }
 
 /// Sends a datagram on stream `key` with Context ID `context`: the one
-/// implementation behind `SendStream::send_datagram` and
-/// `StreamHandle::send_datagram` and the relay helper.
+/// implementation behind `SendStream::try_send_datagram` and
+/// `StreamHandle::try_send_datagram` and the relay helper.
 /// It acts on the core's stream, so it does not need the sending part and is
 /// not affected by a write in flight. Never waits.
 fn stream_send_datagram<D: Driver>(
@@ -1636,22 +1714,22 @@ fn stream_send_datagram<D: Driver>(
     let allowance = shared.datagram_allowed(data.len());
     let allowed = allowance.allowed();
     let queued = stream_command(shared, key, |c, k| {
-        let now = c.config().clock_domain.now_with(D::now);
-        c.send_stream_datagram_with(k, context, data, options, allowed, now)
+        let now = c.config().runtime.clock_domain.now_with(D::now);
+        c.try_send_stream_datagram(k, context, data, options, allowed, now)
     });
     allowance.queued(queued)
 }
 
 /// The largest datagram payload on stream `key` with Context ID `context`:
-/// the one implementation behind `SendStream::max_datagram_size` and
-/// `StreamHandle::max_datagram_size`; `None` without datagram flows or once
+/// the one implementation behind `SendStream::max_datagram_payload` and
+/// `StreamHandle::max_datagram_payload`; `None` without datagram flows or once
 /// the session discarded the stream.
 fn stream_max_datagram_size<D: Driver>(
     shared: &Shared<D>,
     key: StreamKey,
     context: u64,
 ) -> Option<usize> {
-    shared.lock().core.max_stream_datagram_size(key, context)
+    shared.lock().core.max_stream_datagram_payload(key, context)
 }
 
 fn stream_datagram_path<D: Driver>(
@@ -1707,7 +1785,7 @@ impl<D: Driver> StreamSetters<'_, D> {
 
     fn datagram_options(&self, options: crate::DatagramSendOptions) -> Result<(), DatagramError> {
         stream_command(self.shared, self.key, |c, k| {
-            c.tick(c.config().clock_domain.now_with(D::now));
+            c.tick(c.config().runtime.clock_domain.now_with(D::now));
             c.set_stream_datagram_options(k, options)
         })
     }
@@ -1830,6 +1908,19 @@ impl<D: Driver> Shared<D> {
         (locked, true)
     }
 
+    // Resolve a relative deadline once. Repricing after a wake must not
+    // restart the caller's timeout or leave an unclaimed offer behind.
+    fn packet_options(
+        &self,
+        key: Option<StreamKey>,
+        options: crate::DatagramSendOptions,
+    ) -> (crate::ClockDomain, core::ResolvedDatagramOptions) {
+        use crate::proto::session::PacketSettings as _;
+        let st = self.lock();
+        let resolved = options.for_packet(&st.core, key, st.now());
+        (st.core.config().runtime.clock_domain.clone(), resolved)
+    }
+
     /// The send limiter's allowance of a datagram of `len` payload bytes,
     /// taken before the lock: given back unless the datagram is queued.
     fn datagram_allowed(&self, len: usize) -> DatagramAllowance {
@@ -1898,6 +1989,11 @@ struct Verdicts {
 }
 
 impl<D: Driver> State<D> {
+    #[cfg(feature = "tokio")]
+    pub(super) fn verdict_pending(&self) -> bool {
+        !self.verdicts.waiting.is_empty()
+    }
+
     /// Ends the verdict waits registered so far: the input the driver had
     /// read when they were registered is applied (after the lock).
     pub(super) fn release_verdicts(&mut self) {
@@ -1911,13 +2007,9 @@ impl<D: Driver> State<D> {
     }
 }
 
-/// Waits before a host deadline verdict (an attempt's or a batch's
-/// deadline, an establishment deadline) until input the driver already
-/// read is applied, as the core's own timers do: the verdict then sees a
-/// confirmation that arrived before it (the tokio driver polls its pipes
-/// before its timers in a round; the std driver holds the timer for
-/// readers with input). Bounded: input read after the wait began does not
-/// extend it. A session that ended waits for nothing.
+/// Host and core deadlines give announced input and one bounded carrier
+/// check priority. New arrivals cannot renew the wait. An ended session
+/// waits for nothing.
 pub(super) async fn after_input<D: Driver>(shared: &Shared<D>) {
     let mut ticket = None;
     std::future::poll_fn(|cx| {
@@ -2089,7 +2181,7 @@ impl<D: Driver> Drop for RedialSource<D> {
 
 /// A pipe serves its direction: an outbound one is ACTIVE and out of
 /// probation, an inbound-only one (a downlink) is OPEN, and the peer
-/// attached it ([`Pipe::attached`](crate::Pipe::attached)). Closing the member a replacement
+/// attached it ([`Pipe::wait_attached`](crate::Pipe::wait_attached)). Closing the member a replacement
 /// replaces before the peer attached it could leave the peer with no live
 /// pipe, and the session would end.
 #[cfg(feature = "blocking")]
@@ -2158,9 +2250,10 @@ pub(super) fn capacity_changed<D: Driver>(
     observed: u64,
 ) -> impl Future<Output = crate::CapacitySnapshot> + '_ {
     Wait::new(&shared.inner, List::Pipes, move |state: &mut State<D>| {
-        let capacity = state.capacity();
-        (capacity.observed != observed || state.handles == 0 || state.core.error().is_some())
-            .then_some(capacity)
+        (state.capacity_observed() != observed
+            || state.handles == 0
+            || state.core.error().is_some())
+        .then(|| state.snapshot(state.core.members()))
     })
 }
 
@@ -2201,15 +2294,12 @@ impl<D: Driver> Shared<D> {
         v
     }
 
-    /// A listener stopped before the application accepted this session.
-    pub(crate) fn close_unaccepted(&self) {
-        const UNACCEPTED_CLOSE_CODE: VarInt = VarInt::ZERO;
-        self.command(|st| st.core.close(UNACCEPTED_CLOSE_CODE, b"", st.now()));
-    }
-
-    /// Queues `CONNECTION_REFUSED` for the session driver to flush within its close deadline.
-    pub(crate) fn refuse(&self, reason: Bytes) {
-        self.command(|st| st.core.refuse_with_reason(reason, st.now()));
+    /// Only a policy refusal has a transport reason. A plain listener close cancels.
+    pub(crate) fn close_unaccepted(&self, refusal: Option<Bytes>) {
+        self.command(|st| match refusal {
+            Some(reason) => st.core.refuse_with_reason(reason, st.now()),
+            None => st.core.close(VarInt::ZERO, b"", st.now()),
+        });
     }
 
     pub(crate) fn report_suspension(self: &Arc<Self>, core: &mut core::SessionCore) {
@@ -2291,7 +2381,7 @@ impl<D: Driver> Shared<D> {
         join: &core::PeerJoin,
         carrier_kind: Option<crate::CarrierKind>,
         admitted: Option<&crate::AdmittedValue>,
-        sources: &crate::CarrierHalfSources,
+        sources: &crate::adapter::CarrierHalfSources,
         carrier: &Attachment,
         deadline: Option<Instant>,
         report: Option<super::activation::InboundReport>,
@@ -2306,7 +2396,7 @@ impl<D: Driver> Shared<D> {
         if !policy.permits_join_sources(Some(sources), join.halves()) {
             return Err(JoinError::UnknownSource);
         }
-        let authorize = policy.authorize_join.clone();
+        let authorize = policy.authorize_join;
         let limit = policy.limits.pending_peer_joins.get();
         let work = if let Some(authorize) = authorize {
             let resources = st.join_resources.get_or_insert_default();
@@ -2399,7 +2489,10 @@ impl<D: Driver> Shared<D> {
     pub(crate) fn confirm_join(
         &self,
         join: crate::proto::session::PeerJoin,
-        carrier: &crate::proto::session::PeerCarrier,
+        (carrier, payment): (
+            &crate::proto::session::PeerCarrier,
+            &crate::proto::session::CarrierPayment,
+        ),
         outcome: &Arc<PipeOutcome>,
         deadline: Option<Instant>,
         (kind, overhead, admitted, reports_failure): (
@@ -2418,7 +2511,10 @@ impl<D: Driver> Shared<D> {
                 return Err(error);
             }
         };
-        let v = st.core.confirm_join(join, carrier, now);
+        let v = st.core.confirm_join(join, carrier, payment, now);
+        if let ConfirmedJoin::Unfunded(e) = &v {
+            st.log(LogLevel::Warn, format!("zmux: a join was refused ({e})"));
+        }
         if let ConfirmedJoin::Attached { pipe, .. } = &v {
             // Before the session's first record on it.
             let pipe = *pipe;
@@ -2429,7 +2525,7 @@ impl<D: Driver> Shared<D> {
             st.core.set_pipe_reports_failure(pipe, reports_failure);
             st.core.set_pipe_admitted(pipe, admitted);
             // Attached and settled; nothing more until the activation hook returns.
-            if st.core.config().before_active.is_some() {
+            if st.core.config().hooks.before_active.is_some() {
                 st.core.hold_active(pipe, now);
             }
         }
@@ -2458,7 +2554,7 @@ pub(crate) fn replacement<D: Driver>(
         (false, true) => super::PipeDirection::Out,
         _ => super::PipeDirection::Bidi,
     };
-    let mut opts = PipeApi::options(pipe);
+    let mut opts = pipe.options();
     opts.direction = direction;
     // Unmanaged is reported only, never joined: the replacement chooses its own.
     if opts.record_mode == crate::Inherit::Set(crate::RecordMode::Unmanaged) {
@@ -2494,12 +2590,44 @@ impl<D: Driver> Drop for CloseOnDrop<'_, D> {
     }
 }
 
-/// The result of a graceful shutdown: the local application close it
-/// requested, or the error that ended the session first.
-fn shutdown_result(e: SessionError) -> Result<(), SessionError> {
-    match e {
-        SessionError::ApplicationClosed { remote: false, .. } => Ok(()),
-        e => Err(e),
+/// Poll every session in one task. Dropping a pending shutdown starts its
+/// ordinary close, including when the blocking listener hits its deadline.
+pub(super) async fn shutdown_sessions<D: Driver>(
+    sessions: &[Session<D>],
+    code: VarInt,
+    reason: &[u8],
+) -> Result<(), SessionError> {
+    let mut pending: Vec<_> = sessions
+        .iter()
+        .map(|s| Box::pin(s.shutdown_op(code, reason)))
+        .collect();
+    let mut first = Ok(());
+    std::future::poll_fn(|cx| {
+        pending.retain_mut(|shutdown| match shutdown.as_mut().poll(cx) {
+            Poll::Pending => true,
+            Poll::Ready(result) => {
+                if first.is_ok() {
+                    first = result;
+                }
+                false
+            }
+        });
+        if pending.is_empty() {
+            Poll::Ready(std::mem::replace(&mut first, Ok(())))
+        } else {
+            Poll::Pending
+        }
+    })
+    .await
+}
+
+fn shutdown_result(e: SessionError, outcome: crate::DrainOutcome) -> Result<(), SessionError> {
+    let clean = e.clean_shutdown();
+    match (clean, outcome == crate::DrainOutcome::HandedOff) {
+        (true, true) => Ok(()),
+        (true, false) => Err(SessionError::DrainIncomplete),
+        (false, true) => Err(e),
+        (false, false) => Err(SessionError::WithDrainIncomplete(Box::new(e))),
     }
 }
 
@@ -2580,6 +2708,38 @@ pub struct Session<D: Driver> {
 }
 
 impl<D: Driver> Session<D> {
+    /// Negotiated capabilities at one point in time.
+    pub fn info(&self) -> crate::SessionInfo {
+        let st = self.conn.lock();
+        let core = &st.core;
+        let (local, peer) = core.datagram_support();
+        let datagrams = crate::Support { local, peer };
+        let (local, peer) = core.reset_stream_at_support();
+        crate::SessionInfo {
+            id: st.session_id(),
+            clock_domain: core.config().runtime.clock_domain.clone(),
+            rtt: core.rtt(),
+            goaway: st.goaway,
+            is_established: core.was_established(),
+            suspended: core.state() == CoreState::Suspended,
+            is_plain_qmux_peer: core.is_plain_qmux_peer(),
+            qmux_version: crate::QMUX_VERSION,
+            weakest_record_mode: core.weakest_record_mode(),
+
+            role: core.role(),
+            state: core.state(),
+            protocol: st.protocol.clone(),
+            multipath: core.multipath(),
+            join_pending: core.join_pending(),
+            pipe_ack_in_use: core.features().pipe_ack,
+            resume_in_use: core.features().resume,
+            datagram_support: datagrams,
+            reset_stream_at_support: crate::Support { local, peer },
+            early_data: core.early_data_state(),
+            tls: st.tls.clone(),
+        }
+    }
+
     #[cfg(all(feature = "test-hooks", feature = "tokio"))]
     pub(crate) fn revisions(&self) -> tokio::sync::watch::Receiver<()> {
         self.conn.lock().core.revisions()
@@ -2636,9 +2796,7 @@ impl<D: Driver> Clone for Session<D> {
 
 impl<D: Driver> std::fmt::Debug for Session<D> {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.debug_struct("Session")
-            .field("id", &self.stable_id())
-            .finish()
+        f.debug_struct("Session").field("id", &self.id()).finish()
     }
 }
 
@@ -2646,31 +2804,6 @@ impl<D: Driver> Session<D> {
     /// The session's shared state.
     pub(crate) fn shared(&self) -> &Arc<Shared<D>> {
         &self.conn.0
-    }
-
-    /// The session's current capacity and authorization policy.
-    pub fn session_policy(&self) -> crate::SessionPolicy {
-        self.conn.lock().core.session_policy().clone()
-    }
-
-    /// The clock domain selected when creating this session.
-    pub fn clock_domain(&self) -> crate::ClockDomain {
-        self.conn.lock().core.config().clock_domain.clone()
-    }
-
-    /// Current capacity and direction coverage from the session owner.
-    pub fn capacity(&self) -> crate::CapacitySnapshot {
-        self.conn.lock().capacity()
-    }
-
-    /// The members currently indexed by the session owner.
-    pub fn members(&self) -> Vec<crate::MemberSnapshot> {
-        self.conn.lock().core.members()
-    }
-
-    /// Looks up the member from any of its currently indexed attachments.
-    pub fn member_for_pipe(&self, pipe: PipeId) -> Option<crate::MemberId> {
-        self.conn.lock().core.member_for_pipe(pipe)
     }
 
     pub(super) fn assign_bootstrap(&self, candidate: crate::CandidateId, attempts: u64) {
@@ -2689,223 +2822,60 @@ impl<D: Driver> Session<D> {
         });
     }
 
-    /// Atomically plans the graceful retirement of the given attachments.
-    ///
-    /// # Errors
-    ///
-    /// Returns an error for unknown or repeated pipes, unavailable multipath,
-    /// or a loss of coverage.
-    pub fn drain_attachments(&self, pipes: &[PipeId]) -> Result<(), PipeError> {
-        self.command(|st| st.core.drain_attachments(pipes, st.now(), |_| Ok(())))
-    }
-
-    /// Commits a newer local capacity and authorization policy. A replacement
-    /// authorizer applies to future calls. Set
-    /// [`crate::SessionPolicy::revoke_join_authorization`] to revoke existing
-    /// Join authorizations in the same commit.
-    ///
-    /// # Errors
-    ///
-    /// Returns an error if the session closed, the revision conflicts, or
-    /// the limits exceed the initial attachment envelope.
-    pub fn set_session_policy(
-        &self,
-        policy: crate::SessionPolicy,
-    ) -> Result<(), crate::SessionPolicyError> {
-        let _submitted_authorizer = policy.authorize_join.clone();
-        let (result, _retained_authorizer) = self.command(|st| {
-            let old = st.core.session_policy().authorize_join.clone();
-            let result = st.core.set_session_policy(policy, st.now());
-            if result.is_ok() {
-                let revision = st.core.session_policy().revision;
-                super::capacity_change::invalidate_batches(st, revision, false, st.now());
-                st.notify_capacity_change();
-            }
-            (result, old)
-        });
-        result
-    }
-
     pub(super) fn command<R>(&self, f: impl FnOnce(&mut State<D>) -> R) -> R {
         self.conn.command(f)
     }
 
-    /// Fund one session datagram before constructing its payload.
-    pub fn try_reserve_datagram(
-        &self,
-        len: usize,
-    ) -> Result<DatagramReservation, crate::PacketError> {
-        self.try_reserve_datagram_with(len, crate::DatagramSendOptions::default())
-    }
-    /// Reserve a packet by immutable backing identity.
+    /// Resolve the packet options and fund just the missing physical bytes.
     pub fn try_reserve_datagram_chunk(
         &self,
         input: &crate::Chunk,
-    ) -> Result<DatagramReservation, crate::PacketError> {
-        self.try_reserve_datagram_chunk_with(input, crate::DatagramSendOptions::default())
-    }
-
-    /// Resolve the packet options and fund just the missing physical bytes.
-    pub fn try_reserve_datagram_chunk_with(
-        &self,
-        input: &crate::Chunk,
         options: crate::DatagramSendOptions,
     ) -> Result<DatagramReservation, crate::PacketError> {
-        DatagramReservation::immediate(&self.conn.0, None, input.len(), options, Some(input))
+        DatagramReservation::new(&self.conn.0, None, input.len(), options, Some(input))
     }
     /// Resolve settings and protect the queue slot in the admission transaction.
-    pub fn try_reserve_datagram_with(
+    pub fn try_reserve_datagram(
         &self,
         len: usize,
         options: crate::DatagramSendOptions,
     ) -> Result<DatagramReservation, crate::PacketError> {
-        DatagramReservation::immediate(&self.conn.0, None, len, options, None)
+        DatagramReservation::new(&self.conn.0, None, len, options, None)
     }
-    /// Wait for storage for a session datagram.
-    pub async fn reserve_datagram(
+    pub(super) async fn send_wait_op(
         &self,
-        len: usize,
-    ) -> Result<DatagramReservation, crate::PacketError> {
-        self.reserve_datagram_with(len, crate::DatagramSendOptions::default())
-            .await
-    }
-    /// Wait for storage and resolve the packet settings at admission.
-    pub async fn reserve_datagram_with(
-        &self,
-        len: usize,
+        data: Bytes,
         options: crate::DatagramSendOptions,
-    ) -> Result<DatagramReservation, crate::PacketError> {
-        self.reserve_packet_input(len, options, None).await
+        mode: crate::DatagramWait,
+    ) -> Result<(), DatagramError> {
+        wait_send_packet(&self.conn.0, None, mode, data, options).await
     }
-
-    /// Wait for a packet grant for this immutable view.
-    pub async fn reserve_datagram_chunk(
-        &self,
-        input: &crate::Chunk,
-    ) -> Result<DatagramReservation, crate::PacketError> {
-        self.reserve_datagram_chunk_with(input, crate::DatagramSendOptions::default())
-            .await
-    }
-
-    /// Wait for a known-root packet grant with these packet settings.
-    pub async fn reserve_datagram_chunk_with(
-        &self,
-        input: &crate::Chunk,
-        options: crate::DatagramSendOptions,
-    ) -> Result<DatagramReservation, crate::PacketError> {
-        self.reserve_packet_input(input.len(), options, Some(input))
-            .await
-    }
-
-    async fn reserve_packet_input(
+    pub(super) async fn packet_grant(
         &self,
         len: usize,
         options: crate::DatagramSendOptions,
+        mode: crate::DatagramWait,
         input: Option<&crate::Chunk>,
-    ) -> Result<DatagramReservation, crate::PacketError> {
-        let allowance = self.conn.datagram_allowed(len);
-        let mut wait = Wait::new(&self.conn.inner, List::DatagramSend, ());
-        let mut subscription = None;
-        let grant = std::future::poll_fn(|cx| {
-            let mut retry = false;
-            let poll = wait.poll_with(cx, |(), st, waker| {
-                let epoch = st.core.current_budget_epoch();
-                let now = st.now();
-                let result =
-                    crate::proto::memory::BudgetWait::attempt(subscription.as_deref(), || {
-                        st.core.reserve_packet_storage(
-                            input,
-                            None,
-                            len,
-                            options,
-                            allowance.allowed(),
-                            now,
-                        )
-                    });
-                st.after_command();
-                if matches!(result, Err(DatagramError::ResourceExhausted)) {
-                    let need = st.core.packet_need(len, input);
-                    if let (Some(domain), Some(epoch)) = (st.core.write_domain(), epoch)
-                        && !st.core.impossible_grant(need)
-                    {
-                        retry = domain.watch(epoch, need, &mut subscription, waker);
-                        return None;
-                    }
-                    st.core.packet_refused();
-                }
-                Some(result)
-            });
-            if retry {
-                cx.waker().wake_by_ref();
-            }
-            poll
-        })
-        .await?;
-        Ok(DatagramReservation::funded(
-            &self.conn.0,
-            grant,
-            len,
-            allowance,
-        ))
+    ) -> Result<DatagramReservation, DatagramError> {
+        reserve_packet_input(&self.conn.0, None, mode, len, options, input).await
     }
-
-    /// Queues a session datagram with per-packet settings.
-    pub fn send_datagram_with(
+    /// Queues a session datagram with per-packet settings. Admission is
+    /// immediate and can replace eligible older packets when the new packet
+    /// commits. Use `send_datagram_wait` to wait without eviction.
+    pub fn try_send_datagram(
         &self,
         data: Bytes,
         options: crate::DatagramSendOptions,
     ) -> Result<(), DatagramError> {
         let allowance = self.conn.datagram_allowed(data.len());
         let allowed = allowance.allowed();
-        let queued =
-            self.command(|st| st.core.send_datagram_with(data, options, allowed, st.now()));
+        let queued = self.command(|st| st.core.try_send_datagram(data, options, allowed, st.now()));
         allowance.queued(queued)
     }
 
     /// Current original-copy payload capacities for session datagrams.
     pub fn datagram_path(&self) -> crate::DatagramPath {
         self.conn.lock().core.datagram_path()
-    }
-
-    /// Additional datagram outcome counters.
-    pub fn datagram_stats(&self) -> crate::DatagramStats {
-        self.conn.lock().core.datagram_stats()
-    }
-
-    /// Latest arrival feedback matched to this outbound pipe and carrier mode.
-    pub fn datagram_feedback(
-        &self,
-        pipe: PipeId,
-        channel: crate::DatagramChannelKind,
-    ) -> Option<crate::DatagramFeedback> {
-        let st = self.conn.lock();
-        st.core.datagram_feedback_at(pipe, channel, st.now())
-    }
-
-    /// Publishes final outcomes attributed by a provider to original datagrams on this path.
-    ///
-    /// # Errors
-    /// Returns [`crate::DatagramLossSourceExpired`] if this path now has a different identity
-    /// and the sample still uses the previous source generation.
-    pub fn report_datagram_loss(
-        &self,
-        pipe: PipeId,
-        channel: crate::DatagramChannelKind,
-        sample: crate::DatagramLossSample,
-    ) -> Result<bool, crate::DatagramLossSourceExpired> {
-        self.command(|st| {
-            st.core
-                .report_datagram_loss(pipe, channel, sample, st.now())
-        })
-    }
-
-    /// Reportable arrivals on this live inbound pipe and carrier mode.
-    pub fn datagram_arrivals(
-        &self,
-        pipe: PipeId,
-        channel: crate::DatagramChannelKind,
-    ) -> Option<crate::DatagramArrivals> {
-        self.conn.lock().core.datagram_arrivals(pipe, channel)
     }
 
     fn send_stream(&self, key: StreamKey, view: Arc<StreamView>) -> SendStream<D> {
@@ -2968,7 +2938,7 @@ impl<D: Driver> Session<D> {
                 let Some(domain) = st.core.write_domain() else {
                     return a;
                 };
-                if !domain.watch(epoch, need, &mut request, w) {
+                if !domain.watch(epoch, need, &mut request, w, false) {
                     return Attempt::Blocked;
                 }
             },
@@ -3031,53 +3001,7 @@ impl<D: Driver> Session<D> {
         Ok(self.recv_stream(self.accept_key(Dir::Uni).await?, Arc::default()))
     }
 
-    pub(crate) async fn send_datagram_wait_op(&self, data: Bytes) -> Result<(), DatagramError> {
-        let allowance = self.conn.datagram_allowed(data.len());
-        let allowed = allowance.allowed();
-        let mut wait = Wait::new(&self.conn.inner, List::DatagramSend, ());
-        let mut subscription = None;
-        let queued = std::future::poll_fn(|cx| {
-            let mut retry = false;
-            let poll = wait.poll_with(cx, |(), st, waker| {
-                let epoch = st.core.current_budget_epoch();
-                let now = st.now();
-                let result =
-                    crate::proto::memory::BudgetWait::attempt(subscription.as_deref(), || {
-                        st.core.send_session_packet(
-                            data.clone(),
-                            crate::DatagramSendOptions::default(),
-                            allowed,
-                            now,
-                            true,
-                        )
-                    });
-                st.after_command();
-                match result {
-                    Err(DatagramError::Blocked) => None,
-                    Err(DatagramError::ResourceExhausted) => {
-                        let need = core::SessionCore::packet_cost(data.len());
-                        if let (Some(domain), Some(epoch)) = (st.core.write_domain(), epoch)
-                            && !st.core.impossible_grant(need)
-                        {
-                            retry = domain.watch(epoch, need, &mut subscription, waker);
-                            return None;
-                        }
-                        st.core.packet_refused();
-                        Some(result)
-                    }
-                    _ => Some(result),
-                }
-            });
-            if retry {
-                cx.waker().wake_by_ref();
-            }
-            poll
-        })
-        .await;
-        allowance.queued(queued)
-    }
-
-    pub(crate) fn read_datagram_op(
+    pub(crate) fn receive_datagram_op(
         &self,
     ) -> impl Future<Output = Result<Bytes, SessionError>> + '_ {
         Wait::new(&self.conn.inner, List::DatagramRecv, |st: &mut State<D>| {
@@ -3090,11 +3014,7 @@ impl<D: Driver> Session<D> {
         code: VarInt,
         reason: &[u8],
     ) -> Result<(), SessionError> {
-        self.command(|st| {
-            st.core.shutdown(code, reason, st.now());
-            // No stream opens from now on: waiting openers fail.
-            st.waiters.fail_opens(&mut st.wakes);
-        });
+        self.begin_shutdown(code, reason);
         // Cancelled (the future dropped before the end), the shutdown
         // falls back to an immediate close.
         let guard = CloseOnDrop {
@@ -3102,10 +3022,9 @@ impl<D: Driver> Session<D> {
             code,
             reason,
         };
-        let result = shutdown_result(self.closing_op().await);
-        self.close_handoff_op().await;
+        let cause = self.wait_op().await;
         std::mem::forget(guard);
-        result
+        shutdown_result(cause, self.conn.lock().core.drain_outcome())
     }
 
     pub(crate) fn established_op(&self) -> impl Future<Output = Result<(), SessionError>> + '_ {
@@ -3235,7 +3154,14 @@ impl<D: Driver> Session<D> {
             };
             // Asked with no zmux lock held: the policy is the host's code. One that panics
             // leaves the default.
-            let policy = self.conn.lock().core.config().record_policy.clone();
+            let policy = self
+                .conn
+                .lock()
+                .core
+                .config()
+                .security
+                .record_policy
+                .clone();
             let mode = match (opts.record_mode, policy) {
                 (core::Inherit::Set(m), _) => m,
                 (core::Inherit::Session, Some(policy)) => {
@@ -3280,7 +3206,7 @@ impl<D: Driver> Session<D> {
                 if let Some(d) = deadline.filter(|d| now >= d.at()) {
                     return Err(PipeError::Failed(d.cause()));
                 }
-                let accounting = st.core.config().accounting;
+                let accounting = st.core.config().runtime.accounting;
                 if accounting.enabled {
                     c.attachment
                         .accounting_sources(c.accounting_sources.clone())
@@ -3509,46 +3435,6 @@ impl<D: Driver> Pipe<D> {
         (id != 0).then_some(PipeId(id))
     }
 
-    /// Sets the local outbound failure domain used by independent replicas.
-    /// Use the same domain for pipes sharing a physical point of failure.
-    pub fn set_replica_domain(
-        &self,
-        domain: Option<std::num::NonZeroU64>,
-    ) -> Result<(), PipeError> {
-        self.command(|core, id| core.set_pipe_replica_domain(id, domain))
-    }
-
-    /// Replaces the provider source of this pipe's outgoing datagram
-    /// evidence for one carrier mode: the generation that
-    /// [`DatagramLossSample::source_generation`](crate::DatagramLossSample)
-    /// reports through [`Session::report_datagram_loss`].
-    /// `generation` must be strictly higher than the current one. The
-    /// path's loss and timing evidence are cleared, also when the first
-    /// source is installed, and the first sample of the new generation is
-    /// accepted whatever the time of the earlier ones. To declare the first
-    /// source and keep the evidence, report a sample with zero finalized
-    /// attempts instead.
-    ///
-    /// # Errors
-    ///
-    /// [`PipeError::NotEstablished`] before the session is established,
-    /// [`PipeError::UnknownPipe`] without a live sending direction, and
-    /// [`PipeError::InvalidArgument`] when the path keeps no datagram
-    /// evidence (no same-family peer, or no native channel) or the
-    /// generation is not strictly higher.
-    pub fn set_datagram_source_generation(
-        &self,
-        channel: crate::DatagramChannelKind,
-        generation: u64,
-    ) -> Result<(), PipeError> {
-        self.conn.command(|state| {
-            let now = state.now();
-            state
-                .core
-                .set_datagram_source_generation(self.id, channel, generation, now)
-        })
-    }
-
     #[cfg(feature = "blocking")]
     pub(crate) fn last_health_fault(&self) -> Option<crate::PipeHealthChange> {
         self.end
@@ -3560,18 +3446,23 @@ impl<D: Driver> Pipe<D> {
             .cloned()
     }
 
-    pub(crate) fn health_snapshot(&self) -> Option<core::PipeHealth> {
+    /// The committed directional health of this attachment.
+    #[must_use]
+    pub fn health(&self) -> Option<core::PipeHealth> {
         let mut st = self.conn.lock();
         let now = st.now();
         st.core.tick(now);
         st.core.pipe_health(self.id)
     }
 
-    pub(crate) fn accounting_ticket(&self) -> Option<crate::AccountingTicket> {
+    /// The final record accounting ticket when accounting is enabled.
+    #[must_use]
+    pub fn accounting(&self) -> Option<crate::AccountingTicket> {
         super::accounting::AccountingTicket::from_outcome(&self.end)
     }
 
-    pub(crate) fn request_stability(&self) {
+    /// Requests current-round stability proof.
+    pub fn observe_stability(&self) {
         let mut st = self.conn.lock();
         let now = st.now();
         st.core.observe_pipe_stability(self.id, now);
@@ -3636,22 +3527,6 @@ fn added_result(
 }
 
 impl<D: Driver> Pipe<D> {
-    /// Applies physical failure evidence from the registered carrier adapter.
-    ///
-    /// # Errors
-    ///
-    /// Returns an error for unknown attachments, a mismatched connection
-    /// identity, or a retry delay the session clock cannot represent.
-    pub fn report_carrier_failure(
-        &self,
-        report: crate::CarrierFailureReport,
-    ) -> Result<bool, PipeError> {
-        self.conn.command(|state| {
-            let now = state.now();
-            state.core.report_carrier_failure(self.id, report, now)
-        })
-    }
-
     /// Removes the pipe, warning through the logger when that leaves a
     /// direction without a pipe while streams are open.
     pub(crate) fn remove(&self, graceful: bool) -> Result<(), PipeError> {
@@ -3713,7 +3588,7 @@ impl<D: Driver> Pipe<D> {
 
     /// Waits until the peer attached the pipe (see the core's
     /// `pipe_attached`).
-    pub(crate) fn attached_op(&self) -> impl Future<Output = Result<(), PipeError>> + '_ {
+    pub(crate) fn wait_attached_op(&self) -> impl Future<Output = Result<(), PipeError>> + '_ {
         let (id, end) = (self.id, &self.end);
         Wait::new(&self.conn.inner, List::Pipes, move |st: &mut State<D>| {
             attachment_result(&st.core, id, end)
@@ -3759,7 +3634,7 @@ impl<D: Driver> Pipe<D> {
     }
 
     /// The session the pipe belongs to.
-    pub(crate) fn session_handle(&self) -> Session<D> {
+    pub fn session(&self) -> Session<D> {
         Session {
             conn: self.conn.clone(),
         }
@@ -3768,7 +3643,7 @@ impl<D: Driver> Pipe<D> {
 
 // ---- streams ------------------------------------------------------------------------------
 
-/// A datagram received on a stream (`RecvStream::read_datagram`): its flow
+/// A datagram received on a stream (`RecvStream::receive_datagram`): its flow
 /// context and payload.
 #[derive(Debug, Clone, PartialEq, Eq)]
 #[non_exhaustive]
@@ -3801,14 +3676,14 @@ pub struct Written {
 /// while it waits (an `async` call cancelled, or a blocking call timed
 /// out), it leaves the list at once, taking out only its own wait.
 struct StreamWait<'a, D: Driver, F> {
-    conn: &'a ConnRef<D>,
+    conn: &'a Shared<D>,
     list: List<StreamKey>,
     ticket: Option<Ticket>,
     poll: F,
 }
 
 impl<'a, D: Driver, F> StreamWait<'a, D, F> {
-    fn new(conn: &'a ConnRef<D>, list: List<StreamKey>, poll: F) -> Self {
+    fn new(conn: &'a Shared<D>, list: List<StreamKey>, poll: F) -> Self {
         Self {
             conn,
             list,
@@ -3834,9 +3709,10 @@ impl<D: Driver, F> Drop for StreamWait<'_, D, F> {
         // A call that completed left its list already.
         if self.ticket.is_some() {
             let mut st = self.conn.lock();
-            st.leave_stream(self.list, &mut self.ticket);
-            if let List::Writable(key) = self.list {
-                st.core.end_write_wait(key, true);
+            if let List::Writer(key) = self.list {
+                st.finish_writer(key, &mut self.ticket, true);
+            } else {
+                st.leave_stream(self.list, &mut self.ticket);
             }
         }
     }
@@ -3971,19 +3847,11 @@ impl<D: Driver> StreamHandle<D> {
     }
 
     /// The largest payload of a datagram on the stream with Context ID
-    /// `context` (see [`SendStream::max_datagram_size`]); `None` without
+    /// `context` (see [`SendStream::max_datagram_payload`]); `None` without
     /// datagram flows or once the session discarded the stream. Needs no
     /// part and works while a write is in flight.
-    pub fn max_datagram_size(&self, context: u64) -> Option<usize> {
+    pub fn max_datagram_payload(&self, context: u64) -> Option<usize> {
         stream_max_datagram_size(&self.shared, self.key, context)
-    }
-
-    /// The largest payload of a datagram on the stream with Context ID
-    /// `context` that leaves as one carrier datagram (see
-    /// [`SendStream::path_datagram_size`]); `None` without datagram flows
-    /// or once the session discarded the stream.
-    pub fn path_datagram_size(&self, context: u64) -> Option<usize> {
-        self.datagram_path(context).payload
     }
 
     /// Current original-copy payload capacities for this flow and Context ID.
@@ -3993,32 +3861,38 @@ impl<D: Driver> StreamHandle<D> {
         stream_datagram_path(&self.shared, self.key, context)
     }
 
-    /// Sends a datagram on the stream (see [`SendStream::send_datagram`]).
-    /// Never waits; needs no part and works while a write is in flight.
-    ///
-    /// # Errors
-    ///
-    /// As [`SendStream::send_datagram`]: [`DatagramError::ClosedStream`] when
-    /// the stream ended, its sending part was released or the session
-    /// discarded it.
-    pub fn send_datagram(&self, context: u64, data: Bytes) -> Result<(), DatagramError> {
-        self.send_datagram_with(context, data, crate::DatagramSendOptions::default())
+    #[cfg(feature = "tokio")]
+    pub(crate) fn datagram_defaults(&self) -> crate::DatagramSendOptions {
+        self.shared.lock().core.stream_datagram_defaults(self.key)
+    }
+    #[cfg(feature = "tokio")]
+    pub(crate) async fn reserve_flow(
+        &self,
+        context: u64,
+        len: usize,
+        options: crate::DatagramSendOptions,
+        mode: crate::DatagramWait,
+        input: Option<&crate::Chunk>,
+    ) -> Result<DatagramReservation, DatagramError> {
+        reserve_packet_input(
+            &self.shared,
+            Some((self.key, context)),
+            mode,
+            len,
+            options,
+            input,
+        )
+        .await
     }
 
     /// Queues a datagram on the stream with local per-packet settings.
-    pub fn send_datagram_with(
+    pub fn try_send_datagram(
         &self,
         context: u64,
         data: Bytes,
         options: crate::DatagramSendOptions,
     ) -> Result<(), DatagramError> {
         stream_send_datagram(&self.shared, self.key, context, data, options)
-    }
-
-    /// Attempts to send without waiting for physical room.
-    pub fn try_send_datagram(&self, context: u64, data: Bytes) -> Result<(), crate::PacketError> {
-        self.try_reserve_datagram(context, data.len())?
-            .commit_bytes(data)
     }
 
     /// Sets the outgoing flow's default datagram options.
@@ -4109,7 +3983,7 @@ impl<D: Driver> StreamHandle<D> {
     /// is cancel-safe at every point; any number may wait at once. With
     /// [`RecvStream::try_read`](crate::RecvStream#method.try_read) it is a read that a binding can cancel
     /// without losing data: wait here, then take synchronously.
-    pub fn readable(&self) -> impl Future<Output = ()> + Send + 'static
+    pub fn wait_readable(&self) -> impl Future<Output = ()> + Send + 'static
     where
         D: 'static,
         Shared<D>: Send + Sync,
@@ -4128,20 +4002,18 @@ impl<D: Driver> StreamHandle<D> {
     /// Resolves with the bytes [`SendStream::try_write`](crate::SendStream#method.try_write) takes now (more
     /// than 0), or with the error that ended the sending part. Consumes
     /// nothing; cancel-safe; any number may wait at once.
-    pub fn writable(&self) -> impl Future<Output = Result<u64, StreamError>> + Send + 'static
+    pub fn wait_writable(&self) -> impl Future<Output = Result<u64, StreamError>> + Send + 'static
     where
         D: 'static,
         Shared<D>: Send + Sync,
     {
         let (shared, key) = (self.shared.clone(), self.key);
         async move {
-            Wait::new(
-                &shared.inner,
+            let conn = &*shared;
+            StreamWait::new(
+                conn,
                 List::Writable(key),
-                move |st: &mut State<D>| match st.core.poll_write_room(key) {
-                    Ok(0) => None,
-                    r => Some(r),
-                },
+                move |w: &Waker, t: &mut Option<Ticket>| conn.lock().poll_room(key, w, t),
             )
             .await
         }
@@ -4226,14 +4098,22 @@ impl WriteReservation {
         segments: usize,
         input: Option<&crate::Chunk>,
     ) -> Result<Self, crate::ReserveError> {
-        let grant = shared.lock().core.reserve_write(
+        let mut st = shared.lock();
+        if st.waiters.writer(key).is_some() {
+            st.core
+                .send_capacity(key)
+                .map_err(|_| crate::ReserveError::Closed)?;
+            return Err(crate::ReserveError::Exhausted);
+        }
+        let grant = st.core.reserve_write(
             key,
             lengths,
             overhead as u64,
             owner,
             segments,
-            core::WriteInput::from(input),
+            &mut core::WriteInput::from(input),
         )?;
+        drop(st);
         Ok(Self::from_grant(
             shared, key, overhead, owner, segments, grant,
         ))
@@ -4542,6 +4422,108 @@ impl std::fmt::Debug for DatagramReservation {
     }
 }
 
+async fn wait_packet<D: Driver, T>(
+    conn: &Arc<Shared<D>>,
+    target: Option<(StreamKey, u64)>,
+    mode: crate::DatagramWait,
+    len: usize,
+    options: crate::DatagramSendOptions,
+    mut perform: impl FnMut(
+        &mut core::SessionCore,
+        core::ResolvedDatagramOptions,
+        bool,
+        Instant,
+        &mut WritePlan,
+    ) -> Result<T, DatagramError>,
+) -> Result<(T, DatagramAllowance), DatagramError> {
+    let (clock, options) = conn.packet_options(target.map(|(k, _)| k), options);
+    let deadline = options.deadline;
+    let allowance = conn.datagram_allowed(len);
+    let mut wait = Wait::new(&conn.inner, List::DatagramSend, ());
+    let mut subscription = None;
+    let work = std::future::poll_fn(|cx| {
+        let mut retry = false;
+        let poll = wait.poll_with(cx, |(), st, waker| {
+            let mut plan = WritePlan::default();
+            let epoch = st.core.current_budget_epoch();
+            let now = st.now();
+            let result = crate::proto::memory::BudgetWait::attempt(subscription.as_deref(), || {
+                perform(&mut st.core, options, allowance.allowed(), now, &mut plan)
+            });
+            st.after_command();
+            if matches!(result, Err(DatagramError::Blocked))
+                && mode == crate::DatagramWait::QueueAndMemory
+            {
+                subscription = None;
+                return None;
+            }
+            if matches!(result, Err(DatagramError::ResourceExhausted)) {
+                let need = plan.need;
+                if let (Some(domain), Some(epoch)) = (st.core.write_domain(), epoch)
+                    && !st.core.impossible_grant(need)
+                {
+                    retry = domain.watch(epoch, need, &mut subscription, waker, false);
+                    return None;
+                }
+                st.core.packet_refused();
+            }
+            Some(result)
+        });
+        if retry {
+            cx.waker().wake_by_ref();
+        }
+        poll
+    });
+    let grant = super::deadline::race(super::deadline::sleep::<D>(&clock, deadline), work)
+        .await
+        .ok_or(DatagramError::Dropped(crate::DatagramDrop::Deadline))??;
+    Ok((grant, allowance))
+}
+
+async fn reserve_packet_input<D: Driver>(
+    conn: &Arc<Shared<D>>,
+    target: Option<(StreamKey, u64)>,
+    mode: crate::DatagramWait,
+    len: usize,
+    options: crate::DatagramSendOptions,
+    input: Option<&crate::Chunk>,
+) -> Result<DatagramReservation, DatagramError> {
+    let (grant, allowance) = wait_packet(
+        conn,
+        target,
+        mode,
+        len,
+        options,
+        |core, opts, allowed, now, plan| {
+            core.reserve_packet_storage((input, plan, mode), target, len, opts, allowed, now)
+        },
+    )
+    .await?;
+    Ok(DatagramReservation::funded(conn, grant, len, allowance))
+}
+
+async fn wait_send_packet<D: Driver>(
+    conn: &Arc<Shared<D>>,
+    target: Option<(StreamKey, u64)>,
+    mode: crate::DatagramWait,
+    data: Bytes,
+    options: crate::DatagramSendOptions,
+) -> Result<(), DatagramError> {
+    let ((), mut allowance) = wait_packet(
+        conn,
+        target,
+        mode,
+        data.len(),
+        options,
+        |core, opts, allowed, now, plan| {
+            core.send_bytes(target, data.clone(), opts, allowed, now, Some((mode, plan)))
+        },
+    )
+    .await?;
+    allowance.commit();
+    Ok(())
+}
+
 impl DatagramReservation {
     fn new<D: Driver>(
         shared: &Arc<Shared<D>>,
@@ -4549,37 +4531,28 @@ impl DatagramReservation {
         len: usize,
         options: crate::DatagramSendOptions,
         input: Option<&crate::Chunk>,
-        wait: Option<&crate::proto::memory::BudgetWait>,
     ) -> Result<Self, crate::PacketError> {
         let allowance = shared.datagram_allowed(len);
         let grant = shared.command(|st| {
             let now = st.now();
-            crate::proto::memory::BudgetWait::attempt(wait, || {
-                st.core.reserve_packet_storage(
+            let result = st.core.reserve_packet_storage(
+                (
                     input,
-                    target,
-                    len,
-                    options,
-                    allowance.allowed(),
-                    now,
-                )
-            })
+                    &mut WritePlan::default(),
+                    crate::DatagramWait::MemoryOnly,
+                ),
+                target,
+                len,
+                options,
+                allowance.allowed(),
+                now,
+            );
+            if matches!(result, Err(DatagramError::ResourceExhausted)) {
+                st.core.packet_refused();
+            }
+            result
         })?;
         Ok(Self::funded(shared, grant, len, allowance))
-    }
-
-    fn immediate<D: Driver>(
-        shared: &Arc<Shared<D>>,
-        target: Option<(StreamKey, u64)>,
-        len: usize,
-        options: crate::DatagramSendOptions,
-        input: Option<&crate::Chunk>,
-    ) -> Result<Self, crate::PacketError> {
-        Self::new(shared, target, len, options, input, None).inspect_err(|error| {
-            if matches!(error, crate::PacketError::ResourceExhausted) {
-                shared.lock().core.packet_refused();
-            }
-        })
     }
 
     fn funded<D: Driver>(
@@ -4688,99 +4661,141 @@ impl Drop for DatagramReservation {
 
 macro_rules! reservation_api {
     ($($shared:tt)+) => {
-        /// Reserves the backing of one datagram without copying the input.
-        pub fn try_reserve_datagram(&self,context:u64,len:usize)->Result<DatagramReservation,crate::PacketError>{
-            self.try_reserve_datagram_with(context,len,Default::default())
-        }
-
-        /// Reserve a packet by immutable backing identity.
-        pub fn try_reserve_datagram_chunk(&self, context: u64, input: &crate::Chunk)
-            -> Result<DatagramReservation, crate::PacketError> {
-            self.try_reserve_datagram_chunk_with(context, input, Default::default())
-        }
-
         /// Resolve the packet options and fund just the missing physical bytes.
-        pub fn try_reserve_datagram_chunk_with(&self, context: u64, input: &crate::Chunk, options: crate::DatagramSendOptions)
-            -> Result<DatagramReservation, crate::PacketError> {
-            DatagramReservation::immediate(&self.$($shared)+, Some((self.key,context)), input.len(), options, Some(input))
+        pub fn try_reserve_datagram_chunk(
+            &self,
+            context: u64,
+            input: &crate::Chunk,
+            options: crate::DatagramSendOptions,
+        ) -> Result<DatagramReservation, crate::PacketError> {
+            DatagramReservation::new(
+                &self.$($shared)+,
+                Some((self.key, context)),
+                input.len(),
+                options,
+                Some(input),
+            )
         }
 
         /// Resolve packet options and fund a stream datagram before copying.
-        pub fn try_reserve_datagram_with(&self,context:u64,len:usize,options:crate::DatagramSendOptions)->Result<DatagramReservation,crate::PacketError>{
-            DatagramReservation::immediate(&self.$($shared)+, Some((self.key,context)), len, options, None)
-        }
-
-        /// Reserve an immutable view by root identity. Commit that same
-        /// view with `commit_chunk`. Clones retain the identity.
-        pub fn try_reserve_chunk(&self, input: &crate::Chunk, overhead: usize,
-            attribution: crate::Attribution) -> Result<WriteReservation, crate::ReserveError> {
-            self.try_reserve_chunk_with(input, overhead, attribution, &WriteOptions::default())
+        pub fn try_reserve_datagram(
+            &self,
+            context: u64,
+            len: usize,
+            options: crate::DatagramSendOptions,
+        ) -> Result<DatagramReservation, crate::PacketError> {
+            DatagramReservation::new(
+                &self.$($shared)+,
+                Some((self.key, context)),
+                len,
+                options,
+                None,
+            )
         }
 
         /// Reserve a known view with its declared split count.
-        pub fn try_reserve_chunk_with(&self, input: &crate::Chunk, overhead: usize,
-            attribution: crate::Attribution, options: &WriteOptions)
-            -> Result<WriteReservation, crate::ReserveError> {
-            WriteReservation::new(&self.$($shared)+, self.key, input.len()..=input.len(), overhead,
-                attribution, options.segments, Some(input))
-        }
-
-        /// Reserve the longest prefix of an immutable view with a single piece.
-        pub fn try_reserve_chunk_prefix(&self, input: &crate::Chunk, min: usize,
-            overhead: usize, attribution: crate::Attribution) -> Result<WriteReservation, crate::ReserveError> {
-            self.try_reserve_chunk_prefix_with(input, min, overhead, attribution, &WriteOptions::default())
+        pub fn try_reserve_chunk(
+            &self,
+            input: &crate::Chunk,
+            overhead: usize,
+            attribution: crate::Attribution,
+            options: &WriteOptions,
+        ) -> Result<WriteReservation, crate::ReserveError> {
+            WriteReservation::new(
+                &self.$($shared)+,
+                self.key,
+                input.len()..=input.len(),
+                overhead,
+                attribution,
+                options.segments,
+                Some(input),
+            )
         }
 
         /// Reserve the longest prefix of an immutable view. Even a short
         /// prefix retains the entire root when shared. A divisible request
         /// can instead fund a compact copy. Commit the matching prefix
         /// with `commit_chunk(input.slice(..len))` using the granted length.
-        pub fn try_reserve_chunk_prefix_with(&self, input: &crate::Chunk, min: usize,
-            overhead: usize, attribution: crate::Attribution, options: &WriteOptions)
-            -> Result<WriteReservation, crate::ReserveError> {
+        pub fn try_reserve_chunk_prefix(
+            &self,
+            input: &crate::Chunk,
+            min: usize,
+            overhead: usize,
+            attribution: crate::Attribution,
+            options: &WriteOptions,
+        ) -> Result<WriteReservation, crate::ReserveError> {
             if min == 0 {
                 return Err(crate::ReserveError::Impossible);
             }
-            WriteReservation::new(&self.$($shared)+, self.key, min..=input.len(), overhead,
-                attribution, options.segments, Some(input))
-        }
-        /// Secures the complete input without waiting or accepting payload.
-        pub fn try_reserve(&self,payload_len:usize,overhead:usize,attribution:crate::Attribution)
-            ->Result<WriteReservation,crate::ReserveError> {
-            self.try_reserve_with(payload_len,overhead,attribution,&WriteOptions::default())
+            WriteReservation::new(
+                &self.$($shared)+,
+                self.key,
+                min..=input.len(),
+                overhead,
+                attribution,
+                options.segments,
+                Some(input),
+            )
         }
 
         /// Reserve the payload, caller storage and all core segment descriptors.
-        pub fn try_reserve_with(&self,payload_len:usize,overhead:usize,attribution:crate::Attribution,options:&WriteOptions)
-            ->Result<WriteReservation,crate::ReserveError> {
-            WriteReservation::new(&self.$($shared)+, self.key, payload_len..=payload_len, overhead,
-                attribution, options.segments, None)
+        pub fn try_reserve(
+            &self,
+            payload_len: usize,
+            overhead: usize,
+            attribution: crate::Attribution,
+            options: &WriteOptions,
+        ) -> Result<WriteReservation, crate::ReserveError> {
+            WriteReservation::new(
+                &self.$($shared)+,
+                self.key,
+                payload_len..=payload_len,
+                overhead,
+                attribution,
+                options.segments,
+                None,
+            )
         }
 
-        /// Reserve the largest prefix up to `max` without waiting. For a
-        /// nonempty input, require `1 <= min <= max`.
-        /// Read the grant's length before filling it. No payload is accepted
-        /// until commit. The fixed caller overhead is charged once.
-        pub fn try_reserve_prefix(&self, max: usize, min: usize, overhead: usize,
-            attribution: crate::Attribution) -> Result<WriteReservation, crate::ReserveError> {
-            self.try_reserve_prefix_with(max, min, overhead, attribution, &WriteOptions::default())
-        }
-
-        /// As [`Self::try_reserve_prefix`], funding every declared piece.
+        /// Reserves the longest available prefix, funding every declared piece.
         /// A nonempty grant must have at least one byte per piece.
-        pub fn try_reserve_prefix_with(&self, max: usize, min: usize, overhead: usize,
-            attribution: crate::Attribution, options: &WriteOptions)
-            -> Result<WriteReservation, crate::ReserveError> {
+        pub fn try_reserve_prefix(
+            &self,
+            max: usize,
+            min: usize,
+            overhead: usize,
+            attribution: crate::Attribution,
+            options: &WriteOptions,
+        ) -> Result<WriteReservation, crate::ReserveError> {
             if min == 0 {
                 return Err(crate::ReserveError::Impossible);
             }
-            WriteReservation::new(&self.$($shared)+, self.key, min..=max, overhead,
-                attribution, options.segments, None)
+            WriteReservation::new(
+                &self.$($shared)+,
+                self.key,
+                min..=max,
+                overhead,
+                attribution,
+                options.segments,
+                None,
+            )
         }
     }
 }
 
-/// The sending part of a stream. Dropping it without
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum WriteInterest {
+    /// A bare poll cannot reliably report abandonment.
+    Observer,
+    /// An owned operation queues for the writer turn.
+    Writer,
+    /// A carrier already owns the stream and must respect peer credit.
+    #[cfg(feature = "tokio")]
+    Transfer,
+}
+
+/// The sending part of a stream, implementing Tokio's `AsyncWrite` or
+/// `std::io::Write` in the blocking driver. Dropping it without
 /// `finish` resets the stream with `ZMUX_CANCELLED`.
 pub struct SendStream<D: Driver> {
     conn: ConnRef<D>,
@@ -4813,8 +4828,35 @@ impl<D: Driver> SendStream<D> {
         stream_datagram_path(&self.conn.0, self.key, context)
     }
 
+    pub(super) async fn send_wait_op(
+        &self,
+        context: u64,
+        data: Bytes,
+        options: crate::DatagramSendOptions,
+        mode: crate::DatagramWait,
+    ) -> Result<(), DatagramError> {
+        wait_send_packet(&self.conn.0, Some((self.key, context)), mode, data, options).await
+    }
+    pub(super) async fn packet_grant(
+        &self,
+        context: u64,
+        len: usize,
+        options: crate::DatagramSendOptions,
+        mode: crate::DatagramWait,
+        input: Option<&crate::Chunk>,
+    ) -> Result<DatagramReservation, DatagramError> {
+        reserve_packet_input(
+            &self.conn.0,
+            Some((self.key, context)),
+            mode,
+            len,
+            options,
+            input,
+        )
+        .await
+    }
     /// Queues an outgoing stream datagram with per-packet settings.
-    pub fn send_datagram_with(
+    pub fn try_send_datagram(
         &self,
         context: u64,
         data: Bytes,
@@ -4880,7 +4922,6 @@ impl<D: Driver> SendStream<D> {
     }
 
     /// [`Self::poll_flush_stream`] as a call that waits.
-    #[cfg(feature = "blocking")]
     pub(crate) fn flush_op(&self) -> impl Future<Output = Result<(), StreamError>> + '_ {
         StreamWait::new(
             &self.conn,
@@ -4901,44 +4942,74 @@ impl<D: Driver> SendStream<D> {
         }
     }
 
-    /// One write of `buf`: `Pending` registers the stream's writer.
+    /// The same write attempt serves bare polls, owned futures and carriers.
     pub(crate) fn poll_write_buf(
         &self,
         waker: &Waker,
         slot: &mut Option<Ticket>,
         buf: &[u8],
+        interest: WriteInterest,
     ) -> Poll<Result<usize, StreamError>> {
         let mut st = self.conn.lock();
-        let request = st.begin_write(self.key, slot);
+        let (request, buf) = match interest {
+            WriteInterest::Observer => {
+                st.leave_stream(List::Writable(self.key), slot);
+                if st.waiters.writer(self.key).is_some() {
+                    st.core.send_capacity(self.key)?;
+                    st.wait_stream(List::Writable(self.key), slot, waker);
+                    return Poll::Pending;
+                }
+                (None, buf)
+            }
+            WriteInterest::Writer => {
+                if !st.writer_turn(self.key, slot, waker) {
+                    return Poll::Pending;
+                }
+                (slot.and_then(|t| st.waiters.take_offer(t)), buf)
+            }
+            #[cfg(feature = "tokio")]
+            WriteInterest::Transfer => {
+                let request = st.begin_transfer(self.key, slot);
+                if buf.is_empty() {
+                    return Poll::Ready(Ok(0));
+                }
+                let capacity = st.core.send_capacity(self.key)?.capacity;
+                if capacity == 0 {
+                    st.core.wait_send_capacity(self.key, 1);
+                    st.wait_stream(List::Writable(self.key), slot, waker);
+                    return Poll::Pending;
+                }
+                (
+                    request,
+                    &buf[..buf.len().min(crate::util::usize_sat(capacity))],
+                )
+            }
+        };
         match crate::proto::memory::BudgetWait::attempt(request.as_deref(), || {
             st.core.write(self.key, buf)
         }) {
             Ok(0) if !buf.is_empty() => {
-                st.park_write(self.key, slot, waker, request);
+                st.park_write(self.key, slot, waker, request, interest);
+                if interest == WriteInterest::Observer {
+                    st.core.end_write_wait(self.key, false);
+                }
+                st.after_command();
                 Poll::Pending
             }
-            r => {
-                st.core.end_write_wait(self.key, false);
+            result => {
+                if slot.is_some() {
+                    st.finish_writer(self.key, slot, false);
+                } else {
+                    st.core.end_write_wait(self.key, false);
+                }
                 D::finish_write(&self.conn, st);
-                Poll::Ready(r)
+                Poll::Ready(result)
             }
         }
     }
 
-    /// Waits for the complete payload and its batch metadata. Dropping the
-    /// future unregisters both the stream and budget waits.
-    pub async fn reserve(
-        &self,
-        payload_len: usize,
-        overhead: usize,
-        attribution: crate::Attribution,
-    ) -> Result<WriteReservation, crate::ReserveError> {
-        self.reserve_with(payload_len, overhead, attribution, &WriteOptions::default())
-            .await
-    }
-
     /// Wait for enough storage for every declared piece, without copying input.
-    pub async fn reserve_with(
+    pub(super) async fn reserve_op(
         &self,
         payload_len: usize,
         overhead: usize,
@@ -4949,19 +5020,8 @@ impl<D: Driver> SendStream<D> {
             .await
     }
 
-    /// Wait for room and the net cost of a known backing.
-    pub async fn reserve_chunk(
-        &self,
-        input: &crate::Chunk,
-        overhead: usize,
-        attribution: crate::Attribution,
-    ) -> Result<WriteReservation, crate::ReserveError> {
-        self.reserve_chunk_with(input, overhead, attribution, &WriteOptions::default())
-            .await
-    }
-
     /// Like `reserve_chunk` with a declared segment count.
-    pub async fn reserve_chunk_with(
+    pub(super) async fn reserve_chunk_op(
         &self,
         input: &crate::Chunk,
         overhead: usize,
@@ -4981,16 +5041,19 @@ impl<D: Driver> SendStream<D> {
         input: Option<&crate::Chunk>,
     ) -> Result<WriteReservation, crate::ReserveError> {
         let segments = options.segments;
-        let mut subscription = None;
         let len = payload_len as u64;
         StreamWait::new(
             &self.conn,
-            List::Writable(self.key),
+            List::Writer(self.key),
             move |w: &Waker, t: &mut Option<Ticket>| {
                 let mut st = self.conn.lock();
-                st.leave_stream(List::Writable(self.key), t);
+                if !st.writer_turn(self.key, t, w) {
+                    return Poll::Pending;
+                }
+                let mut subscription = t.and_then(|ticket| st.waiters.take_offer(ticket));
                 loop {
                     let epoch = st.core.current_budget_epoch();
+                    let mut storage = core::WriteInput::from(input);
                     break match crate::proto::memory::BudgetWait::attempt(
                         subscription.as_deref(),
                         || {
@@ -5000,12 +5063,12 @@ impl<D: Driver> SendStream<D> {
                                 overhead as u64,
                                 attribution,
                                 segments,
-                                core::WriteInput::from(input),
+                                &mut storage,
                             )
                         },
                     ) {
                         Ok(grant) => {
-                            st.core.end_write_wait(self.key, false);
+                            st.finish_writer(self.key, t, false);
                             drop(st);
                             Poll::Ready(Ok(WriteReservation::from_grant(
                                 &self.conn.0,
@@ -5022,119 +5085,22 @@ impl<D: Driver> SendStream<D> {
                             } else {
                                 let domain =
                                     st.core.write_domain().ok_or(crate::ReserveError::Closed)?;
-                                let plan = st.core.lease_peak(
-                                    self.key,
-                                    len,
-                                    overhead as u64,
-                                    attribution,
-                                    segments,
-                                    domain.write_funding().quote(input),
-                                )?;
-                                if domain.watch(epoch.unwrap(), plan.need, &mut subscription, w) {
+                                let need = storage.plan.need;
+                                if domain.watch(epoch.unwrap(), need, &mut subscription, w, false) {
                                     continue;
                                 }
                             }
-                            st.wait_stream(List::Writable(self.key), t, w);
+                            st.wait_stream(List::Writer(self.key), t, w);
+                            if let Some(request) = subscription {
+                                st.waiters.park_offer(self.key, t.unwrap(), request);
+                            }
                             Poll::Pending
                         }
                         Err(error) => {
-                            st.core.end_write_wait(self.key, true);
+                            st.finish_writer(self.key, t, true);
                             Poll::Ready(Err(error))
                         }
                     };
-                }
-            },
-        )
-        .await
-    }
-
-    pub(crate) fn reserve_datagram_op(
-        &self,
-        context: u64,
-        len: usize,
-    ) -> impl Future<Output = Result<DatagramReservation, crate::PacketError>> + '_ {
-        self.reserve_datagram_with(context, len, crate::DatagramSendOptions::default())
-    }
-
-    /// Waits for an authorized stream datagram with these send settings.
-    pub async fn reserve_datagram_with(
-        &self,
-        context: u64,
-        len: usize,
-        options: crate::DatagramSendOptions,
-    ) -> Result<DatagramReservation, crate::PacketError> {
-        self.reserve_packet_input(context, len, options, None).await
-    }
-
-    /// Wait for a packet grant for this immutable view.
-    pub async fn reserve_datagram_chunk(
-        &self,
-        context: u64,
-        input: &crate::Chunk,
-    ) -> Result<DatagramReservation, crate::PacketError> {
-        self.reserve_datagram_chunk_with(context, input, crate::DatagramSendOptions::default())
-            .await
-    }
-
-    /// Wait for a known-root packet grant with these packet settings.
-    pub async fn reserve_datagram_chunk_with(
-        &self,
-        context: u64,
-        input: &crate::Chunk,
-        options: crate::DatagramSendOptions,
-    ) -> Result<DatagramReservation, crate::PacketError> {
-        self.reserve_packet_input(context, input.len(), options, Some(input))
-            .await
-    }
-
-    async fn reserve_packet_input(
-        &self,
-        context: u64,
-        len: usize,
-        options: crate::DatagramSendOptions,
-        input: Option<&crate::Chunk>,
-    ) -> Result<DatagramReservation, crate::PacketError> {
-        let mut budget_wait = None;
-        StreamWait::new(
-            &self.conn,
-            List::Writable(self.key),
-            move |w: &Waker, t: &mut Option<Ticket>| {
-                loop {
-                    let (domain, epoch) = {
-                        let mut st = self.conn.lock();
-                        st.leave_stream(List::Writable(self.key), t);
-                        (
-                            st.core.write_domain().cloned(),
-                            st.core.current_budget_epoch(),
-                        )
-                    };
-                    let result = DatagramReservation::new(
-                        &self.conn.0,
-                        Some((self.key, context)),
-                        len,
-                        options,
-                        input,
-                        budget_wait.as_deref(),
-                    );
-                    if !matches!(result, Err(crate::PacketError::ResourceExhausted)) {
-                        return Poll::Ready(result);
-                    }
-                    let Some(domain) = domain else {
-                        return Poll::Ready(Err(crate::PacketError::Closed));
-                    };
-                    let mut st = self.conn.lock();
-                    let need = st.core.packet_need(len, input);
-                    if st.core.impossible_grant(need) {
-                        st.core.packet_refused();
-                        return Poll::Ready(Err(crate::PacketError::ResourceExhausted));
-                    }
-                    if st.core.error().is_some() || st.core.is_local_stream(self.key).is_none() {
-                        return Poll::Ready(Err(crate::PacketError::Closed));
-                    }
-                    if !domain.watch(epoch.unwrap(), need, &mut budget_wait, w) {
-                        st.wait_stream(List::Writable(self.key), t, w);
-                        return Poll::Pending;
-                    }
                 }
             },
         )
@@ -5147,8 +5113,10 @@ impl<D: Driver> SendStream<D> {
     ) -> impl Future<Output = Result<usize, StreamError>> + 'a {
         StreamWait::new(
             &self.conn,
-            List::Writable(self.key),
-            move |w: &Waker, t: &mut Option<Ticket>| self.poll_write_buf(w, t, buf),
+            List::Writer(self.key),
+            move |w: &Waker, t: &mut Option<Ticket>| {
+                self.poll_write_buf(w, t, buf, WriteInterest::Writer)
+            },
         )
     }
 
@@ -5162,6 +5130,9 @@ impl<D: Driver> SendStream<D> {
                 self.write_op(buf).await?
             } else {
                 let mut st = self.conn.lock();
+                if st.waiters.writer(self.key).is_some() {
+                    break;
+                }
                 let n = st.core.write(self.key, buf).unwrap_or(0);
                 st.core.end_write_wait(self.key, false);
                 D::finish_write(&self.conn, st);
@@ -5189,17 +5160,20 @@ impl<D: Driver> SendStream<D> {
     ) -> impl Future<Output = Result<(), StreamError>> + '_ {
         StreamWait::new(
             &self.conn,
-            List::Writable(self.key),
+            List::Writer(self.key),
             move |w: &Waker, slot: &mut Option<Ticket>| {
                 let mut st = self.conn.lock();
-                let request = st.begin_write(self.key, slot);
+                if !st.writer_turn(self.key, slot, w) {
+                    return Poll::Pending;
+                }
+                let request = slot.and_then(|t| st.waiters.take_offer(t));
                 let mut wrote = false;
                 while !data.is_empty() {
                     match crate::proto::memory::BudgetWait::attempt(request.as_deref(), || {
                         st.core.write_chunk_from(self.key, &mut data)
                     }) {
                         Ok(0) => {
-                            st.park_write(self.key, slot, w, request);
+                            st.park_write(self.key, slot, w, request, WriteInterest::Writer);
                             if wrote {
                                 // What went in is written through meanwhile.
                                 D::finish_write(&self.conn, st);
@@ -5217,6 +5191,7 @@ impl<D: Driver> SendStream<D> {
                         }
                     }
                 }
+                st.finish_writer(self.key, slot, false);
                 D::finish_write(&self.conn, st);
                 Poll::Ready(Ok(()))
             },
@@ -5229,10 +5204,13 @@ impl<D: Driver> SendStream<D> {
     ) -> impl Future<Output = Result<Written, StreamError>> + 'a {
         StreamWait::new(
             &self.conn,
-            List::Writable(self.key),
+            List::Writer(self.key),
             move |waker: &Waker, slot: &mut Option<Ticket>| {
                 let mut st = self.conn.lock();
-                let request = st.begin_write(self.key, slot);
+                if !st.writer_turn(self.key, slot, waker) {
+                    return Poll::Pending;
+                }
+                let request = slot.and_then(|t| st.waiters.take_offer(t));
                 let mut w = Written::default();
                 for b in bufs.iter_mut() {
                     if b.is_empty() {
@@ -5258,10 +5236,11 @@ impl<D: Driver> SendStream<D> {
                     }
                 }
                 if w.bytes == 0 && w.chunks < bufs.len() {
-                    st.park_write(self.key, slot, waker, request);
+                    st.park_write(self.key, slot, waker, request, WriteInterest::Writer);
                     st.after_command();
                     return Poll::Pending;
                 }
+                st.finish_writer(self.key, slot, false);
                 D::finish_write(&self.conn, st);
                 Poll::Ready(Ok(w))
             },
@@ -5305,23 +5284,25 @@ impl<D: Driver> SendStream<D> {
         }
     }
 
-    fn poll_capacity(
+    pub(crate) fn poll_capacity(
         &self,
         waker: &Waker,
         slot: &mut Option<Ticket>,
         min: u64,
+        interest: WriteInterest,
     ) -> Poll<Result<u64, StreamError>> {
         let mut st = self.conn.lock();
-        st.leave_stream(List::Writable(self.key), slot);
-        match st.core.send_capacity(self.key) {
-            Err(e) => Poll::Ready(Err(e)),
-            Ok(c) if c.reaches(min) => Poll::Ready(Ok(c.capacity)),
-            Ok(_) => {
-                st.core.wait_send_capacity(self.key, min);
-                st.wait_stream(List::Writable(self.key), slot, waker);
-                Poll::Pending
-            }
+        let capacity = st.core.send_capacity(self.key);
+        if interest == WriteInterest::Observer || !matches!(&capacity,Ok(c) if c.reaches(min)) {
+            st.leave_stream(List::Writable(self.key), slot);
         }
+        let c = capacity?;
+        if c.reaches(min) {
+            return Poll::Ready(Ok(c.capacity));
+        }
+        st.core.wait_send_capacity(self.key, min);
+        st.wait_stream(List::Writable(self.key), slot, waker);
+        Poll::Pending
     }
 
     /// `Ready` with the bytes a write takes now (more than 0), or with the
@@ -5332,18 +5313,7 @@ impl<D: Driver> SendStream<D> {
         waker: &Waker,
         slot: &mut Option<Ticket>,
     ) -> Poll<Result<u64, StreamError>> {
-        let mut st = self.conn.lock();
-        let request = st.begin_write(self.key, slot);
-        match crate::proto::memory::BudgetWait::attempt(request.as_deref(), || {
-            st.core.poll_write_room(self.key)
-        }) {
-            Ok(0) => {
-                st.park_write(self.key, slot, waker, request);
-                st.after_command();
-                Poll::Pending
-            }
-            r => Poll::Ready(r),
-        }
+        self.conn.lock().poll_room(self.key, waker, slot)
     }
 
     pub(crate) fn writable_op(&self) -> impl Future<Output = Result<u64, StreamError>> + '_ {
@@ -5361,7 +5331,9 @@ impl<D: Driver> SendStream<D> {
         StreamWait::new(
             &self.conn,
             List::Writable(self.key),
-            move |w: &Waker, t: &mut Option<Ticket>| self.poll_capacity(w, t, min),
+            move |w: &Waker, t: &mut Option<Ticket>| {
+                self.poll_capacity(w, t, min, WriteInterest::Observer)
+            },
         )
     }
 }
@@ -5381,18 +5353,21 @@ impl<D: Driver> SendStream<D> {
         &self,
         context: u64,
         data: Bytes,
-        options: crate::DatagramSendOptions,
+        options: impl core::PacketSettings,
         policy: core::SendPolicy,
-        shape: (usize, bool),
+        shape: (usize, bool, &mut WritePlan),
+        wait: Option<&crate::proto::memory::BudgetWait>,
     ) -> Result<core::PacketSent, DatagramError> {
         if self.conn.0.datagram_limiter.send.is_none() {
             return stream_command(&self.conn.0, self.key, |core, key| {
-                let now = core.config().clock_domain.now_with(D::now);
-                core.send_stream_packet((key, context), data, options, policy, true, now, shape)
+                let now = core.config().runtime.clock_domain.now_with(D::now);
+                crate::proto::memory::BudgetWait::attempt(wait, || {
+                    core.send_stream_packet((key, context), data, options, policy, true, now, shape)
+                })
             });
         }
         let representation = stream_command(&self.conn.0, self.key, |c, key| {
-            let now = c.config().clock_domain.now_with(D::now);
+            let now = c.config().runtime.clock_domain.now_with(D::now);
             let r = c.prepare_stream_packet((key, context), data.len(), options, policy, now);
             if let Err(e) = &r {
                 c.count_packet_result(key, &Err(e.clone()));
@@ -5401,21 +5376,77 @@ impl<D: Driver> SendStream<D> {
         })?;
         if let (options, core::PacketRepresentation::Capsule) = representation {
             return stream_command(&self.conn.0, self.key, |core, key| {
-                core.queue_capsule(key, context, &data, options.deadline, shape.1, shape.0)
+                crate::proto::memory::BudgetWait::attempt(wait, || {
+                    core.queue_capsule(key, context, &data, options.deadline, shape)
+                })
             });
         }
         let options = representation.0;
         let allowance = self.conn.datagram_allowed(data.len());
         let queued = stream_command(&self.conn.0, self.key, |core, key| {
-            core.tick(core.config().clock_domain.now_with(D::now));
-            let r = core
-                .commit_stream_packet(key, context, data, options, allowance.allowed())
-                .map(|()| core::PacketSent::Datagram);
+            core.tick(core.config().runtime.clock_domain.now_with(D::now));
+            let r = crate::proto::memory::BudgetWait::attempt(wait, || {
+                core.commit_stream_packet(key, context, data, options, allowance.allowed(), shape.2)
+            })
+            .map(|()| core::PacketSent::Datagram);
             core.count_packet_result(key, &r);
             r.map(|_| ())
         });
         allowance.queued(queued)?;
         Ok(core::PacketSent::Datagram)
+    }
+
+    pub(crate) async fn send_packet_wait(
+        &self,
+        context: u64,
+        data: Bytes,
+        options: crate::DatagramSendOptions,
+        policy: core::SendPolicy,
+        max: usize,
+    ) -> Result<core::PacketSent, DatagramError> {
+        let (clock, options) = self.conn.packet_options(Some(self.key), options);
+        let deadline = options.deadline;
+        let work = StreamWait::new(
+            &self.conn,
+            List::Writable(self.key),
+            move |w: &Waker, t: &mut Option<Ticket>| {
+                let (mut request, epoch) = {
+                    let mut st = self.conn.lock();
+                    (
+                        st.begin_transfer(self.key, t),
+                        st.core.current_budget_epoch(),
+                    )
+                };
+                let mut plan = WritePlan::default();
+                let result = self.send_packet(
+                    context,
+                    data.clone(),
+                    options,
+                    policy,
+                    (max, true, &mut plan),
+                    request.as_deref(),
+                );
+                if !matches!(result, Err(DatagramError::ResourceExhausted)) {
+                    return Poll::Ready(result);
+                }
+                let mut st = self.conn.lock();
+                let need = plan.need;
+                if st.core.impossible_grant(need) {
+                    return Poll::Ready(result);
+                }
+                st.wait_stream(List::Writable(self.key), t, w);
+                let domain = st.core.write_domain().ok_or(DatagramError::ClosedStream)?;
+                if domain.watch(epoch.unwrap(), need, &mut request, w, false) {
+                    st.wakes.push(w.clone());
+                }
+                st.waiters
+                    .park_offer(self.key, t.unwrap(), request.unwrap());
+                Poll::Pending
+            },
+        );
+        super::deadline::race(super::deadline::sleep::<D>(&clock, deadline), work)
+            .await
+            .unwrap_or(Err(DatagramError::Dropped(crate::DatagramDrop::Deadline)))
     }
 
     /// The outcome of the blocking capsule write `id`, registering `waker`
@@ -5460,7 +5491,7 @@ impl<D: Driver> SendStream<D> {
         &self,
         options: crate::DatagramSendOptions,
         admitted: Instant,
-    ) -> Result<core::ResolvedDatagramOptions, DatagramError> {
+    ) -> core::ResolvedDatagramOptions {
         let st = self.conn.lock();
         st.core
             .stream_datagram_options(self.key, options)
@@ -5480,7 +5511,7 @@ impl<D: Driver> SendStream<D> {
         policy: core::SendPolicy,
     ) -> Result<core::PacketRepresentation, DatagramError> {
         stream_command(&self.conn.0, self.key, |core, key| {
-            core.tick(core.config().clock_domain.now_with(D::now));
+            core.tick(core.config().runtime.clock_domain.now_with(D::now));
             core.plan_splice_datagrams((key, context), sizes.iter().copied(), options, policy)
         })
     }
@@ -5495,29 +5526,19 @@ impl<D: Driver> SendStream<D> {
         payment: Option<&mut core::splice_handoff::Prepayment<'_>>,
     ) -> Result<core::PacketRepresentation, DatagramError> {
         stream_command(&self.conn.0, self.key, |core, key| {
-            core.tick(core.config().clock_domain.now_with(D::now));
+            core.tick(core.config().runtime.clock_domain.now_with(D::now));
             core.commit_splice_datagrams((key, context), data, options, policy, payment)
         })
     }
 
     pub(crate) fn packet_clock(&self) -> crate::ClockDomain {
-        self.conn.lock().core.config().clock_domain.clone()
+        self.conn.lock().core.config().runtime.clock_domain.clone()
     }
 
     /// Whether `recv` is the receiving part of this part's stream.
     #[must_use]
     pub fn same_stream(&self, recv: &RecvStream<D>) -> bool {
         Arc::ptr_eq(&self.conn.0, &recv.conn.0) && self.key == recv.key
-    }
-
-    /// [`SendStream::poll_send_capacity`](crate::SendStream#method.poll_send_capacity) with a waker.
-    pub(crate) fn poll_capacity_with(
-        &self,
-        waker: &Waker,
-        slot: &mut Option<Ticket>,
-        min: u64,
-    ) -> Poll<Result<u64, StreamError>> {
-        self.poll_capacity(waker, slot, min)
     }
 
     /// Registers `waker` as the part's writer, to be woken when it ends (a
@@ -5529,9 +5550,14 @@ impl<D: Driver> SendStream<D> {
         slot: &mut Option<Ticket>,
     ) -> Result<(), StreamError> {
         let mut st = self.conn.lock();
-        st.leave_stream(List::Writable(self.key), slot);
-        st.core.write_room(self.key)?;
+        // A relay checks for STOP before retrying the same pinned range.
+        // Refresh the terminal notification without refunding its offer.
+        let request = st.begin_transfer(self.key, slot);
+        st.core.send_capacity(self.key)?;
         st.wait_stream(List::Writable(self.key), slot, waker);
+        if let Some(request) = request {
+            st.waiters.park_offer(self.key, slot.unwrap(), request);
+        }
         Ok(())
     }
 
@@ -5545,21 +5571,23 @@ impl<D: Driver> SendStream<D> {
         payment: Option<&mut core::splice_handoff::Prepayment<'_>>,
     ) -> Poll<Result<Option<usize>, StreamError>> {
         let mut st = self.conn.lock();
-        st.leave_stream(List::Writable(self.key), slot);
+        let request = st.begin_transfer(self.key, slot);
         if let Some(deadline) = deadline {
-            st.core.write_room(self.key)?;
+            st.core.send_capacity(self.key)?;
             if st.now() >= deadline {
                 return Poll::Ready(Ok(None));
             }
         }
-        let written = if let Some(payment) = payment {
-            st.core.write_splice_chunk(self.key, data.clone(), payment)
-        } else {
-            st.core.write_chunk(self.key, data.clone())
-        };
+        let written = crate::proto::memory::BudgetWait::attempt(request.as_deref(), || {
+            if let Some(payment) = payment {
+                st.core.write_splice_chunk(self.key, data.clone(), payment)
+            } else {
+                st.core.write_chunk(self.key, data.clone())
+            }
+        });
         match written {
             Ok(0) if !data.is_empty() => {
-                st.wait_stream(List::Writable(self.key), slot, waker);
+                st.park_write(self.key, slot, waker, request, WriteInterest::Transfer);
                 st.after_command();
                 Poll::Pending
             }
@@ -5633,7 +5661,7 @@ impl<D: Driver> SendStream<D> {
         limit: usize,
     ) -> Poll<Result<usize, StreamError>> {
         let mut st = self.conn.lock();
-        st.leave_stream(List::Writable(self.key), slot);
+        let request = st.begin_transfer(self.key, slot);
         let capacity = match st.core.send_capacity(self.key) {
             Ok(c) => c.capacity,
             Err(e) => return Poll::Ready(Err(e)),
@@ -5647,17 +5675,20 @@ impl<D: Driver> SendStream<D> {
         let key = self.key;
         let mut failed = None;
         let core = &mut st.core;
-        let n = out.take_pieces(cursor, from, limit, |piece| {
-            let r = match piece {
-                Piece::Copied(s) => core.write(key, s),
-                Piece::Shared(b) => core.write_chunk(key, b),
-            };
-            r.unwrap_or_else(|e| {
-                failed = Some(e);
-                0
+        let n = crate::proto::memory::BudgetWait::attempt(request.as_deref(), || {
+            out.take_pieces(cursor, from, limit, |piece| {
+                let r = match piece {
+                    Piece::Copied(s) => core.write(key, s),
+                    Piece::Shared(b) => core.write_chunk(key, b),
+                };
+                r.unwrap_or_else(|e| {
+                    failed = Some(e);
+                    0
+                })
             })
         });
         if n > 0 {
+            st.core.end_write_wait(key, false);
             D::finish_write(&self.conn, st);
             return Poll::Ready(Ok(n));
         }
@@ -5665,39 +5696,9 @@ impl<D: Driver> SendStream<D> {
             st.after_command();
             return Poll::Ready(Err(e));
         }
-        st.wait_stream(List::Writable(self.key), slot, waker);
+        st.park_write(self.key, slot, waker, request, WriteInterest::Transfer);
         st.after_command();
         Poll::Pending
-    }
-
-    /// One write of `buf` within the send capacity (see
-    /// [`SendStream::poll_write_batch`](crate::SendStream#method.poll_write_batch)).
-    pub(crate) fn poll_write_capped(
-        &self,
-        waker: &Waker,
-        slot: &mut Option<Ticket>,
-        buf: &[u8],
-    ) -> Poll<Result<usize, StreamError>> {
-        if buf.is_empty() {
-            return Poll::Ready(Ok(0));
-        }
-        let capacity = {
-            let mut st = self.conn.lock();
-            st.leave_stream(List::Writable(self.key), slot);
-            match st.core.send_capacity(self.key) {
-                Ok(c) if c.capacity > 0 => c.capacity,
-                Ok(_) => {
-                    st.core.wait_send_capacity(self.key, 1);
-                    st.wait_stream(List::Writable(self.key), slot, waker);
-                    return Poll::Pending;
-                }
-                Err(e) => return Poll::Ready(Err(e)),
-            }
-        };
-        let n = buf
-            .len()
-            .min(usize::try_from(capacity).unwrap_or(usize::MAX));
-        self.poll_write_buf(waker, slot, &buf[..n])
     }
 }
 
@@ -5712,7 +5713,8 @@ impl<D: Driver> Drop for SendStream<D> {
     }
 }
 
-/// The receiving part of a stream. Dropping it before
+/// The receiving part of a stream, implementing Tokio's `AsyncRead` or
+/// `std::io::Read` in the blocking driver. Dropping it before
 /// the end stops the stream with code 0.
 pub struct RecvStream<D: Driver> {
     conn: ConnRef<D>,
@@ -5755,6 +5757,7 @@ fn read_into(
 #[derive(Debug)]
 pub struct PreparedRead<'a, D: Driver> {
     recv: &'a mut RecvStream<D>,
+    offset: u64,
     len: usize,
     chunk: Option<Bytes>,
 }
@@ -5789,7 +5792,7 @@ impl<D: Driver> PreparedRead<'_, D> {
 
     fn commit(self, dst: Option<&mut [u8]>) -> bool {
         self.recv
-            .command(|core, key| core.commit_read(key, self.len, dst))
+            .command(|core, key| core.commit_read(key, self.offset, self.len, dst))
     }
 }
 
@@ -5848,10 +5851,11 @@ impl<D: Driver> RecvStream<D> {
             }
             ready?
         };
-        Ok(ready.map(|(len, chunk)| PreparedRead {
+        Ok(ready.map(|plan| PreparedRead {
             recv: self,
-            len,
-            chunk,
+            offset: plan.offset,
+            len: plan.len,
+            chunk: plan.chunk.map(|chunk| chunk.bytes),
         }))
     }
 
@@ -6089,7 +6093,7 @@ impl<D: Driver> RecvStream<D> {
         })
     }
 
-    pub(crate) fn read_datagram_op(
+    pub(crate) fn receive_datagram_op(
         &self,
     ) -> impl Future<Output = Result<StreamDatagram, StreamError>> + '_ {
         let key = self.key;
@@ -6100,9 +6104,9 @@ impl<D: Driver> RecvStream<D> {
         )
     }
 
-    /// [`Self::read_datagram_op`], holding no borrow of the part.
+    /// [`Self::receive_datagram_op`], holding no borrow of the part.
     #[cfg(feature = "tokio")]
-    pub(crate) fn read_datagram_owned_op(
+    pub(crate) fn receive_datagram_owned_op(
         &self,
     ) -> impl Future<Output = Result<StreamDatagram, StreamError>> + Send + 'static {
         let (conn, key) = (self.conn.clone(), self.key);
@@ -6217,6 +6221,31 @@ impl<D: Driver> RecvStream<D> {
         )
     }
 
+    pub(crate) fn poll_pin_read(
+        &self,
+        waker: &Waker,
+        slot: &mut Option<Ticket>,
+        max: usize,
+    ) -> Poll<Result<Option<(u64, crate::Chunk)>, StreamError>> {
+        self.poll_read_keep(
+            waker,
+            slot,
+            |core, key| {
+                core.prepare_read(key, max, true).transpose().map(|result| {
+                    result.map(|plan| {
+                        (plan.len != 0).then(|| (plan.offset, plan.chunk.expect("prepared chunk")))
+                    })
+                })
+            },
+            |r| matches!(r, Ok(Some(_))),
+        )
+    }
+
+    pub(crate) fn commit_pinned(&self, offset: u64, n: usize) -> bool {
+        self.conn
+            .command(|st| st.core.commit_read(self.key, offset, n, None))
+    }
+
     pub(crate) fn poll_take_splice_chunk(
         &self,
         waker: &Waker,
@@ -6319,180 +6348,45 @@ impl<D: Driver> Drop for Policed<'_, D> {
     }
 }
 
-/// The Session operations both drivers share: the public methods of each
-/// driver's type (`session_api!`) call them.
-pub(crate) trait SessionApi<D: Driver> {
-    fn try_open_bi(&self) -> Result<(SendStream<D>, RecvStream<D>), OpenError>;
-    fn try_open_bi_with(
+impl<D: Driver> Session<D> {
+    /// Opens a bidirectional stream with `preamble` if credit is available
+    /// now. Never waits.
+    pub fn try_open_bi(
         &self,
-        preamble: &Preamble,
-    ) -> Result<(SendStream<D>, RecvStream<D>), OpenError>;
-    fn try_open_uni(&self) -> Result<SendStream<D>, OpenError>;
-    fn try_open_uni_with(&self, preamble: &Preamble) -> Result<SendStream<D>, OpenError>;
-    fn send_datagram(&self, data: Bytes) -> Result<(), DatagramError>;
-    fn max_datagram_size(&self) -> Option<usize>;
-    fn path_datagram_size(&self) -> Option<usize>;
-    fn close_reason(&self) -> Option<SessionError>;
-    fn role(&self) -> Role;
-    fn rtt(&self) -> Option<Duration>;
-    fn goaway(&self) -> Option<GoAway>;
-    fn admitted(&self) -> Option<crate::AdmittedValue>;
-    fn bound_prefix_principal(&self) -> Option<[u8; 16]>;
-    fn is_plain_qmux_peer(&self) -> bool;
-    fn is_established(&self) -> bool;
-    fn tls(&self) -> Option<crate::TlsState>;
-    fn datagram_support(&self) -> crate::Support;
-    fn reset_stream_at_support(&self) -> crate::Support;
-    fn pipe_ack_in_use(&self) -> bool;
-    fn resume_in_use(&self) -> bool;
-    fn stats(&self) -> SessionStats;
-    fn meter(&self) -> &Arc<Meter>;
-    fn window_growth(&self) -> u64;
-    fn stable_id(&self) -> usize;
-    fn protocol(&self) -> Option<String>;
-    fn parameters_to_remember(&self) -> Option<crate::proto::params::TransportParameters>;
-    fn state(&self) -> CoreState;
-    fn early_data(&self) -> crate::EarlyDataState;
-    fn multipath(&self) -> Multipath;
-    fn is_dialer(&self) -> Option<bool>;
-    fn set_dialer(&self, dialer: bool);
-    fn session_nonces(&self) -> Option<([u8; 16], [u8; 16])>;
-    fn role_nonces(&self) -> Option<(u64, u64)>;
-    fn set_scheduler(&self, policy: Scheduler);
-    fn scheduler(&self) -> Scheduler;
-    fn set_receive_scheduler(&self, policy: Scheduler);
-    fn receive_scheduler(&self) -> Scheduler;
-    fn set_join_secret(&self, psk: &[u8]) -> Result<(), PipeError>;
-    fn join_pending(&self) -> bool;
-    fn set_shaping_limits(&self, limits: core::shaping::Limits)
-    -> Result<(), crate::InvalidConfig>;
-    fn shaping_limits(&self) -> core::shaping::Limits;
-    fn export_keying_material(
-        &self,
-        label: &str,
-        context: &[u8],
-        length: usize,
-    ) -> Result<Vec<u8>, crate::proto::exporter::ExportError>;
-    fn session_binding(&self) -> Option<[u8; 32]>;
-    fn id(&self) -> crate::SessionId;
-    #[cfg(feature = "test-hooks")]
-    fn panic_under_lock(&self);
-    fn liveness(&self) -> core::Liveness;
-    fn set_liveness(&self, liveness: &core::Liveness) -> Result<(), crate::InvalidConfig>;
-    fn raise_incoming_streams(&self, bidi: u64, uni: u64) -> Result<(), crate::InvalidConfig>;
-    fn release_first_flight(&self);
-    fn set_shaper_budgeted(
-        &self,
-        factory: Option<Arc<dyn core::shaping::Factory>>,
-        budget: Option<core::shaping::ShapingBudget>,
-    ) -> Result<(), crate::InvalidConfig>;
-    fn shaping_meters(&self) -> core::shaping::Meters;
-    fn shaping_stats(&self) -> core::shaping::Stats;
-    fn shaping_budget(&self) -> Option<core::shaping::Budget>;
-    fn set_quality_band(&self, band: Option<QualityBand>) -> Result<(), PipeError>;
-    fn set_capacity_floor(&self, floor: Option<CapacityFloor>) -> Result<(), PipeError>;
-    fn quality_band(&self) -> Option<QualityBand>;
-    fn capacity_floor(&self) -> Option<CapacityFloor>;
-    fn shaper(&self) -> Option<Arc<dyn core::shaping::Factory>>;
-    fn join_ready(&self) -> bool;
-    fn join_room(&self) -> usize;
-    fn declare_end_to_end(&self);
-    fn weakest_record_mode(&self) -> core::RecordMode;
-    fn pipes(&self) -> Vec<Pipe<D>>;
-    fn pipe(&self, id: PipeId) -> Option<Pipe<D>>;
-    fn pipe_stats(&self) -> Vec<PipeStats>;
-    fn revalidate_pipes(&self) -> Result<(), PipeError>;
-    fn advance_epoch(&self) -> Result<(), PipeError>;
-    fn epoch(&self) -> Option<u64>;
-}
-
-impl<D: Driver> SessionApi<D> for Session<D> {
-    fn try_open_bi(&self) -> Result<(SendStream<D>, RecvStream<D>), OpenError> {
-        Ok(self.bidi(self.try_open(Dir::Bidi, None)?))
-    }
-
-    fn try_open_bi_with(
-        &self,
-        preamble: &Preamble,
+        preamble: Option<&Preamble>,
     ) -> Result<(SendStream<D>, RecvStream<D>), OpenError> {
-        Ok(self.bidi(self.try_open(Dir::Bidi, Some(preamble))?))
+        Ok(self.bidi(self.try_open(Dir::Bidi, preamble)?))
     }
 
-    fn try_open_uni(&self) -> Result<SendStream<D>, OpenError> {
-        Ok(self.send_stream(self.try_open(Dir::Uni, None)?, Arc::default()))
+    /// Opens a unidirectional stream with `preamble` if credit is
+    /// available now. Never waits.
+    pub fn try_open_uni(&self, preamble: Option<&Preamble>) -> Result<SendStream<D>, OpenError> {
+        Ok(self.send_stream(self.try_open(Dir::Uni, preamble)?, Arc::default()))
     }
 
-    fn try_open_uni_with(&self, preamble: &Preamble) -> Result<SendStream<D>, OpenError> {
-        Ok(self.send_stream(self.try_open(Dir::Uni, Some(preamble))?, Arc::default()))
+    /// The largest session datagram payload the peer currently accepts,
+    /// the MTU of a packet interface. The bound reflects the next
+    /// Sequence width, Flow and the peer's negotiated limits.
+    pub fn max_datagram_payload(&self) -> Option<usize> {
+        self.conn.lock().core.max_datagram_payload()
     }
 
-    fn send_datagram(&self, data: Bytes) -> Result<(), DatagramError> {
-        self.send_datagram_with(data, crate::DatagramSendOptions::default())
-    }
-
-    fn max_datagram_size(&self) -> Option<usize> {
-        self.conn.lock().core.max_datagram_size()
-    }
-
-    fn path_datagram_size(&self) -> Option<usize> {
-        self.conn.lock().core.path_datagram_size()
-    }
-
-    fn close_reason(&self) -> Option<SessionError> {
+    /// Why the session ended, once it has.
+    pub fn close_reason(&self) -> Option<SessionError> {
         self.conn.0.close_reason()
     }
 
-    fn role(&self) -> Role {
-        self.conn.lock().core.role()
-    }
-
-    fn rtt(&self) -> Option<Duration> {
-        self.conn.lock().core.rtt()
-    }
-
-    fn goaway(&self) -> Option<GoAway> {
-        self.conn.lock().goaway
-    }
-
-    fn admitted(&self) -> Option<crate::AdmittedValue> {
+    /// The value of the admission that accepted the carrier that
+    /// started the session ([`crate::AdmittedValue`]; the uplink's of a
+    /// split bootstrap), for the session's lifetime, resumptions
+    /// included; `None` without an admission, without a value, and on
+    /// a client.
+    pub fn admitted(&self) -> Option<crate::AdmittedValue> {
         self.conn.lock().admitted.clone()
     }
 
-    fn bound_prefix_principal(&self) -> Option<[u8; 16]> {
-        self.conn.lock().bound_prefix
-    }
-
-    fn is_plain_qmux_peer(&self) -> bool {
-        self.conn.lock().core.is_plain_qmux_peer()
-    }
-
-    fn is_established(&self) -> bool {
-        self.conn.lock().core.was_established()
-    }
-
-    fn tls(&self) -> Option<crate::TlsState> {
-        self.conn.lock().tls.clone()
-    }
-
-    fn datagram_support(&self) -> crate::Support {
-        let (local, peer) = self.conn.lock().core.datagram_support();
-        crate::Support { local, peer }
-    }
-
-    fn reset_stream_at_support(&self) -> crate::Support {
-        let (local, peer) = self.conn.lock().core.reset_stream_at_support();
-        crate::Support { local, peer }
-    }
-
-    fn pipe_ack_in_use(&self) -> bool {
-        self.conn.lock().core.features().pipe_ack
-    }
-
-    fn resume_in_use(&self) -> bool {
-        self.conn.lock().core.features().resume
-    }
-
-    fn stats(&self) -> SessionStats {
+    /// A snapshot of the transport statistics.
+    pub fn stats(&self) -> SessionStats {
         let mut st = self.conn.lock();
         // The durations since an event are current.
         let now = st.now();
@@ -6506,214 +6400,34 @@ impl<D: Driver> SessionApi<D> for Session<D> {
         stats
     }
 
-    fn meter(&self) -> &Arc<Meter> {
+    /// The application byte counters of the session:
+    /// totals over all its streams, released ones included, and its
+    /// datagrams. Read without a lock, from any thread; the meter stays
+    /// readable after the session closed and does not keep it open.
+    pub fn meter(&self) -> &Arc<Meter> {
         &self.conn.meter
     }
 
-    fn window_growth(&self) -> u64 {
-        self.conn.lock().core.window_growth()
-    }
-
-    fn stable_id(&self) -> usize {
-        Arc::as_ptr(&self.conn.0) as usize
-    }
-
-    fn protocol(&self) -> Option<String> {
-        self.conn.lock().protocol.clone()
-    }
-
-    fn parameters_to_remember(&self) -> Option<crate::proto::params::TransportParameters> {
-        self.conn.lock().core.parameters_to_remember()
-    }
-
-    fn state(&self) -> CoreState {
-        self.conn.lock().core.state()
-    }
-
-    fn early_data(&self) -> crate::EarlyDataState {
-        self.conn.lock().core.early_data_state()
-    }
-
-    fn multipath(&self) -> Multipath {
-        self.conn.lock().core.multipath()
-    }
-
-    fn is_dialer(&self) -> Option<bool> {
-        self.conn.lock().dialer
-    }
-
-    fn set_dialer(&self, dialer: bool) {
-        self.conn.lock().dialer = Some(dialer);
-    }
-
-    fn session_nonces(&self) -> Option<([u8; 16], [u8; 16])> {
-        self.conn.lock().core.session_nonces()
-    }
-
-    fn role_nonces(&self) -> Option<(u64, u64)> {
-        self.conn.lock().core.role_nonces()
-    }
-
-    fn set_scheduler(&self, policy: Scheduler) {
-        self.command(|st| st.core.set_scheduler(policy));
-    }
-
-    fn scheduler(&self) -> Scheduler {
-        self.conn.lock().core.scheduler()
-    }
-
-    fn set_receive_scheduler(&self, policy: Scheduler) {
-        self.conn.lock().core.set_receive_scheduler(policy);
-    }
-
-    fn receive_scheduler(&self) -> Scheduler {
-        self.conn.lock().core.receive_scheduler()
-    }
-
-    fn set_join_secret(&self, psk: &[u8]) -> Result<(), PipeError> {
-        self.command(|st| st.core.set_join_secret(psk))
-    }
-
-    fn join_pending(&self) -> bool {
-        self.conn.lock().core.join_pending()
-    }
-
-    fn set_shaping_limits(
-        &self,
-        limits: core::shaping::Limits,
-    ) -> Result<(), crate::InvalidConfig> {
-        self.command(|st| {
-            let now = st.now();
-            st.core.tick(now);
-            st.core.set_shaping_limits(limits)
-        })
-    }
-
-    fn shaping_limits(&self) -> core::shaping::Limits {
-        self.conn.lock().core.shaping_limits()
-    }
-
-    fn export_keying_material(
-        &self,
-        label: &str,
-        context: &[u8],
-        length: usize,
-    ) -> Result<Vec<u8>, crate::proto::exporter::ExportError> {
-        // Outside the lock: the carrier's exporter is the host's code.
-        let exporter = self.conn.lock().boot_exporter.clone();
-        CarrierExporter::export_for_host(exporter.as_deref(), label, context, length)
-    }
-
-    fn session_binding(&self) -> Option<[u8; 32]> {
-        self.conn.lock().core.session_binding()
-    }
-
-    fn id(&self) -> crate::SessionId {
+    /// The session's identity in this process: the one its trace
+    /// records carry ([`Tracer`](crate::Tracer),
+    /// [`HostEvent::Trace`](crate::HostEvent::Trace)).
+    #[must_use]
+    pub fn id(&self) -> crate::SessionId {
         self.conn.id
     }
 
+    /// Panics while holding the session's lock (tests only).
     #[cfg(feature = "test-hooks")]
-    fn panic_under_lock(&self) {
+    #[doc(hidden)]
+    pub fn panic_under_lock(&self) {
         let _st = self.conn.lock();
         panic!("injected under the session lock");
     }
 
-    fn liveness(&self) -> core::Liveness {
-        self.conn.lock().core.config().liveness
-    }
-
-    fn set_liveness(&self, liveness: &core::Liveness) -> Result<(), crate::InvalidConfig> {
-        self.command(|st| st.core.set_liveness(liveness))
-    }
-
-    fn raise_incoming_streams(&self, bidi: u64, uni: u64) -> Result<(), crate::InvalidConfig> {
-        self.command(|st| st.core.raise_incoming_streams(bidi, uni))
-    }
-
-    fn release_first_flight(&self) {
-        self.command(|st| {
-            st.core.release_first_flight(st.now());
-        });
-    }
-
-    fn set_shaper_budgeted(
-        &self,
-        factory: Option<Arc<dyn core::shaping::Factory>>,
-        budget: Option<core::shaping::ShapingBudget>,
-    ) -> Result<(), crate::InvalidConfig> {
-        let b = budget
-            .as_ref()
-            .filter(|_| factory.is_some())
-            .map(core::shaping::ShapingBudget::ask)
-            .transpose()?
-            .unwrap_or_default();
-        self.command(|st| {
-            let now = st.now();
-            st.core.tick(now);
-            st.core.set_shaper_budgeted(factory, b)
-        })
-    }
-
-    fn shaping_meters(&self) -> core::shaping::Meters {
-        {
-            let state = self.conn.lock();
-            state.core.shaping_meters_at(state.now())
-        }
-    }
-
-    fn shaping_stats(&self) -> core::shaping::Stats {
-        let mut state = self.conn.lock();
-        let now = state.now();
-        state.core.tick(now);
-        state.core.shaping_stats()
-    }
-
-    fn shaping_budget(&self) -> Option<core::shaping::Budget> {
-        self.conn.lock().core.shaping_budget()
-    }
-
-    fn set_quality_band(&self, band: Option<QualityBand>) -> Result<(), PipeError> {
-        self.command(|st| st.core.set_quality_band(band))
-    }
-
-    fn set_capacity_floor(&self, floor: Option<CapacityFloor>) -> Result<(), PipeError> {
-        self.command(|st| st.core.set_capacity_floor(floor))
-    }
-
-    fn quality_band(&self) -> Option<QualityBand> {
-        self.conn.lock().core.quality_band()
-    }
-
-    fn capacity_floor(&self) -> Option<CapacityFloor> {
-        self.conn.lock().core.capacity_floor()
-    }
-
-    fn shaper(&self) -> Option<Arc<dyn core::shaping::Factory>> {
-        self.conn.lock().core.shaper()
-    }
-
-    fn join_ready(&self) -> bool {
-        {
-            let state = self.conn.lock();
-            state.core.join_ready(state.now())
-        }
-    }
-
-    fn join_room(&self) -> usize {
-        let st = self.conn.lock();
-        let room = st.core.join_room(st.now());
-        room.saturating_sub(st.reserved_joins())
-    }
-
-    fn declare_end_to_end(&self) {
-        self.command(|st| st.core.declare_end_to_end());
-    }
-
-    fn weakest_record_mode(&self) -> core::RecordMode {
-        self.conn.lock().core.weakest_record_mode()
-    }
-
-    fn pipes(&self) -> Vec<Pipe<D>> {
+    /// The session's pipes, every one alike: pipe 0,
+    /// the pipes this endpoint added, those the peer joined and those a
+    /// helper dialled; on a session without multipath, pipe 0 alone.
+    pub fn pipes(&self) -> Vec<Pipe<D>> {
         let ids: Vec<_> = {
             let mut st = self.conn.lock();
             let ids = st.core.pipe_ids();
@@ -6730,7 +6444,8 @@ impl<D: Driver> SessionApi<D> for Session<D> {
             .collect()
     }
 
-    fn pipe(&self, id: PipeId) -> Option<Pipe<D>> {
+    /// The pipe `id`, while the session knows it (until it is retired).
+    pub fn pipe(&self, id: PipeId) -> Option<Pipe<D>> {
         let end = {
             let mut st = self.conn.lock();
             st.core.has_pipe(id).then(|| st.pipe_slots(id))
@@ -6742,604 +6457,73 @@ impl<D: Driver> SessionApi<D> for Session<D> {
             last,
         })
     }
-
-    fn pipe_stats(&self) -> Vec<PipeStats> {
-        let mut refreshes = Vec::new();
-        let pipes = {
-            let mut st = self.conn.lock();
-            let now = st.now();
-            st.core.tick(now);
-            let mut pipes = st.core.pipes();
-            let bootstrap = st.bootstrap.upgrade();
-            for stats in &mut pipes {
-                let end = st.pipe_ends.get(stats.pipe.0);
-                let cache = if stats.pipe == PipeId(0) {
-                    bootstrap
-                        .as_ref()
-                        .and_then(|attachment| attachment.sample_cache())
-                        .or_else(|| end.and_then(|end| end.sample.get()))
-                } else {
-                    end.and_then(|end| end.sample.get())
-                };
-                if let Some(cache) = cache {
-                    let (sample, refresh) = cache.read(now);
-                    stats.carrier_sample = sample;
-                    stats.carrier_loss = cache.loss(now);
-                    refreshes.extend(refresh);
-                }
-            }
-            pipes
-        };
-        for refresh in refreshes {
-            refresh.submit();
-        }
-        pipes
+    /// Borrows the session's carrier operations.
+    #[must_use]
+    pub fn adapter(&self) -> SessionAdapter<'_, D> {
+        SessionAdapter(self)
     }
-
-    fn revalidate_pipes(&self) -> Result<(), PipeError> {
-        self.command(|st| st.core.revalidate_pipes(None, st.now()))
-    }
-
-    fn advance_epoch(&self) -> Result<(), PipeError> {
-        self.command(|st| st.core.advance_epoch(st.now()))
-    }
-
-    fn epoch(&self) -> Option<u64> {
-        self.conn.lock().core.epoch()
+    /// Starts a raw Join for protocol fixtures that exercise incomplete handshakes.
+    #[cfg(feature = "test-hooks")]
+    #[doc(hidden)]
+    pub fn test_begin_join(
+        &self,
+        pipe: D::Carrier,
+        opts: &PipeOptions,
+    ) -> Result<Pipe<D>, PipeError> {
+        self.start_join_inner(pipe, opts, self.join_deadline(), None)
     }
 }
+/// Carrier and helper operations borrowing a session.
+#[derive(Debug, Clone, Copy)]
+pub struct SessionAdapter<'a, D: Driver>(&'a Session<D>);
+impl<D: Driver> SessionAdapter<'_, D> {
+    /// How far the session's receive window grew above its initial size
+    /// (what a listener's memory budget charges for it;
+    /// growth goes through `allow_connection_window_increase` when set).
+    pub fn window_growth(self) -> u64 {
+        self.0.conn.lock().core.window_growth()
+    }
 
-/// The public methods of a driver's Session type: `$d` the driver,
-/// `$carrier` its carrier type.
-macro_rules! session_api {
-    ($d:ty, $carrier:ty) => {
-        /// Opens a bidirectional stream if credit is available now; while
-        /// openers wait for credit it fails with [`OpenError::Blocked`] (it
-        /// does not overtake them). Nothing is sent until the first write or
-        /// [`SendStream::pin_id`](crate::SendStream#method.pin_id). Never waits.
-        pub fn try_open_bi(&self) -> Result<(SendStream, RecvStream), crate::OpenError> {
-            <Self as crate::driver::handle::SessionApi<$d>>::try_open_bi(self)
-        }
+    /// The peer's transport parameters that carrier early data may
+    /// assume on a later carrier that resumes this one's TLS session
+    /// (the ones stored for 0-RTT), once the session is established
+    /// with [`crate::EarlyData::carrier_early_data`] on. Carrier
+    /// adapters keep them with the ticket.
+    pub fn parameters_to_remember(self) -> Option<crate::proto::params::TransportParameters> {
+        self.0.conn.lock().core.parameters_to_remember()
+    }
 
-        /// Opens a bidirectional stream with `preamble` if credit is available
-        /// now (see [`Session::try_open_bi`](crate::Session#method.try_open_bi) and `open_bi_with`). Never waits.
-        pub fn try_open_bi_with(
-            &self,
-            preamble: &crate::Preamble,
-        ) -> Result<(SendStream, RecvStream), crate::OpenError> {
-            <Self as crate::driver::handle::SessionApi<$d>>::try_open_bi_with(self, preamble)
-        }
+    /// The Session Nonces both endpoints sent in `zmux_multipath`,
+    /// this endpoint's first, while multipath is in use.
+    pub fn session_nonces(self) -> Option<([u8; 16], [u8; 16])> {
+        self.0.conn.lock().core.session_nonces()
+    }
 
-        /// Opens a unidirectional stream if credit is available now (see
-        /// [`Session::try_open_bi`](crate::Session#method.try_open_bi)). Never waits.
-        pub fn try_open_uni(&self) -> Result<SendStream, crate::OpenError> {
-            <Self as crate::driver::handle::SessionApi<$d>>::try_open_uni(self)
-        }
+    /// The `zmux_role` nonces, this endpoint's first, when both
+    /// endpoints negotiated the roles with `auto`.
+    pub fn role_nonces(self) -> Option<(u64, u64)> {
+        self.0.conn.lock().core.role_nonces()
+    }
 
-        /// Opens a unidirectional stream with `preamble` if credit is
-        /// available now. Never waits.
-        pub fn try_open_uni_with(
-            &self,
-            preamble: &crate::Preamble,
-        ) -> Result<SendStream, crate::OpenError> {
-            <Self as crate::driver::handle::SessionApi<$d>>::try_open_uni_with(self, preamble)
-        }
-
-        /// Queues a session datagram. Never waits. At capacity, queued originals
-        /// make room in arrival order. If carrier outcomes occupy every slot,
-        /// the new datagram is dropped.
-        pub fn send_datagram(&self, data: ::bytes::Bytes) -> Result<(), crate::DatagramError> {
-            <Self as crate::driver::handle::SessionApi<$d>>::send_datagram(self, data)
-        }
-
-        /// The largest session datagram payload the peer currently accepts,
-        /// the MTU of a packet interface. The bound reflects the next
-        /// Sequence width, Flow and the peer's negotiated limits.
-        pub fn max_datagram_size(&self) -> Option<usize> {
-            <Self as crate::driver::handle::SessionApi<$d>>::max_datagram_size(self)
-        }
-
-        /// Largest session datagram payload on an eligible path.
-        /// [`Self::datagram_path`] also reports the native channel capacity.
-        pub fn path_datagram_size(&self) -> Option<usize> {
-            <Self as crate::driver::handle::SessionApi<$d>>::path_datagram_size(self)
-        }
-
-        /// Why the session ended, once it has.
-        pub fn close_reason(&self) -> Option<crate::SessionError> {
-            <Self as crate::driver::handle::SessionApi<$d>>::close_reason(self)
-        }
-
-        /// The local role (negotiated for a symmetric carrier).
-        pub fn role(&self) -> crate::Role {
-            <Self as crate::driver::handle::SessionApi<$d>>::role(self)
-        }
-
-        /// The smoothed RTT, once measured.
-        pub fn rtt(&self) -> Option<::std::time::Duration> {
-            <Self as crate::driver::handle::SessionApi<$d>>::rtt(self)
-        }
-
-        /// The peer's GOAWAY, if it sent one.
-        pub fn goaway(&self) -> Option<crate::GoAway> {
-            <Self as crate::driver::handle::SessionApi<$d>>::goaway(self)
-        }
-
-        /// The value of the admission that accepted the carrier that
-        /// started the session ([`crate::AdmittedValue`]; the uplink's of a
-        /// split bootstrap), for the session's lifetime, resumptions
-        /// included; `None` without an admission, without a value, and on
-        /// a client.
-        pub fn admitted(&self) -> Option<crate::AdmittedValue> {
-            <Self as crate::driver::handle::SessionApi<$d>>::admitted(self)
-        }
-
-        /// Ticket ID verified by bound presentation on the accepted bootstrap
-        /// carrier (the uplink of a split bootstrap). An unbound presentation
-        /// supplies no principal.
-        #[must_use]
-        pub fn bound_prefix_principal(&self) -> Option<[u8; 16]> {
-            <Self as crate::driver::handle::SessionApi<$d>>::bound_prefix_principal(self)
-        }
-
-        /// Whether the peer is a plain QMux implementation.
-        pub fn is_plain_qmux_peer(&self) -> bool {
-            <Self as crate::driver::handle::SessionApi<$d>>::is_plain_qmux_peer(self)
-        }
-
-        /// Whether establishment completed (the peer's transport
-        /// parameters were processed).
-        pub fn is_established(&self) -> bool {
-            <Self as crate::driver::handle::SessionApi<$d>>::is_established(self)
-        }
-
-        /// The QMux version in use: [`crate::QMUX_VERSION`], the only one.
-        pub fn qmux_version(&self) -> &'static str {
-            crate::QMUX_VERSION
-        }
-
-        /// The TLS or QUIC handshake this process ran for the bootstrap
-        /// carrier ([`crate::PipeIo::with_terminated_tls`]); `None` where TLS
-        /// ends outside the process or the carrier has none.
-        pub fn tls(&self) -> Option<crate::TlsState> {
-            <Self as crate::driver::handle::SessionApi<$d>>::tls(self)
-        }
-
-        /// DATAGRAM support of each side: announced locally
-        /// (`enable_datagrams`) and by the peer (its
-        /// `max_datagram_frame_size`).
-        pub fn datagram_support(&self) -> crate::Support {
-            <Self as crate::driver::handle::SessionApi<$d>>::datagram_support(self)
-        }
-
-        /// `RESET_STREAM_AT` support of each side (the `reset_stream_at`
-        /// transport parameters).
-        pub fn reset_stream_at_support(&self) -> crate::Support {
-            <Self as crate::driver::handle::SessionApi<$d>>::reset_stream_at_support(self)
-        }
-
-        /// Whether pipe acknowledgement without multipath is in use.
-        pub fn pipe_ack_in_use(&self) -> bool {
-            <Self as crate::driver::handle::SessionApi<$d>>::pipe_ack_in_use(self)
-        }
-
-        /// Whether resume is in use.
-        pub fn resume_in_use(&self) -> bool {
-            <Self as crate::driver::handle::SessionApi<$d>>::resume_in_use(self)
-        }
-
-        /// A snapshot of the transport statistics.
-        pub fn stats(&self) -> crate::SessionStats {
-            <Self as crate::driver::handle::SessionApi<$d>>::stats(self)
-        }
-
-        /// The application byte counters of the session:
-        /// totals over all its streams, released ones included, and its
-        /// datagrams. Read without a lock, from any thread; the meter stays
-        /// readable after the session closed and does not keep it open.
-        pub fn meter(&self) -> &::std::sync::Arc<crate::Meter> {
-            <Self as crate::driver::handle::SessionApi<$d>>::meter(self)
-        }
-
-        /// An identifier unique among live sessions of this process.
-        pub fn stable_id(&self) -> usize {
-            <Self as crate::driver::handle::SessionApi<$d>>::stable_id(self)
-        }
-
-        /// The application protocol: the bootstrap carrier's (its ALPN
-        /// identifier, `PipeIo::with_protocol`), or else the one negotiated with
-        /// [`Config::protocols`].
-        pub fn protocol(&self) -> Option<String> {
-            <Self as crate::driver::handle::SessionApi<$d>>::protocol(self)
-        }
-
-        /// The session state: established, suspended or closing.
-        pub fn state(&self) -> crate::SessionState {
-            <Self as crate::driver::handle::SessionApi<$d>>::state(self)
-        }
-
-        /// What became of the session's early data: not sent, pending
-        /// until the peer's parameters arrive and the carrier settles
-        /// its own early data, accepted or rejected.
-        pub fn early_data(&self) -> crate::EarlyDataState {
-            <Self as crate::driver::handle::SessionApi<$d>>::early_data(self)
-        }
-
-        /// Ends [`EarlyData::hold_first_flight`](crate::EarlyData::hold_first_flight):
-        /// everything queued so far is built into records and written to the
-        /// bootstrap carrier in one write, as far as one batch holds it.
-        /// Calls after the first, and on a session without the hold, do
-        /// nothing. It never blocks.
-        pub fn release_first_flight(&self) {
-            <Self as crate::driver::handle::SessionApi<$d>>::release_first_flight(self)
-        }
-
-        /// Whether multipath is in use, and why not.
-        pub fn multipath(&self) -> crate::Multipath {
-            <Self as crate::driver::handle::SessionApi<$d>>::multipath(self)
-        }
-
-        /// Whether this endpoint dialed the session, that is established its
-        /// bootstrap carrier, whatever role negotiation decided: known for a
-        /// session started with `connect` (the dialer) or `accept` and a
-        /// listener (not the dialer), and for a symmetric carrier (`peer`)
-        /// once the application designated it with
-        /// [`Session::set_dialer`](crate::Session#method.set_dialer).
-        pub fn is_dialer(&self) -> Option<bool> {
-            <Self as crate::driver::handle::SessionApi<$d>>::is_dialer(self)
-        }
-
-        /// Designates whether this endpoint dialed the session: for a
-        /// symmetric carrier, or a carrier whose client is not the session's
-        /// initiator. Both endpoints must designate the same endpoint.
-        pub fn set_dialer(&self, dialer: bool) {
-            <Self as crate::driver::handle::SessionApi<$d>>::set_dialer(self, dialer)
-        }
-
-        /// Sets the default scheduling policy of new stream data.
-        pub fn set_scheduler(&self, policy: crate::sched::Scheduler) {
-            <Self as crate::driver::handle::SessionApi<$d>>::set_scheduler(self, policy)
-        }
-
-        /// The default scheduling policy of new stream data: the
-        /// configured one or the last [`set_scheduler`](Self::set_scheduler).
-        pub fn scheduler(&self) -> crate::sched::Scheduler {
-            <Self as crate::driver::handle::SessionApi<$d>>::scheduler(self)
-        }
-
-        /// Sets the local receive scheduling preference.
-        pub fn set_receive_scheduler(&self, policy: crate::sched::Scheduler) {
-            <Self as crate::driver::handle::SessionApi<$d>>::set_receive_scheduler(self, policy);
-        }
-
-        /// Returns the local receive scheduling preference.
-        pub fn receive_scheduler(&self) -> crate::sched::Scheduler {
-            <Self as crate::driver::handle::SessionApi<$d>>::receive_scheduler(self)
-        }
-
-        /// Supplies the deferred pre-shared key
-        /// ([`PipeAuth::deferred_psk`](crate::PipeAuth::deferred_psk)), of at
-        /// least 16 bytes; only once. After establishment it derives the
-        /// join keys and releases the peer's held joins. Fails with
-        /// [`PipeError::InvalidArgument`],
-        /// [`PipeError::JoinSecretSet`] or
-        /// [`PipeError::NotNegotiated`].
-        pub fn set_join_secret(&self, psk: &[u8]) -> Result<(), crate::PipeError> {
-            <Self as crate::driver::handle::SessionApi<$d>>::set_join_secret(self, psk)
-        }
-
-        /// Whether the joins wait for the deferred pre-shared key.
-        pub fn join_pending(&self) -> bool {
-            <Self as crate::driver::handle::SessionApi<$d>>::join_pending(self)
-        }
-
-        /// Replaces the session's shaping limits; invalid ones change
-        /// nothing.
-        pub fn set_shaping_limits(
-            &self,
-            limits: crate::shaping::Limits,
-        ) -> Result<(), crate::InvalidConfig> {
-            <Self as crate::driver::handle::SessionApi<$d>>::set_shaping_limits(self, limits)
-        }
-
-        /// The session's shaping limits.
-        pub fn shaping_limits(&self) -> crate::shaping::Limits {
-            <Self as crate::driver::handle::SessionApi<$d>>::shaping_limits(self)
-        }
-
-        /// Exports keying material from the innermost end-to-end handshake
-        /// of the bootstrap carrier (RFC 5705, RFC 8446 Section 7.5): a split
-        /// bootstrap of two connections gives the uplink's value followed by
-        /// the downlink's, `2 * length` bytes. Labels of zmux's own
-        /// (`EXPORTER-zmux-`) are refused. Both ends obtain the same value.
-        pub fn export_keying_material(
-            &self,
-            label: &str,
-            context: &[u8],
-            length: usize,
-        ) -> Result<Vec<u8>, crate::ExportError> {
-            <Self as crate::driver::handle::SessionApi<$d>>::export_keying_material(
-                self, label, context, length,
-            )
-        }
-
-        /// The 32-byte value that identifies this session, the same at both
-        /// ends, for an application's authentication transcript. It is
-        /// public, not a secret. `None` before establishment and without
-        /// multipath, whose parameter carries the nonces.
-        pub fn session_binding(&self) -> Option<[u8; 32]> {
-            <Self as crate::driver::handle::SessionApi<$d>>::session_binding(self)
-        }
-
-        /// Panics while holding the session's lock (tests only).
-        #[cfg(feature = "test-hooks")]
-        #[doc(hidden)]
-        pub fn panic_under_lock(&self) {
-            <Self as crate::driver::handle::SessionApi<$d>>::panic_under_lock(self)
-        }
-
-        /// The session's liveness settings in effect.
-        pub fn liveness(&self) -> crate::Liveness {
-            <Self as crate::driver::handle::SessionApi<$d>>::liveness(self)
-        }
-
-        /// Replaces the session's liveness settings as a whole; invalid ones
-        /// change nothing. The timers are rearmed at once. A pipe's own
-        /// settings keep winning. Nothing is sent.
-        pub fn set_liveness(&self, liveness: &crate::Liveness) -> Result<(), crate::InvalidConfig> {
-            <Self as crate::driver::handle::SessionApi<$d>>::set_liveness(self, liveness)
-        }
-
-        /// Raises the number of bidirectional and of unidirectional streams
-        /// the peer may have open, and sends the credit. The credit only
-        /// grows: 0 raises nothing. [`MAX_STREAM_CREDIT`](crate::MAX_STREAM_CREDIT)
-        /// is the encoding limit. Both values must fit the memory budget
-        /// before either is raised.
-        pub fn raise_incoming_streams(
-            &self,
-            bidi: u64,
-            uni: u64,
-        ) -> Result<(), crate::InvalidConfig> {
-            <Self as crate::driver::handle::SessionApi<$d>>::raise_incoming_streams(self, bidi, uni)
-        }
-
-        /// Installs `factory` on every outbound pipe of the session, those
-        /// joined later included, replacing earlier shapers (a pipe's own
-        /// from [`Pipe::set_shaper`](crate::Pipe#method.set_shaper)
-        /// included); `None` disables shaping until a factory is installed
-        /// again: every account freezes, the local ones included, and
-        /// handshakes and peer quality reports are not shaped. When installing
-        /// a factory, `budget` is asked once for this session's budget under its
-        /// shaping limits; `None`: the built-in budget. The accounts
-        /// continue by name.
-        ///
-        /// # Errors
-        ///
-        /// Returns an error when the sampled budget is invalid for the session.
-        pub fn set_shaper(
-            &self,
-            factory: Option<std::sync::Arc<dyn crate::shaping::Factory>>,
-            budget: Option<crate::shaping::ShapingBudget>,
-        ) -> Result<(), crate::InvalidConfig>
-        where
-            $d: 'static,
+    /// Whether a pipe added now would join at once rather than wait (the
+    /// cap of unretired attachments, or the backoff after a refused join).
+    /// Dial a carrier only then, so that none is held idle.
+    pub fn join_ready(self) -> bool {
         {
-            <Self as crate::driver::handle::SessionApi<$d>>::set_shaper_budgeted(
-                self, factory, budget,
-            )
+            let state = self.0.conn.lock();
+            state.core.join_ready(state.now())
         }
+    }
 
-        /// The session's shaping readings.
-        pub fn shaping_meters(&self) -> crate::shaping::Meters {
-            <Self as crate::driver::handle::SessionApi<$d>>::shaping_meters(self)
-        }
-
-        /// The session's identity in this process: the one its trace
-        /// records carry ([`Tracer`](crate::Tracer),
-        /// [`HostEvent::Trace`](crate::HostEvent::Trace)).
-        #[must_use]
-        pub fn id(&self) -> crate::SessionId {
-            <Self as crate::driver::handle::SessionApi<$d>>::id(self)
-        }
-
-        /// The shaping counters.
-        pub fn shaping_stats(&self) -> crate::shaping::Stats {
-            <Self as crate::driver::handle::SessionApi<$d>>::shaping_stats(self)
-        }
-
-        /// The budget in force for the direction the session sends: the
-        /// configured one, or the built-in one; `None` while shaping is
-        /// disabled ([`Self::set_shaper`] with no factory).
-        #[must_use]
-        pub fn shaping_budget(&self) -> Option<crate::shaping::Budget> {
-            <Self as crate::driver::handle::SessionApi<$d>>::shaping_budget(self)
-        }
-
-        /// Sets the quality band of the session's outbound pipes that have
-        /// none of their own (`None`: none), pipe 0 of a session without
-        /// multipath included: [`SessionEvent::PipeQualityChanged`](crate::SessionEvent::PipeQualityChanged) reports a pipe
-        /// whose smoothed RTT or delivery rate leaves the band around its last
-        /// report. Off until set, and free then; it never
-        /// influences scheduling. The rate of a session without multipath
-        /// needs pipe acknowledgement. A band that is not
-        /// [valid](QualityBand::validate) changes nothing:
-        /// [`PipeError::InvalidOptions`](PipeError::InvalidOptions).
-        pub fn set_quality_band(
-            &self,
-            band: Option<crate::QualityBand>,
-        ) -> Result<(), crate::PipeError> {
-            <Self as crate::driver::handle::SessionApi<$d>>::set_quality_band(self, band)
-        }
-
-        /// Sets the floor under the session's outbound capacity, the sum of
-        /// the delivery rates of the usable non-standby outbound pipes (`None`:
-        /// none): [`SessionEvent::CapacityBelow`](crate::SessionEvent::CapacityBelow) once when it falls below the
-        /// floor, at once if it is below when set, and
-        /// [`SessionEvent::CapacityRestored`](crate::SessionEvent::CapacityRestored) once when it rises to the floor
-        /// times its ratio again. zmux only reports; the
-        /// application decides, for example to dial another pipe. A floor
-        /// that is not [valid](CapacityFloor::validate) changes
-        /// nothing: [`PipeError::InvalidOptions`](PipeError::InvalidOptions).
-        pub fn set_capacity_floor(
-            &self,
-            floor: Option<crate::CapacityFloor>,
-        ) -> Result<(), crate::PipeError> {
-            <Self as crate::driver::handle::SessionApi<$d>>::set_capacity_floor(self, floor)
-        }
-
-        /// The session's quality band, as [`set_quality_band`](Self::set_quality_band)
-        /// set it; `None`: none.
-        pub fn quality_band(&self) -> Option<crate::QualityBand> {
-            <Self as crate::driver::handle::SessionApi<$d>>::quality_band(self)
-        }
-
-        /// The floor under the session's outbound capacity, as
-        /// [`set_capacity_floor`](Self::set_capacity_floor) set it; `None`: none.
-        pub fn capacity_floor(&self) -> Option<crate::CapacityFloor> {
-            <Self as crate::driver::handle::SessionApi<$d>>::capacity_floor(self)
-        }
-
-        /// The factory shaping every outbound pipe, the configured one or the
-        /// last [`set_shaper`](Self::set_shaper); `None`: no shaping.
-        pub fn shaper(&self) -> Option<std::sync::Arc<dyn crate::shaping::Factory>> {
-            <Self as crate::driver::handle::SessionApi<$d>>::shaper(self)
-        }
-
-        /// Starts a raw Join for protocol fixtures that exercise incomplete handshakes.
-        #[cfg(feature = "test-hooks")]
-        #[doc(hidden)]
-        pub fn test_begin_join(
-            &self,
-            pipe: $carrier,
-            opts: crate::PipeOptions,
-        ) -> Result<Pipe, crate::PipeError> {
-            self.start_join_inner(pipe, &opts, self.join_deadline(), None)
-        }
-
-        /// States that the host has proven pipe 0 end to end: a first pipe outside the
-        /// secure carrier has no join keys until then. It sends nothing; a false
-        /// declaration cannot be caught here.
-        pub fn declare_end_to_end(&self) {
-            <Self as crate::driver::handle::SessionApi<$d>>::declare_end_to_end(self)
-        }
-
-        /// The session's protection, that of its weakest pipe.
-        pub fn weakest_record_mode(&self) -> crate::RecordMode {
-            <Self as crate::driver::handle::SessionApi<$d>>::weakest_record_mode(self)
-        }
-
-        /// The session's pipes, every one alike: pipe 0,
-        /// the pipes this endpoint added, those the peer joined and those a
-        /// helper dialled; on a session without multipath, pipe 0 alone.
-        pub fn pipes(&self) -> Vec<Pipe> {
-            <Self as crate::driver::handle::SessionApi<$d>>::pipes(self)
-        }
-
-        /// The pipe `id`, while the session knows it (until it is retired).
-        pub fn pipe(&self, id: crate::PipeId) -> Option<Pipe> {
-            <Self as crate::driver::handle::SessionApi<$d>>::pipe(self, id)
-        }
-
-        /// The statistics of every pipe, in one critical
-        /// section.
-        pub fn pipe_stats(&self) -> Vec<crate::PipeStats> {
-            <Self as crate::driver::handle::SessionApi<$d>>::pipe_stats(self)
-        }
-
-        /// Revalidates every live outbound pipe after a network change: each
-        /// gets a `PIPE_PING` at once and takes no new stream
-        /// data, while another pipe can, until it is acknowledged. Never waits.
-        pub fn revalidate_pipes(&self) -> Result<(), crate::PipeError> {
-            <Self as crate::driver::handle::SessionApi<$d>>::revalidate_pipes(self)
-        }
-
-        /// Starts a session epoch exchange as soon as this end is Stable: the session
-        /// secret, the join keys and the Session Locators advance. Never waits.
-        pub fn advance_epoch(&self) -> Result<(), crate::PipeError> {
-            <Self as crate::driver::handle::SessionApi<$d>>::advance_epoch(self)
-        }
-
-        /// The session epoch new local joins use: it rises once this end switches to a
-        /// committed epoch. `None` outside a multipath session.
-        pub fn epoch(&self) -> Option<u64> {
-            <Self as crate::driver::handle::SessionApi<$d>>::epoch(self)
-        }
-    };
+    /// How many pipes may be added now: 0 unless
+    /// [`join_ready`](Self::join_ready), else the room under
+    /// the steady attachment limit. Dial at most this many carriers at once.
+    pub fn join_room(self) -> usize {
+        let st = self.0.conn.lock();
+        let room = st.core.join_room(st.now());
+        room.saturating_sub(st.reserved_joins())
+    }
 }
-pub(crate) use session_api;
-
-/// The adapter view of each driver's session type (`zmux::adapter` and
-/// `zmux::blocking::adapter`): the session operations that only carrier
-/// adapters and helpers use.
-macro_rules! session_adapter {
-    ($d:ty) => {
-        impl Session {
-            /// The session's operations for carrier adapters and helpers:
-            /// nonces, window growth, join readiness and the parameters
-            /// kept for early data ([`SessionAdapter`]).
-            pub fn adapter(&self) -> SessionAdapter<'_> {
-                SessionAdapter { session: self }
-            }
-        }
-
-        /// The operations of a session that only carrier adapters and
-        /// helpers use ([`Session::adapter`](Session#method.adapter)).
-        #[derive(Debug, Clone, Copy)]
-        pub struct SessionAdapter<'a> {
-            session: &'a Session,
-        }
-
-        impl SessionAdapter<'_> {
-            /// How far the session's receive window grew above its initial size
-            /// (what a listener's memory budget charges for it;
-            /// growth goes through `allow_connection_window_increase` when set).
-            pub fn window_growth(&self) -> u64 {
-                <Session as crate::driver::handle::SessionApi<$d>>::window_growth(self.session)
-            }
-
-            /// The peer's transport parameters that carrier early data may
-            /// assume on a later carrier that resumes this one's TLS session
-            /// (the ones stored for 0-RTT), once the session is established
-            /// with [`crate::EarlyData::carrier_early_data`] on. Carrier
-            /// adapters keep them with the ticket.
-            pub fn parameters_to_remember(
-                &self,
-            ) -> Option<crate::proto::params::TransportParameters> {
-                <Session as crate::driver::handle::SessionApi<$d>>::parameters_to_remember(
-                    self.session,
-                )
-            }
-
-            /// The Session Nonces both endpoints sent in `zmux_multipath`,
-            /// this endpoint's first, while multipath is in use.
-            pub fn session_nonces(&self) -> Option<([u8; 16], [u8; 16])> {
-                <Session as crate::driver::handle::SessionApi<$d>>::session_nonces(self.session)
-            }
-
-            /// The `zmux_role` nonces, this endpoint's first, when both
-            /// endpoints negotiated the roles with `auto`.
-            pub fn role_nonces(&self) -> Option<(u64, u64)> {
-                <Session as crate::driver::handle::SessionApi<$d>>::role_nonces(self.session)
-            }
-
-            /// Whether a pipe added now would join at once rather than wait (the
-            /// cap of unretired attachments, or the backoff after a refused join).
-            /// Dial a carrier only then, so that none is held idle.
-            pub fn join_ready(&self) -> bool {
-                <Session as crate::driver::handle::SessionApi<$d>>::join_ready(self.session)
-            }
-
-            /// How many pipes may be added now: 0 unless
-            /// [`join_ready`](Self::join_ready), else the room under
-            /// the steady attachment limit. Dial at most this many carriers at once.
-            pub fn join_room(&self) -> usize {
-                <Session as crate::driver::handle::SessionApi<$d>>::join_room(self.session)
-            }
-        }
-    };
-}
-pub(crate) use session_adapter;
-
 /// The shared slots of a [`Pipe`] handle: how its join ended and its last
 /// options.
 /// A protocol attachment retains its result even when its carrier workers
@@ -7395,27 +6579,14 @@ impl PipeOutcomes {
 
 type PipeSlots = (Arc<PipeOutcome>, Arc<OnceLock<core::PipeFinal>>);
 
-/// The Pipe operations both drivers share: the public methods of each
-/// driver's type (`pipe_api!`) call them.
-pub(crate) trait PipeApi<D: Driver> {
-    fn id(&self) -> PipeId;
-    fn stats(&self) -> Option<PipeStats>;
-    fn admitted(&self) -> Option<crate::AdmittedValue>;
-    fn close(&self) -> Result<(), PipeError>;
-    fn abort(&self) -> Result<(), PipeError>;
-    fn update(&self, update: &crate::proto::session::PipeUpdate) -> Result<(), PipeError>;
-    fn set_hold(&self, hold: bool) -> Result<(), PipeError>;
-    fn set_shaper(&self, shaper: Option<Box<dyn core::shaping::Shaper>>) -> Result<(), PipeError>;
-    fn options(&self) -> PipeOptions;
-    fn revalidate(&self) -> Result<(), PipeError>;
-}
-
-impl<D: Driver> PipeApi<D> for Pipe<D> {
-    fn id(&self) -> PipeId {
+impl<D: Driver> Pipe<D> {
+    /// The pipe ID.
+    pub fn id(&self) -> PipeId {
         self.id
     }
-
-    fn stats(&self) -> Option<PipeStats> {
+    /// The pipe's quality and settings, while the
+    /// session keeps its state.
+    pub fn stats(&self) -> Option<PipeStats> {
         let mut stats = self.pipe_signals()?;
         if let Some(cache) = self.end.sample.get() {
             let (sample, refresh) = cache.read(self.conn.lock().now());
@@ -7426,28 +6597,48 @@ impl<D: Driver> PipeApi<D> for Pipe<D> {
         }
         Some(stats)
     }
-
-    fn admitted(&self) -> Option<crate::AdmittedValue> {
+    /// The value of the admission that accepted the carrier that
+    /// brought the pipe ([`crate::AdmittedValue`]): its join's carrier
+    /// (the half with the join of a split one); the session's for
+    /// pipe 0. `None` without one, and once the session forgot the
+    /// pipe.
+    pub fn admitted(&self) -> Option<crate::AdmittedValue> {
         self.conn.lock().core.pipe_admitted(self.id)
     }
-
-    fn close(&self) -> Result<(), PipeError> {
+    /// Removes the pipe gracefully: `PIPE_ABANDON(NO_ERROR)` and drain.
+    pub fn close(&self) -> Result<(), PipeError> {
         Pipe::remove(self, true)
     }
-
-    fn abort(&self) -> Result<(), PipeError> {
+    /// Removes the pipe abruptly: its information is re-sent elsewhere.
+    pub fn abort(&self) -> Result<(), PipeError> {
         Pipe::remove(self, false)
     }
-
-    fn update(&self, update: &crate::proto::session::PipeUpdate) -> Result<(), PipeError> {
-        self.command(|c, p| c.update_pipe(p, update))
+    /// Changes the pipe's runtime settings together
+    /// ([`PipeUpdate`](crate::PipeUpdate)): each field keeps, clears or
+    /// sets its setting. An invalid value changes nothing
+    /// ([`PipeError::InvalidOptions`]).
+    /// Changes apply from the next scheduling decision; a changed
+    /// request for the peer's outbound direction goes out as one
+    /// `PIPE_STATUS`, only when it differs from the request in force.
+    pub fn update(&self, update: &crate::proto::session::PipeUpdate) -> Result<(), PipeError> {
+        self.conn.command(|state| {
+            state.core.update_pipe(self.id, update)?;
+            if !matches!(update.local_receive_preference, crate::Change::Keep) {
+                D::wake_driver(state);
+            }
+            Ok(())
+        })
     }
-
-    fn set_hold(&self, hold: bool) -> Result<(), PipeError> {
-        self.command(|c, p| c.set_pipe_hold(p, hold))
-    }
-
-    fn set_shaper(&self, shaper: Option<Box<dyn core::shaping::Shaper>>) -> Result<(), PipeError> {
+    /// Installs `shaper` on the pipe's outbound direction until the
+    /// session's next `Shaping::set_shaper`;
+    /// `None`: the pipe is not shaped.
+    /// [`PipeError::InvalidArgument`]
+    /// when the pipe has no outbound direction, or for a shaper while the
+    /// session's shaping is disabled.
+    pub fn set_shaper(
+        &self,
+        shaper: Option<Box<dyn core::shaping::Shaper>>,
+    ) -> Result<(), PipeError> {
         self.command(|c, p| {
             if c.set_pipe_shaper(p, shaper) {
                 Ok(())
@@ -7456,8 +6647,13 @@ impl<D: Driver> PipeApi<D> for Pipe<D> {
             }
         })
     }
-
-    fn options(&self) -> PipeOptions {
+    /// The options the pipe is in use with: those it was added with
+    /// (the defaults for a pipe the peer joined) and the settings
+    /// changed since; the effective values, which may follow the peer's
+    /// request, are in [`stats`](Self::stats). Never fails: once the
+    /// session retired the pipe it returns the options the pipe held
+    /// last.
+    pub fn options(&self) -> PipeOptions {
         let st = self.conn.lock();
         // The core sets the last options as it retires the pipe, under this
         // lock; the default stands in for a pipe it never held.
@@ -7466,259 +6662,192 @@ impl<D: Driver> PipeApi<D> for Pipe<D> {
             .or_else(|| self.last.get().map(|f| f.options.clone()))
             .unwrap_or_default()
     }
-
-    fn revalidate(&self) -> Result<(), PipeError> {
+    /// Revalidates the outbound pipe after a network change: a `PIPE_PING` at
+    /// once, and no new stream data, while
+    /// another pipe can take it, until it is acknowledged.
+    pub fn revalidate(&self) -> Result<(), PipeError> {
         self.command(|c, p| {
-            let now = c.config().clock_domain.now_with(D::now);
+            let now = c.config().runtime.clock_domain.now_with(D::now);
             c.revalidate_pipes(Some(p), now)
         })
     }
 }
 
-/// The public methods of a driver's Pipe type: `$d` the driver,
-/// `$carrier` its carrier type.
-macro_rules! pipe_api {
-    ($d:ty, $carrier:ty) => {
-        /// The session the pipe belongs to. The handle keeps the session
-        /// in use as the pipe's does.
-        pub fn session(&self) -> crate::driver::handle::Session<$d> {
-            self.session_handle()
-        }
-
-        /// The pipe ID.
-        pub fn id(&self) -> crate::PipeId {
-            <Self as crate::driver::handle::PipeApi<$d>>::id(self)
-        }
-
-        /// The pipe's quality and settings, while the
-        /// session keeps its state.
-        pub fn stats(&self) -> Option<crate::PipeStats> {
-            <Self as crate::driver::handle::PipeApi<$d>>::stats(self)
-        }
-
-        /// The committed directional health of the attachment.
-        #[must_use]
-        pub fn health(&self) -> Option<crate::PipeHealth> {
-            self.health_snapshot()
-        }
-
-        /// The final record accounting ticket, when enabled on this session.
-        #[must_use]
-        pub fn accounting(&self) -> Option<crate::AccountingTicket> {
-            self.accounting_ticket()
-        }
-
-        /// Requests current-round stability proof on this attachment.
-        pub fn observe_stability(&self) {
-            self.request_stability();
-        }
-
-        /// The value of the admission that accepted the carrier that
-        /// brought the pipe ([`crate::AdmittedValue`]): its join's carrier
-        /// (the half with the join of a split one); the session's for
-        /// pipe 0. `None` without one, and once the session forgot the
-        /// pipe.
-        pub fn admitted(&self) -> Option<crate::AdmittedValue> {
-            <Self as crate::driver::handle::PipeApi<$d>>::admitted(self)
-        }
-
-        /// Removes the pipe gracefully: `PIPE_ABANDON(NO_ERROR)` and drain.
-        pub fn close(&self) -> Result<(), crate::PipeError> {
-            <Self as crate::driver::handle::PipeApi<$d>>::close(self)
-        }
-
-        /// Removes the pipe abruptly: its information is re-sent elsewhere.
-        pub fn abort(&self) -> Result<(), crate::PipeError> {
-            <Self as crate::driver::handle::PipeApi<$d>>::abort(self)
-        }
-
-        /// Changes the pipe's runtime settings together
-        /// ([`PipeUpdate`](crate::PipeUpdate)): each field keeps, clears or
-        /// sets its setting. An invalid value changes nothing
-        /// ([`PipeError::InvalidOptions`]).
-        /// Changes apply from the next scheduling decision; a changed
-        /// request for the peer's outbound direction goes out as one
-        /// `PIPE_STATUS`, only when it differs from the request in force.
-        pub fn update(&self, update: &crate::PipeUpdate) -> Result<(), crate::PipeError> {
-            <Self as crate::driver::handle::PipeApi<$d>>::update(self, update)
-        }
-
-        /// Holds (`true`) or releases (`false`) the attachment for this
-        /// end (MULTIPATH Section 9.1): a held attachment stays joined and
-        /// probed and carries no traffic in either direction. Only the peer
-        /// releases its own hold. Holding the last serving attachment
-        /// suspends the session (resume) or closes it with `NO_VIABLE_PATH`.
-        /// Returns `PipeError::NotNegotiated` when multipath is not in use.
-        /// In that case the pipe keeps its current state.
-        pub fn set_hold(&self, hold: bool) -> Result<(), crate::PipeError> {
-            <Self as crate::driver::handle::PipeApi<$d>>::set_hold(self, hold)
-        }
-
-        /// Installs `shaper` on the pipe's outbound direction until the
-        /// session's next [`Session::set_shaper`](crate::Session#method.set_shaper);
-        /// `None`: the pipe is not shaped.
-        /// [`PipeError::InvalidArgument`]
-        /// when the pipe has no outbound direction, or for a shaper while the
-        /// session's shaping is disabled.
-        pub fn set_shaper(
-            &self,
-            shaper: Option<Box<dyn crate::shaping::Shaper>>,
-        ) -> Result<(), crate::PipeError> {
-            <Self as crate::driver::handle::PipeApi<$d>>::set_shaper(self, shaper)
-        }
-
-        /// The options the pipe is in use with: those it was added with
-        /// (the defaults for a pipe the peer joined) and the settings
-        /// changed since; the effective values, which may follow the peer's
-        /// request, are in [`stats`](Self::stats). Never fails: once the
-        /// session retired the pipe it returns the options the pipe held
-        /// last.
-        pub fn options(&self) -> crate::PipeOptions {
-            <Self as crate::driver::handle::PipeApi<$d>>::options(self)
-        }
-
-        /// Revalidates the outbound pipe after a network change: a `PIPE_PING` at
-        /// once, and no new stream data, while
-        /// another pipe can take it, until it is acknowledged.
-        pub fn revalidate(&self) -> Result<(), crate::PipeError> {
-            <Self as crate::driver::handle::PipeApi<$d>>::revalidate(self)
-        }
-    };
-}
-pub(crate) use pipe_api;
-
-/// The `SendStream` operations both drivers share: the public methods of each
-/// driver's type (`sendstream_api!`) call them.
-pub(crate) trait SendStreamApi<D: Driver> {
-    fn id(&self) -> Option<StreamId>;
-    fn pin_id(&self) -> Result<StreamId, StreamError>;
-    fn set_scheduler(&self, policy: Option<Scheduler>) -> Result<(), StreamError>;
-    fn set_redundant(&self, on: Option<bool>) -> Result<(), StreamError>;
-    fn scheduler(&self) -> Option<Scheduler>;
-    fn redundant(&self) -> Option<bool>;
-    fn send_buffer(&self) -> usize;
-    fn finish(&mut self) -> Result<(), StreamError>;
-    fn reset(&mut self, code: VarInt) -> Result<(), StreamError>;
-    fn set_reliable_boundary(&mut self) -> Result<(), StreamError>;
-    fn set_priority(&self, priority: Priority) -> Result<(), StreamError>;
-    fn priority(&self) -> Priority;
-    fn set_send_buffer(&self, bytes: u64) -> Result<(), StreamError>;
-    fn max_datagram_size(&self, context: u64) -> Option<usize>;
-    fn path_datagram_size(&self, context: u64) -> Option<usize>;
-
-    fn meter(&self) -> &Arc<Meter>;
-    fn stats(&self) -> StreamStats;
-    fn send_capacity(&self) -> u64;
-    fn poll_send_capacity(
-        &mut self,
-        cx: &mut Context<'_>,
-        min: u64,
-    ) -> Poll<Result<u64, StreamError>>;
-    fn poll_writable(&mut self, cx: &mut Context<'_>) -> Poll<Result<u64, StreamError>>;
-    fn try_write(&mut self, buf: &[u8]) -> Result<usize, StreamError>;
-    fn try_write_chunk(&mut self, chunk: &mut crate::Chunk) -> Result<usize, StreamError>;
-}
-
-impl<D: Driver> SendStreamApi<D> for SendStream<D> {
-    fn id(&self) -> Option<StreamId> {
+impl<D: Driver> SendStream<D> {
+    /// The stream's identifier, once it has one: a stream this
+    /// endpoint opened gets it with its first frame (the first write,
+    /// or [`pin_id`](Self::pin_id)), so that a stream cancelled before
+    /// sends nothing. Reading it has no effect on the wire.
+    pub fn id(&self) -> Option<StreamId> {
         self.conn.lock().core.peek_stream_id(self.key).map(StreamId)
     }
-
-    fn pin_id(&self) -> Result<StreamId, StreamError> {
+    /// Assigns the stream's identifier now and returns it: before the
+    /// first frame this pins the stream, whose opening frame (with its
+    /// preamble) is sent as soon as flow control allows, ahead of any
+    /// later stream's; a reset after it is seen by the peer. Before
+    /// establishment the identifier is not known yet
+    /// ([`StreamError::NotEstablished`]).
+    pub fn pin_id(&self) -> Result<StreamId, StreamError> {
         self.command(core::SessionCore::stream_id).map(StreamId)
     }
-
-    fn set_scheduler(&self, policy: Option<Scheduler>) -> Result<(), StreamError> {
+    /// Sets the scheduling policy of this stream direction; `None` uses the
+    /// session's.
+    pub fn set_scheduler(&self, policy: Option<Scheduler>) -> Result<(), StreamError> {
         self.setters().scheduler(policy)
     }
-
-    fn set_redundant(&self, on: Option<bool>) -> Result<(), StreamError> {
+    /// Turns redundancy on (`Some(true)`) or off (`Some(false)`) for this
+    /// stream direction: copies of its chunks on a second pipe of the
+    /// tier, within the session's copy bound. `None`, as before the
+    /// first call, has it follow the session's `redundancy` parameter.
+    pub fn set_redundant(&self, on: Option<bool>) -> Result<(), StreamError> {
         self.setters().redundant(on)
     }
-
-    fn scheduler(&self) -> Option<Scheduler> {
+    /// The scheduling policy set on this stream direction; `None`: the
+    /// session's. Never fails and never waits: after the session closed
+    /// it returns the value it held last.
+    pub fn scheduler(&self) -> Option<Scheduler> {
         stream_settings(&self.conn.0, self.key, &self.view).scheduler
     }
-
-    fn redundant(&self) -> Option<bool> {
+    /// The redundancy set on this stream direction; `None`: it follows
+    /// the session's `redundancy` parameter. Never fails and never
+    /// waits: after the session closed it returns the value it held last.
+    pub fn redundant(&self) -> Option<bool> {
         stream_settings(&self.conn.0, self.key, &self.view).redundant
     }
-
-    fn send_buffer(&self) -> usize {
+    /// The bound of the stream's written-but-unsent bytes in force: its
+    /// own ([`set_send_buffer`](Self::set_send_buffer)) or the session's.
+    /// Never fails and never waits: after the session closed it returns
+    /// the value it held last.
+    pub fn send_buffer(&self) -> usize {
         send_buffer_len(stream_settings(&self.conn.0, self.key, &self.view).send_buffer)
     }
-
-    fn finish(&mut self) -> Result<(), StreamError> {
+    /// Ends the stream cleanly: a FIN follows the data written. Its
+    /// delivery, like every delivery zmux reports, ends at the peer's zmux
+    /// endpoint, not its application.
+    pub fn finish(&mut self) -> Result<(), StreamError> {
         self.command(core::SessionCore::finish)
     }
-
-    fn reset(&mut self, code: VarInt) -> Result<(), StreamError> {
+    /// Resets the stream with `code`. Data below the reliable boundary is
+    /// still delivered (`RESET_STREAM_AT`).
+    pub fn reset(&mut self, code: VarInt) -> Result<(), StreamError> {
         self.command(|c, k| c.reset(k, code))
     }
-
-    fn set_reliable_boundary(&mut self) -> Result<(), StreamError> {
+    /// Marks the data written so far as reliable: a later reset still
+    /// delivers it.
+    pub fn set_reliable_boundary(&mut self) -> Result<(), StreamError> {
         self.command(core::SessionCore::set_reliable_boundary)
     }
-
-    fn set_priority(&self, priority: Priority) -> Result<(), StreamError> {
+    /// Sets the local scheduling priority (RFC 9218 urgency and
+    /// incremental): stricter urgency goes first. In a multipath session
+    /// urgency 0 to 2 also sends a
+    /// redundant copy of each chunk on a second pipe of the tier, within
+    /// the session's copy bound (the `redundancy` setting);
+    /// [`set_redundant`](Self::set_redundant) overrides
+    /// it for this stream.
+    pub fn set_priority(&self, priority: Priority) -> Result<(), StreamError> {
         self.setters().priority(priority)
     }
-
-    fn priority(&self) -> Priority {
+    /// The local scheduling priority: the last one set, or the peer's
+    /// adjustment (PRIORITY TLV, `PRIORITY_UPDATE`) if that came later.
+    /// Never fails and never waits: after the session closed it returns
+    /// the value it held last.
+    pub fn priority(&self) -> Priority {
         stream_settings(&self.conn.0, self.key, &self.view).priority
     }
-
-    fn set_send_buffer(&self, bytes: u64) -> Result<(), StreamError> {
+    /// Bounds the stream's written-but-unsent bytes.
+    pub fn set_send_buffer(&self, bytes: u64) -> Result<(), StreamError> {
         self.setters().send_buffer(bytes)
     }
-
-    fn max_datagram_size(&self, context: u64) -> Option<usize> {
+    /// The largest payload of a datagram on this stream with Context ID
+    /// `context`: the session's limit less the stream's Flow and
+    /// Context ID; `None` without datagram flows. Until the stream has
+    /// its ID ([`Self::id`]) the Flow counts at its largest encoding,
+    /// 8 bytes.
+    pub fn max_datagram_payload(&self, context: u64) -> Option<usize> {
         stream_max_datagram_size(&self.conn.0, self.key, context)
     }
-
-    fn path_datagram_size(&self, context: u64) -> Option<usize> {
-        self.datagram_path(context).payload
-    }
-
-    fn meter(&self) -> &Arc<Meter> {
+    /// The application byte counters of the stream:
+    /// `bytes_written` and `datagram_bytes_sent` are this sending part's.
+    /// Read without a lock, from any thread; final once the part is
+    /// terminal. A bidirectional stream's two handles share the meter.
+    pub fn meter(&self) -> &Arc<Meter> {
         self.view.meter(&self.conn.0, self.key)
     }
-
-    fn stats(&self) -> StreamStats {
+    /// A snapshot of the stream's statistics (both parts of a
+    /// bidirectional stream return the same one); once the session
+    /// released the stream, its final values.
+    pub fn stats(&self) -> StreamStats {
         stream_stats(&self.conn.0, self.key, &self.view)
     }
-
-    fn send_capacity(&self) -> u64 {
+    /// The send capacity: the bytes this part could
+    /// transmit now, the smaller of its remaining stream credit and the
+    /// session's remaining credit, minus what it holds unsent; 0 once the
+    /// part ended. Never waits.
+    pub fn send_capacity(&self) -> u64 {
         self.conn
             .lock()
             .core
             .send_capacity(self.key)
             .map_or(0, |c| c.capacity)
     }
-
-    fn poll_send_capacity(
+    /// Polls for send capacity (credit, not room: see
+    /// [`poll_writable`](Self::poll_writable) for what a write takes) of
+    /// at least `min` bytes, or of any while the
+    /// part holds nothing unsent (so that a peer window smaller than `min`
+    /// cannot stall the caller); `Ready` with the capacity, or at once
+    /// with the error that ended the part: a reset or finish, the peer's
+    /// `STOP_SENDING`, the session's end. `Pending` registers `cx`'s waker
+    /// as the part's writer, as a write that waits does.
+    pub fn poll_send_capacity(
         &mut self,
         cx: &mut Context<'_>,
         min: u64,
     ) -> Poll<Result<u64, StreamError>> {
-        self.with_slot(|s, slot| s.poll_capacity(cx.waker(), slot, min))
+        self.with_slot(|s, slot| s.poll_capacity(cx.waker(), slot, min, WriteInterest::Observer))
     }
-
-    fn poll_writable(&mut self, cx: &mut Context<'_>) -> Poll<Result<u64, StreamError>> {
+    /// Polls for room for a write: `Ready` with the bytes
+    /// [`try_write`](Self::try_write) takes now (more than 0), or at once
+    /// with the error that ended the part (a reset or finish, the
+    /// peer's `STOP_SENDING`, the session's end). `Pending` registers
+    /// `cx`'s waker as the part's writer, woken once the send buffers
+    /// have room for it or the part ended, as a write that waits is.
+    ///
+    /// Room is what a write is admitted by; credit only paces what
+    /// leaves the buffers, so room may be there while the
+    /// [`send_capacity`](Self::send_capacity) is 0, and the other way
+    /// round. With `try_write` it gives a fully cancel-safe write for
+    /// bindings: poll for room (the poll consumes nothing and may be
+    /// dropped at any point), then call `try_write` synchronously; on
+    /// `Ok(0)` other streams took the shared room first, and the next
+    /// poll waits for more.
+    pub fn poll_writable(&mut self, cx: &mut Context<'_>) -> Poll<Result<u64, StreamError>> {
         self.with_slot(|s, slot| s.poll_room(cx.waker(), slot))
     }
-
-    fn try_write(&mut self, buf: &[u8]) -> Result<usize, StreamError> {
+    /// Writes as much of `buf` as the send buffers take now, without
+    /// waiting: the bytes taken, `Ok(0)` when they have no room (or
+    /// `buf` is empty), or the error that ended the part. Never blocks
+    /// and takes no waker: a write that finds no room only has the session
+    /// record that the stream waits for room, and
+    /// [`poll_writable`](Self::poll_writable) waits for it with a waker.
+    pub fn try_write(&mut self, buf: &[u8]) -> Result<usize, StreamError> {
         let mut st = self.conn.lock();
+        if st.waiters.writer(self.key).is_some() {
+            return st.core.send_capacity(self.key).map(|_| 0);
+        }
         let r = st.core.write(self.key, buf);
         st.core.end_write_wait(self.key, false);
         D::finish_write(&self.conn, st);
         r
     }
-
-    fn try_write_chunk(&mut self, chunk: &mut crate::Chunk) -> Result<usize, StreamError> {
+    /// The zero-copy form of [`try_write`](Self::try_write): takes as
+    /// much of `chunk` as fits now without copying and advances it past
+    /// the bytes taken; `Ok(0)` leaves it unchanged.
+    pub fn try_write_chunk(&mut self, chunk: &mut crate::Chunk) -> Result<usize, StreamError> {
         let mut st = self.conn.lock();
         // Like `try_write`: whatever the outcome, the call ends with `finish_write`.
+        if st.waiters.writer(self.key).is_some() {
+            return st.core.send_capacity(self.key).map(|_| 0);
+        }
         let r = st.core.write_chunk_from(self.key, chunk);
         st.core.end_write_wait(self.key, false);
         D::finish_write(&self.conn, st);
@@ -7726,416 +6855,106 @@ impl<D: Driver> SendStreamApi<D> for SendStream<D> {
     }
 }
 
-/// The public methods of a driver's `SendStream` type: `$d` the driver,
-/// `$carrier` its carrier type.
-macro_rules! sendstream_api {
-    ($d:ty, $carrier:ty) => {
-        /// The stream's identifier, once it has one: a stream this
-        /// endpoint opened gets it with its first frame (the first write,
-        /// or [`pin_id`](Self::pin_id)), so that a stream cancelled before
-        /// sends nothing. Reading it has no effect on the wire.
-        pub fn id(&self) -> Option<crate::StreamId> {
-            <Self as crate::driver::handle::SendStreamApi<$d>>::id(self)
-        }
-
-        /// Assigns the stream's identifier now and returns it: before the
-        /// first frame this pins the stream, whose opening frame (with its
-        /// preamble) is sent as soon as flow control allows, ahead of any
-        /// later stream's; a reset after it is seen by the peer. Before
-        /// establishment the identifier is not known yet
-        /// ([`StreamError::NotEstablished`](StreamError::NotEstablished)).
-        pub fn pin_id(&self) -> Result<crate::StreamId, crate::StreamError> {
-            <Self as crate::driver::handle::SendStreamApi<$d>>::pin_id(self)
-        }
-
-        /// Sets the scheduling policy of this stream direction; `None` uses the
-        /// session's.
-        pub fn set_scheduler(
-            &self,
-            policy: Option<crate::sched::Scheduler>,
-        ) -> Result<(), crate::StreamError> {
-            <Self as crate::driver::handle::SendStreamApi<$d>>::set_scheduler(self, policy)
-        }
-
-        /// Turns redundancy on (`Some(true)`) or off (`Some(false)`) for this
-        /// stream direction: copies of its chunks on a second pipe of the
-        /// tier, within the session's copy bound. `None`, as before the
-        /// first call, has it follow the session's `redundancy` parameter.
-        pub fn set_redundant(&self, on: Option<bool>) -> Result<(), crate::StreamError> {
-            <Self as crate::driver::handle::SendStreamApi<$d>>::set_redundant(self, on)
-        }
-
-        /// The scheduling policy set on this stream direction; `None`: the
-        /// session's. Never fails and never waits: after the session closed
-        /// it returns the value it held last.
-        pub fn scheduler(&self) -> Option<crate::sched::Scheduler> {
-            <Self as crate::driver::handle::SendStreamApi<$d>>::scheduler(self)
-        }
-
-        /// The redundancy set on this stream direction; `None`: it follows
-        /// the session's `redundancy` parameter. Never fails and never
-        /// waits: after the session closed it returns the value it held last.
-        pub fn redundant(&self) -> Option<bool> {
-            <Self as crate::driver::handle::SendStreamApi<$d>>::redundant(self)
-        }
-
-        /// The bound of the stream's written-but-unsent bytes in force: its
-        /// own ([`set_send_buffer`](Self::set_send_buffer)) or the session's.
-        /// Never fails and never waits: after the session closed it returns
-        /// the value it held last.
-        pub fn send_buffer(&self) -> usize {
-            <Self as crate::driver::handle::SendStreamApi<$d>>::send_buffer(self)
-        }
-
-        /// Ends the stream cleanly: a FIN follows the data written. Its
-        /// delivery, like every delivery zmux reports, ends at the peer's zmux
-        /// endpoint, not its application.
-        pub fn finish(&mut self) -> Result<(), crate::StreamError> {
-            <Self as crate::driver::handle::SendStreamApi<$d>>::finish(self)
-        }
-
-        /// Resets the stream with `code`. Data below the reliable boundary is
-        /// still delivered (`RESET_STREAM_AT`).
-        pub fn reset(&mut self, code: crate::VarInt) -> Result<(), crate::StreamError> {
-            <Self as crate::driver::handle::SendStreamApi<$d>>::reset(self, code)
-        }
-
-        /// Marks the data written so far as reliable: a later reset still
-        /// delivers it.
-        pub fn set_reliable_boundary(&mut self) -> Result<(), crate::StreamError> {
-            <Self as crate::driver::handle::SendStreamApi<$d>>::set_reliable_boundary(self)
-        }
-
-        /// Sets the local scheduling priority (RFC 9218 urgency and
-        /// incremental): stricter urgency goes first. In a multipath session
-        /// urgency 0 to 2 also sends a
-        /// redundant copy of each chunk on a second pipe of the tier, within
-        /// the session's copy bound (the `redundancy` setting);
-        /// [`set_redundant`](Self::set_redundant) overrides
-        /// it for this stream.
-        pub fn set_priority(&self, priority: crate::Priority) -> Result<(), crate::StreamError> {
-            <Self as crate::driver::handle::SendStreamApi<$d>>::set_priority(self, priority)
-        }
-
-        /// The local scheduling priority: the last one set, or the peer's
-        /// adjustment (PRIORITY TLV, `PRIORITY_UPDATE`) if that came later.
-        /// Never fails and never waits: after the session closed it returns
-        /// the value it held last.
-        pub fn priority(&self) -> crate::Priority {
-            <Self as crate::driver::handle::SendStreamApi<$d>>::priority(self)
-        }
-
-        /// Bounds the stream's written-but-unsent bytes.
-        pub fn set_send_buffer(&self, bytes: u64) -> Result<(), crate::StreamError> {
-            <Self as crate::driver::handle::SendStreamApi<$d>>::set_send_buffer(self, bytes)
-        }
-
-        /// The largest payload of a datagram on this stream with Context ID
-        /// `context`: the session's limit less the stream's Flow and
-        /// Context ID; `None` without datagram flows. Until the stream has
-        /// its ID ([`Self::id`]) the Flow counts at its largest encoding,
-        /// 8 bytes.
-        pub fn max_datagram_size(&self, context: u64) -> Option<usize> {
-            <Self as crate::driver::handle::SendStreamApi<$d>>::max_datagram_size(self, context)
-        }
-
-        /// The largest payload of a datagram on this stream with Context ID
-        /// `context` that leaves as one datagram of the carrier instead of
-        /// in a record (the session's `path_datagram_size` less the
-        /// stream's Flow and Context ID), bounded by
-        /// [`Self::max_datagram_size`]; `None` without datagram flows.
-        pub fn path_datagram_size(&self, context: u64) -> Option<usize> {
-            <Self as crate::driver::handle::SendStreamApi<$d>>::path_datagram_size(self, context)
-        }
-
-        /// Sends a datagram on this stream (Flow = stream ID + 1). Never waits.
-        pub fn try_send_datagram(
-            &self,
-            context: u64,
-            data: ::bytes::Bytes,
-        ) -> Result<(), crate::PacketError> {
-            self.try_reserve_datagram(context, data.len())?
-                .commit_bytes(data)
-        }
-
-        /// The application byte counters of the stream:
-        /// `bytes_written` and `datagram_bytes_sent` are this sending part's.
-        /// Read without a lock, from any thread; final once the part is
-        /// terminal. A bidirectional stream's two handles share the meter.
-        pub fn meter(&self) -> &::std::sync::Arc<crate::Meter> {
-            <Self as crate::driver::handle::SendStreamApi<$d>>::meter(self)
-        }
-
-        /// A snapshot of the stream's statistics (both parts of a
-        /// bidirectional stream return the same one); once the session
-        /// released the stream, its final values.
-        pub fn stats(&self) -> crate::StreamStats {
-            <Self as crate::driver::handle::SendStreamApi<$d>>::stats(self)
-        }
-
-        /// The send capacity: the bytes this part could
-        /// transmit now, the smaller of its remaining stream credit and the
-        /// session's remaining credit, minus what it holds unsent; 0 once the
-        /// part ended. Never waits.
-        pub fn send_capacity(&self) -> u64 {
-            <Self as crate::driver::handle::SendStreamApi<$d>>::send_capacity(self)
-        }
-
-        /// Polls for send capacity (credit, not room: see
-        /// [`poll_writable`](Self::poll_writable) for what a write takes) of
-        /// at least `min` bytes, or of any while the
-        /// part holds nothing unsent (so that a peer window smaller than `min`
-        /// cannot stall the caller); `Ready` with the capacity, or at once
-        /// with the error that ended the part: a reset or finish, the peer's
-        /// `STOP_SENDING`, the session's end. `Pending` registers `cx`'s waker
-        /// as the part's writer, as a write that waits does.
-        pub fn poll_send_capacity(
-            &mut self,
-            cx: &mut ::std::task::Context<'_>,
-            min: u64,
-        ) -> ::std::task::Poll<Result<u64, crate::StreamError>> {
-            <Self as crate::driver::handle::SendStreamApi<$d>>::poll_send_capacity(self, cx, min)
-        }
-
-        /// Polls for room for a write: `Ready` with the bytes
-        /// [`try_write`](Self::try_write) takes now (more than 0), or at once
-        /// with the error that ended the part (a reset or finish, the
-        /// peer's `STOP_SENDING`, the session's end). `Pending` registers
-        /// `cx`'s waker as the part's writer, woken once the send buffers
-        /// have room for it or the part ended, as a write that waits is.
-        ///
-        /// Room is what a write is admitted by; credit only paces what
-        /// leaves the buffers, so room may be there while the
-        /// [`send_capacity`](Self::send_capacity) is 0, and the other way
-        /// round. With `try_write` it gives a fully cancel-safe write for
-        /// bindings: poll for room (the poll consumes nothing and may be
-        /// dropped at any point), then call `try_write` synchronously; on
-        /// `Ok(0)` other streams took the shared room first, and the next
-        /// poll waits for more.
-        pub fn poll_writable(
-            &mut self,
-            cx: &mut ::std::task::Context<'_>,
-        ) -> ::std::task::Poll<Result<u64, crate::StreamError>> {
-            <Self as crate::driver::handle::SendStreamApi<$d>>::poll_writable(self, cx)
-        }
-
-        /// Writes as much of `buf` as the send buffers take now, without
-        /// waiting: the bytes taken, `Ok(0)` when they have no room (or
-        /// `buf` is empty), or the error that ended the part. Never blocks
-        /// and takes no waker: a write that finds no room only has the session
-        /// record that the stream waits for room, and
-        /// [`poll_writable`](Self::poll_writable) waits for it with a waker.
-        pub fn try_write(&mut self, buf: &[u8]) -> Result<usize, crate::StreamError> {
-            <Self as crate::driver::handle::SendStreamApi<$d>>::try_write(self, buf)
-        }
-
-        /// The zero-copy form of [`try_write`](Self::try_write): takes as
-        /// much of `chunk` as fits now without copying and advances it past
-        /// the bytes taken; `Ok(0)` leaves it unchanged.
-        pub fn try_write_chunk(
-            &mut self,
-            chunk: &mut crate::Chunk,
-        ) -> Result<usize, crate::StreamError> {
-            <Self as crate::driver::handle::SendStreamApi<$d>>::try_write_chunk(self, chunk)
-        }
-    };
-}
-pub(crate) use sendstream_api;
-
-/// The `RecvStream` operations both drivers share: the public methods of each
-/// driver's type (`recvstream_api!`) call them.
-pub(crate) trait RecvStreamApi<D: Driver> {
-    fn id(&self) -> Option<StreamId>;
-    fn pin_id(&self) -> Result<StreamId, StreamError>;
-    fn stop(&mut self, code: VarInt) -> Result<(), StreamError>;
-    fn set_receive_window(&self, initial: u64, max: u64) -> Result<(), StreamError>;
-    fn set_peer_priority(&self, priority: Priority) -> Result<(), StreamError>;
-    fn receive_window(&self) -> (u64, u64);
-    fn peer_priority(&self) -> Option<Priority>;
-    fn reject(self) -> Result<(), StreamError>;
-    fn preamble(&self) -> Preamble;
-    fn is_replayable(&self) -> bool;
-    fn preamble_priority(&self) -> Option<Priority>;
-    fn meter(&self) -> &Arc<Meter>;
-    fn stats(&self) -> StreamStats;
-}
-
-impl<D: Driver> RecvStreamApi<D> for RecvStream<D> {
-    fn id(&self) -> Option<StreamId> {
+impl<D: Driver> RecvStream<D> {
+    /// The stream's identifier, once it has one (see
+    /// [`SendStream::id`](crate::SendStream#method.id)); a stream the
+    /// peer opened always has one. No effect on the wire.
+    pub fn id(&self) -> Option<StreamId> {
         self.conn.lock().core.peek_stream_id(self.key).map(StreamId)
     }
-
-    fn pin_id(&self) -> Result<StreamId, StreamError> {
+    /// Assigns the identifier of a stream this endpoint opened now (see
+    /// [`SendStream::pin_id`](crate::SendStream#method.pin_id)).
+    pub fn pin_id(&self) -> Result<StreamId, StreamError> {
         self.command(core::SessionCore::stream_id).map(StreamId)
     }
-
-    fn stop(&mut self, code: VarInt) -> Result<(), StreamError> {
+    /// Stops reading: `STOP_SENDING` with `code`; unread data is discarded.
+    pub fn stop(&mut self, code: VarInt) -> Result<(), StreamError> {
         self.command(|c, k| c.stop(k, code))
     }
-
-    fn set_receive_window(&self, initial: u64, max: u64) -> Result<(), StreamError> {
+    /// Sets the stream's receive window: `initial` is advertised at once
+    /// when it is above the window in force, `max` caps auto-tuning, 0
+    /// making the cap automatic whatever the session's configuration
+    /// says. Credit
+    /// already advertised is never withdrawn: an `initial` below the
+    /// window in force changes only what `receive_window` reads back.
+    ///
+    /// # Errors
+    ///
+    /// [`StreamError::InvalidArgument`]: an `initial`
+    /// of 0, an `initial` or `max` above the largest varint
+    /// (2^62 - 1), or a nonzero `max` below `initial`; nothing changed.
+    /// [`StreamError::ClosedLocally`]: the stream has
+    /// no receiving part left.
+    pub fn set_receive_window(&self, initial: u64, max: u64) -> Result<(), StreamError> {
         self.setters().receive_window(initial, max)
     }
-
-    fn set_peer_priority(&self, priority: Priority) -> Result<(), StreamError> {
+    /// Asks the peer to schedule its sending part of this stream with
+    /// `priority`.
+    pub fn set_peer_priority(&self, priority: Priority) -> Result<(), StreamError> {
         self.setters().peer_priority(priority)
     }
-
-    fn receive_window(&self) -> (u64, u64) {
+    /// The stream's receive window settings, `(initial, max)`: the
+    /// initial window as set (or copied from the session), never the
+    /// window auto-tuning has grown it to (that is
+    /// `StreamStats::recv_window`), and the cap as set, 0 when it is
+    /// automatic. Never fails and never waits: after the session closed
+    /// it returns the values it held last.
+    pub fn receive_window(&self) -> (u64, u64) {
         stream_settings(&self.conn.0, self.key, &self.view).receive_window
     }
-
-    fn peer_priority(&self) -> Option<Priority> {
+    /// The priority last asked of the peer for its sending part of this
+    /// stream ([`set_peer_priority`](Self::set_peer_priority) or the
+    /// preamble's); `None`: none asked. Never fails and never waits:
+    /// after the session closed it returns the value it held last.
+    pub fn peer_priority(&self) -> Option<Priority> {
         stream_settings(&self.conn.0, self.key, &self.view).peer_priority
     }
-
-    fn reject(self) -> Result<(), StreamError> {
+    /// Declines the stream before reading it: `STOP_SENDING` and, on a
+    /// sending part not written to, `RESET_STREAM`, both with
+    /// `ZMUX_REJECTED`.
+    pub fn reject(self) -> Result<(), StreamError> {
         // Reject can release an unwritten sending part even while the
         // application still holds it.
         self.view.observe(&self.conn.0, self.key);
         self.command(core::SessionCore::reject)
     }
-
-    fn preamble(&self) -> Preamble {
+    /// The stream's preamble: the peer's for a stream it opened,
+    /// which a relay passes on with
+    /// [`Session::open_bi`](crate::Session#method.open_bi)-style opening; the one it was opened with
+    /// for a local stream.
+    pub fn preamble(&self) -> Preamble {
         self.conn.lock().core.preamble(self.key)
     }
-
-    fn is_replayable(&self) -> bool {
+    /// Whether this stream's opening arrived as carrier early data (TLS
+    /// 1.3 early data, QUIC 0-RTT): an attacker may have replayed it,
+    /// so act on its request only if doing it twice is harmless. It
+    /// marks how the stream arrived and stays true for the stream's
+    /// life, after the carrier's handshake completes too. Always false
+    /// unless the server allowed carrier early data
+    /// ([`crate::EarlyData::carrier_early_data`]).
+    pub fn is_replayable(&self) -> bool {
         self.conn.lock().core.is_replayable(self.key)
     }
-
-    fn preamble_priority(&self) -> Option<Priority> {
+    /// The priority the peer requested for this stream in its opening
+    /// preamble (its PRIORITY TLV), `None` when it sent none: the
+    /// opening value only, not a later `PRIORITY_UPDATE`.
+    pub fn preamble_priority(&self) -> Option<Priority> {
         self.conn.lock().core.preamble_priority(self.key)
     }
-
-    fn meter(&self) -> &Arc<Meter> {
+    /// The application byte counters of the stream:
+    /// `bytes_read` and `datagram_bytes_received` are this receiving
+    /// part's. Read without a lock, from any thread; final once the part
+    /// is terminal. A bidirectional stream's two handles share the meter.
+    pub fn meter(&self) -> &Arc<Meter> {
         self.view.meter(&self.conn.0, self.key)
     }
-
-    fn stats(&self) -> StreamStats {
+    /// A snapshot of the stream's statistics (both parts of a
+    /// bidirectional stream return the same one); once the session
+    /// released the stream, its final values.
+    pub fn stats(&self) -> StreamStats {
         stream_stats(&self.conn.0, self.key, &self.view)
     }
 }
-
-/// The public methods of a driver's `RecvStream` type: `$d` the driver,
-/// `$carrier` its carrier type.
-macro_rules! recvstream_api {
-    ($d:ty, $carrier:ty) => {
-        /// The stream's identifier, once it has one (see
-        /// [`SendStream::id`](crate::SendStream#method.id)); a stream the
-        /// peer opened always has one. No effect on the wire.
-        pub fn id(&self) -> Option<crate::StreamId> {
-            <Self as crate::driver::handle::RecvStreamApi<$d>>::id(self)
-        }
-
-        /// Assigns the identifier of a stream this endpoint opened now (see
-        /// [`SendStream::pin_id`](crate::SendStream#method.pin_id)).
-        pub fn pin_id(&self) -> Result<crate::StreamId, crate::StreamError> {
-            <Self as crate::driver::handle::RecvStreamApi<$d>>::pin_id(self)
-        }
-
-        /// Stops reading: `STOP_SENDING` with `code`; unread data is discarded.
-        pub fn stop(&mut self, code: crate::VarInt) -> Result<(), crate::StreamError> {
-            <Self as crate::driver::handle::RecvStreamApi<$d>>::stop(self, code)
-        }
-
-        /// Sets the stream's receive window: `initial` is advertised at once
-        /// when it is above the window in force, `max` caps auto-tuning, 0
-        /// making the cap automatic whatever the session's configuration
-        /// says. Credit
-        /// already advertised is never withdrawn: an `initial` below the
-        /// window in force changes only what `receive_window` reads back.
-        ///
-        /// # Errors
-        ///
-        /// [`StreamError::InvalidArgument`]: an `initial`
-        /// of 0, an `initial` or `max` above the largest varint
-        /// (2^62 - 1), or a nonzero `max` below `initial`; nothing changed.
-        /// [`StreamError::ClosedLocally`]: the stream has
-        /// no receiving part left.
-        pub fn set_receive_window(&self, initial: u64, max: u64) -> Result<(), crate::StreamError> {
-            <Self as crate::driver::handle::RecvStreamApi<$d>>::set_receive_window(
-                self, initial, max,
-            )
-        }
-
-        /// Asks the peer to schedule its sending part of this stream with
-        /// `priority`.
-        pub fn set_peer_priority(
-            &self,
-            priority: crate::Priority,
-        ) -> Result<(), crate::StreamError> {
-            <Self as crate::driver::handle::RecvStreamApi<$d>>::set_peer_priority(self, priority)
-        }
-
-        /// The stream's receive window settings, `(initial, max)`: the
-        /// initial window as set (or copied from the session), never the
-        /// window auto-tuning has grown it to (that is
-        /// `StreamStats::recv_window`), and the cap as set, 0 when it is
-        /// automatic. Never fails and never waits: after the session closed
-        /// it returns the values it held last.
-        pub fn receive_window(&self) -> (u64, u64) {
-            <Self as crate::driver::handle::RecvStreamApi<$d>>::receive_window(self)
-        }
-
-        /// The priority last asked of the peer for its sending part of this
-        /// stream ([`set_peer_priority`](Self::set_peer_priority) or the
-        /// preamble's); `None`: none asked. Never fails and never waits:
-        /// after the session closed it returns the value it held last.
-        pub fn peer_priority(&self) -> Option<crate::Priority> {
-            <Self as crate::driver::handle::RecvStreamApi<$d>>::peer_priority(self)
-        }
-
-        /// Declines the stream before reading it: `STOP_SENDING` and, on a
-        /// sending part not written to, `RESET_STREAM`, both with
-        /// `ZMUX_REJECTED`.
-        pub fn reject(self) -> Result<(), crate::StreamError> {
-            <Self as crate::driver::handle::RecvStreamApi<$d>>::reject(self)
-        }
-
-        /// The stream's preamble: the peer's for a stream it opened,
-        /// which a relay passes on with
-        /// [`Session::open_bi_with`](crate::Session#method.open_bi_with)-style opening; the one it was opened with
-        /// for a local stream.
-        pub fn preamble(&self) -> crate::Preamble {
-            <Self as crate::driver::handle::RecvStreamApi<$d>>::preamble(self)
-        }
-
-        /// Whether this stream's opening arrived as carrier early data (TLS
-        /// 1.3 early data, QUIC 0-RTT): an attacker may have replayed it,
-        /// so act on its request only if doing it twice is harmless. It
-        /// marks how the stream arrived and stays true for the stream's
-        /// life, after the carrier's handshake completes too. Always false
-        /// unless the server allowed carrier early data
-        /// ([`crate::EarlyData::carrier_early_data`]).
-        pub fn is_replayable(&self) -> bool {
-            <Self as crate::driver::handle::RecvStreamApi<$d>>::is_replayable(self)
-        }
-
-        /// The priority the peer requested for this stream in its opening
-        /// preamble (its PRIORITY TLV), `None` when it sent none: the
-        /// opening value only, not a later `PRIORITY_UPDATE`.
-        pub fn preamble_priority(&self) -> Option<crate::Priority> {
-            <Self as crate::driver::handle::RecvStreamApi<$d>>::preamble_priority(self)
-        }
-
-        /// The application byte counters of the stream:
-        /// `bytes_read` and `datagram_bytes_received` are this receiving
-        /// part's. Read without a lock, from any thread; final once the part
-        /// is terminal. A bidirectional stream's two handles share the meter.
-        pub fn meter(&self) -> &::std::sync::Arc<crate::Meter> {
-            <Self as crate::driver::handle::RecvStreamApi<$d>>::meter(self)
-        }
-
-        /// A snapshot of the stream's statistics (both parts of a
-        /// bidirectional stream return the same one); once the session
-        /// released the stream, its final values.
-        pub fn stats(&self) -> crate::StreamStats {
-            <Self as crate::driver::handle::RecvStreamApi<$d>>::stats(self)
-        }
-    };
-}
-pub(crate) use recvstream_api;
 
 /// Shows no state: it may hold keys or locks.
 impl std::fmt::Debug for CarrierInfo {
@@ -8212,3 +7031,469 @@ mod record_limit_tests {
     not(shuttle)
 ))]
 mod write_admission;
+
+/// Operations borrowing a live Session.
+#[derive(Debug, Clone, Copy)]
+pub struct Membership<'a, D: Driver>(pub(super) &'a Session<D>);
+impl<D: Driver> Session<D> {
+    /// Borrows the Membership view.
+    #[must_use]
+    pub fn membership(&self) -> Membership<'_, D> {
+        Membership(self)
+    }
+}
+
+/// Operations borrowing a live Session.
+#[derive(Debug, Clone, Copy)]
+pub struct Tuning<'a, D: Driver>(pub(super) &'a Session<D>);
+impl<D: Driver> Session<D> {
+    /// Borrows the Tuning view.
+    #[must_use]
+    pub fn tuning(&self) -> Tuning<'_, D> {
+        Tuning(self)
+    }
+}
+
+/// Operations borrowing a live Session.
+#[derive(Debug, Clone, Copy)]
+pub struct Observation<'a, D: Driver>(pub(super) &'a Session<D>);
+impl<D: Driver> Session<D> {
+    /// Borrows the Observation view.
+    #[must_use]
+    pub fn observation(&self) -> Observation<'_, D> {
+        Observation(self)
+    }
+}
+
+/// Operations borrowing a live Session.
+#[derive(Debug, Clone, Copy)]
+pub struct Shaping<'a, D: Driver>(pub(super) &'a Session<D>);
+impl<D: Driver> Session<D> {
+    /// Borrows the Shaping view.
+    #[must_use]
+    pub fn shaping(&self) -> Shaping<'_, D> {
+        Shaping(self)
+    }
+}
+
+/// Operations borrowing a live Session.
+#[derive(Debug, Clone, Copy)]
+pub struct Security<'a, D: Driver>(pub(super) &'a Session<D>);
+impl<D: Driver> Session<D> {
+    /// Borrows the Security view.
+    #[must_use]
+    pub fn security(&self) -> Security<'_, D> {
+        Security(self)
+    }
+}
+
+/// Operations borrowing a live Pipe.
+#[derive(Debug, Clone, Copy)]
+pub struct PipeAdapter<'a, D: Driver>(pub(super) &'a Pipe<D>);
+impl<D: Driver> Pipe<D> {
+    /// Borrows the `PipeAdapter` view.
+    #[must_use]
+    pub fn adapter(&self) -> PipeAdapter<'_, D> {
+        PipeAdapter(self)
+    }
+}
+
+impl<D: Driver> Membership<'_, D> {
+    /// Whether this endpoint dialed the session, that is established its
+    /// bootstrap carrier, whatever role negotiation decided: known for a
+    /// session started as `Role::Client` (the dialer) or `Role::Server` and a
+    /// listener (not the dialer), and for a symmetric carrier (`Role::Auto`)
+    /// once the application designated it with
+    /// `Membership::designate_dialer`.
+    pub fn is_dialer(self) -> Option<bool> {
+        self.0.conn.lock().dialer
+    }
+    /// Designates whether this endpoint dialed the session: for a
+    /// symmetric carrier, or a carrier whose client is not the session's
+    /// initiator. Both endpoints must designate the same endpoint.
+    pub fn designate_dialer(self, dialer: bool) {
+        self.0.conn.lock().dialer = Some(dialer);
+    }
+    /// Revalidates every live outbound pipe after a network change: each
+    /// gets a `PIPE_PING` at once and takes no new stream
+    /// data, while another pipe can, until it is acknowledged. Never waits.
+    pub fn revalidate_pipes(self) -> Result<(), PipeError> {
+        self.0
+            .command(|st| st.core.revalidate_pipes(None, st.now()))
+    }
+    /// The session's current capacity and authorization policy.
+    pub fn session_policy(self) -> crate::SessionPolicy {
+        self.0.conn.lock().core.session_policy()
+    }
+    /// Current capacity and direction coverage from the session owner.
+    pub fn capacity(self) -> crate::CapacitySnapshot {
+        let st = self.0.conn.lock();
+        st.snapshot(st.core.members())
+    }
+    /// Looks up the member from any of its currently indexed attachments.
+    pub fn member_of(self, pipe: PipeId) -> Option<crate::MemberId> {
+        self.0.conn.lock().core.member_for_pipe(pipe)
+    }
+    /// Atomically plans the graceful retirement of the given attachments.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error for unknown or repeated pipes, unavailable multipath,
+    /// or a loss of coverage.
+    pub fn drain_attachments(self, pipes: &[PipeId]) -> Result<(), PipeError> {
+        self.0
+            .command(|st| st.core.drain_attachments(pipes, st.now(), |_| Ok(())))
+    }
+    /// Commits a newer local capacity and authorization policy. A replacement
+    /// authorizer applies to future calls. Set
+    /// [`crate::SessionPolicy::revoke_join_authorization`] to revoke existing
+    /// Join authorizations in the same commit.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the session closed, the revision conflicts, or
+    /// the limits exceed the initial attachment envelope.
+    pub fn set_session_policy(
+        self,
+        policy: crate::SessionPolicy,
+    ) -> Result<(), crate::SessionPolicyError> {
+        let _submitted_authorizer = policy.authorize_join.clone();
+        let (result, _retained_authorizer) = self.0.command(|st| {
+            let old = st.core.config().multipath.authorize_join.clone();
+            let result = st.core.set_session_policy(policy, st.now());
+            if result.is_ok() {
+                let revision = st.core.config().multipath.revision;
+                super::capacity_change::invalidate_batches(st, revision, false, st.now());
+                st.notify_capacity_change();
+            }
+            (result, old)
+        });
+        result
+    }
+}
+
+impl<D: Driver> Tuning<'_, D> {
+    /// Sets the default scheduling policy of new stream data.
+    pub fn set_scheduler(self, direction: crate::Direction, policy: Scheduler) {
+        self.0
+            .command(|st| st.core.set_scheduler(direction, policy));
+    }
+    /// The default scheduling policy of new stream data: the
+    /// configured one or the last [`set_scheduler`](Self::set_scheduler).
+    pub fn scheduler(self, direction: crate::Direction) -> Scheduler {
+        self.0.conn.lock().core.scheduler(direction)
+    }
+    /// The session's liveness settings in effect.
+    pub fn liveness(self) -> core::Liveness {
+        self.0.conn.lock().core.config().scheduling.liveness
+    }
+    /// Replaces the session's liveness settings as a whole; invalid ones
+    /// change nothing. The timers are rearmed at once. A pipe's own
+    /// settings keep winning. Nothing is sent.
+    pub fn set_liveness(self, liveness: &core::Liveness) -> Result<(), crate::InvalidConfig> {
+        self.0.command(|st| st.core.set_liveness(liveness))
+    }
+    /// Raises the number of bidirectional and of unidirectional streams
+    /// the peer may have open, and sends the credit. The credit only
+    /// grows: 0 raises nothing. [`MAX_STREAM_CREDIT`](crate::MAX_STREAM_CREDIT)
+    /// is the encoding limit. Both values must fit the memory budget
+    /// before either is raised.
+    pub fn raise_incoming_streams(self, bidi: u64, uni: u64) -> Result<(), crate::InvalidConfig> {
+        self.0
+            .command(|st| st.core.raise_incoming_streams(bidi, uni))
+    }
+}
+
+impl<D: Driver> Observation<'_, D> {
+    /// Sets the quality band of the session's outbound pipes that have
+    /// none of their own (`None`: none), pipe 0 of a session without
+    /// multipath included: [`SessionEvent::PipeQualityChanged`](crate::SessionEvent::PipeQualityChanged) reports a pipe
+    /// whose smoothed RTT or delivery rate leaves the band around its last
+    /// report. Off until set, and free then; it never
+    /// influences scheduling. The rate of a session without multipath
+    /// needs pipe acknowledgement. A band that is not
+    /// [valid](QualityBand::validate) changes nothing:
+    /// [`PipeError::InvalidOptions`].
+    pub fn set_quality_band(self, band: Option<QualityBand>) -> Result<(), PipeError> {
+        self.0.command(|st| st.core.set_quality_band(band))
+    }
+    /// Sets the floor under the session's outbound capacity, the sum of
+    /// the delivery rates of the usable non-standby outbound pipes (`None`:
+    /// none): [`SessionEvent::CapacityBelow`](crate::SessionEvent::CapacityBelow) once when it falls below the
+    /// floor, at once if it is below when set, and
+    /// [`SessionEvent::CapacityRestored`](crate::SessionEvent::CapacityRestored) once when it rises to the floor
+    /// times its ratio again. zmux only reports; the
+    /// application decides, for example to dial another pipe. A floor
+    /// that is not [valid](CapacityFloor::validate) changes
+    /// nothing: [`PipeError::InvalidOptions`].
+    pub fn set_capacity_floor(self, floor: Option<CapacityFloor>) -> Result<(), PipeError> {
+        self.0.command(|st| st.core.set_capacity_floor(floor))
+    }
+    /// The session's quality band, as [`set_quality_band`](Self::set_quality_band)
+    /// set it; `None`: none.
+    pub fn quality_band(self) -> Option<QualityBand> {
+        self.0.conn.lock().core.quality_band()
+    }
+    /// The floor under the session's outbound capacity, as
+    /// [`set_capacity_floor`](Self::set_capacity_floor) set it; `None`: none.
+    pub fn capacity_floor(self) -> Option<CapacityFloor> {
+        self.0.conn.lock().core.capacity_floor()
+    }
+    /// The statistics of every pipe, in one critical
+    /// section.
+    pub fn pipe_stats(self) -> Vec<PipeStats> {
+        let mut refreshes = Vec::new();
+        let pipes = {
+            let mut st = self.0.conn.lock();
+            let now = st.now();
+            st.core.tick(now);
+            let mut pipes = st.core.pipes();
+            let bootstrap = st.bootstrap.upgrade();
+            for stats in &mut pipes {
+                let end = st.pipe_ends.get(stats.pipe.0);
+                let cache = if stats.pipe == PipeId(0) {
+                    bootstrap
+                        .as_ref()
+                        .and_then(|attachment| attachment.sample_cache())
+                        .or_else(|| end.and_then(|end| end.sample.get()))
+                } else {
+                    end.and_then(|end| end.sample.get())
+                };
+                if let Some(cache) = cache {
+                    let (sample, refresh) = cache.read(now);
+                    stats.carrier_sample = sample;
+                    stats.carrier_loss = cache.loss(now);
+                    refreshes.extend(refresh);
+                }
+            }
+            pipes
+        };
+        for refresh in refreshes {
+            refresh.submit();
+        }
+        pipes
+    }
+    /// Additional datagram outcome counters.
+    pub fn datagram_stats(self) -> crate::DatagramStats {
+        self.0.conn.lock().core.datagram_stats()
+    }
+    /// Latest arrival feedback matched to this outbound pipe and carrier mode.
+    pub fn datagram_feedback(
+        self,
+        pipe: PipeId,
+        channel: crate::DatagramChannelKind,
+    ) -> Option<crate::DatagramFeedback> {
+        let st = self.0.conn.lock();
+        st.core.datagram_feedback_at(pipe, channel, st.now())
+    }
+    /// Reportable arrivals on this live inbound pipe and carrier mode.
+    pub fn datagram_arrivals(
+        self,
+        pipe: PipeId,
+        channel: crate::DatagramChannelKind,
+    ) -> Option<crate::DatagramArrivals> {
+        self.0.conn.lock().core.datagram_arrivals(pipe, channel)
+    }
+}
+
+impl<D: Driver> Shaping<'_, D> {
+    /// Replaces the session's shaping limits; invalid ones change
+    /// nothing.
+    pub fn set_limits(self, limits: core::shaping::Limits) -> Result<(), crate::InvalidConfig> {
+        self.0.command(|st| {
+            let now = st.now();
+            st.core.tick(now);
+            st.core.set_shaping_limits(limits)
+        })
+    }
+    /// The session's shaping limits.
+    pub fn limits(self) -> core::shaping::Limits {
+        self.0.conn.lock().core.shaping_limits()
+    }
+    /// Installs `factory` on every outbound pipe of the session, those
+    /// joined later included, replacing earlier shapers (a pipe's own
+    /// from [`Pipe::set_shaper`](crate::Pipe#method.set_shaper)
+    /// included); `None` disables shaping until a factory is installed
+    /// again: every account freezes, the local ones included, and
+    /// handshakes and peer quality reports are not shaped. When installing
+    /// a factory, `budget` is asked once for this session's budget under its
+    /// shaping limits; `None`: the built-in budget. The accounts
+    /// continue by name.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error when the sampled budget is invalid for the session.
+    pub fn set_shaper(
+        self,
+        factory: Option<Arc<dyn core::shaping::Factory>>,
+        budget: Option<core::shaping::ShapingBudget>,
+    ) -> Result<(), crate::InvalidConfig> {
+        let b = budget
+            .filter(|_| factory.is_some())
+            .map(|supplier| supplier.ask())
+            .transpose()?
+            .unwrap_or_default();
+        self.0.command(|st| {
+            let now = st.now();
+            st.core.tick(now);
+            st.core.set_shaper_budgeted(factory, b)
+        })
+    }
+    /// The session's shaping readings.
+    pub fn meters(self) -> core::shaping::Meters {
+        {
+            let state = self.0.conn.lock();
+            state.core.shaping_meters_at(state.now())
+        }
+    }
+    /// The shaping counters.
+    pub fn stats(self) -> core::shaping::Stats {
+        let mut state = self.0.conn.lock();
+        let now = state.now();
+        state.core.tick(now);
+        state.core.shaping_stats()
+    }
+    /// The budget in force for the direction the session sends: the
+    /// configured one, or the built-in one; `None` while shaping is
+    /// disabled ([`Self::set_shaper`] with no factory).
+    #[must_use]
+    pub fn budget(self) -> Option<core::shaping::Budget> {
+        self.0.conn.lock().core.shaping_budget()
+    }
+    /// The factory shaping every outbound pipe, the configured one or the
+    /// last [`set_shaper`](Self::set_shaper); `None`: no shaping.
+    pub fn shaper(self) -> Option<Arc<dyn core::shaping::Factory>> {
+        self.0.conn.lock().core.shaper()
+    }
+}
+
+impl<D: Driver> Security<'_, D> {
+    /// Ticket ID verified by bound presentation on the accepted bootstrap
+    /// carrier (the uplink of a split bootstrap). An unbound presentation
+    /// supplies no principal.
+    #[must_use]
+    pub fn bound_prefix_principal(self) -> Option<[u8; 16]> {
+        self.0.conn.lock().bound_prefix
+    }
+    /// Ends [`EarlyData::hold_first_flight`](crate::EarlyData::hold_first_flight):
+    /// everything queued so far is built into records and written to the
+    /// bootstrap carrier in one write, as far as one batch holds it.
+    /// Calls after the first, and on a session without the hold, do
+    /// nothing. It never blocks.
+    pub fn release_first_flight(self) {
+        self.0.command(|st| {
+            st.core.release_first_flight(st.now());
+        });
+    }
+    /// Supplies the deferred pre-shared key
+    /// ([`PipeAuth#structfield.deferred_psk`](crate::PipeAuth#structfield.deferred_psk)), of at
+    /// least 16 bytes; only once. After establishment it derives the
+    /// join keys and releases the peer's held joins. Fails with
+    /// [`PipeError::InvalidArgument`],
+    /// [`PipeError::JoinSecretSet`] or
+    /// [`PipeError::NotNegotiated`].
+    pub fn set_join_secret(self, psk: &[u8]) -> Result<(), PipeError> {
+        self.0.command(|st| st.core.set_join_secret(psk))
+    }
+    /// Exports keying material from the innermost end-to-end handshake
+    /// of the bootstrap carrier (RFC 5705, RFC 8446 Section 7.5): a split
+    /// bootstrap of two connections gives the uplink's value followed by
+    /// the downlink's, `2 * length` bytes. Labels of zmux's own
+    /// (`EXPORTER-zmux-`) are refused. Both ends obtain the same value.
+    pub fn export_keying_material(
+        self,
+        label: &str,
+        context: &[u8],
+        length: usize,
+    ) -> Result<Vec<u8>, crate::proto::exporter::ExportError> {
+        // Outside the lock: the carrier's exporter is the host's code.
+        let exporter = self.0.conn.lock().boot_exporter.clone();
+        CarrierExporter::export_for_host(exporter.as_deref(), label, context, length)
+    }
+    /// The 32-byte value that identifies this session, the same at both
+    /// ends, for an application's authentication transcript. It is
+    /// public, not a secret. `None` before establishment and without
+    /// multipath, whose parameter carries the nonces.
+    pub fn session_binding(self) -> Option<[u8; 32]> {
+        self.0.conn.lock().core.session_binding()
+    }
+    /// States that the host has proven pipe 0 end to end: a first pipe outside the
+    /// secure carrier has no join keys until then. It sends nothing; a false
+    /// declaration cannot be caught here.
+    pub fn declare_end_to_end(self) {
+        self.0.command(|st| st.core.declare_end_to_end());
+    }
+    /// Starts a session epoch exchange as soon as this end is Stable: the session
+    /// secret, the join keys and the Session Locators advance. Never waits.
+    pub fn advance_epoch(self) -> Result<(), PipeError> {
+        self.0.command(|st| st.core.advance_epoch(st.now()))
+    }
+    /// The session epoch new local joins use: it rises once this end switches to a
+    /// committed epoch. `None` outside a multipath session.
+    pub fn epoch(self) -> Option<u64> {
+        self.0.conn.lock().core.epoch()
+    }
+}
+
+impl<D: Driver> PipeAdapter<'_, D> {
+    /// Publishes final outcomes attributed by a provider to original datagrams on this path.
+    ///
+    /// # Errors
+    /// Returns [`crate::DatagramLossSourceExpired`] if this path now has a different identity
+    /// and the sample still uses the previous source generation.
+    pub fn report_datagram_loss(
+        self,
+        channel: crate::DatagramChannelKind,
+        sample: crate::DatagramLossSample,
+    ) -> Result<bool, crate::DatagramLossSourceExpired> {
+        self.0.conn.command(|st| {
+            st.core
+                .report_datagram_loss(self.0.id, channel, sample, st.now())
+        })
+    }
+    /// Replaces the provider source of this pipe's outgoing datagram
+    /// evidence for one carrier mode: the generation that
+    /// [`DatagramLossSample::source_generation`](crate::DatagramLossSample)
+    /// reports through [`PipeAdapter::report_datagram_loss`].
+    /// `generation` must be strictly higher than the current one. The
+    /// path's loss and timing evidence are cleared, also when the first
+    /// source is installed, and the first sample of the new generation is
+    /// accepted whatever the time of the earlier ones. To declare the first
+    /// source and keep the evidence, report a sample with zero finalized
+    /// attempts instead.
+    ///
+    /// # Errors
+    ///
+    /// [`PipeError::NotEstablished`] before the session is established,
+    /// [`PipeError::UnknownPipe`] without a live sending direction, and
+    /// [`PipeError::InvalidArgument`] when the path keeps no datagram
+    /// evidence (no same-family peer, or no native channel) or the
+    /// generation is not strictly higher.
+    pub fn set_datagram_source_generation(
+        self,
+        channel: crate::DatagramChannelKind,
+        generation: u64,
+    ) -> Result<(), PipeError> {
+        self.0.conn.command(|state| {
+            let now = state.now();
+            state
+                .core
+                .set_datagram_source_generation(self.0.id, channel, generation, now)
+        })
+    }
+    /// Applies physical failure evidence from the registered carrier adapter.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error for unknown attachments, a mismatched connection
+    /// identity, or a retry delay the session clock cannot represent.
+    pub fn report_carrier_failure(
+        self,
+        report: crate::adapter::CarrierFailureReport,
+    ) -> Result<bool, PipeError> {
+        self.0.conn.command(|state| {
+            let now = state.now();
+            state.core.report_carrier_failure(self.0.id, report, now)
+        })
+    }
+}

@@ -1,6 +1,6 @@
 [package]
 name = "zmux-http-head"
-version = "1.4.6"
+version = "1.4.7"
 edition = "2024"
 rust-version = "1.95"
 license = "Apache-2.0"
@@ -9,7 +9,7 @@ repository = "https://github.com/zmuxio/zmux-rs"
 
 [dependencies]
 http = "1.6.0"
-zmux = { version = "1.4.6", path = "../.." }
+zmux = { version = "1.4.7", path = "../.." }
 
 [lints]
 workspace = true

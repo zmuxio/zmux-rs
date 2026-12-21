@@ -591,7 +591,7 @@ impl std::error::Error for TakeoverReturned {}
 /// The fallback's future is the call: it runs on a task of its own, from
 /// the admission to its completion, at every entry point. Nothing the entry
 /// does (the listener's close, the setup bound of
-/// [`Listener::serve_connections`](crate::Listener::serve_connections), a
+/// [`adapter::ListenerAdapter::serve_connections`](crate::adapter::ListenerAdapter::serve_connections), a
 /// cancelled HTTP request) cancels it. When it completes, the adapter
 /// closes what it holds of the carrier beside its parts (the QUIC
 /// connection of a stream, the WebTransport session, the HTTP request of a
@@ -599,6 +599,20 @@ impl std::error::Error for TakeoverReturned {}
 /// host called [`Takeover::detach`] in the future: all of it is then the
 /// host's, to serve on any task after the future completed and to close
 /// once done.
+///
+/// ```no_run
+/// use zmux::{Fallback, Takeover};
+///
+/// let fallback = Fallback::new(|takeover: Takeover| async move {
+///     if takeover.detach().is_ok() {
+///         let pipe = takeover.into_pipe();
+///         tokio::spawn(async move {
+///             let _stream = pipe.into_stream(); // replay first, then the carrier
+///         });
+///     }
+/// });
+/// # let _ = fallback;
+/// ```
 pub struct Takeover(Box<TakeoverParts>);
 
 struct TakeoverParts {
@@ -1170,6 +1184,10 @@ mod tests {
     /// A carrier with every capability a host can declare.
     fn capable(io: PipeIo) -> PipeIo {
         let conn = Arc::new(());
+        let mut payer =
+            crate::shaping::HandshakePayer::new(None, &crate::shaping::Limits::default());
+        assert!(payer.pay(None, 20, 3, Duration::ZERO));
+        let receipts = payer.into_receipts();
         io.with_abort(|| {})
             .with_exporter(|_, _, out| {
                 out.fill(7);
@@ -1180,16 +1198,7 @@ mod tests {
             .with_variant("v")
             .with_terminated_tls(|| Some(crate::TlsState::new(Some(b"h2".to_vec()), None)))
             .with_unsent(|| Some(1))
-            .with_establish_receipts([
-                Some(crate::shaping::EstablishReceipt {
-                    at: Instant::now(),
-                    baseline: 20,
-                    charge: None,
-                    extra: 3,
-                    delay: Duration::ZERO,
-                }),
-                None,
-            ])
+            .with_establish_receipts(receipts)
             .with_write_overhead(4)
             .with_max_record(16_384)
             .unwrap()
@@ -1198,7 +1207,7 @@ mod tests {
             .with_admitted(Arc::new(5u8))
             .with_low_water()
             .with_partial_reads()
-            .with_carrier_conn(super::super::lanes::CarrierConnId::new(&conn))
+            .with_carrier_conn(crate::CarrierConnId::new(&conn))
             .with_lanes(true)
             .with_connection_memory(6)
             .with_taken(|| {})
@@ -1262,10 +1271,7 @@ mod tests {
         assert_eq!(variant.as_deref(), Some("v"));
         assert_eq!(prefix, replay);
         assert!(unsent.is_some());
-        assert_eq!(
-            (establish_receipts[0].unwrap().extra, write_overhead),
-            (3, 4)
-        );
+        assert_eq!((establish_receipts[0].extra(), write_overhead), (3, 4));
         assert_eq!(max_record, Some(16_384));
         assert!(secure && low_water && partial_reads && reports_failure);
         assert_eq!(first_mode, Some(crate::proto::seal::RecordMode::Bound));
@@ -1422,7 +1428,6 @@ mod tests {
     }
 
     #[tokio::test]
-    // HS-07
     async fn a_panicking_return_hook_fails_fallback_once() {
         let count = Arc::new(std::sync::atomic::AtomicUsize::new(0));
         let called = count.clone();

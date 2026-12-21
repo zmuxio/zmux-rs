@@ -7,8 +7,9 @@ use std::task::Poll;
 use std::time::Duration;
 
 use tokio::io::{AsyncReadExt, AsyncWriteExt, DuplexStream};
-use zmux::proto::frame::{Frame, PipeAck, PipeAckEntry, QxPing, QxTransportParameters, Stream};
-use zmux::proto::{Gates, varint};
+use zmux::__private::frame::Gates;
+use zmux::__private::frame::{Frame, PipeAck, PipeAckEntry, QxPing, QxTransportParameters, Stream};
+use zmux::__private::varint;
 use zmux::{
     Config, Listener, ListenerConfig, OnPipeAttached, Pipe, PipeAuth, PipeDirection, PipeError,
     PipeFailure, PipeHint, PipeId, PipeIo, PipeOptions, Session, TransportParameters,
@@ -23,14 +24,18 @@ include!("first_rtt/contract.rs");
 
 fn config() -> Config {
     let mut config = Config::default();
-    config.max_idle_timeout = None;
+    config.timeouts.max_idle_timeout = None;
     config
 }
 
 fn multipath() -> Config {
     let mut config = config();
-    config.session_policy.limits.steady_attachments = 4;
-    config.pipe_auth = PipeAuth::psk(*b"first-rtt------0123456789abcdef").with_end_to_end();
+    config.multipath.steady_attachments = 4;
+    config.multipath.pipe_auth = PipeAuth {
+        psk: Some(zmux::JoinSecret::new(*b"first-rtt------0123456789abcdef")),
+        end_to_end: true,
+        ..Default::default()
+    };
     config
 }
 
@@ -68,11 +73,11 @@ async fn read_record(peer: &mut DuplexStream) -> (Vec<u8>, u64) {
 
 async fn bootstrap() -> (Session, Pipe, DuplexStream, u64, u64) {
     let (client, mut peer) = tokio::io::duplex(8192);
-    let connect = Session::connect(PipeIo::new(client), config());
+    let connect = Session::start(PipeIo::new(client), zmux::Role::Client, config());
     let exchange = async {
         send_parameters(&mut peer).await;
         let (body, sent) = read_record(&mut peer).await;
-        let ping = zmux::proto::frame::Frames::new(&body, Gates::ALL)
+        let ping = zmux::__private::frame::Frames::new(&body, Gates::ALL)
             .map(Result::unwrap)
             .find_map(|frame| match frame {
                 Frame::QxPing(ping) => Some(ping.sequence),
@@ -121,7 +126,7 @@ async fn ack(peer: &mut DuplexStream, position: u64) {
 }
 
 async fn write_eliciting(session: &Session, peer: &mut DuplexStream, sent: &mut u64) {
-    let (mut writer, _reader) = session.open_bi().await.unwrap();
+    let (mut writer, _reader) = session.open_bi(None).await.unwrap();
     writer.write_all(b"first RTT").await.unwrap();
     loop {
         let (body, len) = read_record(peer).await;
@@ -130,7 +135,7 @@ async fn write_eliciting(session: &Session, peer: &mut DuplexStream, sent: &mut 
             ack_time: false,
             ..Gates::ALL
         };
-        if zmux::proto::frame::Frames::new(&body, gates)
+        if zmux::__private::frame::Frames::new(&body, gates)
             .map(Result::unwrap)
             .any(|frame| matches!(frame, Frame::Stream(_)))
         {
@@ -152,7 +157,7 @@ async fn first_sample_success() {
     let mut b = std::pin::pin!(pipe.wait_first_rtt());
     pending(a.as_mut()).await;
     pending(b.as_mut()).await;
-    zmux::test_hooks::publish_session_baseline_rtt(
+    zmux::__private::test_hooks::publish_session_baseline_rtt(
         &session,
         pipe.id(),
         CARRIER_RTT,
@@ -281,7 +286,7 @@ async fn listener_sessions(
     let listener = Listener::new(passive, options).unwrap();
     let (client, server) = tokio::io::duplex(1 << 16);
     let (client, admitted) = tokio::join!(
-        Session::connect(PipeIo::new(client), multipath()),
+        Session::start(PipeIo::new(client), zmux::Role::Client, multipath()),
         listener.handle_pipe(PipeIo::new(server), PipeHint::default()),
     );
     admitted.unwrap();
@@ -304,7 +309,7 @@ async fn listener_callback_is_shared_and_receive_only_is_a_direction_error() {
     assert_eq!(bootstrap.id(), PipeId::new(0));
     let (a, b) = tokio::io::duplex(1 << 16);
     let options = PipeOptions::default().with_direction(PipeDirection::Out);
-    let outgoing = client.test_begin_join(PipeIo::new(a), options).unwrap();
+    let outgoing = client.test_begin_join(PipeIo::new(a), &options).unwrap();
     let mut cross_pipe_rtt = std::pin::pin!(outgoing.wait_first_rtt());
     pending(cross_pipe_rtt.as_mut()).await;
     listener
@@ -335,8 +340,8 @@ async fn refused_join_keeps_the_result_for_provisional_handles() {
     #[cfg(zmux_dev_checkout)]
     let _ = case("refused-before-sample");
     let mut passive = multipath();
-    passive.session_policy.limits.steady_attachments = 2;
-    passive.session_policy.limits.join_headroom = 0;
+    passive.multipath.steady_attachments = 2;
+    passive.multipath.join_headroom = 0;
     let (listener, client, _server) = listener_sessions(ListenerConfig::default(), passive).await;
     let (a, b) = tokio::io::duplex(1 << 16);
     let (first, installed) = tokio::join!(
@@ -347,7 +352,7 @@ async fn refused_join_keeps_the_result_for_provisional_handles() {
     let _first = first.unwrap();
     let (a, b) = tokio::io::duplex(1 << 16);
     let pipe = client
-        .test_begin_join(PipeIo::new(a), PipeOptions::default())
+        .test_begin_join(PipeIo::new(a), &PipeOptions::default())
         .unwrap();
     let mut waiter = std::pin::pin!(pipe.wait_first_rtt());
     pending(waiter.as_mut()).await;
@@ -371,7 +376,7 @@ async fn refused_join_keeps_the_result_for_provisional_handles() {
     let _ = case("orderly-close-before-sample");
     let (a, _b) = tokio::io::duplex(1 << 16);
     let deferred = client
-        .test_begin_join(PipeIo::new(a), PipeOptions::default())
+        .test_begin_join(PipeIo::new(a), &PipeOptions::default())
         .unwrap();
     let mut before_close = std::pin::pin!(deferred.wait_first_rtt());
     pending(before_close.as_mut()).await;

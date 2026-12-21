@@ -82,7 +82,7 @@ async fn prefix_auth_token_then_session() {
         .unwrap();
     let session = tokio::time::timeout(
         LIMIT,
-        Session::connect(PipeIo::from_tcp(tcp), Config::default()),
+        Session::start(PipeIo::from_tcp(tcp), zmux::Role::Client, Config::default()),
     )
     .await
     .unwrap()
@@ -91,12 +91,12 @@ async fn prefix_auth_token_then_session() {
         .await
         .unwrap()
         .unwrap();
-    let (mut send, _recv) = session.open_bi().await.unwrap();
+    let (mut send, _recv) = session.open_bi(None).await.unwrap();
     send.write_all(b"ping").await.unwrap();
     send.finish().unwrap();
     let (_s, mut recv) = accepted.accept_bi().await.unwrap();
     assert_eq!(recv.read_to_end(16).await.unwrap(), b"ping");
-    assert_eq!(accepted.bound_prefix_principal(), None);
+    assert_eq!(accepted.security().bound_prefix_principal(), None);
     let st = listener.stats();
     assert_eq!((st.admission.accepted, st.sessions, st.rejected), (1, 1, 0));
     listener.close();
@@ -242,7 +242,7 @@ async fn an_async_decision_within_the_peek_timeout() {
     tcp.write_all(b"z").await.unwrap();
     let session = tokio::time::timeout(
         LIMIT,
-        Session::connect(PipeIo::from_tcp(tcp), Config::default()),
+        Session::start(PipeIo::from_tcp(tcp), zmux::Role::Client, Config::default()),
     )
     .await
     .unwrap()
@@ -589,7 +589,7 @@ fn a_share_below_two_is_invalid() {
 
 /// The listener's bound holds every carrier from its entry: stalls take at most half of
 /// it (beyond, `stall_overflow`); with every slot taken a new carrier evicts the stall
-/// that began first and proceeds, or is refused, counted as rejected, when none is
+/// that began first and proceeds, or is refused, counted as refused, when none is
 /// stalled. A released entry gives its slots back without counting anything.
 #[tokio::test(start_paused = true)]
 async fn the_global_bound_evicts_the_oldest_stall() {
@@ -631,7 +631,7 @@ async fn the_global_bound_evicts_the_oldest_stall() {
     tokio::time::timeout(LIMIT, sb).await.unwrap().unwrap();
     let before = listener.stats();
     assert!(enter(7).is_none());
-    assert_eq!(listener.stats().rejected, before.rejected + 1);
+    assert_eq!(listener.stats().refused, before.refused + 1);
     assert_eq!(listener.stats().peak_pending, 4);
     // Released, a slot is free again, and nothing is counted.
     c.release();
@@ -662,7 +662,7 @@ async fn accept_keeps_the_bytes_after_the_skipped_ones() {
     tcp.write_all(b"z").await.unwrap();
     let session = tokio::time::timeout(
         LIMIT,
-        Session::connect(PipeIo::from_tcp(tcp), Config::default()),
+        Session::start(PipeIo::from_tcp(tcp), zmux::Role::Client, Config::default()),
     )
     .await
     .unwrap()
@@ -706,10 +706,13 @@ async fn handle_pipe_applies_the_admission() {
     });
     let mut a = a;
     a.write_all(b"z").await.unwrap();
-    let session = tokio::time::timeout(LIMIT, Session::connect(PipeIo::new(a), Config::default()))
-        .await
-        .unwrap()
-        .unwrap();
+    let session = tokio::time::timeout(
+        LIMIT,
+        Session::start(PipeIo::new(a), zmux::Role::Client, Config::default()),
+    )
+    .await
+    .unwrap()
+    .unwrap();
     assert_eq!(rx.recv().await.unwrap(), (Some(source), Some(peer)));
     assert!(listener.accept().await.is_some());
     drop(session);
@@ -740,7 +743,7 @@ async fn no_admission_counts_nothing() {
     let tcp = TcpStream::connect(addr).await.unwrap();
     let session = tokio::time::timeout(
         LIMIT,
-        Session::connect(PipeIo::from_tcp(tcp), Config::default()),
+        Session::start(PipeIo::from_tcp(tcp), zmux::Role::Client, Config::default()),
     )
     .await
     .unwrap()
@@ -781,7 +784,7 @@ async fn more_reads_on_in_the_serve_loop() {
     tcp.write_all(b"ken").await.unwrap();
     let session = tokio::time::timeout(
         LIMIT,
-        Session::connect(PipeIo::from_tcp(tcp), Config::default()),
+        Session::start(PipeIo::from_tcp(tcp), zmux::Role::Client, Config::default()),
     )
     .await
     .unwrap()
@@ -790,7 +793,7 @@ async fn more_reads_on_in_the_serve_loop() {
         .await
         .unwrap()
         .unwrap();
-    let (mut send, _recv) = session.open_bi().await.unwrap();
+    let (mut send, _recv) = session.open_bi(None).await.unwrap();
     send.write_all(b"ping").await.unwrap();
     send.finish().unwrap();
     let (_s, mut recv) = accepted.accept_bi().await.unwrap();
@@ -857,7 +860,8 @@ fn join_prefix_reads_the_hello_head() {
 /// prefix token: the listener resolves the exporter before the decision.
 #[tokio::test]
 async fn a_bound_token_with_a_later_exporter_is_admitted() {
-    use zmux::{CarrierCredential, CarrierExporter};
+    use zmux::CarrierCredential;
+    use zmux::adapter::CarrierExporter;
     let secret = |label: &str, out: &mut [u8]| {
         for (i, b) in out.iter_mut().enumerate() {
             *b = u8::try_from(i % 251).unwrap() ^ label.as_bytes()[0];
@@ -912,7 +916,6 @@ async fn a_bound_token_with_a_later_exporter_is_admitted() {
 }
 
 #[tokio::test(start_paused = true)]
-// HS-18
 async fn handle_pipe_returns_when_admission_owns_the_stall() {
     for verdict in [AdmissionVerdict::Stall, AdmissionVerdict::takeover()] {
         let duration = Duration::from_secs(30);
@@ -944,7 +947,6 @@ async fn handle_pipe_returns_when_admission_owns_the_stall() {
 }
 
 #[tokio::test]
-// HS-07
 async fn a_panicking_adapter_callback_settles_its_entry_once() {
     let listener = Listener::new(Config::default(), ListenerConfig::default()).unwrap();
     let peer = (std::net::Ipv4Addr::LOCALHOST, 0).into();
@@ -1022,10 +1024,14 @@ async fn withdrawal_arbitrates_publication_without_dropping_the_future() {
         None,
     );
     let handling = tokio::spawn(setup);
-    let client = tokio::spawn(Session::connect(PipeIo::new(client), Config::default()));
+    let client = tokio::spawn(Session::start(
+        PipeIo::new(client),
+        zmux::Role::Client,
+        Config::default(),
+    ));
     tokio::time::timeout(LIMIT, async {
         arrived.notified().await;
-        // HS-02a. Withdrawal wins before publication.
+        // Withdrawal wins before publication.
         assert!(gate.cancel());
         release.notify_one();
         assert_eq!(handling.await.unwrap(), Err(HandleError::Refused));
@@ -1037,7 +1043,6 @@ async fn withdrawal_arbitrates_publication_without_dropping_the_future() {
 }
 
 #[tokio::test]
-// HS-10, HS-11
 async fn fallback_completion_is_the_setup_result() {
     for panics in [false, true] {
         let callback = Fallback::new(move |_| async move {
@@ -1066,7 +1071,6 @@ async fn fallback_completion_is_the_setup_result() {
 }
 
 #[tokio::test]
-// HS-03
 async fn stop_before_fallback_claim() {
     for fallback in [true, false] {
         let owner = Arc::new(std::sync::OnceLock::<Listener>::new());
@@ -1105,7 +1109,6 @@ async fn stop_before_fallback_claim() {
 }
 
 #[tokio::test]
-// HS-17
 async fn a_refused_outer_upgrade_cannot_hand_off_to_a_stopped_listener() {
     let called = Arc::new(std::sync::atomic::AtomicBool::new(false));
     let flag = called.clone();
@@ -1133,10 +1136,9 @@ async fn a_refused_outer_upgrade_cannot_hand_off_to_a_stopped_listener() {
     assert_eq!(peer.read(&mut [0]).await.unwrap(), 0);
 }
 
-// HS-55. An external admission worker can still be unwinding after its
+// An external admission worker can still be unwinding after its
 // answer times out. It owns the same reservation until its actual exit.
 #[tokio::test(start_paused = true)]
-// HS-55
 async fn timed_out_decision_keeps_capacity_until_its_worker_exits() {
     struct External(tokio::sync::mpsc::UnboundedSender<Box<dyn Send + Sync>>);
     impl Decide for External {
@@ -1259,7 +1261,7 @@ async fn outer_connection_close_uses_the_fallback_receipt_once() {
     }
 }
 
-// HS-08. A host-provided handshake factory can unwind before it returns a future.
+// A host-provided handshake factory can unwind before it returns a future.
 #[tokio::test]
 async fn a_failed_handshake_factory_releases_only_its_connection() {
     let listener = Listener::new(Config::default(), ListenerConfig::default()).unwrap();
@@ -1270,30 +1272,35 @@ async fn a_failed_handshake_factory_releases_only_its_connection() {
     let first = std::sync::atomic::AtomicBool::new(true);
     let host = listener.clone();
     let serving = tokio::spawn(async move {
-        host.serve_streams(
-            || tcp.accept(),
-            move |conn| {
-                assert!(
-                    !first.swap(false, std::sync::atomic::Ordering::SeqCst),
-                    "handshake factory failed"
-                );
-                std::future::ready(Ok(conn))
-            },
-            |_| CarrierInfo::new(),
-            PipeIo::from_tcp,
-        )
-        .await;
+        host.adapter()
+            .serve_streams(
+                || tcp.accept(),
+                move |conn| {
+                    assert!(
+                        !first.swap(false, std::sync::atomic::Ordering::SeqCst),
+                        "handshake factory failed"
+                    );
+                    std::future::ready(Ok(conn))
+                },
+                |_| CarrierInfo::new(),
+                PipeIo::from_tcp,
+            )
+            .await;
     });
     let mut first = TcpStream::connect(addr).await.unwrap();
     assert_eq!(first.read(&mut [0]).await.unwrap(), 0);
     let second = TcpStream::connect(addr).await.unwrap();
     let (client, server) = tokio::join!(
-        Session::connect(PipeIo::from_tcp(second), Config::default()),
+        Session::start(
+            PipeIo::from_tcp(second),
+            zmux::Role::Client,
+            Config::default()
+        ),
         listener.accept()
     );
     let client = client.unwrap();
     let _server = server.unwrap();
-    client.ping().await.unwrap();
+    client.observation().ping().await.unwrap();
     assert_eq!(listener.stats().setup_failures, 1);
     listener.close();
     serving.await.unwrap();

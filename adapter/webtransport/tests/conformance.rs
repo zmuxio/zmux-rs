@@ -1,4 +1,4 @@
-//! The carrier contract (`zmux::test_hooks::carrier_conformance`) on pipes
+//! The carrier contract (`zmux::__private::test_hooks::carrier_conformance`) on pipes
 //! of a WebTransport session over loopback.
 #![allow(
     deprecated,
@@ -8,7 +8,7 @@
 use std::sync::Arc;
 
 use rustls::pki_types::{CertificateDer, PrivateKeyDer, PrivatePkcs8KeyDer};
-use zmux::test_hooks::carrier_conformance;
+use zmux::__private::test_hooks::carrier_conformance;
 use zmux_webtransport::{Carrier, Options, Url};
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -61,7 +61,7 @@ async fn webtransport_pipes_keep_the_carrier_contract() {
     carrier_conformance("webtransport", || {
         let (client, server) = (client.clone(), server.clone());
         async move {
-            let a = client.open_pipe().await.unwrap();
+            let a = client.open_pipe(&zmux::DialRequest::bidi()).await.unwrap();
             let b = server.accept_pipe().await.unwrap();
             (a, b, 0)
         }

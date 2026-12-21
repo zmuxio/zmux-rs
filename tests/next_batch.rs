@@ -9,11 +9,11 @@ use std::time::Duration;
 
 use bytes::Bytes;
 use core_pair::{CorePair, P0};
-use zmux::proto::frame::{Datagram, DatagramPrefix};
-use zmux::proto::payload::Flow;
-use zmux::proto::record::Framing;
-use zmux::proto::seal::join::JoinHello;
-use zmux::proto::session::{ClaimedHello, OpenedHello, PeerCarrier, PeerJoin, SessionCore};
+use zmux::__private::frame::{Datagram, DatagramPrefix};
+use zmux::__private::payload::Flow;
+use zmux::__private::record::Framing;
+use zmux::__private::seal::join::JoinHello;
+use zmux::__private::session::{ClaimedHello, OpenedHello, PeerCarrier, PeerJoin, SessionCore};
 use zmux::shaping::UnitPlan;
 use zmux::{Config, EpochPolicy, PipeAuth, PipeOptions, RecordMode};
 
@@ -29,8 +29,11 @@ fn authorization_update(
 }
 
 fn config() -> Config {
-    let mut config = Config::multipath(PipeAuth::exporter());
-    config.epoch_policy = EpochPolicy::MANUAL;
+    let mut config = Config::multipath(PipeAuth {
+        exporter: true,
+        ..Default::default()
+    });
+    config.security.epoch_policy = EpochPolicy::MANUAL;
     config
 }
 
@@ -81,7 +84,7 @@ fn verified(core: &mut SessionCore, hello: &[u8], now: std::time::Instant) -> Bo
 fn carrier(hello: &[u8]) -> PeerCarrier {
     PeerCarrier {
         setup: None,
-        sources: zmux::CarrierHalfSources::default(),
+        sources: zmux::adapter::CarrierHalfSources::default(),
         inbound: Some(BS),
         outbound: Some(BS),
         looped: false,
@@ -144,8 +147,8 @@ fn next_batch_h_join_denial_leaves_epoch_and_id_untouched() {
 
 #[test]
 fn authorization_changes_after_reply_keep_claimed_id_and_epoch() {
+    use zmux::__private::session::{ConfirmedJoin, JoinStep};
     use zmux::PipeId;
-    use zmux::proto::session::{ConfirmedJoin, JoinStep};
 
     let mut pair = epoch_pair();
     pair.a.advance_epoch(pair.now).unwrap();
@@ -164,7 +167,7 @@ fn authorization_changes_after_reply_keep_claimed_id_and_epoch() {
     else {
         panic!("expected a successful Reply");
     };
-    assert_eq!(evicted, [] as [zmux::proto::listener::CarrierId; 0]);
+    assert_eq!(evicted, [] as [zmux::__private::listener::CarrierId; 0]);
     assert_eq!(pair.b.epoch(), Some(1));
     assert_eq!(pair.b.pending_peer_joins(), 1);
     assert!(matches!(
@@ -179,7 +182,12 @@ fn authorization_changes_after_reply_keep_claimed_id_and_epoch() {
     policy.revoke_join_authorization = true;
     pair.b.set_session_policy(policy, pair.now).unwrap();
     assert!(matches!(
-        pair.b.confirm_join(*join, &carrier, pair.now),
+        pair.b.confirm_join(
+            *join,
+            &carrier,
+            &zmux::__private::session::CarrierPayment::default(),
+            pair.now
+        ),
         ConfirmedJoin::AuthorizationChanged
     ));
     assert_eq!(pair.b.pending_peer_joins(), 0);
@@ -246,7 +254,7 @@ fn next_batch_h_old_epoch_expires_during_authorization() {
     ));
     assert_eq!(pair.b.epoch(), Some(1));
 
-    let expiry = pair.now + zmux::proto::session::EPOCH_RETENTION;
+    let expiry = pair.now + zmux::__private::session::EPOCH_RETENTION;
     assert!(matches!(
         pair.b.claim_hello(
             &mut pending,
@@ -302,7 +310,7 @@ fn datagram_record(sequence: u64, flow: Flow, payload: &[u8]) -> Vec<u8> {
 #[test]
 fn next_batch_e1_duplicates_and_window_are_shared_by_records_and_native() {
     let mut config = config();
-    config.datagram_config_mut().dedup_window = 64;
+    config.datagram.dedup_window = 64;
     config.enable_datagrams = true;
     let mut pair = CorePair::new(config.clone(), config);
     for to in [&mut pair.a, &mut pair.b] {
@@ -333,8 +341,12 @@ async fn next_batch_h_rust_driver_rechecks_revocation_and_reports_denial() {
 
     tokio::time::timeout(Duration::from_secs(60), async {
         for (replace, revoke) in [(false, false), (true, false), (true, true)] {
-            let mut config = Config::multipath(PipeAuth::psk([23; 32]).with_end_to_end());
-            config.epoch_policy = EpochPolicy::MANUAL;
+            let mut config = Config::multipath(PipeAuth {
+                psk: Some(zmux::JoinSecret::new([23; 32])),
+                end_to_end: true,
+                ..Default::default()
+            });
+            config.security.epoch_policy = EpochPolicy::MANUAL;
             let listener =
                 zmux::Listener::new(config.clone(), zmux::ListenerConfig::default()).unwrap();
             let (client_io, server_io) = tokio::io::duplex(1 << 16);
@@ -344,9 +356,10 @@ async fn next_batch_h_rust_driver_rechecks_revocation_and_reports_denial() {
                     .handle_pipe(zmux::PipeIo::new(server_io), zmux::PipeHint::default())
                     .await
             });
-            let client = zmux::Session::connect(zmux::PipeIo::new(client_io), config)
-                .await
-                .unwrap();
+            let client =
+                zmux::Session::start(zmux::PipeIo::new(client_io), zmux::Role::Client, config)
+                    .await
+                    .unwrap();
             let server = listener.accept().await.unwrap();
             bootstrap.await.unwrap().unwrap();
             client.established().await.unwrap();
@@ -355,8 +368,9 @@ async fn next_batch_h_rust_driver_rechecks_revocation_and_reports_denial() {
             let (complete, verdict) = oneshot::channel();
             let gate = Mutex::new(Some((entered, verdict)));
             server
+                .membership()
                 .set_session_policy(authorization_update(
-                    server.session_policy(),
+                    server.membership().session_policy(),
                     zmux::AuthorizeJoin::new_async(move |request| {
                         let (entered, verdict) = gate.lock().unwrap().take().unwrap();
                         entered.send(request).unwrap();
@@ -366,14 +380,15 @@ async fn next_batch_h_rust_driver_rechecks_revocation_and_reports_denial() {
                 .unwrap();
             let (near, far) = tokio::io::duplex(1 << 16);
             let pipe = client
-                .test_begin_join(zmux::PipeIo::new(near), PipeOptions::new())
+                .test_begin_join(zmux::PipeIo::new(near), &PipeOptions::new())
                 .unwrap();
             let acceptor = listener.clone();
-            let mut send = zmux::CarrierHalfSource::new(zmux::CarrierKind::Streaming, None);
+            let mut send =
+                zmux::adapter::CarrierHalfSource::new(zmux::CarrierKind::Streaming, None);
             send.route = Some("from-acceptor".into());
-            let mut receive = zmux::CarrierHalfSource::new(zmux::CarrierKind::Split, None);
+            let mut receive = zmux::adapter::CarrierHalfSource::new(zmux::CarrierKind::Split, None);
             receive.route = Some("to-acceptor".into());
-            let sources = zmux::CarrierHalfSources { send, receive };
+            let sources = zmux::adapter::CarrierHalfSources { send, receive };
             let far = zmux::PipeIo::new(far).with_accounting_sources(sources.clone());
             let join =
                 tokio::spawn(
@@ -386,42 +401,53 @@ async fn next_batch_h_rust_driver_rechecks_revocation_and_reports_denial() {
             assert_eq!(request.join_epoch, 0);
             assert_eq!(request.sources, sources);
             assert_eq!(request.first_batch, zmux::JoinFirstBatch::default());
-            assert_eq!(request.auth_generation, server.capacity().auth_generation);
+            assert_eq!(
+                request.auth_generation,
+                server.membership().capacity().auth_generation
+            );
             assert_eq!(server.pipes().len(), 1);
-            let capacity = server.capacity();
+            let capacity = server.membership().capacity();
             assert_eq!(capacity.authorizing_peer_joins, 1);
             assert_eq!(capacity.pending_peer_joins, 0);
             assert_eq!(capacity.local_carriers, 2);
             if replace {
                 let mut policy = authorization_update(
-                    server.session_policy(),
+                    server.membership().session_policy(),
                     zmux::AuthorizeJoin::new(|_| false),
                 );
                 policy.revoke_join_authorization = revoke;
-                server.set_session_policy(policy.clone()).unwrap();
-                assert!(!server.session_policy().revoke_join_authorization);
+                server
+                    .membership()
+                    .set_session_policy(policy.clone())
+                    .unwrap();
+                assert!(
+                    !server
+                        .membership()
+                        .session_policy()
+                        .revoke_join_authorization
+                );
                 assert_eq!(
-                    server.capacity().auth_generation,
+                    server.membership().capacity().auth_generation,
                     request.auth_generation + u64::from(revoke)
                 );
                 assert!(matches!(
-                    server.set_session_policy(policy),
+                    server.membership().set_session_policy(policy),
                     Err(zmux::SessionPolicyError::Conflict { .. })
                 ));
                 assert_eq!(
-                    server.capacity().auth_generation,
+                    server.membership().capacity().auth_generation,
                     request.auth_generation + u64::from(revoke)
                 );
             }
             complete.send(replace).unwrap();
             if replace && !revoke {
                 join.await.unwrap().unwrap();
-                pipe.joined().await.unwrap();
+                pipe.wait_joined().await.unwrap();
 
                 // The replacement is already in effect for the next Join.
                 let (near, far) = tokio::io::duplex(1 << 16);
                 let denied = client
-                    .test_begin_join(zmux::PipeIo::new(near), PipeOptions::new())
+                    .test_begin_join(zmux::PipeIo::new(near), &PipeOptions::new())
                     .unwrap();
                 assert!(
                     listener
@@ -429,26 +455,26 @@ async fn next_batch_h_rust_driver_rechecks_revocation_and_reports_denial() {
                         .await
                         .is_err()
                 );
-                assert!(denied.joined().await.is_err());
+                assert!(denied.wait_joined().await.is_err());
                 assert_eq!(server.pipes().len(), 2);
 
-                let mut policy = server.session_policy();
+                let mut policy = server.membership().session_policy();
                 policy.revision += 1;
                 policy.revoke_join_authorization = true;
-                server.set_session_policy(policy).unwrap();
+                server.membership().set_session_policy(policy).unwrap();
                 assert_eq!(
-                    server.capacity().auth_generation,
+                    server.membership().capacity().auth_generation,
                     request.auth_generation + 1
                 );
                 assert!(pipe.closed().await.is_ok());
                 assert!(server.pipe(zmux::PipeId::new(0)).is_some());
             } else {
                 assert!(join.await.unwrap().is_err());
-                assert!(pipe.joined().await.is_err());
+                assert!(pipe.wait_joined().await.is_err());
                 assert_eq!(server.pipes().len(), 1);
             }
-            assert_eq!(server.capacity().authorizing_peer_joins, 0);
-            assert_eq!(server.epoch(), Some(0));
+            assert_eq!(server.membership().capacity().authorizing_peer_joins, 0);
+            assert_eq!(server.security().epoch(), Some(0));
         }
     })
     .await
@@ -475,8 +501,11 @@ async fn next_batch_h_attempt_completes_once_at_confirmation_or_cancellation() {
 
     tokio::time::timeout(Duration::from_hours(1), async {
         for cancel in [false, true] {
-            let mut config = Config::multipath(PipeAuth::none().with_end_to_end());
-            config.epoch_policy = EpochPolicy::MANUAL;
+            let mut config = Config::multipath(PipeAuth {
+                end_to_end: true,
+                ..Default::default()
+            });
+            config.security.epoch_policy = EpochPolicy::MANUAL;
             let listener = Listener::new(config.clone(), ListenerConfig::default()).unwrap();
 
             let (local, remote) = tokio::io::duplex(1 << 16);
@@ -486,23 +515,29 @@ async fn next_batch_h_attempt_completes_once_at_confirmation_or_cancellation() {
                     .handle_pipe(secure(remote), PipeHint::default())
                     .await
             });
-            let client = Session::connect(secure(local), config).await.unwrap();
+            let client = Session::start(secure(local), zmux::Role::Client, config)
+                .await
+                .unwrap();
             let server = listener.accept().await.unwrap();
-            client.advance_epoch().unwrap();
+            client.security().advance_epoch().unwrap();
             loop {
-                let snapshot = client.capacity();
-                if client.epoch().unwrap() > 0 {
+                let snapshot = client.membership().capacity();
+                if client.security().epoch().unwrap() > 0 {
                     break;
                 }
-                client.capacity_changed(snapshot.observed).await;
+                client
+                    .membership()
+                    .capacity_changed(snapshot.observed)
+                    .await;
             }
 
             let (entered, request) = oneshot::channel();
             let (allow, verdict) = oneshot::channel();
             let gate = Mutex::new(Some((entered, verdict)));
             server
+                .membership()
                 .set_session_policy(authorization_update(
-                    server.session_policy(),
+                    server.membership().session_policy(),
                     zmux::AuthorizeJoin::new_async(move |request| {
                         let next = gate.lock().unwrap().take();
                         async move {
@@ -516,7 +551,8 @@ async fn next_batch_h_attempt_completes_once_at_confirmation_or_cancellation() {
                     }),
                 ))
                 .unwrap();
-            let mut change = ChangeRequest::new(client.capacity(), Duration::from_secs(60));
+            let mut change =
+                ChangeRequest::new(&client.membership().capacity(), Duration::from_secs(60));
             change.min_epoch = 1;
             change.add.push(MemberSpec {
                 candidate: None,
@@ -525,7 +561,7 @@ async fn next_batch_h_attempt_completes_once_at_confirmation_or_cancellation() {
                     PipeOptions::default(),
                 )],
             });
-            let change = client.begin_change(change).unwrap();
+            let change = client.membership().begin_change(change).unwrap();
             let opener = CarrierOpener::new(move |_| {
                 let acceptor = listener.clone();
                 async move {
@@ -564,8 +600,8 @@ async fn next_batch_h_attempt_completes_once_at_confirmation_or_cancellation() {
 
 #[test]
 fn next_batch_e1_family_gate_without_family_is_plain_qmux() {
-    use zmux::proto::params::TransportParameters;
-    use zmux::proto::varint;
+    use zmux::__private::params::TransportParameters;
+    use zmux::__private::varint;
 
     let params = TransportParameters {
         zmux_goaway: true,
@@ -599,7 +635,7 @@ fn next_batch_e1_family_gate_without_family_is_plain_qmux() {
 #[cfg(feature = "test-hooks")]
 #[test]
 fn next_batch_e1_expired_hold_releases_the_sequence() {
-    use zmux::proto::frame::Dir;
+    use zmux::__private::frame::Dir;
 
     let mut config = Config::default();
     config.enable_datagrams = true;
@@ -650,8 +686,8 @@ fn next_batch_e1_expired_hold_releases_the_sequence() {
 
 #[test]
 fn next_batch_e2_equal_urgency_rotates_between_flow_heads() {
-    use zmux::proto::frame::{Dir, Frame, Gates};
-    use zmux::proto::record::{Event, RecordReader};
+    use zmux::__private::frame::{Dir, Frame, Gates};
+    use zmux::__private::record::{Event, RecordReader};
 
     let mut config = Config::default();
     config.enable_datagrams = true;
@@ -672,7 +708,14 @@ fn next_batch_e2_equal_urgency_rotates_between_flow_heads() {
     pair.a.write(short, b"x").unwrap();
     for flow in [a, a, b, b] {
         pair.a
-            .send_stream_datagram(flow, 0, Bytes::from_static(b"payload"), true, pair.now)
+            .try_send_stream_datagram(
+                flow,
+                0,
+                Bytes::from_static(b"payload"),
+                zmux::DatagramSendOptions::default(),
+                true,
+                pair.now,
+            )
             .unwrap();
     }
     let mut observed = Vec::new();
@@ -706,8 +749,8 @@ fn next_batch_e2_equal_urgency_rotates_between_flow_heads() {
 
 #[test]
 fn next_batch_e2_priority_is_shared_by_reliable_and_datagram_data() {
-    use zmux::proto::frame::{Dir, Frame, Gates, Priority};
-    use zmux::proto::record::{Event, RecordReader};
+    use zmux::__private::frame::{Dir, Frame, Gates, Priority};
+    use zmux::__private::record::{Event, RecordReader};
 
     let mut config = Config::default();
     config.enable_datagrams = true;
@@ -726,7 +769,12 @@ fn next_batch_e2_priority_is_shared_by_reliable_and_datagram_data() {
             },
             |pair: &mut CorePair| {
                 pair.a
-                    .send_datagram(Bytes::from_static(b"udp"), true, pair.now)
+                    .try_send_datagram(
+                        Bytes::from_static(b"udp"),
+                        zmux::DatagramSendOptions::default(),
+                        true,
+                        pair.now,
+                    )
                     .unwrap();
             },
         );
@@ -757,12 +805,15 @@ fn next_batch_e3_copies_keep_sequence_and_obey_budget_and_fate() {
     use std::num::{NonZeroU8, NonZeroU64};
     use zmux::{Change, DatagramCopyPolicy, DatagramSendOptions, PipeId};
 
-    let mut cfg =
-        Config::multipath(PipeAuth::psk(*b"0123456789abcdef0123456789abcdef").with_end_to_end());
+    let mut cfg = Config::multipath(PipeAuth {
+        psk: Some(zmux::JoinSecret::new(*b"0123456789abcdef0123456789abcdef")),
+        end_to_end: true,
+        ..Default::default()
+    });
     cfg.enable_datagrams = true;
-    cfg.probation = None;
-    cfg.epoch_policy = EpochPolicy::MANUAL;
-    cfg.datagram_config_mut().replica_percent = 50;
+    cfg.scheduling.probation = None;
+    cfg.security.epoch_policy = EpochPolicy::MANUAL;
+    cfg.datagram.copy_budget_percent = 50;
     let mut net = mp_net::MpNet::<(), ()>::new(cfg.clone(), cfg, ());
     net.ends[mp_net::A].set_locator(b"a").unwrap();
     net.ends[mp_net::B].set_locator(b"b").unwrap();
@@ -784,7 +835,7 @@ fn next_batch_e3_copies_keep_sequence_and_obey_budget_and_fate() {
     let main = PipeId::new(0);
     let alternate = PipeId::new(alternate);
     let send = |core: &mut SessionCore, now, payload: &'static [u8], options| {
-        core.send_datagram_with(Bytes::from_static(payload), options, true, now)
+        core.try_send_datagram(Bytes::from_static(payload), options, true, now)
             .unwrap();
     };
 
@@ -802,7 +853,13 @@ fn next_batch_e3_copies_keep_sequence_and_obey_budget_and_fate() {
     assert_eq!(stats.drops, zmux::DatagramDrops::default());
     for (pipe, domain) in [(main, 1), (alternate, 2)] {
         net.ends[mp_net::A]
-            .set_pipe_replica_domain(pipe, NonZeroU64::new(domain))
+            .update_pipe(
+                pipe,
+                &zmux::PipeUpdate {
+                    replica_domain: Change::Set(NonZeroU64::new(domain).unwrap()),
+                    ..Default::default()
+                },
+            )
             .unwrap();
     }
     send(&mut net.ends[mp_net::A], net.now, b"copied16 bytes!!", copy);
@@ -859,13 +916,15 @@ fn next_batch_e3_adaptive_needs_attributed_evidence_or_urgency_and_independence(
     };
 
     for rate in [0, 20] {
-        let mut cfg = Config::multipath(
-            PipeAuth::psk(*b"0123456789abcdef0123456789abcdef").with_end_to_end(),
-        );
+        let mut cfg = Config::multipath(PipeAuth {
+            psk: Some(zmux::JoinSecret::new(*b"0123456789abcdef0123456789abcdef")),
+            end_to_end: true,
+            ..Default::default()
+        });
         cfg.enable_datagrams = true;
-        cfg.probation = None;
-        cfg.epoch_policy = EpochPolicy::MANUAL;
-        cfg.datagram_config_mut().replica_percent = rate;
+        cfg.scheduling.probation = None;
+        cfg.security.epoch_policy = EpochPolicy::MANUAL;
+        cfg.datagram.copy_budget_percent = rate;
         let mut net = mp_net::MpNet::<(), ()>::new(cfg.clone(), cfg, ());
         net.ends[mp_net::A].set_locator(b"a").unwrap();
         net.ends[mp_net::B].set_locator(b"b").unwrap();
@@ -881,7 +940,7 @@ fn next_batch_e3_adaptive_needs_attributed_evidence_or_urgency_and_independence(
         let alternate = PipeId::new(alternate);
         let send = |net: &mut mp_net::MpNet<(), ()>, urgent| {
             net.ends[mp_net::A]
-                .send_datagram_with(
+                .try_send_datagram(
                     Bytes::new(),
                     DatagramSendOptions {
                         copies: Some(DatagramCopyPolicy::Adaptive),
@@ -898,10 +957,22 @@ fn next_batch_e3_adaptive_needs_attributed_evidence_or_urgency_and_independence(
         };
         assert_eq!(send(&mut net, Some(true)), 0);
         let core = &mut net.ends[mp_net::A];
-        core.set_pipe_replica_domain(P0, NonZeroU64::new(1))
-            .unwrap();
-        core.set_pipe_replica_domain(alternate, NonZeroU64::new(2))
-            .unwrap();
+        core.update_pipe(
+            P0,
+            &zmux::PipeUpdate {
+                replica_domain: zmux::Change::Set(NonZeroU64::new(1).unwrap()),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        core.update_pipe(
+            alternate,
+            &zmux::PipeUpdate {
+                replica_domain: zmux::Change::Set(NonZeroU64::new(2).unwrap()),
+                ..Default::default()
+            },
+        )
+        .unwrap();
         assert_eq!(send(&mut net, None), 0);
         let expected = u64::from(rate != 0);
         assert_eq!(send(&mut net, Some(true)), expected);
@@ -985,7 +1056,7 @@ fn next_batch_e4_deadline_expires_without_writes_and_never_renews() {
     let start = pair.now;
     let ttl = Duration::from_millis(100);
     pair.a
-        .send_datagram_with(
+        .try_send_datagram(
             Bytes::from_static(b"stale"),
             DatagramSendOptions {
                 deadline: Some(DatagramDeadline::After(ttl)),
@@ -1000,7 +1071,12 @@ fn next_batch_e4_deadline_expires_without_writes_and_never_renews() {
 
     pair.now = start + ttl;
     pair.a
-        .send_datagram(Bytes::from_static(b"kept"), true, pair.now)
+        .try_send_datagram(
+            Bytes::from_static(b"kept"),
+            DatagramSendOptions::default(),
+            true,
+            pair.now,
+        )
         .unwrap();
     pair.pump();
     assert_eq!(
@@ -1011,36 +1087,39 @@ fn next_batch_e4_deadline_expires_without_writes_and_never_renews() {
 }
 
 #[test]
-fn invalid_and_immediate_datagram_deadlines_leave_the_stream_unopened() {
-    use zmux::proto::frame::Dir;
+fn overflowing_datagram_deadline_never_expires_and_immediate_drops_before_open() {
+    use zmux::__private::frame::Dir;
     use zmux::{DatagramDeadline, DatagramDrop, DatagramError, DatagramSendOptions};
 
     let mut config = Config::default();
     config.enable_datagrams = true;
     let mut pair = CorePair::new(config.clone(), config);
     let stream = pair.a.open(Dir::Bidi).unwrap();
-    for (ttl, invalid) in [(Duration::MAX, true), (Duration::ZERO, false)] {
+    for ttl in [Duration::ZERO, Duration::MAX] {
         let options = DatagramSendOptions {
             deadline: Some(DatagramDeadline::After(ttl)),
             ..DatagramSendOptions::default()
         };
         let result =
             pair.a
-                .send_stream_datagram_with(stream, 0, Bytes::new(), options, true, pair.now);
-        if invalid {
-            assert!(matches!(result, Err(DatagramError::InvalidOptions(_))));
-        } else {
-            assert_eq!(result, Err(DatagramError::Dropped(DatagramDrop::Deadline)));
+                .try_send_stream_datagram(stream, 0, Bytes::new(), options, true, pair.now);
+        if ttl == Duration::MAX {
+            result.unwrap();
+            break;
         }
+        assert_eq!(result, Err(DatagramError::Dropped(DatagramDrop::Deadline)));
         assert_eq!(pair.a.peek_stream_id(stream), None);
-        assert_eq!(zmux::test_hooks::datagram_send_state(&pair.a), (0, 0));
+        assert_eq!(
+            zmux::__private::test_hooks::datagram_send_state(&pair.a),
+            (0, 0)
+        );
     }
 }
 
 #[test]
 fn native_path_can_carry_exactly_one_empty_payload() {
-    use zmux::proto::frame::channel;
-    use zmux::proto::session::NativeDatagramResult;
+    use zmux::__private::frame::channel;
+    use zmux::__private::session::NativeDatagramResult;
     use zmux::{DatagramCarrier, DatagramSendOptions};
 
     let mut config = Config::default();
@@ -1063,7 +1142,7 @@ fn native_path_can_carry_exactly_one_empty_payload() {
     assert_eq!(path.native_payload, Some(0));
     assert_eq!(path.native_room, Some(0));
     pair.a
-        .send_datagram_with(
+        .try_send_datagram(
             Bytes::new(),
             DatagramSendOptions {
                 carrier: Some(DatagramCarrier::RequireNative),
@@ -1088,13 +1167,18 @@ fn native_path_can_carry_exactly_one_empty_payload() {
 
 #[test]
 fn next_batch_e5_reports_arrival_once_and_does_not_elicit_ack() {
-    use zmux::proto::frame::{DatagramAck, DatagramChannelKind, Frame, Gates};
+    use zmux::__private::frame::{DatagramAck, DatagramChannelKind, Frame, Gates};
 
     let mut config = Config::default();
     config.enable_datagrams = true;
     let mut pair = CorePair::new(config.clone(), config);
     pair.a
-        .send_datagram(Bytes::from_static(b"payload"), true, pair.now)
+        .try_send_datagram(
+            Bytes::from_static(b"payload"),
+            zmux::DatagramSendOptions::default(),
+            true,
+            pair.now,
+        )
         .unwrap();
     let sent_at = pair.now;
     pair.a.poll_transmit(P0, sent_at, &mut pair.out);
@@ -1181,14 +1265,19 @@ fn next_batch_h_blocking_driver_rejects_a_superseded_policy() {
         })
     }
 
-    let config = Config::multipath(PipeAuth::psk([37; 32]).with_end_to_end());
+    let config = Config::multipath(PipeAuth {
+        psk: Some(zmux::JoinSecret::new([37; 32])),
+        end_to_end: true,
+        ..Default::default()
+    });
     let listener =
         blocking::Listener::new(config.clone(), zmux::ListenerConfig::default(), None).unwrap();
     let (near, far) = UnixStream::pair().unwrap();
     let acceptor = listener.clone();
-    let bootstrap =
-        std::thread::spawn(move || acceptor.handle_pipe(pipe(far), blocking::PipeHint::default()));
-    let client = blocking::Session::connect(pipe(near), config).unwrap();
+    let bootstrap = std::thread::spawn(move || {
+        acceptor.handle_pipe(pipe(far), blocking::adapter::PipeHint::default())
+    });
+    let client = blocking::Session::start(pipe(near), zmux::Role::Client, config).unwrap();
     let server = listener.accept().unwrap();
     bootstrap.join().unwrap().unwrap();
 
@@ -1196,8 +1285,9 @@ fn next_batch_h_blocking_driver_rejects_a_superseded_policy() {
     let (complete, verdict) = mpsc::channel();
     let gate = Mutex::new(verdict);
     server
+        .membership()
         .set_session_policy(authorization_update(
-            server.session_policy(),
+            server.membership().session_policy(),
             zmux::AuthorizeJoin::new(move |join| {
                 entered.send(join).unwrap();
                 gate.lock()
@@ -1212,8 +1302,9 @@ fn next_batch_h_blocking_driver_rejects_a_superseded_policy() {
     let joiner =
         std::thread::spawn(move || client.add_pipe(pipe(near), PipeOptions::new()).map(|_| ()));
     let acceptor = listener.clone();
-    let accepting =
-        std::thread::spawn(move || acceptor.handle_pipe(pipe(far), blocking::PipeHint::default()));
+    let accepting = std::thread::spawn(move || {
+        acceptor.handle_pipe(pipe(far), blocking::adapter::PipeHint::default())
+    });
     assert_eq!(
         request
             .recv_timeout(Duration::from_secs(60))
@@ -1221,14 +1312,14 @@ fn next_batch_h_blocking_driver_rejects_a_superseded_policy() {
             .record_mode,
         RecordMode::Sealed
     );
-    let mut policy = server.session_policy();
+    let mut policy = server.membership().session_policy();
     policy.revision += 1;
     policy.revoke_join_authorization = true;
-    server.set_session_policy(policy).unwrap();
+    server.membership().set_session_policy(policy).unwrap();
     complete.send(true).unwrap();
     assert!(accepting.join().unwrap().is_err());
     assert!(joiner.join().unwrap().is_err());
-    assert_eq!(server.epoch(), Some(0));
+    assert_eq!(server.security().epoch(), Some(0));
     assert_eq!(server.pipes().len(), 1);
 }
 
@@ -1246,7 +1337,7 @@ fn next_batch_f_an_idle_writer_still_arms_the_datagram_deadline() {
     pair.pump();
     let deadline = pair.now + Duration::from_millis(1);
     pair.a
-        .send_datagram_with(
+        .try_send_datagram(
             Bytes::from_static(b"wait for native"),
             DatagramSendOptions {
                 deadline: Some(DatagramDeadline::At(deadline)),
@@ -1266,12 +1357,15 @@ fn next_batch_f_an_idle_writer_still_arms_the_datagram_deadline() {
 
 #[test]
 fn next_batch_f_retirement_waits_for_carrier_write_shutdown() {
-    use zmux::proto::session::{DirectionState, OutboundState};
+    use zmux::__private::session::{DirectionState, OutboundState};
     use zmux::{PipeHalf, PipeId};
 
-    let mut cfg =
-        Config::multipath(PipeAuth::psk(*b"0123456789abcdef0123456789abcdef").with_end_to_end());
-    cfg.probation = None;
+    let mut cfg = Config::multipath(PipeAuth {
+        psk: Some(zmux::JoinSecret::new(*b"0123456789abcdef0123456789abcdef")),
+        end_to_end: true,
+        ..Default::default()
+    });
+    cfg.scheduling.probation = None;
     let mut net = mp_net::MpNet::<(), ()>::new(cfg.clone(), cfg, ());
     net.ends[mp_net::A].set_locator(b"a").unwrap();
     net.ends[mp_net::B].set_locator(b"b").unwrap();
@@ -1320,17 +1414,20 @@ fn next_batch_f_retirement_waits_for_carrier_write_shutdown() {
 #[test]
 fn bound_setup_waits_for_redundant_reliable_ack() {
     use mp_net::{A, B, MpNet};
-    use zmux::proto::frame::channel;
-    use zmux::test_hooks::core_reliable_setup_end;
+    use zmux::__private::frame::channel;
+    use zmux::__private::test_hooks::core_reliable_setup_end;
 
-    let mut config =
-        Config::multipath(PipeAuth::psk(*b"0123456789abcdef0123456789abcdef").with_end_to_end());
+    let mut config = Config::multipath(PipeAuth {
+        psk: Some(zmux::JoinSecret::new(*b"0123456789abcdef0123456789abcdef")),
+        end_to_end: true,
+        ..Default::default()
+    });
     config.enable_datagrams = true;
-    config.probation = None;
-    config.epoch_policy = EpochPolicy::MANUAL;
-    config.liveness.probe_interval = None;
-    config.liveness.keep_alive_period = None;
-    config.liveness.standby_probe = None;
+    config.scheduling.probation = None;
+    config.security.epoch_policy = EpochPolicy::MANUAL;
+    config.scheduling.liveness.probe_interval = None;
+    config.scheduling.liveness.keep_alive_period = None;
+    config.scheduling.liveness.standby_probe = None;
     config.test_hooks().unpaced = true;
     let mut net = MpNet::<(), ()>::new(config.clone(), config, ());
     net.ends[A].set_locator(b"setup-a").unwrap();
@@ -1353,7 +1450,7 @@ fn bound_setup_waits_for_redundant_reliable_ack() {
         core.flush(key).unwrap();
     }
     net.step(usize::MAX);
-    net.advance(zmux::proto::params::DEFAULT_MAX_ACK_DELAY_MS);
+    net.advance(zmux::__private::params::DEFAULT_MAX_ACK_DELAY_MS);
     net.step(usize::MAX);
 
     let sent = |net: &MpNet<(), ()>, pipe| net.ends[B].pipe_info(pipe).unwrap().bytes_sent;
@@ -1412,20 +1509,22 @@ fn bound_setup_waits_for_redundant_reliable_ack() {
 #[test]
 fn g4_a_native_replica_keeps_its_copy_queue_charge_until_completion() {
     use std::num::NonZeroU8;
-    use zmux::proto::session::NativeDatagramResult;
+    use zmux::__private::session::NativeDatagramResult;
     use zmux::{Change, DatagramCopyPolicy, DatagramSendOptions, PipeId};
 
     // The native original holds one entry and 4 bytes while its copy is
     // planned: room for exactly one copy beside it.
     for (packet_limit, byte_limit) in [(2, 512), (64, 8)] {
-        let mut cfg = Config::multipath(
-            PipeAuth::psk(*b"0123456789abcdef0123456789abcdef").with_end_to_end(),
-        );
+        let mut cfg = Config::multipath(PipeAuth {
+            psk: Some(zmux::JoinSecret::new(*b"0123456789abcdef0123456789abcdef")),
+            end_to_end: true,
+            ..Default::default()
+        });
         cfg.enable_datagrams = true;
-        cfg.probation = None;
-        cfg.epoch_policy = EpochPolicy::MANUAL;
-        cfg.datagram_send_queue = packet_limit;
-        cfg.datagram_send_bytes = std::num::NonZeroUsize::new(byte_limit).unwrap();
+        cfg.scheduling.probation = None;
+        cfg.security.epoch_policy = EpochPolicy::MANUAL;
+        cfg.datagram.send_queue = packet_limit;
+        cfg.datagram.send_bytes = std::num::NonZeroUsize::new(byte_limit).unwrap();
 
         let mut net = mp_net::MpNet::<(), ()>::new(cfg.clone(), cfg, ());
         for (end, locator) in [(mp_net::A, b"a"), (mp_net::B, b"b")] {
@@ -1453,7 +1552,7 @@ fn g4_a_native_replica_keeps_its_copy_queue_charge_until_completion() {
             ..Default::default()
         };
         for attempt in 1..=3 {
-            core.send_datagram_with(Bytes::from_static(b"four"), options, true, net.now)
+            core.try_send_datagram(Bytes::from_static(b"four"), options, true, net.now)
                 .unwrap();
             assert!(core.poll_channel(P0, &mut originals, net.now));
             assert_eq!(originals.len(), 1);
@@ -1474,19 +1573,22 @@ fn g4_a_native_replica_keeps_its_copy_queue_charge_until_completion() {
     }
 }
 
-/// API Section 5.6: one `datagram_send_bytes` bound for originals and the
+/// One `datagram_send_bytes` bound for originals and the
 /// copies waiting for dispatch, not one each.
 #[test]
 fn g4_originals_and_copies_share_the_send_byte_bound() {
     use std::num::NonZeroU8;
     use zmux::{Change, DatagramCopyPolicy, DatagramSendOptions};
 
-    let mut cfg =
-        Config::multipath(PipeAuth::psk(*b"0123456789abcdef0123456789abcdef").with_end_to_end());
+    let mut cfg = Config::multipath(PipeAuth {
+        psk: Some(zmux::JoinSecret::new(*b"0123456789abcdef0123456789abcdef")),
+        end_to_end: true,
+        ..Default::default()
+    });
     cfg.enable_datagrams = true;
-    cfg.probation = None;
-    cfg.epoch_policy = EpochPolicy::MANUAL;
-    cfg.datagram_send_bytes = std::num::NonZeroUsize::new(8).unwrap();
+    cfg.scheduling.probation = None;
+    cfg.security.epoch_policy = EpochPolicy::MANUAL;
+    cfg.datagram.send_bytes = std::num::NonZeroUsize::new(8).unwrap();
 
     let mut net = mp_net::MpNet::<(), ()>::new(cfg.clone(), cfg, ());
     for (end, locator) in [(mp_net::A, b"a"), (mp_net::B, b"b")] {
@@ -1512,7 +1614,7 @@ fn g4_originals_and_copies_share_the_send_byte_bound() {
     };
     // An original submitted natively and its copy waiting for dispatch: 8
     // bytes held, the whole bound.
-    core.send_datagram_with(Bytes::from_static(b"four"), options, true, net.now)
+    core.try_send_datagram(Bytes::from_static(b"four"), options, true, net.now)
         .unwrap();
     let mut originals = Vec::new();
     assert!(core.poll_channel(P0, &mut originals, net.now));
@@ -1521,9 +1623,9 @@ fn g4_originals_and_copies_share_the_send_byte_bound() {
     // The copy's bytes count: a further original does not fit, and no
     // queued original can make room for it.
     assert_eq!(
-        core.send_datagram_with(Bytes::from_static(b"five"), options, true, net.now),
-        Err(zmux::proto::session::DatagramError::Dropped(
-            zmux::proto::session::DatagramDrop::QueueOverflow
+        core.try_send_datagram(Bytes::from_static(b"five"), options, true, net.now),
+        Err(zmux::__private::session::DatagramError::Dropped(
+            zmux::__private::session::DatagramDrop::QueueOverflow
         ))
     );
     // The copy dispatched natively still holds its bytes until its outcome.
@@ -1534,11 +1636,11 @@ fn g4_originals_and_copies_share_the_send_byte_bound() {
     core.channel_done(
         P0,
         original,
-        zmux::proto::session::NativeDatagramResult::Accepted,
+        zmux::__private::session::NativeDatagramResult::Accepted,
         net.now,
     );
     // 4 bytes free: an original fits, its copy (another 4) does not.
-    core.send_datagram_with(Bytes::from_static(b"six!"), options, true, net.now)
+    core.try_send_datagram(Bytes::from_static(b"six!"), options, true, net.now)
         .unwrap();
     assert!(core.poll_channel(P0, &mut originals, net.now));
     assert_eq!(core.datagram_stats().replica_degradation.budget, 1);
@@ -1551,12 +1653,15 @@ fn a_written_record_original_is_not_held_while_its_copy_is_planned() {
     use std::num::NonZeroU8;
     use zmux::{Change, DatagramCopyPolicy, DatagramSendOptions};
 
-    let mut cfg =
-        Config::multipath(PipeAuth::psk(*b"0123456789abcdef0123456789abcdef").with_end_to_end());
+    let mut cfg = Config::multipath(PipeAuth {
+        psk: Some(zmux::JoinSecret::new(*b"0123456789abcdef0123456789abcdef")),
+        end_to_end: true,
+        ..Default::default()
+    });
     cfg.enable_datagrams = true;
-    cfg.probation = None;
-    cfg.epoch_policy = EpochPolicy::MANUAL;
-    cfg.datagram_send_bytes = std::num::NonZeroUsize::new(4).unwrap();
+    cfg.scheduling.probation = None;
+    cfg.security.epoch_policy = EpochPolicy::MANUAL;
+    cfg.datagram.send_bytes = std::num::NonZeroUsize::new(4).unwrap();
 
     let mut net = mp_net::MpNet::<(), ()>::new(cfg.clone(), cfg, ());
     for (end, locator) in [(mp_net::A, b"a"), (mp_net::B, b"b")] {
@@ -1576,7 +1681,7 @@ fn a_written_record_original_is_not_held_while_its_copy_is_planned() {
         ..Default::default()
     };
     net.ends[mp_net::A]
-        .send_datagram_with(Bytes::from_static(b"four"), options, true, net.now)
+        .try_send_datagram(Bytes::from_static(b"four"), options, true, net.now)
         .unwrap();
     for _ in 0..4 {
         net.step(usize::MAX);
@@ -1594,12 +1699,15 @@ fn g4_copy_drops_count_copies_by_category() {
     use std::num::NonZeroU8;
     use zmux::{DatagramCopyPolicy, DatagramSendOptions};
 
-    let mut cfg =
-        Config::multipath(PipeAuth::psk(*b"0123456789abcdef0123456789abcdef").with_end_to_end());
+    let mut cfg = Config::multipath(PipeAuth {
+        psk: Some(zmux::JoinSecret::new(*b"0123456789abcdef0123456789abcdef")),
+        end_to_end: true,
+        ..Default::default()
+    });
     cfg.enable_datagrams = true;
-    cfg.probation = None;
-    cfg.epoch_policy = EpochPolicy::MANUAL;
-    cfg.datagram_config_mut().copy_limit = NonZeroU8::new(3).unwrap();
+    cfg.scheduling.probation = None;
+    cfg.security.epoch_policy = EpochPolicy::MANUAL;
+    cfg.datagram.copy_limit = NonZeroU8::new(3).unwrap();
     let mut net = mp_net::MpNet::<(), ()>::new(cfg.clone(), cfg, ());
     for (end, locator) in [(mp_net::A, b"a"), (mp_net::B, b"b")] {
         net.ends[end].set_locator(locator).unwrap();
@@ -1611,7 +1719,7 @@ fn g4_copy_drops_count_copies_by_category() {
         copies: Some(DatagramCopyPolicy::Duplicate(NonZeroU8::new(3).unwrap())),
         ..Default::default()
     };
-    core.send_datagram_with(Bytes::from_static(b"four"), options, true, net.now)
+    core.try_send_datagram(Bytes::from_static(b"four"), options, true, net.now)
         .unwrap();
     let mut originals = Vec::new();
     assert!(core.poll_channel(P0, &mut originals, net.now));
@@ -1626,14 +1734,17 @@ fn g4_copy_drops_count_copies_by_category() {
 #[test]
 fn g4_a_dispatched_copy_the_carrier_refuses_is_a_path_drop() {
     use std::num::NonZeroU8;
-    use zmux::proto::session::NativeDatagramResult;
+    use zmux::__private::session::NativeDatagramResult;
     use zmux::{Change, DatagramCopyPolicy, DatagramSendOptions};
 
-    let mut cfg =
-        Config::multipath(PipeAuth::psk(*b"0123456789abcdef0123456789abcdef").with_end_to_end());
+    let mut cfg = Config::multipath(PipeAuth {
+        psk: Some(zmux::JoinSecret::new(*b"0123456789abcdef0123456789abcdef")),
+        end_to_end: true,
+        ..Default::default()
+    });
     cfg.enable_datagrams = true;
-    cfg.probation = None;
-    cfg.epoch_policy = EpochPolicy::MANUAL;
+    cfg.scheduling.probation = None;
+    cfg.security.epoch_policy = EpochPolicy::MANUAL;
     let mut net = mp_net::MpNet::<(), ()>::new(cfg.clone(), cfg, ());
     for (end, locator) in [(mp_net::A, b"a"), (mp_net::B, b"b")] {
         net.ends[end].set_locator(locator).unwrap();
@@ -1663,7 +1774,7 @@ fn g4_a_dispatched_copy_the_carrier_refuses_is_a_path_drop() {
     .into_iter()
     .enumerate()
     {
-        core.send_datagram_with(Bytes::from_static(b"four"), options, true, net.now)
+        core.try_send_datagram(Bytes::from_static(b"four"), options, true, net.now)
             .unwrap();
         let mut originals = Vec::new();
         assert!(core.poll_channel(P0, &mut originals, net.now));

@@ -33,6 +33,7 @@ pub(super) const CONTROL: u64 = (size_of::<SessionCore>()
     + super::pipes::Attachment::CONTROL
     + size_of::<super::mpath::Mp>()
     + super::stream::Slab::FIRST_PAGE
+    + super::streams::RETIREMENT
     + 4 * size_of::<super::CoreEvent>()) as u64;
 
 // One framed record each way, one compaction destination and one
@@ -59,7 +60,7 @@ fn configured_batch(config: &super::Config) -> [u64; 2] {
             config.max_incoming_streams,
             config.max_incoming_uni_streams.initial(),
         ],
-        config.initial_stream_receive_window,
+        config.windows.initial_stream_receive_window,
     )
 }
 
@@ -91,7 +92,7 @@ fn bootstrap_fixed(peer_directions: u64, transport: u64) -> Option<u64> {
         .checked_add(transport)
 }
 
-#[cfg(test)]
+#[cfg(all(test, any(feature = "tokio", feature = "blocking"), not(loom)))]
 pub(crate) fn minimum_listener_admission(config: &super::Config) -> u64 {
     bootstrap_fixed(
         u64::from(config.max_incoming_streams != 0)
@@ -147,7 +148,9 @@ impl DirectionCredit {
         if self.grant.grow_units(cost, 1) == 0 {
             return false;
         }
-        self.grant.domain().update(|g| g.metadata_reserve += cost);
+        self.grant
+            .domain()
+            .update_floor(0, cost, |g| g.metadata_reserve += cost);
         true
     }
 
@@ -174,7 +177,9 @@ impl DirectionCredit {
         if !self.grant.resize_growth(total) {
             return false;
         }
-        self.grant.domain().update(|g| g.metadata_reserve += bytes);
+        self.grant
+            .domain()
+            .update_floor(0, bytes, |g| g.metadata_reserve += bytes);
         self.arena_slots += new_arena;
         self.slots = slots;
         true
@@ -189,9 +194,10 @@ impl DirectionCredit {
             .grant
             .grow_units(private_price(cost), wanted.min(self.reusable()));
         let fresh = self.grant.grow_units(direction_price(cost), wanted - reuse);
-        self.grant.domain().update(|g| {
-            g.metadata_reserve += reuse * private_price(cost) + fresh * direction_price(cost);
-        });
+        let added = reuse * private_price(cost) + fresh * direction_price(cost);
+        self.grant
+            .domain()
+            .update_floor(0, added, |g| g.metadata_reserve += added);
         self.arena_slots += fresh;
         self.slots[d] += reuse + fresh;
         self.slots[d].min(target)
@@ -208,7 +214,9 @@ impl DirectionCredit {
         let required = self.receive_bytes(cost) + sends.max(uncovered) * cost;
         let refund = self.grant.bytes() - required;
         if refund != 0 {
-            self.grant.domain().update(|g| g.metadata_reserve -= refund);
+            self.grant
+                .domain()
+                .update_floor(refund, 0, |g| g.metadata_reserve -= refund);
             assert!(self.grant.resize(required));
         }
     }
@@ -218,7 +226,9 @@ impl DirectionCredit {
         if excess != 0 {
             self.grant
                 .domain()
-                .update(|g| g.metadata_reserve -= excess * Store::DIRECTION_ARENA);
+                .update_floor(excess * Store::DIRECTION_ARENA, 0, |g| {
+                    g.metadata_reserve -= excess * Store::DIRECTION_ARENA;
+                });
             assert!(
                 self.grant
                     .resize(self.grant.bytes() - excess * ReceiveStore::DIRECTION_ARENA)
@@ -309,11 +319,13 @@ impl Drop for ReceiveCredit {
     fn drop(&mut self) {
         #[cfg(all(feature = "test-hooks", feature = "tokio", not(loom)))]
         super::probes::forget(self.grant.domain());
-        self.grant.domain().update(|g| {
-            g.metadata_reserve -= Store::BASE_COST + self.directions.grant.bytes();
-            g.unspent_progress_workspace -= RECEIVE_FIXED - CONTROL - Store::BASE_COST;
-            g.carrier_committed -= self.fixed - RECEIVE_FIXED;
-        });
+        self.grant
+            .domain()
+            .update_floor(self.fixed + self.directions.grant.bytes(), 0, |g| {
+                g.metadata_reserve -= Store::BASE_COST + self.directions.grant.bytes();
+                g.unspent_progress_workspace -= RECEIVE_FIXED - CONTROL - Store::BASE_COST;
+                g.carrier_committed -= self.fixed - RECEIVE_FIXED;
+            });
         self.grant
             .domain()
             .descriptor_capacity(self.descriptor_capacity, 0);
@@ -321,6 +333,23 @@ impl Drop for ReceiveCredit {
 }
 
 impl ReceiveCredit {
+    pub(super) fn fund_handles(
+        &self,
+        grant: &mut Option<Reservation>,
+        bytes: u64,
+    ) -> Result<(), u64> {
+        let epoch = self.grant.release_epoch();
+        if let Some(g) = grant {
+            if g.resize(bytes) {
+                return Ok(());
+            }
+        } else if let Some(g) = self.grant.reserve(bytes) {
+            *grant = Some(g);
+            return Ok(());
+        }
+        Err(epoch)
+    }
+
     pub(super) fn set_descriptor_capacity(&mut self, capacity: u64) {
         self.grant
             .domain()
@@ -351,7 +380,7 @@ impl ReceiveCredit {
             })
             .ok_or(ConnectError::MemoryBudget)?;
         let batch_slots = bidi + uni;
-        ledger.update(|g| {
+        ledger.update_floor(0, fixed + batch_slots * unit, |g| {
             g.metadata_reserve += Store::BASE_COST + batch_slots * unit;
             g.unspent_progress_workspace += RECEIVE_FIXED - CONTROL - Store::BASE_COST;
             g.carrier_committed += transport;
@@ -388,12 +417,17 @@ impl ReceiveCredit {
         ))
     }
 
+    #[cfg(all(any(feature = "tokio", feature = "blocking"), not(loom)))]
+    pub(super) fn domain(&self) -> &Arc<Ledger> {
+        self.grant.domain()
+    }
+
     pub(super) fn initial_stream_limits(&self) -> [u64; 2] {
         let [bidi, uni, _] = self.directions.slots;
         [bidi, uni]
     }
 
-    fn positions(&self) -> u64 {
+    pub(super) fn positions(&self) -> u64 {
         Store::affordable(self.window.bytes())
     }
 
@@ -597,7 +631,30 @@ impl SessionCore {
         (self.memory_blocked_at.is_some() && self.resume_memory_waiters()) || changed || renewed
     }
 
+    // With no room for another handle, keep the already funded protocol
+    // slot until either a handle or budget space becomes available.
+    pub(super) fn retry_ended(&mut self, freed: bool) -> bool {
+        let Some(epoch) = self.streams.handles_blocked_at() else {
+            return false;
+        };
+        if !freed && Some(epoch) == self.current_budget_epoch() {
+            return false;
+        }
+        self.streams.resume_handles();
+        let before = self.streams.len();
+        let ready: Vec<_> = self
+            .streams
+            .keys()
+            .filter(|&k| self.streams.get(k).is_some_and(|s| !s.shutdown_pending()))
+            .collect();
+        for k in ready {
+            self.try_discard(k);
+        }
+        self.streams.len() < before
+    }
+
     pub(super) fn retry_held(&mut self) -> bool {
+        let retired = self.retry_ended(false);
         let held = self.streams.recv_flow().held;
         if held != 0
             && self.receive_credit.as_ref().is_some_and(|c| {
@@ -606,9 +663,9 @@ impl SessionCore {
             })
         {
             self.settle_receive();
-            return self.streams.recv_flow().held < held;
+            return retired || self.streams.recv_flow().held < held;
         }
-        false
+        retired
     }
 
     #[cold]
@@ -621,7 +678,7 @@ impl SessionCore {
             self.push_event(super::CoreEvent::StreamsAvailable(super::Dir::Bidi));
         }
         let mut writers = std::mem::take(&mut self.memory_writers);
-        for key in writers.drain(..) {
+        for (key, _) in writers.drain(..) {
             self.notify_writable(key);
         }
         self.memory_writers = writers;
@@ -746,7 +803,7 @@ impl SessionCore {
             remote.target.min(older.saturating_add(
                 batches(
                     [remote.target; 2],
-                    self.config.initial_stream_receive_window,
+                    self.config.windows.initial_stream_receive_window,
                 )[d],
             ))
         };
@@ -860,6 +917,7 @@ impl SessionCore {
                 .blocked_at
                 .into_iter()
                 .chain(self.memory_blocked_at)
+                .chain(self.streams.handles_blocked_at())
                 .chain((0..2).filter_map(|d| {
                     let remote = self.streams.remote_dir(d);
                     if !remote.needs_batch() {
@@ -887,12 +945,13 @@ impl SessionCore {
                 };
                 need = need.min(next);
             }
-            for &key in &self.memory_writers {
-                if let Some(send) = self.streams.send(key) {
-                    need = need.min(send.buf.next_copy_cost(credit.grant.domain()));
-                }
+            if self.streams.handles_blocked_at().is_some() {
+                need = 0;
             }
-            let retry = credit.grant.watch(epoch, need, slot, waker);
+            for &(_, cost) in &self.memory_writers {
+                need = need.min(cost);
+            }
+            let retry = credit.grant.domain().watch(epoch, need, slot, waker, false);
             self.receive_credit.as_mut().unwrap().control_wait =
                 Arc::downgrade(slot.as_ref().unwrap());
             return retry;
@@ -1019,6 +1078,33 @@ mod tests {
     }
 
     #[test]
+    fn ended_handles_release_direction_grants_and_pay_only_for_storage() {
+        use super::super::{Config, Dir, Role};
+        let mut core = SessionCore::new(
+            Config::default(),
+            Role::Client,
+            None,
+            std::time::Instant::now(),
+        )
+        .unwrap();
+        let ledger = core.write_domain().unwrap().clone();
+        let initial = ledger.snapshot().used;
+        let mut held = Vec::new();
+        for _ in 0..64 {
+            let key = core.open(Dir::Uni).unwrap();
+            core.reset(key, crate::VarInt::ZERO).unwrap();
+            held.push(key);
+            assert_eq!(core.streams.slot_counts(), (0, 0));
+        }
+        let storage = ledger.snapshot().used - initial;
+        assert!(storage > 0 && storage < SEND_SLOT * 64);
+        for key in held {
+            core.release(key);
+        }
+        assert_eq!(ledger.snapshot().used, initial);
+    }
+
+    #[test]
     fn sparse_stream_pages_stay_funded_and_reusable_until_reclaimed() {
         use super::super::{Config, Dir, Role, UniCredit};
         let mut core = SessionCore::new(
@@ -1109,7 +1195,7 @@ mod tests {
             memory_budget: Some(budget.clone()),
             ..Config::default()
         };
-        let window = config.initial_connection_receive_window;
+        let window = config.windows.initial_connection_receive_window;
         let mut core =
             SessionCore::new(config, Role::Client, None, std::time::Instant::now()).unwrap();
         let entry = budget.used();
@@ -1137,13 +1223,19 @@ mod tests {
         use crate::proto::session::{Cap, Config, Role, UniCredit};
         const LIMIT: u64 = 24 << 20;
         let gateway = Config {
-            initial_stream_receive_window: 32 << 10,
-            initial_connection_receive_window: 256 << 10,
-            max_stream_receive_window: Cap::Fixed(4 << 20),
-            max_connection_receive_window: Cap::Fixed(8 << 20),
-            send_buffer: 1 << 20,
-            datagram_send_bytes: (256usize << 10).try_into().unwrap(),
-            datagram_receive_bytes: 256 << 10,
+            windows: crate::WindowsConfig {
+                initial_stream_receive_window: 32 << 10,
+                initial_connection_receive_window: 256 << 10,
+                max_stream_receive_window: Cap::Fixed(4 << 20),
+                max_connection_receive_window: Cap::Fixed(8 << 20),
+                send_buffer: 1 << 20,
+                ..Default::default()
+            },
+            datagram: crate::DatagramConfig {
+                send_bytes: (256usize << 10).try_into().unwrap(),
+                receive_bytes: 256 << 10,
+                ..Default::default()
+            },
             ..Config::default()
         };
         let embedded = Config {
@@ -1159,7 +1251,7 @@ mod tests {
         ] {
             let budget = crate::MemoryBudget::new(Some(LIMIT));
             config.memory_budget = Some(budget.clone());
-            let requested = config.initial_connection_receive_window;
+            let requested = config.windows.initial_connection_receive_window;
             let [bidi, uni] = configured_batch(&config);
             let fixed = bootstrap_fixed(bidi + uni, 0).unwrap();
             let full = fixed + Store::cost(requested);
@@ -1218,7 +1310,7 @@ mod tests {
         let peer_directions = configured_batch(&config);
         let transport = 6_250_000;
         let growth_floor = bootstrap_fixed(peer_directions.into_iter().sum(), transport).unwrap();
-        let wanted = config.initial_connection_receive_window;
+        let wanted = config.windows.initial_connection_receive_window;
         let ledger = Ledger::new(Some(DEFAULT_MEMORY_BUDGET));
         let mut full = Vec::new();
         while let Ok((credit, admitted)) =
@@ -1271,20 +1363,81 @@ mod tests {
         assert_eq!(ledger.snapshot().used, limit);
     }
 
+    #[cfg(all(any(feature = "tokio", feature = "blocking"), not(loom)))]
+    #[test]
+    fn admission_retry_uses_the_attempted_peak_for_views_copies_and_packets() {
+        use super::super::{Config, Dir, Role};
+        use crate::proto::memory::WritePlan;
+        for size in [0, 1, 4096] {
+            let budget = crate::MemoryBudget::new(None);
+            let mut core = SessionCore::new(
+                Config {
+                    memory_budget: Some(budget.clone()),
+                    ..Config::default()
+                },
+                Role::Client,
+                None,
+                std::time::Instant::now(),
+            )
+            .unwrap();
+            let key = core.open(Dir::Uni).unwrap();
+            let domain = core.write_domain().unwrap().clone();
+            let mut hold = domain.reserve(65536).unwrap();
+            let used = budget.used();
+            budget.set_limit(Some(used)).unwrap();
+            let view = crate::Chunk::from(vec![1; size]);
+            let attempt = |core: &mut SessionCore| {
+                if size == 0 {
+                    core.write(key, &[1]).unwrap()
+                } else {
+                    core.write_chunk(key, view.slice(..1)).unwrap()
+                }
+            };
+            assert_eq!(attempt(&mut core), 0);
+            let (_, need) = core.take_write_dependency(key).unwrap();
+            assert!(need > 1);
+            assert!(hold.resize(hold.bytes() - need + 1));
+            assert_eq!(attempt(&mut core), 0);
+            assert_eq!(core.take_write_dependency(key).unwrap().1, need);
+            assert!(hold.resize(hold.bytes() - 1));
+            assert_eq!(attempt(&mut core), 1);
+            assert_eq!(budget.used(), used);
+            let mut plan = WritePlan::default();
+            assert!(core.packet_storage(&[1, 2], &[3; 64], &mut plan).is_err());
+            let price = plan.need;
+            assert!(price > 66 && price < hold.bytes());
+            assert!(hold.resize(hold.bytes() - price));
+            let paid = core
+                .packet_storage(&[1, 2], &[3; 64], &mut WritePlan::default())
+                .unwrap();
+            assert_eq!(paid.len(), 66);
+            assert_eq!(budget.used(), used);
+        }
+    }
+
     #[test]
     fn a_shared_foreign_byte_fits_even_when_a_send_block_cannot() {
         use crate::proto::session::{Config, Dir, Role};
 
         let budget = crate::MemoryBudget::new(None);
         let config = Config {
+            windows: crate::WindowsConfig {
+                initial_connection_receive_window: MIN_INITIAL,
+                ..Default::default()
+            },
             memory_budget: Some(budget.clone()),
-            initial_connection_receive_window: MIN_INITIAL,
             ..Config::default()
         };
         let mut core =
             SessionCore::new(config, Role::Client, None, std::time::Instant::now()).unwrap();
         let key = core.open(Dir::Uni).unwrap();
-        let minimum = core.streams.send(key).unwrap().buf.minimum_copy_cost();
+        let minimum = core
+            .streams
+            .send(key)
+            .unwrap()
+            .buf
+            .plan(1, core.write_domain().unwrap(), None, false)
+            .need;
         let entry = budget.used();
         budget.set_limit(Some(entry + minimum - 1)).unwrap();
         assert!(core.impossible_grant(minimum));
@@ -1305,7 +1458,10 @@ mod tests {
 
         const PAYLOAD: usize = 96 * 1024;
         let config = Config {
-            initial_connection_receive_window: MIN_INITIAL,
+            windows: crate::WindowsConfig {
+                initial_connection_receive_window: MIN_INITIAL,
+                ..Default::default()
+            },
             max_incoming_streams: 0,
             max_incoming_uni_streams: UniCredit::Limit(0),
             ..Config::default()
@@ -1355,7 +1511,10 @@ mod tests {
         use crate::proto::session::{Config, CoreEvent, Dir, OpenError, Role, UniCredit};
 
         let config = Config {
-            initial_connection_receive_window: MIN_INITIAL,
+            windows: crate::WindowsConfig {
+                initial_connection_receive_window: MIN_INITIAL,
+                ..Default::default()
+            },
             max_incoming_streams: 0,
             max_incoming_uni_streams: UniCredit::Limit(0),
             ..Config::default()
@@ -1420,7 +1579,10 @@ mod tests {
         use crate::proto::session::{BIDI, Config, Role, UNI, UniCredit};
 
         let config = Config {
-            initial_connection_receive_window: MIN_INITIAL,
+            windows: crate::WindowsConfig {
+                initial_connection_receive_window: MIN_INITIAL,
+                ..Default::default()
+            },
             max_incoming_streams: 2,
             max_incoming_uni_streams: UniCredit::Limit(1),
             ..Config::default()
@@ -1455,7 +1617,10 @@ mod tests {
     fn peer_slots_retry_after_release_and_return_after_drain() {
         use crate::proto::session::{BIDI, Config, Role, UniCredit};
         let config = Config {
-            initial_connection_receive_window: 2 * MIN_INITIAL,
+            windows: crate::WindowsConfig {
+                initial_connection_receive_window: 2 * MIN_INITIAL,
+                ..Default::default()
+            },
             max_incoming_streams: 4 * ADMISSION_BATCH,
             max_incoming_uni_streams: UniCredit::Limit(0),
             ..Config::default()
@@ -1515,7 +1680,10 @@ mod tests {
 
         let (initial, target) = STAGED_UNI_STREAMS;
         let config = Config {
-            initial_connection_receive_window: MIN_INITIAL,
+            windows: crate::WindowsConfig {
+                initial_connection_receive_window: MIN_INITIAL,
+                ..Default::default()
+            },
             max_incoming_streams: 0,
             ..Config::default()
         };
@@ -1560,7 +1728,10 @@ mod tests {
         use crate::proto::session::{BIDI, Config, Role, UNI, UniCredit};
 
         let config = Config {
-            initial_connection_receive_window: MIN_INITIAL,
+            windows: crate::WindowsConfig {
+                initial_connection_receive_window: MIN_INITIAL,
+                ..Default::default()
+            },
             max_incoming_streams: ADMISSION_BATCH + 1,
             max_incoming_uni_streams: UniCredit::Limit(1),
             ..Config::default()
@@ -1606,10 +1777,16 @@ mod tests {
         use crate::proto::session::{Config, Role, UniCredit, WindowIncrease};
 
         let config = Config {
-            initial_connection_receive_window: MIN_INITIAL,
+            windows: crate::WindowsConfig {
+                initial_connection_receive_window: MIN_INITIAL,
+                ..Default::default()
+            },
+            hooks: crate::HooksConfig {
+                allow_connection_window_increase: Some(WindowIncrease::new(|_| true)),
+                ..Default::default()
+            },
             max_incoming_streams: 0,
             max_incoming_uni_streams: UniCredit::Limit(0),
-            allow_connection_window_increase: Some(WindowIncrease::new(|_| true)),
             ..Config::default()
         };
         let entry = minimum_listener_admission(&config);
@@ -1790,14 +1967,17 @@ mod turnover {
         config.memory_budget = Some(budget.clone());
         let mut params = config.initial_parameters();
         params.max_record_size = Some(record);
-        config.hooks.transport_parameters = Some(params);
+        config.test_hooks.transport_parameters = Some(params);
         SessionCore::new(config, Role::Server, None, Instant::now()).unwrap()
     }
 
     fn config() -> Config {
         Config {
-            initial_connection_receive_window: INITIAL,
-            initial_stream_receive_window: 8 << 20,
+            windows: crate::WindowsConfig {
+                initial_connection_receive_window: INITIAL,
+                initial_stream_receive_window: 8 << 20,
+                ..Default::default()
+            },
             max_incoming_streams: 128,
             max_incoming_uni_streams: UniCredit::Limit(16),
             ..Config::default()
@@ -1810,7 +1990,7 @@ mod turnover {
         let mut params = cfg.initial_parameters();
         params.initial_max_streams_bidi = Some(u64::MAX);
         params.initial_max_streams_uni = Some(u64::MAX);
-        cfg.hooks.transport_parameters = Some(params);
+        cfg.test_hooks.transport_parameters = Some(params);
         assert!(SessionCore::new(cfg, Role::Server, None, Instant::now()).is_err());
     }
 
@@ -1820,8 +2000,8 @@ mod turnover {
             let budget = MemoryBudget::new(None);
             let mut cfg = config();
             if fixed {
-                cfg.initial_connection_receive_window = WINDOW;
-                cfg.max_connection_receive_window = Cap::Fixed(WINDOW);
+                cfg.windows.initial_connection_receive_window = WINDOW;
+                cfg.windows.max_connection_receive_window = Cap::Fixed(WINDOW);
             }
             let mut core = receiver(&budget, cfg, RECORD);
             // Isolate the prepaid case. No further opens or dispatch costs.
@@ -1938,7 +2118,7 @@ mod turnover {
         cfg.max_incoming_streams = 0;
         cfg.max_incoming_uni_streams = UniCredit::Limit(0);
         let cap = INITIAL + 13;
-        cfg.max_connection_receive_window = Cap::Fixed(cap);
+        cfg.windows.max_connection_receive_window = Cap::Fixed(cap);
         let mut core = receiver(&budget, cfg, RECORD);
         let limit = Arc::new(AtomicI64::new(1));
         core.receive_credit.as_mut().unwrap().window.growth_limit = Some(limit.clone());
@@ -1970,7 +2150,7 @@ mod turnover {
     fn approval_and_retry_recheck_the_last_byte() {
         let budget = MemoryBudget::new(None);
         let mut cfg = config();
-        cfg.allow_connection_window_increase = Some(WindowIncrease::new(|_| true));
+        cfg.hooks.allow_connection_window_increase = Some(WindowIncrease::new(|_| true));
         let mut core = receiver(&budget, cfg, RECORD);
         let entry = budget.used();
         let limit =

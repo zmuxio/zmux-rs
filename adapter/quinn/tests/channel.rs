@@ -66,8 +66,22 @@ async fn sessions(cc: quinn::Connection, sc: quinn::Connection) -> (Session, Ses
 
 async fn open_session(client: &Carrier, server: &Carrier) -> (Session, Session) {
     let (client, accepted) = tokio::join!(
-        async { Session::connect(client.open_pipe().await.unwrap(), dgram_config()).await },
-        async { Session::accept(server.accept_pipe().await.unwrap(), dgram_config()).await },
+        async {
+            Session::start(
+                client.open_pipe(&[]).await.unwrap(),
+                zmux::Role::Client,
+                dgram_config(),
+            )
+            .await
+        },
+        async {
+            Session::start(
+                server.accept_pipe().await.unwrap(),
+                zmux::Role::Server,
+                dgram_config(),
+            )
+            .await
+        },
     );
     (client.unwrap(), accepted.unwrap())
 }
@@ -104,9 +118,14 @@ async fn borrowed_connections_share_routing_and_leave_close_to_the_host() {
             (&peer_b, b"second".as_slice()),
         ] {
             assert!(session.datagram_path().native_payload.is_some());
-            session.send_datagram(Bytes::from_static(payload)).unwrap();
+            session
+                .try_send_datagram(
+                    Bytes::from_static(payload),
+                    zmux::DatagramSendOptions::default(),
+                )
+                .unwrap();
         }
-        let (a, b) = tokio::join!(client_a.read_datagram(), client_b.read_datagram());
+        let (a, b) = tokio::join!(client_a.receive_datagram(), client_b.receive_datagram());
         assert_eq!(a.unwrap(), b"first".as_slice());
         assert_eq!(b.unwrap(), b"second".as_slice());
 
@@ -116,7 +135,10 @@ async fn borrowed_connections_share_routing_and_leave_close_to_the_host() {
         let (_send, mut recv) = host.accept_bi().await.unwrap();
         assert_eq!(recv.read_to_end(64).await.unwrap(), b"host stream");
 
-        tokio::join!(client_a.close(), client_b.close());
+        tokio::join!(
+            client_a.close(zmux::VarInt::ZERO, b""),
+            client_b.close(zmux::VarInt::ZERO, b"")
+        );
         tokio::join!(peer_a.closed(), peer_b.closed());
         drop((client_a, client_b, peer_a, peer_b));
         // Borrow again after the old lane and datagram receivers have gone.
@@ -158,7 +180,7 @@ async fn native_datagram_capacity_routing_and_cancellation() {
         assert_eq!(limit, room);
         assert_eq!(Some(room), cc.max_datagram_size());
         let payload = vec![0xa5; limit - 3];
-        let frame = Bytes::from(zmux::proto::frame::channel::encode(Some(64), &payload));
+        let frame = Bytes::from(zmux::__private::frame::channel::encode(Some(64), &payload));
         assert_eq!(frame.len(), limit);
         assert!(
             outbound
@@ -201,9 +223,13 @@ async fn bound_pipe_datagrams_use_its_physical_quic_connection() {
         let (initial, initial_peer) = quic.connect(address).await;
         let (bound, bound_peer) = quic.connect(address).await;
         let mut config = dgram_config();
-        config.session_policy.limits.steady_attachments = 2;
-        config.pipe_auth = zmux::PipeAuth::exporter().with_end_to_end();
-        config.allow_record_mode = Some(zmux::AllowRecordMode::new(|_, _, _| true));
+        config.multipath.steady_attachments = 2;
+        config.multipath.pipe_auth = zmux::PipeAuth {
+            exporter: true,
+            end_to_end: true,
+            ..Default::default()
+        };
+        config.security.allow_record_mode = Some(zmux::AllowRecordMode::new(|_, _, _| true));
         let listener =
             zmux::Listener::new(config.clone(), zmux::ListenerConfig::default()).unwrap();
         let _initial_service = Carrier::with_listener(
@@ -225,19 +251,23 @@ async fn bound_pipe_datagrams_use_its_physical_quic_connection() {
         .unwrap();
         let next =
             Carrier::new(bound.clone(), &common::adopted_options(Options::default())).unwrap();
-        let sender = Session::connect(first.open_pipe().await.unwrap(), config)
-            .await
-            .unwrap();
+        let sender = Session::start(
+            first.open_pipe(&[]).await.unwrap(),
+            zmux::Role::Client,
+            config,
+        )
+        .await
+        .unwrap();
         let receiver = listener.accept().await.unwrap();
 
         let pipe = sender
             .add_pipe(
-                next.open_pipe().await.unwrap(),
+                next.open_pipe(&[]).await.unwrap(),
                 zmux::PipeOptions::default().with_record_mode(zmux::RecordMode::Bound),
             )
             .await
             .unwrap();
-        pipe.attached().await.unwrap();
+        pipe.wait_attached().await.unwrap();
         assert_eq!(
             pipe.stats().unwrap().record_mode,
             Some(zmux::RecordMode::Bound)
@@ -255,14 +285,16 @@ async fn bound_pipe_datagrams_use_its_physical_quic_connection() {
         bootstrap.close().unwrap();
         bootstrap.closed().await.unwrap();
         let data = Bytes::from_static(b"bound datagram");
-        sender.send_datagram(data.clone()).unwrap();
-        assert_eq!(receiver.read_datagram().await.unwrap(), data);
+        sender
+            .try_send_datagram(data.clone(), zmux::DatagramSendOptions::default())
+            .unwrap();
+        assert_eq!(receiver.receive_datagram().await.unwrap(), data);
         assert_eq!(sender.stats().datagrams_sent_channel, 1);
         assert_eq!(receiver.stats().datagrams_received_channel, 1);
         assert_eq!(initial.stats().frame_tx.datagram, 0);
         assert_eq!(bound.stats().frame_tx.datagram, 1);
         assert_eq!(bound_peer.stats().frame_rx.datagram, 1);
-        sender.close().await;
+        sender.close(zmux::VarInt::ZERO, b"").await;
     })
     .await
     .unwrap();
@@ -275,9 +307,17 @@ async fn quic_datagrams_disabled_locally_fall_back_to_records() {
         let (cc, sc) = quic.connect(quic.server.local_addr().unwrap()).await;
         let (cs, ss, _server) = sessions(cc, sc).await;
         for i in 0..20u8 {
-            cs.send_datagram(Bytes::from(vec![i; 100])).unwrap();
-            ss.send_datagram(Bytes::from(vec![i; 100])).unwrap();
-            let (a, b) = tokio::join!(ss.read_datagram(), cs.read_datagram());
+            cs.try_send_datagram(
+                Bytes::from(vec![i; 100]),
+                zmux::DatagramSendOptions::default(),
+            )
+            .unwrap();
+            ss.try_send_datagram(
+                Bytes::from(vec![i; 100]),
+                zmux::DatagramSendOptions::default(),
+            )
+            .unwrap();
+            let (a, b) = tokio::join!(ss.receive_datagram(), cs.receive_datagram());
             assert_eq!(a.unwrap()[0], i);
             assert_eq!(b.unwrap()[0], i);
         }
@@ -293,7 +333,7 @@ async fn quic_datagrams_disabled_locally_fall_back_to_records() {
         );
         assert!(c.datagrams_dropped_send == 0 && s.datagrams_dropped_send == 0);
         assert_eq!((c.datagrams_received, s.datagrams_received), (20, 20));
-        cs.close().await;
+        cs.close(zmux::VarInt::ZERO, b"").await;
     })
     .await
     .expect("deadline");
@@ -311,27 +351,41 @@ async fn sessions_sharing_a_connection_get_their_own_channel_datagrams() {
             let accept = {
                 let server = server.clone();
                 tokio::spawn(async move {
-                    Session::accept(server.accept_pipe().await.unwrap(), dgram_config())
-                        .await
-                        .unwrap()
+                    Session::start(
+                        server.accept_pipe().await.unwrap(),
+                        zmux::Role::Server,
+                        dgram_config(),
+                    )
+                    .await
+                    .unwrap()
                 })
             };
-            let cs = Session::connect(client.open_pipe().await.unwrap(), dgram_config())
-                .await
-                .unwrap();
+            let cs = Session::start(
+                client.open_pipe(&[]).await.unwrap(),
+                zmux::Role::Client,
+                dgram_config(),
+            )
+            .await
+            .unwrap();
             pairs.push((cs, accept.await.unwrap()));
         }
         for round in 0..10u8 {
             for (i, (cs, ss)) in pairs.iter().enumerate() {
-                cs.send_datagram(Bytes::from(vec![u8::try_from(i).unwrap(), round]))
-                    .unwrap();
-                ss.send_datagram(Bytes::from(vec![u8::try_from(i).unwrap(), round, 1]))
-                    .unwrap();
+                cs.try_send_datagram(
+                    Bytes::from(vec![u8::try_from(i).unwrap(), round]),
+                    zmux::DatagramSendOptions::default(),
+                )
+                .unwrap();
+                ss.try_send_datagram(
+                    Bytes::from(vec![u8::try_from(i).unwrap(), round, 1]),
+                    zmux::DatagramSendOptions::default(),
+                )
+                .unwrap();
             }
             for (i, (cs, ss)) in pairs.iter().enumerate() {
-                let d = ss.read_datagram().await.unwrap();
+                let d = ss.receive_datagram().await.unwrap();
                 assert_eq!(&d[..], [u8::try_from(i).unwrap(), round]);
-                let d = cs.read_datagram().await.unwrap();
+                let d = cs.receive_datagram().await.unwrap();
                 assert_eq!(&d[..], [u8::try_from(i).unwrap(), round, 1]);
             }
         }
@@ -346,7 +400,7 @@ async fn sessions_sharing_a_connection_get_their_own_channel_datagrams() {
         // owns the registration.
         let (cs, ss) = pairs.remove(0);
         let retired_pipe = ss.pipe(zmux::PipeId::new(0)).unwrap();
-        cs.close().await;
+        cs.close(zmux::VarInt::ZERO, b"").await;
         assert!(matches!(
             ss.closed().await,
             zmux::SessionError::ApplicationClosed { remote: true, .. }
@@ -357,7 +411,7 @@ async fn sessions_sharing_a_connection_get_their_own_channel_datagrams() {
         // naming it must now be dropped and counted by the connection.
         client
             .connection()
-            .send_datagram_wait(Bytes::from(zmux::proto::frame::channel::encode(
+            .send_datagram_wait(Bytes::from(zmux::__private::frame::channel::encode(
                 Some(0),
                 &[0],
             )))
@@ -367,8 +421,12 @@ async fn sessions_sharing_a_connection_get_their_own_channel_datagrams() {
             tokio::task::yield_now().await;
         }
         let (cs, ss) = &pairs[0];
-        cs.send_datagram(Bytes::from_static(b"still")).unwrap();
-        assert_eq!(&ss.read_datagram().await.unwrap()[..], b"still");
+        cs.try_send_datagram(
+            Bytes::from_static(b"still"),
+            zmux::DatagramSendOptions::default(),
+        )
+        .unwrap();
+        assert_eq!(&ss.receive_datagram().await.unwrap()[..], b"still");
         assert_eq!(ss.stats().datagrams_received_channel, 11);
         assert_eq!(server.datagrams().dropped(), 1);
     })

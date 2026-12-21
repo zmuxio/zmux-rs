@@ -26,7 +26,7 @@ use crate::proto::listener::{Classified, LaneProbe};
 use crate::proto::record::ZMUX_MAX_RECORD_SIZE;
 use crate::proto::session::{LaneAccept, LaneId, PipeId};
 
-pub use crate::CarrierConnId;
+use crate::CarrierConnId;
 
 /// What a connection carries for this process's sessions: the pipes with
 /// their lane 0 on it, and the new streams on it that wait for their first
@@ -278,7 +278,7 @@ pub(crate) fn stream_opener(outer: Weak<Shared<Tokio>>, preamble: crate::Preambl
             let shared = session.shared();
             let limit = shared.lock().core.peer_initial_streams_bidi().unwrap_or(0) / 2;
             let claim = OuterLane::new(&CarrierConnId::new(shared), limit).ok_or_else(not_now)?;
-            let (send, recv) = match session.try_open_bi_with(&session.carrier_preamble(&preamble))
+            let (send, recv) = match session.try_open_bi(Some(&session.carrier_preamble(&preamble)))
             {
                 Ok(s) => s,
                 Err(crate::OpenError::Blocked) => return Err(not_now()),

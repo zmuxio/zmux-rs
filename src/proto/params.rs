@@ -50,7 +50,7 @@ pub mod id {
     pub const RESET_STREAM_AT: u64 = 0x1d;
     /// `max_datagram_frame_size`.
     pub const MAX_DATAGRAM_FRAME_SIZE: u64 = 0x20;
-    /// `max_record_size` (QMux-02 Section 5.2; [`crate::proto::draft`]).
+    /// `max_record_size` (QMux-02).
     pub const MAX_RECORD_SIZE: u64 = crate::proto::draft::CURRENT.max_record_size;
     /// `zmux_role`.
     pub const ZMUX_ROLE: u64 = 0x1724_0207;
@@ -77,7 +77,7 @@ pub mod id {
     /// `zmux_ack_time`.
     pub const ZMUX_ACK_TIME: u64 = 0x3746_be20;
     /// `zmux_peer_quality`.
-    pub const ZMUX_PEER_QUALITY: u64 = 0x0e07_8660;
+    pub const ZMUX_PEER_QUALITY: u64 = 0x1e5e_eece;
     /// `zmux_max_ack_delay`.
     pub const ZMUX_MAX_ACK_DELAY: u64 = 0x17fa_1ed6;
     /// `zmux_max_lanes`.
@@ -132,7 +132,7 @@ pub const DEFAULT_MAX_ACK_DELAY_MS: u64 = 25;
 /// How much a `zmux_preamble` limit must stay below the sender's own
 /// `max_record_size`.
 pub const MAX_PREAMBLE_TP_OVERHEAD: u64 = 32;
-/// The most a `zmux_preamble` may say (EXTENSIONS Section 4.1): the carrier record floor
+/// The most a `zmux_preamble` may say: the carrier record floor
 /// (8192) less [`MAX_PREAMBLE_TP_OVERHEAD`].
 pub const MAX_PREAMBLE_FIELD: u64 = super::record::RECORD_FLOOR as u64 - MAX_PREAMBLE_TP_OVERHEAD;
 

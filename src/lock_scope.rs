@@ -44,53 +44,78 @@ pub(crate) fn assert_none() {
 }
 
 /// Whether this thread holds a core lock.
-#[cfg(all(test, any(debug_assertions, loom)))]
+#[cfg(all(test, any(all(debug_assertions, feature = "tokio"), loom)))]
 pub(crate) fn any() -> bool {
     HELD.try_with(|h| h.get() > 0).unwrap_or(false)
 }
 
 // Receipt owners may be dropped by either the core or a carrier task.
-#[cfg(all(feature = "tokio", not(loom)))]
+#[cfg(all(any(feature = "tokio", feature = "blocking"), not(loom)))]
 thread_local! {
     static DEFERRED: std::cell::RefCell<Deferred> = const {
-        std::cell::RefCell::new(Deferred { depth: 0, callbacks: Vec::new() })
+        std::cell::RefCell::new(Deferred { depth: 0, retired:None, callbacks: Vec::new() })
     };
 }
 
-#[cfg(all(feature = "tokio", not(loom)))]
+#[cfg(all(any(feature = "tokio", feature = "blocking"), not(loom)))]
 struct Deferred {
     depth: usize,
+    retired: Option<std::task::Waker>,
     callbacks: Vec<Box<dyn FnOnce()>>,
 }
 
-#[cfg(all(feature = "tokio", not(loom)))]
+#[cfg(all(any(feature = "tokio", feature = "blocking"), not(loom)))]
 pub(crate) struct ReceiptScope;
 
-#[cfg(all(feature = "tokio", not(loom)))]
+#[cfg(all(any(feature = "tokio", feature = "blocking"), not(loom)))]
 impl ReceiptScope {
+    pub(crate) fn nested() -> bool {
+        DEFERRED
+            .try_with(|state| state.borrow().depth > 1)
+            .unwrap_or(false)
+    }
+
     pub(crate) fn new() -> Self {
         let _ = DEFERRED.try_with(|state| state.borrow_mut().depth += 1);
         Self
     }
 }
 
-#[cfg(all(feature = "tokio", not(loom)))]
+#[cfg(all(any(feature = "tokio", feature = "blocking"), not(loom)))]
 impl Drop for ReceiptScope {
     fn drop(&mut self) {
-        let callbacks = DEFERRED.try_with(|state| {
-            let mut state = state.borrow_mut();
-            state.depth -= 1;
-            (state.depth == 0).then(|| std::mem::take(&mut state.callbacks))
-        });
-        if let Ok(Some(callbacks)) = callbacks {
+        // Restore the depth even if a user waker unwinds.
+        struct Drain;
+        impl Drop for Drain {
+            fn drop(&mut self) {
+                let _ = DEFERRED.try_with(|state| state.borrow_mut().depth = 0);
+            }
+        }
+        // Keep a delivery scope active while draining. Reentrant refunds
+        // append to the next batch instead of recursing into this one.
+        loop {
+            let callbacks = DEFERRED.try_with(|state| {
+                let mut state = state.borrow_mut();
+                if state.depth > 1 || (state.callbacks.is_empty() && state.retired.is_none()) {
+                    state.depth -= 1;
+                    return None;
+                }
+                Some((state.retired.take(), std::mem::take(&mut state.callbacks)))
+            });
+            let Ok(Some((retired, callbacks))) = callbacks else {
+                return;
+            };
+            let reset = Drain;
+            drop(retired);
             for callback in callbacks {
                 callback();
             }
+            std::mem::forget(reset);
         }
     }
 }
 
-#[cfg(all(feature = "tokio", not(loom)))]
+#[cfg(all(any(feature = "tokio", feature = "blocking"), not(loom)))]
 pub(crate) fn outside_session(callback: impl FnOnce() + 'static) {
     let mut callback = Some(callback);
     let _ = DEFERRED.try_with(|state| {
@@ -102,6 +127,26 @@ pub(crate) fn outside_session(callback: impl FnOnce() + 'static) {
         }
     });
     if let Some(callback) = callback {
+        let _scope = ReceiptScope::new();
         callback();
     }
+}
+
+/// Replacing a single task registration does not need a boxed callback.
+pub(crate) fn retire(waker: std::task::Waker) {
+    #[cfg(all(any(feature = "tokio", feature = "blocking"), not(loom)))]
+    {
+        let mut old = Some(waker);
+        let _ = DEFERRED.try_with(|state| {
+            let mut state = state.borrow_mut();
+            if state.depth != 0 && state.retired.is_none() {
+                state.retired = old.take();
+            }
+        });
+        if let Some(w) = old {
+            outside_session(move || drop(w));
+        }
+    }
+    #[cfg(not(all(any(feature = "tokio", feature = "blocking"), not(loom))))]
+    drop(waker);
 }

@@ -414,7 +414,7 @@ impl SessionCore {
         source: Source<'_>,
         account: bool,
     ) {
-        let account = if account && self.config.accounting.enabled {
+        let account = if account && self.config.runtime.accounting.enabled {
             self.att(self.rx).and_then(|attachment| {
                 let ledger = attachment.accounting()?.clone();
                 let lane = attachment.inp()?.lane_number(self.rx_lane);
@@ -476,12 +476,11 @@ impl SessionCore {
             self.rx = pipe;
             self.rx_lane = lane;
             if self.discarding() {
-                // Closing: nothing is processed. The peer's
-                // CONNECTION_CLOSE ends the pipe's linger; what is no valid
-                // record sequence ends the look for it.
+                // During linger a peer close can still report a failure.
+                // Ignore other frames and stop scanning on invalid input.
                 match event {
-                    Ok(Some(RecordEvent::Frame(Frame::ConnectionClose(_)))) => {
-                        self.peer_close_read(pipe, now);
+                    Ok(Some(RecordEvent::Frame(Frame::ConnectionClose(close)))) => {
+                        self.on_connection_close(close, now);
                     }
                     Ok(Some(RecordEvent::RecordEnd { len })) => {
                         if let Some((ledger, lane)) = account {
@@ -509,7 +508,8 @@ impl SessionCore {
                         self.discard_misplaced_peer_quality();
                         continue;
                     }
-                    if gates.peer_quality || (self.config.peer_quality && gates.ack_time) {
+                    if gates.peer_quality || (self.config.scheduling.peer_quality && gates.ack_time)
+                    {
                         quality.note(&f);
                     }
                     self.on_frame(f, now, source)
@@ -1378,6 +1378,7 @@ impl SessionCore {
             }
             None => self.respond_to_stop(key, f.error_code),
         }
+        self.sync_credit(key);
         self.notify_writable(key);
         Ok(())
     }
@@ -1432,11 +1433,15 @@ impl SessionCore {
         if r.state.is_terminal() {
             return Ok(());
         }
-        if limit != r.limit || r.cold().blocked_seen.is_some_and(|b| limit <= b) {
+        // A first report can cross a credit update in flight. Only the
+        // peer's earlier reports determine whether this one is a duplicate.
+        if r.cold().blocked_seen.is_some_and(|b| limit <= b) {
             return self.charge_dup();
         }
         r.cold_mut().blocked_seen = Some(limit);
-        self.streams.check_stream_credit(key);
+        if limit == r.limit {
+            self.streams.check_stream_credit(key);
+        }
         Ok(())
     }
 
@@ -1799,10 +1804,7 @@ impl SessionCore {
             self.occupy_datagram(p.sequence, false);
             self.drop_received_datagram(p.stream);
         }
-        let Some(s) = self.streams.get_mut(key) else {
-            return;
-        };
-        let Some(q) = s.datagrams.as_mut() else {
+        let Some(q) = self.streams.datagram_slot(key).and_then(Option::as_mut) else {
             return;
         };
         let n = q.queue.len() as u64;
@@ -1842,7 +1844,7 @@ impl SessionCore {
         if !self.receive_backing(None, &mut data) {
             return false;
         }
-        let hold_packets = self.config.datagram_config().hold_packets;
+        let hold_packets = self.config.datagram.hold_packets;
         if hold_packets.is_some_and(|limit| self.dgram().waiting.len() >= limit) {
             self.dgram_mut().stats.receive_drops.queue_overflow += 1;
             self.count_dropped(1);
@@ -1853,7 +1855,7 @@ impl SessionCore {
             .now
             .checked_add(
                 self.config
-                    .datagram_config()
+                    .datagram
                     .hold_time
                     // A measured RTT of zero still leaves the opening frame one timer tick to arrive.
                     .unwrap_or_else(|| self.rtt_or_default().max(super::limiter::GRANULARITY)),
@@ -1968,7 +1970,7 @@ impl SessionCore {
         } else {
             (self.dgram_mut().index.push(target, data.len()), self.now)
         };
-        if self.config.datagram_limiter.receive.is_some() {
+        if self.config.datagram.limiter.receive.is_some() {
             let d = self.dgram_mut();
             d.held.insert(
                 order,
@@ -1996,7 +1998,7 @@ impl SessionCore {
         if let Some((key, context)) = stream {
             let expires = self
                 .config
-                .datagram_config()
+                .datagram
                 .receive_lifetime
                 .and_then(|ttl| at.checked_add(ttl));
             self.deliver_stream_datagram(key, context, data, expires, order, at);
@@ -2013,14 +2015,14 @@ impl SessionCore {
 
     /// Drops a received datagram, counted (and on its stream).
     pub(super) fn drop_received_datagram(&mut self, stream: Option<(StreamKey, u64)>) {
-        if let Some(s) = stream.and_then(|(k, _)| self.streams.get_mut(k)) {
-            s.datagrams_mut().counts.dropped_recv += 1;
+        if let Some(s) = stream.and_then(|(k, _)| self.streams.datagram_slot(k)) {
+            s.get_or_insert_default().counts.dropped_recv += 1;
         }
         self.count_dropped(1);
     }
 
     /// Queues a stream datagram within the stream's own two bounds, the
-    /// count ([`Config::datagram_stream_queue`]) and the bytes
+    /// count ([`DatagramConfig::stream_queue`]) and the bytes
     /// ([`super::DatagramConfig::stream_receive_bytes`]): the stream's oldest datagrams
     /// make room until both hold, each counted as dropped; one larger than
     /// the bytes alone is kept alone within the session total.
@@ -2074,7 +2076,7 @@ impl SessionCore {
     }
 
     pub(super) fn refresh_stream_datagram_expiry(&mut self, key: StreamKey) {
-        let Some(queue) = self.streams.get_mut(key).and_then(|s| s.datagrams.as_mut()) else {
+        let Some(queue) = self.streams.datagram_slot(key).and_then(Option::as_mut) else {
             return;
         };
         let next = queue.queue.iter().filter_map(|packet| packet.expires).min();
@@ -2099,7 +2101,7 @@ impl SessionCore {
             .filter(|(at, _)| *at <= now)
         {
             self.dgram_mut().stream_expiry.remove(&(at, key));
-            let Some(queue) = self.streams.get_mut(key).and_then(|s| s.datagrams.as_mut()) else {
+            let Some(queue) = self.streams.datagram_slot(key).and_then(Option::as_mut) else {
                 continue;
             };
             queue.expiry = None;

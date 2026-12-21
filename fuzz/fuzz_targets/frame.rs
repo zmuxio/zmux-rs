@@ -8,9 +8,10 @@
 #![no_main]
 
 use libfuzzer_sys::fuzz_target;
-use zmux::proto::frame::{Frame, Frames, Gates};
-use zmux::proto::record::{Event, RecordReader};
-use zmux::proto::{TransportErrorCode, varint};
+use zmux::__private::frame::{Frame, Frames, Gates};
+use zmux::__private::record::{Event, RecordReader};
+use zmux::{TransportErrorCode};
+use zmux::__private::{varint};
 
 const MAX_RECORD: u64 = 65_535;
 

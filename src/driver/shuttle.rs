@@ -517,7 +517,7 @@ fn readers_writer_and_close() {
                     inner.data[k].push_back(b);
                     inner.output += 1;
                     let Inner { waiters, wakes, .. } = &mut *inner;
-                    waiters.readable(k, wakes);
+                    waiters.wake_readable(k, wakes);
                     inner.kick();
                 }
             }

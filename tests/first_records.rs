@@ -7,9 +7,9 @@
 mod core_pair;
 
 use core_pair::{CorePair, P0};
-use zmux::proto::frame::{Dir, Frame, Gates};
-use zmux::proto::record::{Event, RecordReader};
-use zmux::proto::session::Config;
+use zmux::__private::frame::{Dir, Frame, Gates};
+use zmux::__private::record::{Event, RecordReader};
+use zmux::__private::session::Config;
 
 /// The frame names of each record of `bytes`.
 fn records(bytes: &[u8]) -> Vec<Vec<&'static str>> {
@@ -33,8 +33,8 @@ fn records(bytes: &[u8]) -> Vec<Vec<&'static str>> {
 }
 
 /// Every batch side A (`a_side`) or B writes now, delivered, with whether
-/// the writer had processed the peer's parameters when it wrote it.
-fn writes(p: &mut CorePair, a_side: bool) -> Vec<(bool, Vec<u8>)> {
+/// the writer had processed the peer's parameters (`heard`).
+fn writes(p: &mut CorePair, a_side: bool, heard: bool) -> Vec<(bool, Vec<u8>)> {
     let mut out = Vec::new();
     loop {
         let (from, to) = if a_side {
@@ -45,7 +45,6 @@ fn writes(p: &mut CorePair, a_side: bool) -> Vec<(bool, Vec<u8>)> {
         if !from.wants_write(P0) {
             break;
         }
-        let established = from.is_established();
         from.poll_transmit(P0, p.now, &mut p.out);
         if p.out.is_empty() {
             break;
@@ -56,7 +55,7 @@ fn writes(p: &mut CorePair, a_side: bool) -> Vec<(bool, Vec<u8>)> {
         from.transmit_progress(P0.into(), &mut p.out, len, true, p.now);
         from.pipe_written(P0, len, p.now);
         to.receive_in_place(P0, &wire, p.now);
-        out.push((established, wire));
+        out.push((heard, wire));
     }
     out
 }
@@ -66,7 +65,7 @@ fn writes(p: &mut CorePair, a_side: bool) -> Vec<(bool, Vec<u8>)> {
 fn check_before(ws: &[(bool, Vec<u8>)]) {
     let before: Vec<Vec<&str>> = ws
         .iter()
-        .filter(|(established, _)| !*established)
+        .filter(|(heard, _)| !*heard)
         .flat_map(|(_, w)| records(w))
         .collect();
     assert!(
@@ -83,8 +82,11 @@ fn no_active_record_goes_before_the_peer_parameters_are_processed() {
     for multipath in [false, true] {
         let cfg = || {
             if multipath {
-                let mut c = Config::multipath(zmux::PipeAuth::psk([7; 32]));
-                c.session_policy.limits.steady_attachments = 4;
+                let mut c = Config::multipath(zmux::PipeAuth {
+                    psk: Some(zmux::JoinSecret::new([7; 32])),
+                    ..Default::default()
+                });
+                c.multipath.steady_attachments = 4;
                 c
             } else {
                 Config::default()
@@ -95,16 +97,12 @@ fn no_active_record_goes_before_the_peer_parameters_are_processed() {
         let k = p.a.open(Dir::Bidi).unwrap();
         p.a.write(k, b"request").unwrap();
         // The client writes first; the server answers having read it.
-        let a = writes(&mut p, true);
+        let a = writes(&mut p, true, false);
         check_before(&a);
-        let b = writes(&mut p, false);
-        check_before(&b);
-        assert!(
-            b.iter().all(|(established, _)| *established),
-            "server wrote before reading"
-        );
-        let a = writes(&mut p, true);
-        assert!(a.iter().all(|(established, _)| *established));
+        assert!(!p.a.is_established() && !p.b.is_established());
+        let b = writes(&mut p, false, true);
+        assert_eq!(records(&b[0].1)[0][0], "TP");
+        assert!(p.a.is_established() && p.b.is_established());
         p.pump();
         assert!(p.a.is_established() && p.b.is_established());
     }

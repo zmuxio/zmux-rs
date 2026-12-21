@@ -41,6 +41,16 @@ use bytes::Bytes;
 
 use crate::proto::{DetailKey, TransportErrorCode, VarInt};
 
+// Only public numeric settings may be copied into diagnostics. Never
+// capture configuration objects, keys, protocol lists or callback data.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+enum SettingValue {
+    Unspecified,
+    Count(u64),
+    Float(u64),
+    Duration(std::time::Duration),
+}
+
 /// A setting that cannot work as given: a value outside its range, a
 /// combination that is excluded, or a feature enabled without what it
 /// needs. It names the setting ([`InvalidConfig::field`]) and says why
@@ -48,6 +58,7 @@ use crate::proto::{DetailKey, TransportErrorCode, VarInt};
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 #[non_exhaustive]
 pub struct InvalidConfig {
+    value: SettingValue,
     field: &'static str,
     reason: &'static str,
 }
@@ -57,10 +68,32 @@ impl InvalidConfig {
     /// adapters and helpers report their own options with it.
     #[must_use]
     pub const fn new(field: &'static str, reason: &'static str) -> Self {
-        Self { field, reason }
+        Self {
+            field,
+            reason,
+            value: SettingValue::Unspecified,
+        }
     }
 
-    /// The setting, by its field or option name (`steady_attachments`,
+    pub(crate) const fn with_value(mut self, value: u64) -> Self {
+        self.value = SettingValue::Count(value);
+        self
+    }
+
+    pub(crate) fn with_duration(mut self, value: std::time::Duration) -> Self {
+        self.value = SettingValue::Duration(value);
+        self
+    }
+    pub(crate) fn with_float(mut self, value: f64) -> Self {
+        self.value = SettingValue::Float(value.to_bits());
+        self
+    }
+    pub(crate) fn at(mut self, field: &'static str) -> Self {
+        self.field = field;
+        self
+    }
+
+    /// The setting, by its field or option name (`multipath.steady_attachments`,
     /// `ListenerConfig::instance_id`, ...).
     #[must_use]
     pub const fn field(&self) -> &'static str {
@@ -76,7 +109,14 @@ impl InvalidConfig {
 
 impl fmt::Display for InvalidConfig {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        write!(f, "invalid {}: {}", self.field, self.reason)
+        write!(f, "invalid {}", self.field)?;
+        match self.value {
+            SettingValue::Unspecified => {}
+            SettingValue::Count(value) => write!(f, "={value}")?,
+            SettingValue::Float(bits) => write!(f, "={}", f64::from_bits(bits))?,
+            SettingValue::Duration(value) => write!(f, "={value:?}")?,
+        }
+        write!(f, ": {}", self.reason)
     }
 }
 
@@ -88,10 +128,20 @@ impl From<InvalidConfig> for io::Error {
     }
 }
 
-/// Why a session ended. The first cause wins.
+/// Why a session ended. The first failure wins through termination.
+///
+/// A session ending due to an idle, handshake or resume timeout maps to
+/// its terminal I/O error kind, distinct from a timeout on an individual
+/// operation. Inspect [`std::error::Error::source`] for the last pipe
+/// failure on [`Self::PipesLost`] or [`Self::ResumeTimeout`].
 #[derive(Debug, Clone, PartialEq, Eq)]
 #[non_exhaustive]
 pub enum SessionError {
+    /// Reliable output was abandoned or its handoff was not confirmed.
+    DrainIncomplete,
+    /// A terminal error accompanied by an incomplete or unconfirmed drain.
+    /// The original terminal error is also available through the error source.
+    WithDrainIncomplete(Box<Self>),
     /// `CONNECTION_CLOSE` type 0x1d, sent by either application.
     ApplicationClosed {
         /// The application error code.
@@ -123,7 +173,7 @@ pub enum SessionError {
         remote: bool,
     },
     /// The handshake did not complete within
-    /// [`Config::handshake_timeout`](super::Config::handshake_timeout): the
+    /// `TimeoutsConfig::handshake_timeout`: the
     /// peer's parameters were not processed, or pipe 0's carrier did not
     /// take the record with the local ones. In the second case
     /// [`CoreEvent::Established`](super::CoreEvent::Established) was already
@@ -215,6 +265,16 @@ impl fmt::Display for PipeFailure {
 }
 
 impl SessionError {
+    pub(crate) fn clean_shutdown(&self) -> bool {
+        match self {
+            Self::ApplicationClosed { remote, code, .. } => !*remote || *code == VarInt::ZERO,
+            Self::TransportClosed {
+                remote: true, code, ..
+            } => *code == TransportErrorCode::NO_ERROR,
+            _ => false,
+        }
+    }
+
     /// Whether the peer caused the termination.
     pub fn is_remote(&self) -> bool {
         match self {
@@ -222,7 +282,9 @@ impl SessionError {
             | Self::TransportClosed { remote, .. }
             | Self::IdleTimeout { remote }
             | Self::ResumeFailed { remote, .. } => *remote,
-            Self::HandshakeTimeout
+            Self::WithDrainIncomplete(cause) => cause.is_remote(),
+            Self::DrainIncomplete
+            | Self::HandshakeTimeout
             | Self::HandshakeFailed
             | Self::ResumeTimeout { .. }
             | Self::PipesLost { .. } => false,
@@ -267,15 +329,15 @@ impl SessionError {
     /// The [`io::ErrorKind`] of the termination.
     fn kind(&self) -> io::ErrorKind {
         match self {
+            Self::WithDrainIncomplete(cause) => cause.kind(),
             Self::TransportClosed {
                 code: TransportErrorCode::CONNECTION_REFUSED,
                 ..
             } => io::ErrorKind::ConnectionRefused,
-            Self::ApplicationClosed { .. } | Self::TransportClosed { .. } => {
-                io::ErrorKind::ConnectionAborted
-            }
-            // A session's end is never an operation's timeout.
-            Self::IdleTimeout { .. }
+            Self::DrainIncomplete
+            | Self::ApplicationClosed { .. }
+            | Self::TransportClosed { .. }
+            | Self::IdleTimeout { .. }
             | Self::HandshakeTimeout
             | Self::HandshakeFailed
             | Self::ResumeTimeout { .. } => io::ErrorKind::ConnectionAborted,
@@ -317,6 +379,8 @@ impl fmt::Display for SessionError {
                 f.write_str(")")
             }
             Self::IdleTimeout { remote } => write!(f, "idle timeout ({})", side(*remote)),
+            Self::WithDrainIncomplete(cause) => write!(f, "{cause} ({})", Self::DrainIncomplete),
+            Self::DrainIncomplete => f.write_str("session drain incomplete"),
             Self::HandshakeTimeout => f.write_str("handshake timeout"),
             Self::HandshakeFailed => f.write_str("carrier handshake failed"),
             Self::ResumeTimeout { last } => {
@@ -342,6 +406,7 @@ impl std::error::Error for SessionError {
     /// [`SessionError::PipesLost`].
     fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
         match self {
+            Self::WithDrainIncomplete(cause) => Some(cause.as_ref()),
             Self::ResumeTimeout { last: Some(l) } | Self::PipesLost { last: Some(l) } => Some(l),
             _ => None,
         }
@@ -607,7 +672,7 @@ impl From<OpenError> for io::Error {
 pub enum DatagramError {
     /// No physical grant was available. No queued packet was evicted.
     ResourceExhausted,
-    /// The effective options are incompatible or exceed the owner clock.
+    /// The effective options are incompatible.
     InvalidOptions(InvalidConfig),
     /// Local admission dropped the original for this reason.
     Dropped(super::DatagramDrop),
@@ -693,7 +758,7 @@ impl From<DatagramError> for io::Error {
 #[non_exhaustive]
 pub enum JoinMissing {
     /// The end-to-end declaration (`declare_end_to_end`, or
-    /// [`PipeAuth::with_end_to_end`](crate::PipeAuth::with_end_to_end)).
+    /// [`PipeAuth#structfield.end_to_end`](crate::PipeAuth#structfield.end_to_end)).
     EndToEnd,
     /// The deferred pre-shared key (`set_join_secret`).
     DeferredPsk,
@@ -752,9 +817,12 @@ pub enum PipeError {
     InvalidOptions(InvalidConfig),
     #[cfg_attr(
         feature = "tokio",
-        doc = " The pipe failed ([`Pipe::joined`](crate::Pipe#method.joined))."
+        doc = " The pipe failed ([`Pipe::wait_joined`](crate::Pipe#method.wait_joined))."
     )]
-    #[cfg_attr(not(feature = "tokio"), doc = " The pipe failed (`Pipe::joined`).")]
+    #[cfg_attr(
+        not(feature = "tokio"),
+        doc = " The pipe failed (`Pipe::wait_joined`)."
+    )]
     Failed(PipeFailure),
     /// The session is join pending: it has no join keys until what this
     /// names is in place.

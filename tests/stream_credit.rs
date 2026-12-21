@@ -1,6 +1,6 @@
-//! N19: the stream credit maximum. `MAX_STREAM_CREDIT` (2^60) is the top of
+//! The stream credit maximum. `MAX_STREAM_CREDIT` (2^60) is the top of
 //! the range of the stream count options and of `raise_incoming_streams`,
-//! with initial grants batched per IMPLEMENTATION 6.3.1. One above it is invalid.
+//! with initial grants batched. One above it is invalid.
 
 #[path = "common/core_pair.rs"]
 mod core_pair;
@@ -8,10 +8,10 @@ mod core_pair;
 use std::time::Instant;
 
 use core_pair::CorePair;
-use zmux::proto::frame::{Dir, Frame, Gates, MaxStreams};
-use zmux::proto::params::TransportParameters;
-use zmux::proto::session::{Config, Role, SessionCore};
-use zmux::proto::varint;
+use zmux::__private::frame::{Dir, Frame, Gates, MaxStreams};
+use zmux::__private::params::TransportParameters;
+use zmux::__private::session::{Config, Role, SessionCore};
+use zmux::__private::varint;
 use zmux::{MAX_STREAM_CREDIT, UniCredit};
 
 /// The frames of the byte-stream records in `bytes`.

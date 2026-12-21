@@ -37,7 +37,7 @@ async fn pair() -> (Session, Session) {
 async fn handle_setters_work_while_a_write_is_in_flight() {
     watchdog(20, "handle send setters", async {
         let (client, server) = pair().await;
-        let (mut send, _recv) = client.open_bi().await.unwrap();
+        let (mut send, _recv) = client.open_bi(None).await.unwrap();
         let handle = send.handle();
         send.set_send_buffer(1).unwrap();
         let window = send.send_capacity();
@@ -94,7 +94,7 @@ async fn handle_setters_work_while_a_write_is_in_flight() {
 async fn handle_receive_window_works_while_a_read_is_in_flight() {
     watchdog(20, "handle receive window", async {
         let (client, server) = pair().await;
-        let (csend, mut crecv) = client.open_bi().await.unwrap();
+        let (csend, mut crecv) = client.open_bi(None).await.unwrap();
         csend.pin_id().unwrap();
         let (ssend, _srecv) = server.accept_bi().await.unwrap();
         let handle = crecv.handle();
@@ -124,7 +124,7 @@ async fn handle_receive_window_works_while_a_read_is_in_flight() {
 async fn handle_setters_fail_like_the_parts() {
     watchdog(20, "handle setter errors", async {
         let (client, server) = pair().await;
-        let mut send = client.open_uni().await.unwrap();
+        let mut send = client.open_uni(None).await.unwrap();
         let handle = send.handle();
         // A send-only stream has no receiving part.
         assert_eq!(
@@ -174,17 +174,17 @@ async fn handle_sends_a_stream_datagram_while_a_write_is_in_flight() {
             small_windows(config()),
         )
         .await;
-        let (mut send, _recv) = client.open_bi().await.unwrap();
+        let (mut send, _recv) = client.open_bi(None).await.unwrap();
         send.pin_id().unwrap();
         let (_ssend, srecv) = server.accept_bi().await.unwrap();
         let handle = send.handle();
         send.set_send_buffer(1).unwrap();
         let window = send.send_capacity();
         let bound = send.send_buffer() as u64;
-        let size = send.max_datagram_size(7);
+        let size = send.max_datagram_payload(7);
         let path = send.datagram_path(7);
         assert!(size.is_some_and(|n| n > 0));
-        assert!(path.payload.is_some_and(|n| n > 0));
+        assert!(path.path_payload.is_some_and(|n| n > 0));
         let big = vec![7u8; usize::try_from(window + bound * 4).unwrap()];
         {
             let mut write = pin!(send.write_all(&big));
@@ -193,30 +193,37 @@ async fn handle_sends_a_stream_datagram_while_a_write_is_in_flight() {
                     .await
                     .is_pending()
             );
-            assert_eq!(handle.max_datagram_size(7), size);
+            assert_eq!(handle.max_datagram_payload(7), size);
             assert_eq!(handle.datagram_path(7), path);
-            assert_eq!(handle.path_datagram_size(7), path.payload);
+            assert_eq!(handle.datagram_path(7).path_payload, path.path_payload);
             assert_eq!(handle.datagram_path(1 << 62), zmux::DatagramPath::default());
             handle
-                .try_send_datagram(7, bytes::Bytes::from_static(b"while writing"))
+                .try_send_datagram(
+                    7,
+                    bytes::Bytes::from_static(b"while writing"),
+                    zmux::DatagramSendOptions::default(),
+                )
                 .unwrap();
-            let got = srecv.read_datagram().await.unwrap();
+            let got = srecv.receive_datagram().await.unwrap();
             assert_eq!((got.context, &got.payload[..]), (7, &b"while writing"[..]));
             handle.set_send_buffer(bound * 8).unwrap();
             write.await.unwrap();
         }
         // A live stream refuses a context beyond the wire varint range.
         assert!(matches!(
-            handle.send_datagram(1 << 62, bytes::Bytes::new()),
+            handle.try_send_datagram(1 << 62, bytes::Bytes::new(), zmux::DatagramSendOptions::default()),
             Err(zmux::DatagramError::InvalidOptions(error)) if error.field() == "datagram_context"
         ));
-        send.try_send_datagram(7, bytes::Bytes::from_static(b"part"))
+        send.try_send_datagram(7, bytes::Bytes::from_static(b"part"), zmux::DatagramSendOptions::default())
             .unwrap();
-        assert_eq!(&srecv.read_datagram().await.unwrap().payload[..], b"part");
+        assert_eq!(
+            &srecv.receive_datagram().await.unwrap().payload[..],
+            b"part"
+        );
         drop(send);
         assert_eq!(handle.datagram_path(7), zmux::DatagramPath::default());
         assert_eq!(
-            handle.send_datagram(7, bytes::Bytes::from_static(b"late")),
+            handle.try_send_datagram(7, bytes::Bytes::from_static(b"late"), zmux::DatagramSendOptions::default()),
             Err(zmux::DatagramError::ClosedStream),
             "the sending part was released"
         );

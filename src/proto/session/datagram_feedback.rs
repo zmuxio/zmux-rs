@@ -91,10 +91,15 @@ pub struct DatagramFeedback {
     /// Time to the report, minus its reported dwell at the peer. The
     /// forward and reverse paths may be different.
     pub report_rtt: Option<Duration>,
+    /// Variation in report timing.
     pub report_variation: Option<Duration>,
+    /// Instant of the most recent sample.
     pub sampled_at: Option<Instant>,
+    /// Age of that sample at observation.
     pub sample_age: Option<Duration>,
+    /// Number of samples collected.
     pub samples: u64,
+    /// Provider of the latest evidence.
     pub sample_source: Option<DatagramEvidenceSource>,
 }
 
@@ -537,7 +542,7 @@ impl SessionCore {
         bytes: usize,
     ) {
         let now = self.now;
-        let width = self.config.datagram_config().dedup_window;
+        let width = self.config.datagram.dedup_window;
         let history = self.datagram_feedback_mut();
         let path = (pipe, channel);
         if let Some(arrivals) = history.arrivals.get_mut(&path)
@@ -593,7 +598,7 @@ impl SessionCore {
     }
 
     pub(super) fn note_datagram_dispatch(&mut self, path: Path, sequence: u64) {
-        let width = self.config.datagram_config().dedup_window;
+        let width = self.config.datagram.dedup_window;
         let now = self.now;
         let h = self
             .datagram_feedback_mut()

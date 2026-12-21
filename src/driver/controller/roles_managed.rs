@@ -9,18 +9,24 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::Duration;
 
+use crate::control::{
+    Candidate, ControllerError, ControllerOptions, ControllerSnapshot, GroupTarget, MemberQuota,
+    RotationPolicy, SessionController, SessionTarget, TargetCandidate,
+};
 use crate::{
-    AttachmentSpec, Candidate, CarrierKind, CarrierOpener, Config, ControllerError,
-    ControllerOptions, ControllerSnapshot, Directions, GroupTarget, Listener, ListenerConfig,
-    MemberQuota, PipeAuth, PipeHint, PipeIo, PipeOptions, RotationPolicy, Session,
-    SessionController, SessionTarget, TargetCandidate,
+    AttachmentSpec, CarrierKind, CarrierOpener, Config, Directions, Listener, ListenerConfig,
+    PipeAuth, PipeHint, PipeIo, PipeOptions, Session,
 };
 
 fn config() -> Config {
     let mut c = Config::default();
-    c.session_policy.limits.steady_attachments = 6;
-    c.pipe_auth = PipeAuth::psk(*b"quota-roles-psk-0123456789abcdef").with_end_to_end();
-    c.max_idle_timeout = None;
+    c.multipath.steady_attachments = 6;
+    c.multipath.pipe_auth = PipeAuth {
+        psk: Some(crate::JoinSecret::new(*b"quota-roles-psk-0123456789abcdef")),
+        end_to_end: true,
+        ..Default::default()
+    };
+    c.timeouts.max_idle_timeout = None;
     c
 }
 
@@ -39,23 +45,25 @@ fn carrier(listener: &Listener) -> PipeIo {
 }
 
 fn candidate(listener: &Listener, opens: &Arc<AtomicUsize>) -> Candidate {
-    let (l, joins, opens) = (listener.clone(), listener.clone(), opens.clone());
-    Candidate::new(CarrierKind::Streaming, move || {
-        std::future::ready(Ok(carrier(&l)))
-    })
-    .with_identity("route", "route")
-    .with_opener(
-        vec![AttachmentSpec::new(Directions::BOTH, PipeOptions::new())],
+    let (joins, opens) = (listener.clone(), opens.clone());
+    Candidate::new(
+        "route",
+        CarrierKind::Streaming,
         CarrierOpener::new(move |request| {
             opens.fetch_add(1, Ordering::Relaxed);
             let carriers = request.layout.iter().map(|_| carrier(&joins)).collect();
             std::future::ready(crate::OpenedCarriers::ready(carriers))
         }),
     )
+    .with_layout(vec![AttachmentSpec::new(
+        Directions::BOTH,
+        PipeOptions::new(),
+    )])
 }
 
 fn target(revision: u64, primary_percent: u8) -> SessionTarget {
     SessionTarget {
+        credential: None,
         revision,
         groups: vec![GroupTarget {
             max_replace_batch: None,
@@ -96,7 +104,7 @@ async fn settle(
         } else {
             roles.is_some_and(|r| r.primary.len() == primaries && r.standby.len() == 3 - primaries)
         };
-        let stats = session.pipe_stats();
+        let stats = session.observation().pipe_stats();
         let standby = stats.iter().filter(|p| p.standby).count();
         if snapshot.revision == revision
             && snapshot.members.len() == 3
@@ -106,10 +114,19 @@ async fn settle(
             && stats.iter().all(|p| {
                 p.receive_standby == p.standby
                     && session
-                        .local_receive_preference(p.pipe)
+                        .pipe(p.pipe)
+                        .unwrap()
+                        .options()
+                        .local_receive_preference
                         .is_some_and(|r| r.standby == p.standby)
             })
-            && peer.pipe_stats().iter().filter(|p| p.standby).count() == 3 - primaries
+            && peer
+                .observation()
+                .pipe_stats()
+                .iter()
+                .filter(|p| p.standby)
+                .count()
+                == 3 - primaries
         {
             if let Some(roles) = roles {
                 assert_eq!((roles.group.as_str(), roles.quota.as_str()), ("g", "q"));
@@ -152,10 +169,10 @@ async fn a_percent_change_rewrites_the_standby_flags_in_place() {
         let joined = notices();
         assert!(joined >= 1);
         // Re-applying unchanged roles notifies nothing.
-        let observed = session.capacity().observed;
+        let observed = session.membership().capacity().observed;
         tokio::time::sleep(Duration::from_secs(5)).await;
         assert_eq!(notices(), joined);
-        assert_eq!(session.capacity().observed, observed);
+        assert_eq!(session.membership().capacity().observed, observed);
         let started = opens.load(Ordering::Relaxed);
         assert!(matches!(
             control.set_target(target(2, 101)),
@@ -164,7 +181,7 @@ async fn a_percent_change_rewrites_the_standby_flags_in_place() {
         control.set_target(target(2, 34)).unwrap();
         settle(pair, &mut view, (2, 34), 1).await;
         assert_eq!(notices(), joined + 1, "one flipping application");
-        assert!(session.capacity().observed > observed);
+        assert!(session.membership().capacity().observed > observed);
         control.set_target(target(3, 0)).unwrap();
         settle(pair, &mut view, (3, 0), 3).await;
         assert_eq!(notices(), joined + 2, "one flipping application");

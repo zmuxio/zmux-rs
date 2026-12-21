@@ -53,8 +53,12 @@ async fn expect_lowat(socket: &impl AsRawFd, want: u32) {
 
 fn mp_config() -> Config {
     let mut c = Config::default();
-    c.session_policy.limits.steady_attachments = 4;
-    c.pipe_auth = PipeAuth::psk(*b"lowat-test-psk-0123456789abcdef!").with_end_to_end();
+    c.multipath.steady_attachments = 4;
+    c.multipath.pipe_auth = PipeAuth {
+        psk: Some(zmux::JoinSecret::new(*b"lowat-test-psk-0123456789abcdef!")),
+        end_to_end: true,
+        ..Default::default()
+    };
     c
 }
 
@@ -85,17 +89,17 @@ async fn multipath_pipes_get_32_kib() {
         }
     });
     let (stream, bootstrap) = connect(addr).await;
-    let session = Session::connect(PipeIo::from_tcp(stream), mp_config())
+    let session = Session::start(PipeIo::from_tcp(stream), zmux::Role::Client, mp_config())
         .await
         .unwrap();
-    assert_eq!(session.multipath(), zmux::Multipath::InUse);
+    assert_eq!(session.info().multipath, zmux::Multipath::InUse);
     expect_lowat(&bootstrap, 32 * 1024).await;
     let (stream, added) = connect(addr).await;
     session
-        .test_begin_join(PipeIo::from_tcp(stream), PipeOptions::default())
+        .test_begin_join(PipeIo::from_tcp(stream), &PipeOptions::default())
         .unwrap();
     expect_lowat(&added, 32 * 1024).await;
-    session.close().await;
+    session.close(zmux::VarInt::ZERO, b"").await;
     drop(listener);
 }
 
@@ -105,16 +109,20 @@ async fn single_pipe_keeps_128_kib() {
     let addr = tcp.local_addr().unwrap();
     let server = tokio::spawn(async move {
         let (c, _) = tcp.accept().await.unwrap();
-        Session::accept(PipeIo::from_tcp(c), Config::default())
+        Session::start(PipeIo::from_tcp(c), zmux::Role::Server, Config::default())
             .await
             .unwrap()
     });
     let (stream, socket) = connect(addr).await;
-    let session = Session::connect(PipeIo::from_tcp(stream), Config::default())
-        .await
-        .unwrap();
+    let session = Session::start(
+        PipeIo::from_tcp(stream),
+        zmux::Role::Client,
+        Config::default(),
+    )
+    .await
+    .unwrap();
     let _server = server.await.unwrap();
-    assert_ne!(session.multipath(), zmux::Multipath::InUse);
+    assert_ne!(session.info().multipath, zmux::Multipath::InUse);
     // Established, and it stays at the single-pipe value.
     tokio::time::sleep(Duration::from_millis(50)).await;
     assert_eq!(lowat(&socket), 128 * 1024);
@@ -146,14 +154,17 @@ fn blocking_multipath_pipes_get_32_kib() {
     });
     let stream = std::net::TcpStream::connect(addr).unwrap();
     let bootstrap = stream.try_clone().unwrap();
-    let session =
-        zmux::blocking::Session::connect(zmux::blocking::PipeIo::from_tcp(stream), mp_config())
-            .unwrap();
-    assert_eq!(session.multipath(), zmux::Multipath::InUse);
+    let session = zmux::blocking::Session::start(
+        zmux::blocking::PipeIo::from_tcp(stream),
+        zmux::Role::Client,
+        mp_config(),
+    )
+    .unwrap();
+    assert_eq!(session.info().multipath, zmux::Multipath::InUse);
     let start = Instant::now();
     // The writer thread lowers it when it next writes, at most every 20 ms: make it write.
     while lowat(&bootstrap) != 32 * 1024 {
-        session.ping().unwrap();
+        session.observation().ping().unwrap();
         assert!(
             start.elapsed() < Duration::from_secs(5),
             "bootstrap {}",
@@ -166,10 +177,10 @@ fn blocking_multipath_pipes_get_32_kib() {
     session
         .test_begin_join(
             zmux::blocking::PipeIo::from_tcp(stream),
-            PipeOptions::default(),
+            &PipeOptions::default(),
         )
         .unwrap();
     assert_eq!(lowat(&added), 32 * 1024);
-    session.close();
+    session.close(zmux::VarInt::ZERO, b"");
     rt.shutdown_timeout(Duration::from_secs(2));
 }

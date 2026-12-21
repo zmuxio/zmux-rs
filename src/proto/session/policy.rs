@@ -82,7 +82,7 @@ impl PartialEq for Scheduler {
 ///
 /// ```
 /// use std::sync::Arc;
-/// use zmux::proto::session::{Config, FrameInfo, Pick, PickAnswer, PipeSnapshot, Scheduler};
+/// use zmux::{Config, sched::{FrameInfo, Pick, PickAnswer, PipeSnapshot, Scheduler}};
 ///
 /// struct UrgentFirst;
 ///
@@ -103,7 +103,7 @@ impl PartialEq for Scheduler {
 /// }
 ///
 /// let mut config = Config::default();
-/// config.scheduler = Scheduler::Custom(Arc::new(UrgentFirst));
+/// config.scheduling.scheduler = Scheduler::Custom(Arc::new(UrgentFirst));
 /// ```
 pub trait Pick: Send + Sync + 'static {
     /// One answer per request, in `out` (preset to [`PickAnswer::Wait`]).

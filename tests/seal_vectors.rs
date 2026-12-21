@@ -9,8 +9,8 @@
 
 use serde_json::Value;
 use sha2::{Digest, Sha256};
-use zmux::proto::seal::join::*;
-use zmux::proto::seal::*;
+use zmux::__private::seal::join::*;
+use zmux::__private::seal::*;
 
 fn load(name: &str) -> Value {
     let dir = std::env::var("ZMUX_SEAL_VECTORS").unwrap_or_else(|_| {
@@ -612,14 +612,14 @@ fn derive_core() {
         let exported = export(
             &SHA256,
             &hx(x, "exporter_secret"),
-            zmux::proto::keys::EXPORTER_SESSION_LABEL.as_bytes(),
+            zmux::__private::keys::EXPORTER_SESSION_LABEL.as_bytes(),
             b"",
             32,
         )
         .unwrap();
         assert_eq!(exported, hx(x, "session_export"));
         let nonce = |key| <[u8; 16]>::try_from(hx(x, key)).unwrap();
-        let secret = zmux::proto::keys::session_secret(
+        let secret = zmux::__private::keys::session_secret(
             &nonce("init_nonce"),
             &nonce("resp_nonce"),
             &exported,

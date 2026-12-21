@@ -12,10 +12,8 @@ use std::time::Duration;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream};
 use tokio::sync::watch;
-use zmux::{
-    Candidate, CarrierCache, Config, ControllerOptions, Listener, ListenerConfig, Session,
-    SessionController, SessionTarget,
-};
+use zmux::control::{Candidate, CarrierCache, ControllerOptions, SessionController, SessionTarget};
+use zmux::{Config, Listener, ListenerConfig, Session};
 use zmux_http::Options;
 
 /// The origin: carriers on `/zmux`.
@@ -23,7 +21,11 @@ async fn origin() -> (std::net::SocketAddr, Listener, tokio::task::JoinHandle<()
     let listener = Listener::new(Config::default(), ListenerConfig::default()).unwrap();
     let tcp = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let addr = tcp.local_addr().unwrap();
-    let serving = tokio::spawn(zmux_http::serve(listener.clone(), tcp, Options::default()));
+    let serving = tokio::spawn(
+        zmux_http::Endpoint::new(listener.clone(), Options::default())
+            .unwrap()
+            .serve(tcp),
+    );
     (addr, listener, serving)
 }
 
@@ -108,7 +110,7 @@ async fn echo(client: &Session, server: &Session) {
         send.write_all(&data).await.unwrap();
         send.finish().unwrap();
     });
-    let (mut send, mut recv) = client.open_bi().await.unwrap();
+    let (mut send, mut recv) = client.open_bi(None).await.unwrap();
     send.write_all(b"hello").await.unwrap();
     send.finish().unwrap();
     assert_eq!(recv.read_to_end(1 << 20).await.unwrap(), b"hello");
@@ -153,15 +155,14 @@ fn a_redirect_is_followed_with_the_uplink_repeated() {
         .await;
         assert_eq!(count.load(Ordering::SeqCst), 1);
         echo(&c2, &s2.unwrap()).await;
-        cs.close().await;
+        cs.close(zmux::VarInt::ZERO, b"").await;
         front.abort();
         serving.abort();
     });
 }
 
 async fn cached_session(candidate: Candidate, cache: &CarrierCache, domain: &str) -> Session {
-    let mut options =
-        ControllerOptions::new(domain, vec![candidate.with_identity("redirect", "k")]);
+    let mut options = ControllerOptions::new(domain, vec![candidate.with_cache_key("k")]);
     options.cache = Some(cache.clone());
     let controller = SessionController::new(options).unwrap();
     let (session, control) = controller
@@ -181,7 +182,7 @@ async fn refused(addr: std::net::SocketAddr, path: &str, options: Options) -> St
     let io = zmux_http::dial_http1(&addr.to_string(), &options)
         .await
         .unwrap();
-    let Err(e) = within(Session::connect(io, Config::default())).await else {
+    let Err(e) = within(Session::start(io, zmux::Role::Client, Config::default())).await else {
         panic!("established");
     };
     format!("{e:?}")
@@ -240,12 +241,9 @@ async fn redirecting(
             let redirect_gate = redirect_gate.clone();
             tokio::spawn(async move {
                 let route_l = l.clone();
-                zmux_http::serve_connection_with(
-                    &l,
-                    conn,
-                    Some(peer),
-                    &options.clone(),
-                    move |req, peer, id| {
+                zmux_http::Endpoint::new(l.clone(), (*options).clone())
+                    .unwrap()
+                    .serve_connection_with(conn, Some(peer), move |req, peer, id| {
                         let (l, count, options) = (route_l.clone(), count.clone(), options.clone());
                         let redirect_gate = redirect_gate.clone();
                         async move {
@@ -266,9 +264,8 @@ async fn redirecting(
                             }
                             zmux_http::route_request(&l, req, peer, Some(id), &options).await
                         }
-                    },
-                )
-                .await;
+                    })
+                    .await;
             });
         }
     });
@@ -294,28 +291,48 @@ fn http2_requests_follow_redirects_within_the_origin() {
         )
         .await;
         let options = Options::default().with_path("/old");
-        let conn = within(zmux_http::Http2Connection::connect(
-            &addr.to_string(),
-            options,
-        ))
-        .await
-        .unwrap();
+        let conn = within(zmux_http::Http2Connection::dial(&addr.to_string(), options))
+            .await
+            .unwrap();
         let (cs, ss) = Box::pin(within(async {
-            tokio::join!(conn.connect_session(Config::default()), listener.accept())
+            tokio::join!(
+                async {
+                    Session::start(
+                        conn.open_pipe(&zmux::DialRequest::bidi())
+                            .await
+                            .map_err(|e| zmux::ConnectError::Io(Arc::new(e)))?,
+                        zmux::Role::Client,
+                        Config::default(),
+                    )
+                    .await
+                },
+                listener.accept()
+            )
         }))
         .await;
         let (cs, ss) = (cs.unwrap(), ss.unwrap());
         assert_eq!(count.load(Ordering::SeqCst), 1);
         echo(&cs, &ss).await;
-        cs.close().await;
+        cs.close(zmux::VarInt::ZERO, b"").await;
 
-        let conn = within(zmux_http::Http2Connection::connect(
+        let conn = within(zmux_http::Http2Connection::dial(
             &addr.to_string(),
             Options::default().with_path("/host"),
         ))
         .await
         .unwrap();
-        let Err(e) = within(Box::pin(conn.connect_session(Config::default()))).await else {
+        let Err(e) = within(Box::pin(async {
+            Session::start(
+                conn.open_pipe(&zmux::DialRequest::bidi())
+                    .await
+                    .map_err(|e| zmux::ConnectError::Io(Arc::new(e)))?,
+                zmux::Role::Client,
+                Config::default(),
+            )
+            .await
+        }))
+        .await
+        else {
             panic!("established");
         };
         let e = format!("{e:?}");
@@ -351,7 +368,10 @@ fn exchange_requests_follow_redirects_per_request() {
         let options = exchange_options().with_path("/old/exchange");
         let io = zmux_http::dial_exchange(&addr.to_string(), &options).unwrap();
         let (cs, ss) = within(async {
-            tokio::join!(Session::connect(io, Config::default()), listener.accept())
+            tokio::join!(
+                Session::start(io, zmux::Role::Client, Config::default()),
+                listener.accept()
+            )
         })
         .await;
         let (cs, ss) = (cs.unwrap(), ss.unwrap());
@@ -359,7 +379,7 @@ fn exchange_requests_follow_redirects_per_request() {
         // Every request was redirected: the path is not remembered.
         let n = count.load(Ordering::SeqCst);
         assert!(n >= 3, "{n}");
-        cs.close().await;
+        cs.close(zmux::VarInt::ZERO, b"").await;
         server.abort();
 
         for (path, hops) in [
@@ -391,7 +411,7 @@ fn exchange_requests_follow_redirects_per_request() {
                 .with_path(path)
                 .with_down_path("/zmux/exchange");
             let io = zmux_http::dial_exchange(&addr.to_string(), &options).unwrap();
-            let session = within(Session::connect(io, Config::default()))
+            let session = within(Session::start(io, zmux::Role::Client, Config::default()))
                 .await
                 .unwrap();
             release.send_replace(true);

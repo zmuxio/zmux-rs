@@ -175,7 +175,6 @@ impl SpliceLimits {
             || queue_bytes > tokio::sync::Semaphore::MAX_PERMITS
             || !(1..=tokio::sync::Semaphore::MAX_PERMITS).contains(&self.reliable_cleanup_slots)
             || !(1..=tokio::sync::Semaphore::MAX_PERMITS).contains(&self.datagram_cleanup_slots)
-            || wait_cap.is_some_and(|cap| Instant::now().checked_add(cap).is_none())
         {
             return None;
         }

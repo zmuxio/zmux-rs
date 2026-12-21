@@ -72,7 +72,7 @@ struct Sim {
 fn config(multipath: bool, rng: &mut Rng) -> Config {
     let mut c = Config::default();
     c.enable_datagrams = true;
-    c.max_idle_timeout = Some(Duration::from_secs(5));
+    c.timeouts.max_idle_timeout = Some(Duration::from_secs(5));
     c.max_incoming_streams = 4 + rng.below(5);
     c.max_incoming_uni_streams = zmux::UniCredit::Limit(1 + rng.below(8));
     if rng.below(2) == 0 {
@@ -80,15 +80,19 @@ fn config(multipath: bool, rng: &mut Rng) -> Config {
     }
     // The values the core draws at random, fixed: a seed replays exactly.
     let h = c.test_hooks();
-    h.grease_tp = zmux::proto::params::grease_id(5).map(|id| (id, vec![1, 2, 3]));
-    h.grease_tlv = zmux::proto::payload::grease_tlv_type(3).map(|t| (t, vec![4]));
+    h.grease_tp = zmux::__private::params::grease_id(5).map(|id| (id, vec![1, 2, 3]));
+    h.grease_tlv = zmux::__private::payload::grease_tlv_type(3).map(|t| (t, vec![4]));
     h.ping_seq_start = Some(1000);
     h.session_nonce = Some([9; 16]);
     if multipath {
         c.test_hooks().locator = b"sim".to_vec();
-        c.session_policy.limits.steady_attachments = 4;
-        c.pipe_auth = PipeAuth::psk(*b"sim-test-psk-0123456789abcdef!!!").with_end_to_end();
-        c.liveness.suspect_floor = Duration::from_millis(100);
+        c.multipath.steady_attachments = 4;
+        c.multipath.pipe_auth = PipeAuth {
+            psk: Some(zmux::JoinSecret::new(*b"sim-test-psk-0123456789abcdef!!!")),
+            end_to_end: true,
+            ..Default::default()
+        };
+        c.scheduling.liveness.suspect_floor = Duration::from_millis(100);
     }
     c
 }
@@ -106,7 +110,9 @@ impl Sim {
             tokio::spawn(async move {
                 let _ = l.handle_pipe(b, PipeHint::default()).await;
             });
-            let client = Session::connect(a, cfg).await.expect("connect");
+            let client = Session::start(a, zmux::Role::Client, cfg)
+                .await
+                .expect("connect");
             let server = listener.accept().await.expect("server session");
             ([client, server], vec![ca], Some(listener))
         } else {
@@ -201,12 +207,13 @@ impl Sim {
                 let side = self.rng.below(2) as usize;
                 let len = 1 + self.rng.below(1000) as usize;
                 let d = Bytes::from(vec![len as u8; len]);
-                let _ = self.ends[side].send_datagram(d);
+                let _ = self.ends[side].try_send_datagram(d, zmux::DatagramSendOptions::default());
             }
             76..=78 => {
                 let side = self.rng.below(2) as usize;
                 let t = self.timeout();
-                if let Ok(Ok(d)) = tokio::time::timeout(t, self.ends[side].read_datagram()).await {
+                if let Ok(Ok(d)) = tokio::time::timeout(t, self.ends[side].receive_datagram()).await
+                {
                     assert!(
                         d.iter().all(|&b| b == d.len() as u8),
                         "seed {}: datagram corrupted",
@@ -216,7 +223,7 @@ impl Sim {
             }
             79 => {
                 // Polled once: the request goes out, the wait is dropped.
-                let ping = self.ends[self.rng.below(2) as usize].ping();
+                let ping = self.ends[self.rng.below(2) as usize].observation().ping();
                 let _ = tokio::time::timeout(Duration::ZERO, ping).await;
             }
             80..=86 => {
@@ -266,12 +273,12 @@ impl Sim {
         let t = self.timeout();
         let s = &self.ends[side];
         let opened = if bidi {
-            match tokio::time::timeout(t, s.open_bi()).await {
+            match tokio::time::timeout(t, s.open_bi(None)).await {
                 Ok(Ok((send, recv))) => Some((send, Some(recv))),
                 _ => None,
             }
         } else {
-            match tokio::time::timeout(t, s.open_uni()).await {
+            match tokio::time::timeout(t, s.open_uni(None)).await {
                 Ok(Ok(send)) => Some((send, None)),
                 _ => None,
             }
@@ -404,7 +411,7 @@ impl Sim {
                 tokio::spawn(async move {
                     let _ = listener.handle_pipe(b, PipeHint::default()).await;
                 });
-                if let Ok(p) = self.ends[0].test_begin_join(a, PipeOptions::default()) {
+                if let Ok(p) = self.ends[0].test_begin_join(a, &PipeOptions::default()) {
                     self.note(|| format!("add pipe {}", p.id()));
                     self.ctl.push(ca.clone());
                     self.pipes.push((p, ca));
@@ -453,7 +460,7 @@ impl Sim {
         }
         for s in &self.ends {
             let st = s.stats();
-            if s.multipath() != zmux::Multipath::InUse {
+            if s.info().multipath != zmux::Multipath::InUse {
                 assert_eq!(
                     st.retained, 0,
                     "seed {seed}: retained data without multipath"

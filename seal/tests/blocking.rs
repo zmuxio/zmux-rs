@@ -9,9 +9,10 @@ use std::net::{SocketAddr, TcpListener, TcpStream};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-use zmux::blocking::{self, InboundTransform, PipeHint, PipeIo};
-use zmux::proto::listener::{OnReject, RejectAction};
-use zmux::proto::seal::RecordMode;
+use zmux::__private::listener::{OnReject, RejectAction};
+use zmux::__private::seal::RecordMode;
+use zmux::blocking::adapter::PipeHint;
+use zmux::blocking::{self, InboundTransform, PipeIo};
 use zmux::{AdmittedValue, Config, HandleError, ListenerConfig, PipeAuth, PipeOptions};
 use zmux_seal::{
     Admission, BoxFuture, ClientConfig, Credential, Gate, HandlePsk, Peer, PinVerifier,
@@ -20,7 +21,8 @@ use zmux_seal::{
 
 const NODE: [u8; 32] = [0x11; 32];
 
-struct TestGate(Vec<u8>);
+/// Resolves its key; commits with the refusal, if there is one.
+struct TestGate(Vec<u8>, Option<zmux::RefusalError>);
 
 impl Gate for TestGate {
     fn resolve<'a>(
@@ -44,8 +46,13 @@ impl Gate for TestGate {
         &'a self,
         _: Admission<'a>,
         _: Option<SocketAddr>,
-    ) -> BoxFuture<'a, Result<AdmittedValue, VerifyError>> {
-        Box::pin(async { Ok(Arc::new("client 1") as AdmittedValue) })
+    ) -> BoxFuture<'a, Result<AdmittedValue, zmux::RefusalError>> {
+        Box::pin(async {
+            match &self.1 {
+                Some(refusal) => Err(refusal.clone()),
+                None => Ok(Arc::new("client 1") as AdmittedValue),
+            }
+        })
     }
 }
 
@@ -55,14 +62,18 @@ fn keys() -> HandlePsk {
 
 fn config() -> Config {
     let mut c = Config::default();
-    c.session_policy.limits.steady_attachments = 4;
-    c.pipe_auth = PipeAuth::none();
+    c.multipath.steady_attachments = 4;
+    c.multipath.pipe_auth = PipeAuth::default();
     c
 }
 
 fn server(psk: Vec<u8>) -> ServerConfig {
+    server_with_gate(TestGate(psk, None))
+}
+
+fn server_with_gate(gate: TestGate) -> ServerConfig {
     ServerConfig::new(
-        Arc::new(TestGate(psk)),
+        Arc::new(gate),
         zmux_seal::StaticKey::from_scalar(NODE),
         zmux_seal::ServerOptions::default(),
     )
@@ -95,7 +106,7 @@ fn serving(
 }
 
 fn echo(c: &blocking::Session, s: &blocking::Session, data: &[u8]) {
-    let (mut w, mut r) = c.open_bi().unwrap();
+    let (mut w, mut r) = c.open_bi(None).unwrap();
     w.write_all(data).unwrap();
     w.finish().unwrap();
     let (mut sw, mut sr) = s.accept_bi().unwrap();
@@ -117,17 +128,17 @@ fn establish_and_join_on_threads() {
     let asked = Arc::new(std::sync::Mutex::new(Vec::new()));
     let log = asked.clone();
     let mut with_hook = config();
-    with_hook.handshake_shaper = Some(zmux::shaping::HandshakeShaper::new(move |v| {
+    with_hook.shaping.handshake_shaper = Some(zmux::shaping::HandshakeShaper::new(move |v| {
         log.lock().unwrap().push(v.message);
         Some(zmux::shaping::UnitPlan::new(900, 0, 0).with_delay(Duration::from_millis(5)))
     }));
-    let c = blocking::Session::connect(p, with_hook).unwrap();
+    let c = blocking::Session::start(p, zmux::Role::Client, with_hook).unwrap();
     let s = l
         .accept_timeout(Duration::from_secs(5))
         .ok()
         .flatten()
         .expect("a session");
-    assert_eq!(c.weakest_record_mode(), RecordMode::Sealed);
+    assert_eq!(c.info().weakest_record_mode, RecordMode::Sealed);
     assert_eq!(
         s.admitted().unwrap().downcast_ref::<&str>(),
         Some(&"client 1")
@@ -136,12 +147,12 @@ fn establish_and_join_on_threads() {
     let pipe = c
         .test_begin_join(
             PipeIo::from_tcp(TcpStream::connect(addr).unwrap()),
-            PipeOptions::new().with_record_mode(RecordMode::Sealed),
+            &PipeOptions::new().with_record_mode(RecordMode::Sealed),
         )
         .unwrap();
-    pipe.joined().unwrap();
+    pipe.wait_joined().unwrap();
     assert_eq!(*asked.lock().unwrap(), ["hello", "confirm"]);
-    let stats = c.shaping_stats();
+    let stats = c.shaping().stats();
     let handshake = zmux::shaping::AccountStats::of(&stats.accounts, "handshake").unwrap();
     assert!(handshake.consumed_bytes > 500);
     // Joined here is before the acceptor read the confirmation.
@@ -154,7 +165,7 @@ fn establish_and_join_on_threads() {
     echo(&c, &s, &vec![7; 64 << 10]);
     let st = l.stats();
     assert_eq!((st.sessions, st.joins), (1, 1));
-    c.close();
+    c.close(zmux::VarInt::ZERO, b"");
     l.close();
     t.join().unwrap();
 }
@@ -262,7 +273,7 @@ fn the_reply_timeout_ends_a_silent_handshake() {
 #[test]
 fn a_refused_establish_is_stalled_by_default() {
     let mut limits = ListenerConfig::default();
-    limits.handshake_timeout = Duration::from_secs(5);
+    limits.limits.handshake_timeout = Some(Duration::from_secs(5));
     let (l, addr, t) = serving(Some(server(vec![7; 32]).blocking_transform()), limits);
     let mut cfg = client_config();
     cfg.reply_timeout = Some(Duration::from_millis(400));
@@ -307,7 +318,9 @@ fn drivers_interoperate() {
         let (p, _) = establish(zmux::PipeIo::from_tcp(tcp), &client_config())
             .await
             .unwrap();
-        zmux::Session::connect(p, config()).await.unwrap()
+        zmux::Session::start(p, zmux::Role::Client, config())
+            .await
+            .unwrap()
     });
     let s = l
         .accept_timeout(Duration::from_secs(5))
@@ -316,7 +329,7 @@ fn drivers_interoperate() {
         .expect("a session");
     let (mut sw, mut sr) = {
         let (cw, cr) = rt.block_on(async {
-            let (mut w, r) = c.open_bi().await.unwrap();
+            let (mut w, r) = c.open_bi(None).await.unwrap();
             w.write_all(b"hi").await.unwrap();
             w.finish().unwrap();
             (w, r)
@@ -326,7 +339,7 @@ fn drivers_interoperate() {
     };
     assert_eq!(sr.read_to_end(16).unwrap(), b"hi");
     sw.finish().unwrap();
-    rt.block_on(c.close());
+    rt.block_on(c.close(zmux::VarInt::ZERO, b""));
     l.close();
     t.join().unwrap();
     // Blocking client, tokio server.
@@ -340,10 +353,10 @@ fn drivers_interoperate() {
         a
     });
     let (p, _) = blocking_establish(addr).unwrap();
-    let c = blocking::Session::connect(p, config()).unwrap();
+    let c = blocking::Session::start(p, zmux::Role::Client, config()).unwrap();
     let s = rt.block_on(tl.accept()).unwrap();
-    assert_eq!(s.weakest_record_mode(), RecordMode::Sealed);
-    c.close();
+    assert_eq!(s.info().weakest_record_mode, RecordMode::Sealed);
+    c.close(zmux::VarInt::ZERO, b"");
     tl.close();
     drop(s);
 }
@@ -426,14 +439,14 @@ fn a_sealed_close_without_half_close_keeps_its_code() {
         )
         .unwrap();
         assert_eq!(peer.record_mode, RecordMode::Sealed);
-        let c = blocking::Session::connect(p, config()).unwrap();
+        let c = blocking::Session::start(p, zmux::Role::Client, config()).unwrap();
         t.join().unwrap().unwrap();
         let s = l
             .accept_timeout(Duration::from_secs(5))
             .ok()
             .flatten()
             .expect("a session");
-        let (mut w, mut r) = c.open_bi().unwrap();
+        let (mut w, mut r) = c.open_bi(None).unwrap();
         r.set_read_timeout(Some(Duration::from_secs(5)));
         w.write_all(b"request").unwrap();
         std::io::Write::flush(&mut w).unwrap();
@@ -444,7 +457,7 @@ fn a_sealed_close_without_half_close_keeps_its_code() {
         // The close's wait for the hand-off runs on: without a half-close neither side sees
         // the other end its carrier before the linger.
         closing.push(std::thread::spawn(move || {
-            s.close_with_error(zmux::VarInt::from_u32(42), b"done");
+            s.close(zmux::VarInt::from_u32(42), b"done");
         }));
         let e = r.read_to_end(1 << 10).unwrap_err();
         let _ = w.finish();
@@ -468,9 +481,11 @@ fn a_sealed_close_without_half_close_keeps_its_code() {
     l.close();
 }
 
-/// A Gate that never answers: the listener's handshake timeout drops its
-/// future on the std driver too, and the carrier's handler ends.
-struct StuckGate(Vec<u8>);
+/// A Gate that never resolves a Handle or, with a key, never commits.
+struct StuckGate {
+    key: Option<Vec<u8>>,
+    committing: std::sync::mpsc::Sender<()>,
+}
 
 impl Gate for StuckGate {
     fn resolve<'a>(
@@ -478,7 +493,12 @@ impl Gate for StuckGate {
         _: &'a [u8],
         _: Option<SocketAddr>,
     ) -> BoxFuture<'a, Result<zmux_seal::Resolution, VerifyError>> {
-        Box::pin(async { Ok(self.0.clone().into()) })
+        Box::pin(async {
+            match &self.key {
+                Some(key) => Ok(key.clone().into()),
+                None => std::future::pending().await,
+            }
+        })
     }
     fn credential<'a>(
         &'a self,
@@ -494,21 +514,58 @@ impl Gate for StuckGate {
         &'a self,
         _: Admission<'a>,
         _: Option<SocketAddr>,
-    ) -> BoxFuture<'a, Result<AdmittedValue, VerifyError>> {
+    ) -> BoxFuture<'a, Result<AdmittedValue, zmux::RefusalError>> {
+        let _ = self.committing.send(());
         Box::pin(std::future::pending())
     }
+}
+
+/// No timeout cuts a commit off; the listener's close ends its wait.
+#[test]
+fn a_stuck_commit_ends_with_the_listener() {
+    let (committing, entered) = std::sync::mpsc::channel();
+    let server = ServerConfig::new(
+        Arc::new(StuckGate {
+            key: Some(keys().psk.to_vec()),
+            committing,
+        }),
+        zmux_seal::StaticKey::from_scalar(NODE),
+        zmux_seal::ServerOptions::default(),
+    )
+    .unwrap();
+    let l = blocking::Listener::new(
+        config(),
+        ListenerConfig::default(),
+        Some(server.blocking_transform()),
+    )
+    .expect("valid listener configuration");
+    let tcp = TcpListener::bind("127.0.0.1:0").unwrap();
+    let addr = tcp.local_addr().unwrap();
+    let client = std::thread::spawn(move || blocking_establish(addr));
+    let (accepted, _) = tcp.accept().unwrap();
+    let handler = {
+        let l = l.clone();
+        std::thread::spawn(move || l.handle_pipe(PipeIo::from_tcp(accepted), PipeHint::default()))
+    };
+    entered.recv_timeout(Duration::from_secs(30)).unwrap();
+    l.close();
+    assert!(handler.join().unwrap().is_err());
+    let _ = client.join();
 }
 
 #[test]
 fn a_host_future_past_the_handshake_timeout_is_dropped() {
     let server = ServerConfig::new(
-        Arc::new(StuckGate(keys().psk.to_vec())),
+        Arc::new(StuckGate {
+            key: None,
+            committing: std::sync::mpsc::channel().0,
+        }),
         zmux_seal::StaticKey::from_scalar(NODE),
         zmux_seal::ServerOptions::default(),
     )
     .unwrap();
     let mut limits = ListenerConfig::default();
-    limits.handshake_timeout = Duration::from_millis(200);
+    limits.limits.handshake_timeout = Some(Duration::from_millis(200));
     let l = blocking::Listener::new(config(), limits, Some(server.blocking_transform()))
         .expect("valid listener configuration");
     let tcp = TcpListener::bind("127.0.0.1:0").unwrap();
@@ -587,15 +644,16 @@ impl HeldRelay {
 }
 
 /// The std driver's listener puts the session's parameters in message 2 of Profile 1:
-/// the client's session starts while its message 3 is held, and the session
-/// configuration saw the PSK identity of message 1.
+/// the client's session starts while its message 3 is held, and the offer hook saw
+/// the Handle of message 1.
 #[test]
 fn message_2_carries_the_parameters_on_threads() {
     let seen = Arc::new(std::sync::Mutex::new(Vec::new()));
     let s = seen.clone();
     let mut limits = ListenerConfig::default();
-    limits.session_config = Some(zmux::SessionConfigFn::new(move |carrier| {
-        s.lock().unwrap().push(carrier.psk_identity.clone());
+    limits.offer_config = Some(zmux::OfferConfigFn::new(move |request| {
+        let handle = request.layer.as_ref().map(|layer| layer.handle.clone());
+        s.lock().unwrap().push(handle);
         Ok(None)
     }));
     let (l, addr, t) = serving(
@@ -611,13 +669,67 @@ fn message_2_carries_the_parameters_on_threads() {
     )
     .unwrap();
     // Message 3 is held: the parameters came in message 2.
-    let c = blocking::Session::connect(p, config()).unwrap();
+    let c = blocking::Session::start(p, zmux::Role::Client, config()).unwrap();
     assert_eq!(l.stats().sessions, 0);
     relay.release();
     let s = l.accept().unwrap();
     echo(&c, &s, b"first bytes");
     assert_eq!(*seen.lock().unwrap(), vec![Some(keys().handle)]);
-    c.close();
+    c.close(zmux::VarInt::ZERO, b"");
     l.close();
     t.join().unwrap();
+}
+
+/// A commit that does not take its client tells it why, behind the parameters of
+/// message 2.
+#[test]
+fn a_refused_commit_closes_behind_the_parameters_on_threads() {
+    use zmux::{RefusalError, SessionError, TransportErrorCode};
+    let code = zmux::VarInt::from_u32(42);
+    for (refusal, transport) in [
+        (RefusalError::application(code, "full"), None),
+        (
+            RefusalError::refused("over quota"),
+            Some(TransportErrorCode::CONNECTION_REFUSED),
+        ),
+        (
+            RefusalError::failed("the store is gone"),
+            Some(TransportErrorCode::INTERNAL_ERROR),
+        ),
+    ] {
+        let gate = TestGate(keys().psk.to_vec(), Some(refusal));
+        let (l, addr, t) = serving(
+            Some(server_with_gate(gate).blocking_transform()),
+            ListenerConfig::default(),
+        );
+        let (mut relay, front) = HeldRelay::new(addr);
+        let (p, _) = zmux_seal::blocking::establish(
+            PipeIo::from_tcp(TcpStream::connect(front).unwrap()),
+            &client_config(),
+            Some(Duration::from_secs(5)),
+        )
+        .unwrap();
+        let c = blocking::Session::start(p, zmux::Role::Client, config()).unwrap();
+        relay.release();
+        match (c.closed().unwrap(), transport) {
+            (
+                SessionError::ApplicationClosed {
+                    code: got,
+                    reason,
+                    remote: true,
+                },
+                None,
+            ) => assert_eq!((got, &reason[..]), (code, &b"full"[..])),
+            (
+                SessionError::TransportClosed {
+                    code, remote: true, ..
+                },
+                Some(want),
+            ) => assert_eq!(code, want),
+            other => panic!("unexpected close: {other:?}"),
+        }
+        assert_eq!(l.stats().rejected, 1);
+        l.close();
+        t.join().unwrap();
+    }
 }

@@ -22,6 +22,8 @@ pub(crate) use super::estimator::{AckSample, Batch, Estimator, INITIAL_RTT, RttS
 use super::stream::StreamKey;
 
 pub(crate) use att::Attachment;
+#[cfg(all(any(feature = "tokio", feature = "blocking"), not(loom)))]
+pub(crate) use att::CarrierCounters;
 pub(crate) use inp::{Classified, InPipe, LaneEnd};
 pub(crate) use lanes::{LaneState, OutLane, OutLanes};
 pub(crate) use out::{BatchStart, Channel, Detection, OutPipe, QueuedCopy, splitmix};
@@ -179,6 +181,9 @@ pub(crate) enum SentFrame {
         off: u64,
         len: u64,
         fin: bool,
+        /// A redundant copy: it neither proves nor disproves a backlog of
+        /// the pipe.
+        copy: bool,
     },
     Reset {
         key: StreamKey,
@@ -358,7 +363,7 @@ impl Attachments {
     }
 
     /// Whether an attachment has a serving inbound pipe: live and not
-    /// held (MULTIPATH Section 8.5).
+    /// held.
     pub(crate) fn any_in_serving(&self) -> bool {
         self.list.iter().any(Attachment::in_serving)
     }

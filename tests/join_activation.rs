@@ -71,10 +71,14 @@ impl AsyncWrite for Logged {
 
 fn config() -> Config {
     let mut c = Config::default();
-    c.session_policy.limits.steady_attachments = 6;
-    c.pipe_auth = PipeAuth::psk(*b"join-activation-psk-0123456789ab").with_end_to_end();
-    c.max_idle_timeout = None;
-    c.resume_timeout = Some(Duration::from_hours(1));
+    c.multipath.steady_attachments = 6;
+    c.multipath.pipe_auth = PipeAuth {
+        psk: Some(zmux::JoinSecret::new(*b"join-activation-psk-0123456789ab")),
+        end_to_end: true,
+        ..Default::default()
+    };
+    c.timeouts.max_idle_timeout = None;
+    c.multipath.resume_timeout = Some(Duration::from_hours(1));
     c
 }
 
@@ -107,20 +111,20 @@ async fn rig_with(timeout: Option<Duration>, join_timeout: Duration) -> Rig {
     let reports = Arc::new(Mutex::new(Vec::new()));
     let (calls_tx, calls) = mpsc::unbounded_channel();
     let hook_log = log.clone();
-    let mut server_config = config()
-        .with_before_active(BeforeActive::new_async(move |point| {
-            // The bootstrap carrier is not the logged one.
-            if !point.bootstrap {
-                hook_log.lock().unwrap().push(Ev::Mark);
-            }
-            let (release, gate) = oneshot::channel();
-            calls_tx.send(Call { point, release }).unwrap();
-            async move { gate.await.unwrap_or(Ok(())) }
-        }))
-        .with_before_active_timeout(timeout);
-    server_config.join_timeout = join_timeout;
+    let mut server_config = config();
+    server_config.hooks.before_active = Some(BeforeActive::new_async(move |point| {
+        // The bootstrap carrier is not the logged one.
+        if !point.bootstrap {
+            hook_log.lock().unwrap().push(Ev::Mark);
+        }
+        let (release, gate) = oneshot::channel();
+        calls_tx.send(Call { point, release }).unwrap();
+        async move { gate.await.unwrap_or(Ok(())) }
+    }));
+    server_config.hooks.before_active_timeout = timeout;
+    server_config.timeouts.join_timeout = join_timeout;
     let sink = reports.clone();
-    server_config = server_config.with_inbound_join(InboundJoinHook::new(move |report| {
+    server_config.hooks.inbound_join = Some(InboundJoinHook::new(move |report| {
         sink.lock().unwrap().push(report);
     }));
     let admitted: AdmittedValue = Arc::new("ticket");
@@ -137,7 +141,9 @@ async fn rig_with(timeout: Option<Duration>, join_timeout: Duration) -> Rig {
     let (near, far) = tokio::io::duplex(256 * 1024);
     let l = listener.clone();
     tokio::spawn(async move { l.handle_pipe(PipeIo::new(far), hint()).await });
-    let client = Session::connect(PipeIo::new(near), config()).await.unwrap();
+    let client = Session::start(PipeIo::new(near), zmux::Role::Client, config())
+        .await
+        .unwrap();
     let server = listener.accept().await.unwrap();
     let mut calls = calls;
     // The bootstrap pipe's own activation point comes first.
@@ -163,12 +169,15 @@ impl Rig {
 
     /// [`Rig::join`] with the attachment's options.
     fn join_with(&self, options: PipeOptions) -> zmux::Attempt {
-        let mut request = ChangeRequest::new(self.client.capacity(), Duration::from_secs(30));
+        let mut request = ChangeRequest::new(
+            &self.client.membership().capacity(),
+            Duration::from_secs(30),
+        );
         request.add.push(MemberSpec {
             candidate: None,
             attachments: vec![AttachmentSpec::new(Directions::BOTH, options)],
         });
-        let change = self.client.begin_change(request).unwrap();
+        let change = self.client.membership().begin_change(request).unwrap();
         let (l, log) = (self.listener.clone(), self.log.clone());
         let opener = CarrierOpener::new(move |_| {
             let (near, far) = tokio::io::duplex(256 * 1024);
@@ -243,7 +252,7 @@ async fn za03_za01_the_hold_has_no_engine_io_and_reports_after_release() {
             assert!(log[..mark].contains(&Ev::Read));
         }
         // Timers run (probes, pings, acknowledgements): nothing reaches the carrier.
-        let mut stream = rig.client.open_uni().await.unwrap();
+        let mut stream = rig.client.open_uni(None).await.unwrap();
         stream.write_all(b"while held").await.unwrap();
         tokio::time::sleep(Duration::from_secs(5)).await;
         assert_eq!(rig.io_after_mark(), 0);
@@ -333,7 +342,7 @@ async fn za10_session_end_during_the_hook_is_bounded_and_writes_nothing_there() 
         let _attempt = rig.join();
         let call = next(&mut rig.calls).await;
         // The session's close does not wait for the held pipe.
-        rig.server.close().await;
+        rig.server.close(zmux::VarInt::ZERO, b"").await;
         let _ = rig.server.closed().await;
         assert!(call.point.cancel.is_cancelled());
         assert_eq!(rig.io_after_mark(), 0);
@@ -352,7 +361,7 @@ async fn za10_session_end_during_the_hook_is_bounded_and_writes_nothing_there() 
 async fn za11_a_failure_between_authorization_and_attachment_is_reported_once() {
     tokio::time::timeout(Duration::from_mins(5), async {
         let mut rig = rig(None).await;
-        let mut policy = rig.server.session_policy();
+        let mut policy = rig.server.membership().session_policy();
         policy.revision += 1;
         let admitted = rig.admitted.clone();
         let server = rig.server.clone();
@@ -367,7 +376,7 @@ async fn za11_a_failure_between_authorization_and_attachment_is_reported_once() 
             server.abort(zmux::VarInt::from_u32(0), b"");
             true
         }));
-        rig.server.set_session_policy(policy).unwrap();
+        rig.server.membership().set_session_policy(policy).unwrap();
         let _attempt = rig.join();
         let reports = rig.reports(1).await;
         assert!(reports[0].result.is_err(), "{:?}", reports[0].result);
@@ -383,10 +392,10 @@ async fn za11_a_failure_between_authorization_and_attachment_is_reported_once() 
 async fn za02_a_denied_join_is_not_reported_and_not_held() {
     tokio::time::timeout(Duration::from_mins(5), async {
         let mut rig = rig(None).await;
-        let mut policy = rig.server.session_policy();
+        let mut policy = rig.server.membership().session_policy();
         policy.revision += 1;
         policy.authorize_join = Some(zmux::AuthorizeJoin::new(|_| false));
-        rig.server.set_session_policy(policy).unwrap();
+        rig.server.membership().set_session_policy(policy).unwrap();
         let attempt = rig.join();
         assert_ne!(attempt.wait().await.reason, AttemptReason::Confirmed);
         tokio::time::sleep(Duration::from_secs(1)).await;
@@ -465,8 +474,8 @@ fn sent(client: &Session, pipe: zmux::PipeId) -> u64 {
 async fn a_change_adding_a_held_member_commits_without_serving() {
     tokio::time::timeout(Duration::from_mins(5), async {
         let mut rig = rig(Some(Duration::from_secs(10))).await;
-        let before = rig.client.capacity();
-        let mut request = ChangeRequest::new(before, Duration::from_secs(30));
+        let before = rig.client.membership().capacity();
+        let mut request = ChangeRequest::new(&before, Duration::from_secs(30));
         request.add.push(MemberSpec {
             candidate: None,
             attachments: vec![AttachmentSpec::new(
@@ -474,7 +483,7 @@ async fn a_change_adding_a_held_member_commits_without_serving() {
                 PipeOptions::new().with_hold(true),
             )],
         });
-        let change = rig.client.begin_change(request).unwrap();
+        let change = rig.client.membership().begin_change(request).unwrap();
         let (l, log) = (rig.listener.clone(), rig.log.clone());
         let opener = CarrierOpener::new(move |_| {
             let (near, far) = tokio::io::duplex(256 * 1024);
@@ -494,7 +503,9 @@ async fn a_change_adding_a_held_member_commits_without_serving() {
         let held = result.pipes[0];
         let member = rig
             .client
-            .members()
+            .membership()
+            .capacity()
+            .members
             .into_iter()
             .find(|m| m.pipes.contains(&held))
             .unwrap();
@@ -503,21 +514,21 @@ async fn a_change_adding_a_held_member_commits_without_serving() {
         assert_eq!(member.covered, Directions::NONE);
         change.commit().unwrap();
 
-        let after = rig.client.capacity();
+        let after = rig.client.membership().capacity();
         assert_eq!(after.covered, before.covered);
         assert_eq!(after.stable, before.stable);
         assert_eq!(after.held_attachments, 1);
         assert!(rig.client.pipe(held).unwrap().stats().unwrap().held);
 
         let start = sent(&rig.client, held);
-        let mut stream = rig.client.open_uni().await.unwrap();
+        let mut stream = rig.client.open_uni(None).await.unwrap();
         stream.write_all(&vec![7; 64 * 1024]).await.unwrap();
         stream.finish().unwrap();
         tokio::time::sleep(Duration::from_secs(2)).await;
         // Probes and keepalives only: far below the stream's bytes.
         assert!(sent(&rig.client, held) - start < 4 * 1024);
         assert!(rig.client.pipe(held).unwrap().stats().unwrap().held);
-        assert_eq!(rig.client.capacity().covered, before.covered);
+        assert_eq!(rig.client.membership().capacity().covered, before.covered);
     })
     .await
     .unwrap();

@@ -100,7 +100,7 @@ enum Told {
 
 impl Progress {
     /// A blocking call handed `bytes` to the carrier at `start`.
-    #[cfg(feature = "blocking")]
+    #[cfg(any(feature = "blocking", test))]
     pub(crate) fn started(&mut self, start: Instant, bytes: usize) {
         self.pending = Some(Pending {
             start,
@@ -386,7 +386,7 @@ impl Outbound {
     }
 
     /// Return both the allocation and its grant, in that order.
-    #[cfg(feature = "tokio")]
+    #[cfg(any(feature = "tokio", test))]
     pub(crate) fn release(&mut self) {
         if let Some(extra) = &mut self.extra {
             extra.message = Vec::new();
@@ -723,6 +723,7 @@ impl Outbound {
         let n = self.untold - held;
         self.untold = held;
         let done = self.out.is_empty();
+        let pending = !core.was_established();
         let shaped = (self.untold != 0 || n != 0 || done && self.out.has_committed_cover())
             && self.complete_prefix(core, id, done, now);
         if n > 0 {
@@ -751,7 +752,12 @@ impl Outbound {
                 }
             }
         }
-        shaped || completed || n != 0 && core.state() >= crate::proto::session::State::Closing
+        // The write that completes the local parameters may establish the
+        // session.
+        shaped
+            || completed
+            || pending && core.was_established()
+            || n != 0 && core.state() >= crate::proto::session::State::Closing
     }
 
     fn complete_prefix(&mut self, core: &mut Core, id: LaneId, done: bool, now: Instant) -> bool {
@@ -892,6 +898,7 @@ mod tests {
     /// A batch of `n` records, each of a built part and a referenced
     /// payload (or, on a message-framed pipe with `alone`, the first
     /// message a payload only).
+    #[cfg(feature = "tokio")]
     fn records(framing: Framing, n: u8, alone: bool) -> (TransmitBuf, Vec<Chunk>) {
         let mut b = TransmitBuf::default();
         b.set_framing(framing);
@@ -913,6 +920,7 @@ mod tests {
     /// any limit, taken in part or whole, they are the batch's bytes in
     /// order, payloads shared and built bytes copied once.
     #[test]
+    #[cfg(feature = "tokio")]
     fn chunks_cover_the_batch_and_share_its_payloads() {
         let (b, payloads) = records(Framing::ByteStream, 20, false);
         let mut whole = Vec::new();
@@ -961,6 +969,7 @@ mod tests {
     /// A message-framed carrier gets one message per call: a message of
     /// one referenced payload as that payload, any other copied once.
     #[test]
+    #[cfg(feature = "tokio")]
     fn messages_are_whole_and_borrowed_when_one_piece() {
         let (b, payloads) = records(Framing::Records, 3, true);
         let lens = b.message_lens().to_vec();

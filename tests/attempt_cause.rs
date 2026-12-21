@@ -6,21 +6,28 @@
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
-use zmux::{
-    AttachmentSpec, AttemptCause, Candidate, CarrierKind, CarrierOpener, ChangeRequest, Config,
-    ControllerOptions, Directions, GroupTarget, Listener, ListenerConfig, MemberQuota, MemberSpec,
-    OpenStage, PipeAuth, PipeHint, PipeIo, PipeOptions, ReplaceIntent, Session, SessionController,
+use zmux::control::{
+    Candidate, ControllerOptions, GroupTarget, MemberQuota, ReplaceIntent, SessionController,
     SessionTarget, TargetCandidate,
+};
+use zmux::{
+    AttachmentSpec, AttemptCause, CarrierKind, CarrierOpener, ChangeRequest, Config, Directions,
+    Listener, ListenerConfig, MemberSpec, OpenStage, PipeAuth, PipeHint, PipeIo, PipeOptions,
+    Session,
 };
 
 type Calls = Arc<Mutex<Vec<(AttemptCause, OpenStage)>>>;
 
 fn config() -> Config {
     let mut c = Config::default();
-    c.session_policy.limits.steady_attachments = 6;
-    c.pipe_auth = PipeAuth::psk(*b"attempt-cause-psk-0123456789abcd").with_end_to_end();
-    c.max_idle_timeout = None;
-    c.resume_timeout = Some(Duration::from_hours(1));
+    c.multipath.steady_attachments = 6;
+    c.multipath.pipe_auth = PipeAuth {
+        psk: Some(zmux::JoinSecret::new(*b"attempt-cause-psk-0123456789abcd")),
+        end_to_end: true,
+        ..Default::default()
+    };
+    c.timeouts.max_idle_timeout = None;
+    c.multipath.resume_timeout = Some(Duration::from_hours(1));
     c
 }
 
@@ -48,19 +55,14 @@ fn opener(listener: &Listener, calls: &Calls) -> CarrierOpener {
 }
 
 fn candidate(listener: &Listener, calls: &Calls) -> Candidate {
-    let l = listener.clone();
-    Candidate::new(CarrierKind::Streaming, move || {
-        std::future::ready(Ok(carrier(&l)))
-    })
-    .with_identity("route", "route")
-    .with_opener(
-        vec![AttachmentSpec::new(Directions::BOTH, PipeOptions::new())],
-        opener(listener, calls),
-    )
+    Candidate::new("route", CarrierKind::Streaming, opener(listener, calls)).with_layout(vec![
+        AttachmentSpec::new(Directions::BOTH, PipeOptions::new()),
+    ])
 }
 
 fn target(count: usize, replace: Vec<ReplaceIntent>) -> SessionTarget {
     SessionTarget {
+        credential: None,
         revision: 1,
         groups: vec![GroupTarget {
             max_replace_batch: None,
@@ -77,7 +79,7 @@ fn target(count: usize, replace: Vec<ReplaceIntent>) -> SessionTarget {
                     receive: None,
                 }],
             }],
-            rotation: zmux::RotationPolicy::default(),
+            rotation: zmux::control::RotationPolicy::default(),
         }],
         replace,
     }
@@ -93,7 +95,9 @@ async fn call(calls: &Calls, index: usize) -> (AttemptCause, OpenStage) {
 }
 
 async fn direct(listener: &Listener) -> (Session, Session) {
-    let client = Session::connect(carrier(listener), config()).await.unwrap();
+    let client = Session::start(carrier(listener), zmux::Role::Client, config())
+        .await
+        .unwrap();
     let server = listener.accept().await.unwrap();
     (client, server)
 }
@@ -124,12 +128,12 @@ async fn bootstrap_then_growth_then_recovery() {
             (AttemptCause::Target, OpenStage::Join)
         );
         let seen = loop {
-            if session.pipe_stats().len() >= 2 {
+            if session.observation().pipe_stats().len() >= 2 {
                 break calls.lock().unwrap().len();
             }
             tokio::task::yield_now().await;
         };
-        for pipe in session.pipe_stats() {
+        for pipe in session.observation().pipe_stats() {
             if let Some(handle) = session.pipe(pipe.pipe) {
                 let _ = handle.abort();
             }
@@ -156,7 +160,7 @@ async fn replacement_is_a_replace_attempt() {
             vec![candidate(&listener, &calls)],
         ))
         .unwrap();
-        let base = session.members()[0].id;
+        let base = session.membership().capacity().members[0].id;
         let control = controller
             .manage(
                 &session,
@@ -170,6 +174,7 @@ async fn replacement_is_a_replace_attempt() {
                         observations: Vec::new(),
                     }],
                 ),
+                None,
             )
             .unwrap();
         assert_eq!(
@@ -189,12 +194,12 @@ async fn manual_change_is_manual() {
         let listener = Listener::new(config(), ListenerConfig::default()).unwrap();
         let (session, _server) = direct(&listener).await;
         let calls = Calls::default();
-        let mut request = ChangeRequest::new(session.capacity(), Duration::ZERO);
+        let mut request = ChangeRequest::new(&session.membership().capacity(), Duration::ZERO);
         request.add.push(MemberSpec {
             candidate: None,
             attachments: vec![AttachmentSpec::new(Directions::BOTH, PipeOptions::new())],
         });
-        let change = session.begin_change(request).unwrap();
+        let change = session.membership().begin_change(request).unwrap();
         let attempt = change.start_member(0, opener(&listener, &calls)).unwrap();
         assert_eq!(attempt.snapshot().cause, AttemptCause::Manual);
         assert_eq!(
@@ -213,12 +218,14 @@ async fn half_drop_stale_retirement_replans_before_settle() {
     #[cfg(zmux_dev_checkout)]
     assert_eq!(hold, stale_retirement_hold());
     let mut cfg = config();
-    cfg.session_policy.stability.hold_for = hold;
+    cfg.multipath.stability.hold_for = hold;
     let listener = Listener::new(cfg.clone(), ListenerConfig::default()).unwrap();
-    let session = Session::connect(carrier(&listener), cfg).await.unwrap();
+    let session = Session::start(carrier(&listener), zmux::Role::Client, cfg)
+        .await
+        .unwrap();
     let _server = listener.accept().await.unwrap();
     let calls = Calls::default();
-    let mut request = ChangeRequest::new(session.capacity(), Duration::from_secs(30));
+    let mut request = ChangeRequest::new(&session.membership().capacity(), Duration::from_secs(30));
     request.add.push(MemberSpec {
         candidate: None,
         attachments: [Directions::SEND, Directions::RECEIVE]
@@ -226,7 +233,7 @@ async fn half_drop_stale_retirement_replans_before_settle() {
             .map(|dirs| AttachmentSpec::new(dirs, PipeOptions::new()))
             .collect(),
     });
-    let old = session.begin_change(request).unwrap();
+    let old = session.membership().begin_change(request).unwrap();
     let outcome = old
         .start_member(0, opener(&listener, &calls))
         .unwrap()
@@ -236,9 +243,16 @@ async fn half_drop_stale_retirement_replans_before_settle() {
     old.commit().unwrap();
     let old = outcome.member.unwrap();
     session.pipe(outcome.pipes[0]).unwrap().abort().unwrap();
-    assert!(session.members().iter().any(|member| member.id == old
-        && !member.complete
-        && member.covered == Directions::RECEIVE));
+    assert!(
+        session
+            .membership()
+            .capacity()
+            .members
+            .iter()
+            .any(|member| member.id == old
+                && !member.complete
+                && member.covered == Directions::RECEIVE)
+    );
     let controller = SessionController::new(ControllerOptions::new(
         "stale-retirement",
         vec![candidate(&listener, &calls)],
@@ -257,12 +271,15 @@ async fn half_drop_stale_retirement_replans_before_settle() {
                     observations: Vec::new(),
                 }],
             ),
+            None,
         )
         .unwrap();
     let mut snapshots = control.subscribe();
     tokio::time::timeout(
         Duration::from_secs(5),
-        snapshots.wait_for(|snapshot| snapshot.blocked == Some(zmux::ControllerBlock::Stability)),
+        snapshots.wait_for(|snapshot| {
+            snapshot.blocked == Some(zmux::control::ControllerBlock::Stability)
+        }),
     )
     .await
     .unwrap()
@@ -270,11 +287,20 @@ async fn half_drop_stale_retirement_replans_before_settle() {
     session.pipe(outcome.pipes[1]).unwrap().abort().unwrap();
     tokio::time::timeout(Duration::from_secs(5), async {
         loop {
-            let capacity = session.capacity();
-            if session.members().iter().all(|member| member.id != old) {
+            let capacity = session.membership().capacity();
+            if session
+                .membership()
+                .capacity()
+                .members
+                .iter()
+                .all(|member| member.id != old)
+            {
                 break;
             }
-            session.capacity_changed(capacity.observed).await;
+            session
+                .membership()
+                .capacity_changed(capacity.observed)
+                .await;
         }
     })
     .await

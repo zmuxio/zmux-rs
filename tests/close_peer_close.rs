@@ -34,7 +34,7 @@ fn config(linger: Duration) -> Config {
 fn manual_config() -> (ManualClock, Config) {
     let mut config = config(LINGER);
     let (clock, domain) = ManualClock::domain(Duration::ZERO);
-    config.clock_domain = domain;
+    config.runtime.clock_domain = domain;
     (clock, config)
 }
 
@@ -193,22 +193,21 @@ async fn fail_write_before_reading(peer_closes: bool) -> SessionError {
         tokio::spawn(async move {
             let _ = l.handle_pipe(zmux::PipeIo::new(b), hint()).await;
         });
-        let client = zmux::Session::connect(
+        let client = zmux::Session::start(
             zmux::PipeIo::new(WriteFailsAfterArm {
                 io: a,
                 gate: gate.clone(),
             }),
+            zmux::Role::Client,
             config,
         )
         .await
         .unwrap();
         let server = listener.accept().await.unwrap();
-        let mut stream = client.open_uni().await.unwrap();
+        let mut stream = client.open_uni(None).await.unwrap();
         gate.armed.store(true, Ordering::SeqCst);
         if peer_closes {
-            server
-                .close_with_error(VarInt::from_u32(9), b"peer close")
-                .await;
+            server.close(VarInt::from_u32(9), b"peer close").await;
         }
         // The application write may be buffered or may observe the carrier failure.
         let _ = stream.write_all(b"trigger write failure").await;
@@ -290,7 +289,9 @@ async fn tokio_pair(kind: Kind, config: Config) -> Pair {
     tokio::spawn(async move {
         let _ = l.handle_pipe(server_io, hint()).await;
     });
-    let client = zmux::Session::connect(client_io, config).await.unwrap();
+    let client = zmux::Session::start(client_io, zmux::Role::Client, config)
+        .await
+        .unwrap();
     let server = listener.accept().await.unwrap();
     Pair {
         client,
@@ -310,7 +311,7 @@ async fn tokio_close(mut p: Pair, server_closes: bool) {
     } else {
         (&p.client, &p.server)
     };
-    let (mut w, mut r) = other.open_bi().await.unwrap();
+    let (mut w, mut r) = other.open_bi(None).await.unwrap();
     w.write_all(b"request").await.unwrap();
     tokio::io::AsyncWriteExt::flush(&mut w).await.unwrap();
     let (_sw, mut sr) = closer.accept_bi().await.unwrap();
@@ -320,7 +321,7 @@ async fn tokio_close(mut p: Pair, server_closes: bool) {
         .unwrap();
     let closer = closer.clone();
     let closing = tokio::spawn(async move {
-        closer.close_with_error(VarInt::from_u32(42), b"done").await;
+        closer.close(VarInt::from_u32(42), b"done").await;
     });
     let e = r.read_to_end(1 << 10).await.unwrap_err();
     let _ = w.finish();
@@ -362,9 +363,9 @@ async fn tokio_silent(kind: Kind) {
         let mut p = tokio_pair(kind, config).await;
         p.silence.deaf.store(true, Ordering::SeqCst);
         p.server
-            .close_with_error(VarInt::from_u32(42), b"done")
+            .close(VarInt::from_u32(42), b"done")
             .await;
-        assert_eq!(p.server.state(), SessionState::Closing);
+        assert_eq!(p.server.info().state, SessionState::Closing);
         clock.advance(LINGER);
         p.server.closed().await;
         assert!(p.remaining.recv().await.is_none());
@@ -429,11 +430,11 @@ async fn a_shutdown_that_never_completes_is_aborted() {
             let _ = abort.send(());
         });
         let (client, _server) = tokio::try_join!(
-            zmux::Session::connect(client_io, config.clone()),
-            zmux::Session::accept(zmux::PipeIo::new(b), config),
+            zmux::Session::start(client_io, zmux::Role::Client, config.clone()),
+            zmux::Session::start(zmux::PipeIo::new(b), zmux::Role::Server, config),
         )
         .unwrap();
-        client.close().await;
+        client.close(VarInt::ZERO, b"").await;
         aborted.await.expect("the stalled shutdown was aborted");
         client.closed().await;
     })
@@ -552,8 +553,10 @@ fn blocking_pair(
     let ca = blocking_carrier(a, lifetime, &Arc::new(Silence::default()));
     let cb = blocking_carrier(b, lifetime, silence);
     let ll = l.clone();
-    let t = std::thread::spawn(move || ll.handle_pipe(cb, zmux::blocking::PipeHint::default()));
-    let client = zmux::blocking::Session::connect(ca, config).unwrap();
+    let t = std::thread::spawn(move || {
+        ll.handle_pipe(cb, zmux::blocking::adapter::PipeHint::default())
+    });
+    let client = zmux::blocking::Session::start(ca, zmux::Role::Client, config).unwrap();
     t.join().unwrap().unwrap();
     let server = l
         .accept_timeout(Duration::from_secs(5))
@@ -575,7 +578,7 @@ fn blocking_close(
     } else {
         (client, server)
     };
-    let (mut w, mut r) = other.open_bi().unwrap();
+    let (mut w, mut r) = other.open_bi(None).unwrap();
     r.set_read_timeout(Some(Duration::from_secs(5)));
     w.write_all(b"request").unwrap();
     w.flush().unwrap();
@@ -584,7 +587,7 @@ fn blocking_close(
     let mut got = [0; 7];
     sr.read_exact(&mut got).unwrap();
     let s = closer.clone();
-    let closing = std::thread::spawn(move || s.close_with_error(VarInt::from_u32(42), b"done"));
+    let closing = std::thread::spawn(move || s.close(VarInt::from_u32(42), b"done"));
     let e = r.read_to_end(1 << 10).unwrap_err();
     let _ = w.finish();
     match e {
@@ -621,8 +624,8 @@ fn a_blocking_silent_peer_leaves_the_linger_as_the_bound() {
         let (_client, server, listener) = blocking_pair(config, &lifetime, &silence);
         let _retained = lifetime.retain();
         silence.deaf.store(true, Ordering::SeqCst);
-        server.close_with_error(VarInt::from_u32(42), b"done");
-        assert_eq!(server.state(), SessionState::Closing);
+        server.close(VarInt::from_u32(42), b"done");
+        assert_eq!(server.info().state, SessionState::Closing);
         clock.advance(LINGER);
         server.closed().unwrap();
         assert!(remaining.blocking_recv().is_none());

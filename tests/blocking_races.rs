@@ -69,7 +69,7 @@ fn serve(server: Session) -> thread::JoinHandle<()> {
 }
 
 fn echo_once(session: &Session, len: usize, seed: u8) -> bool {
-    let Ok((mut send, mut recv)) = session.open_bi() else {
+    let Ok((mut send, mut recv)) = session.open_bi(None) else {
         return false;
     };
     let data: Vec<u8> = (0..len).map(|i| (i as u8).wrapping_add(seed)).collect();
@@ -137,16 +137,17 @@ fn carrier_ends_mid_batch(eof: bool) {
     .with_closer(move |how| {
         let _ = closer.shutdown(how);
     });
-    let server =
-        thread::spawn(move || Session::accept(PipeIo::from_tcp(b), Config::default()).unwrap());
-    let client = Session::connect(client_pipe, Config::default()).unwrap();
+    let server = thread::spawn(move || {
+        Session::start(PipeIo::from_tcp(b), zmux::Role::Server, Config::default()).unwrap()
+    });
+    let client = Session::start(client_pipe, zmux::Role::Client, Config::default()).unwrap();
     let server = server.join().unwrap();
     let server_task = serve(server.clone());
     let jobs: Vec<_> = (0..6u8)
         .map(|i| {
             let c = client.clone();
             thread::spawn(move || {
-                let Ok((mut send, mut recv)) = c.open_bi() else {
+                let Ok((mut send, mut recv)) = c.open_bi(None) else {
                     return;
                 };
                 let w = thread::spawn(move || {
@@ -171,7 +172,7 @@ fn carrier_ends_mid_batch(eof: bool) {
     // A failed carrier from halves keeps its reader until the peer ends it
     // (nothing interrupts a generic read): the server closes rather than
     // waiting for its idle timeout.
-    server.close();
+    server.close(zmux::VarInt::ZERO, b"");
     server.closing().unwrap();
     let _ = server_task.join();
 }
@@ -190,10 +191,14 @@ fn carrier_write_error_mid_batch() {
 
 fn mp_config() -> Config {
     let mut c = small_windows(Config::default());
-    c.session_policy.limits.steady_attachments = 4;
-    c.pipe_auth = PipeAuth::psk(*b"blocking-race-psk-0123456789abcd").with_end_to_end();
-    c.scheduler = Scheduler::SpreadEta;
-    c.liveness.suspect_floor = Duration::from_millis(100);
+    c.multipath.steady_attachments = 4;
+    c.multipath.pipe_auth = PipeAuth {
+        psk: Some(zmux::JoinSecret::new(*b"blocking-race-psk-0123456789abcd")),
+        end_to_end: true,
+        ..Default::default()
+    };
+    c.scheduling.scheduler = Scheduler::SpreadEta;
+    c.scheduling.liveness.suspect_floor = Duration::from_millis(100);
     c
 }
 
@@ -278,17 +283,18 @@ fn multipath_pipe_loss_during_traffic() {
             .build()
             .unwrap();
         let addr = mp_server(&rt);
-        let client = Session::connect(
+        let client = Session::start(
             PipeIo::from_tcp(TcpStream::connect(addr).unwrap()),
+            zmux::Role::Client,
             mp_config(),
         )
         .unwrap();
-        assert_eq!(client.multipath(), zmux::Multipath::InUse);
+        assert_eq!(client.info().multipath, zmux::Multipath::InUse);
         let (raddr, connected, relay_task) = relay(addr);
         let pipe = client
             .test_begin_join(
                 PipeIo::from_tcp(TcpStream::connect(raddr).unwrap()),
-                PipeOptions::default(),
+                &PipeOptions::default(),
             )
             .unwrap();
         let (left, right) = connected.recv().unwrap();
@@ -299,7 +305,7 @@ fn multipath_pipe_loss_during_traffic() {
                 let opened = opened.clone();
                 let (resume, continuing) = mpsc::channel();
                 let job = thread::spawn(move || {
-                    let (mut send, mut recv) = client.open_bi().unwrap();
+                    let (mut send, mut recv) = client.open_bi(None).unwrap();
                     let prefix = [seed; 1024];
                     send.write_all(&prefix).unwrap();
                     let mut echoed = [0; 1024];
@@ -341,7 +347,7 @@ fn multipath_pipe_loss_during_traffic() {
         for (_, job) in jobs {
             job.join().unwrap();
         }
-        client.close();
+        client.close(zmux::VarInt::ZERO, b"");
         client.closing().unwrap();
         rt.shutdown_timeout(Duration::from_secs(5));
     });
@@ -407,15 +413,16 @@ fn idle_readers_resume_with_a_new_buffer() {
         });
         let (clock, domain) = clock::ManualClock::domain(Duration::ZERO);
         let mut config = Config::default();
-        config.clock_domain = domain;
+        config.runtime.clock_domain = domain;
         // Time stops after the idle gap. Either sender could hit its in-flight
         // cap below the peer's PIPE_ACK threshold and wait for a delayed ACK
         // whose timer cannot fire.
         config.test_hooks().unpaced = true;
         let server_config = config.clone();
-        let server =
-            thread::spawn(move || Session::accept(PipeIo::from_tcp(b), server_config).unwrap());
-        let client = Session::connect(pipe, config).unwrap();
+        let server = thread::spawn(move || {
+            Session::start(PipeIo::from_tcp(b), zmux::Role::Server, server_config).unwrap()
+        });
+        let client = Session::start(pipe, zmux::Role::Client, config).unwrap();
         let server = server.join().unwrap();
         let task = serve(server.clone());
         let warming = {
@@ -432,7 +439,7 @@ fn idle_readers_resume_with_a_new_buffer() {
             .expect("the reader resumed with its small buffer");
         assert!(warming.join().unwrap());
         assert!(echo_once(&client, 300 * 1024 + 7, 2));
-        client.close();
+        client.close(zmux::VarInt::ZERO, b"");
         let _ = server.closing();
         task.join().unwrap();
     });

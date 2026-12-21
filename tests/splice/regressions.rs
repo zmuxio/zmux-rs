@@ -43,7 +43,7 @@ fn installation_requires_a_declared_burst() {
         let mut options = ControlledSpliceOptions::default();
         options.forwarding.a_to_b = Some(Arc::new(DeclaredLimiter::new(None)));
         assert_eq!(
-            zmux::helpers::controlled_splice(ra, rb, options).err(),
+            zmux::helpers::start_splice(ra, rb, options).err(),
             Some(SpliceError::InvalidOptions)
         );
     });
@@ -252,9 +252,11 @@ mod contract_cases {
             let (control, relay, (source, _source_recv), (_destination_send, destination)) =
                 controlled_hop(&hop, opts, true).await;
             for payload in [Bytes::from_static(b"ab"), Bytes::from_static(b"cde")] {
-                source.try_send_datagram(0, payload.clone()).unwrap();
+                source
+                    .try_send_datagram(0, payload.clone(), zmux::DatagramSendOptions::default())
+                    .unwrap();
                 assert_eq!(
-                    watchdog(10, "record datagram", destination.read_datagram())
+                    watchdog(10, "record datagram", destination.receive_datagram())
                         .await
                         .unwrap()
                         .payload,
@@ -268,7 +270,14 @@ mod contract_cases {
             assert_eq!(settled.first_carrier_bytes, 5);
             assert_eq!(settled.pending_bytes, 0);
             assert_eq!(settled.native_count, 0);
-            assert_eq!(hop.rb.datagram_stats().record.replicas_accepted, 0);
+            assert_eq!(
+                hop.rb
+                    .observation()
+                    .datagram_stats()
+                    .record
+                    .replicas_accepted,
+                0
+            );
             assert_eq!(limiter.0.load(Ordering::Relaxed), 5);
             control.abort(VarInt::ZERO);
             watchdog(10, "splice result", relay).await.unwrap();

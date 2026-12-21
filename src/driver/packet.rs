@@ -1,4 +1,4 @@
-//! Packet streams (EXTENSIONS.md Section 12): packets over a bidirectional
+//! Packet streams: packets over a bidirectional
 //! stream, each sent as a datagram associated with the stream or as an
 //! RFC 9297 DATAGRAM capsule in the stream's bytes. A helper over the
 //! stream and datagram operations: the session keeps no state for it.
@@ -71,7 +71,7 @@ pub enum Sent {
     /// As a DATAGRAM capsule committed whole to the stream's send buffer.
     Capsule,
     /// As a DATAGRAM capsule in the stream's capsule queue
-    /// ([`PacketSender::try_send`]). It may still be dropped, oldest first
+    /// ([`PacketSender::try_send_packet`]). It may still be dropped, oldest first
     /// to make room, at its deadline or when the stream's sending ends;
     /// such a drop is counted ([`PacketStats`]) and not reported.
     CapsuleQueued,
@@ -97,7 +97,7 @@ pub struct PacketStats {
     pub dropped_too_large: u64,
     /// Packets not sent because a datagram limiter refused them.
     pub dropped_limited: u64,
-    /// Packets that [`PacketSender::try_send`] queued as capsules
+    /// Packets that [`PacketSender::try_send_packet`] queued as capsules
     /// ([`Sent::CapsuleQueued`]).
     pub queued_capsules: u64,
     /// Queued packets of either form evicted, oldest first, to fit the
@@ -142,7 +142,7 @@ fn packet_error() -> VarInt {
     VarInt::from_u64(ApplicationErrorCode::ZMUX_PACKET_ERROR.0).unwrap_or(VarInt::ZERO)
 }
 
-/// A bidirectional stream that carries packets (EXTENSIONS.md Section 12):
+/// A bidirectional stream that carries packets:
 /// each packet goes as a datagram associated with the stream or as a
 /// DATAGRAM capsule in its bytes, as [`SendPolicy`] says. Packets are
 /// never fragmented and not ordered relative to each other; those in
@@ -157,10 +157,10 @@ fn packet_error() -> VarInt {
 /// # async fn f(session: zmux::Session) -> Result<(), Box<dyn std::error::Error>> {
 /// use zmux::helpers::{PacketOptions, PacketStream};
 ///
-/// let (send, recv) = session.open_bi().await?;
-/// let mut packets = PacketStream::new(send, recv);
-/// packets.send(bytes::Bytes::from_static(b"ping")).await?;
-/// if let Some(p) = packets.recv().await? {
+/// let (send, recv) = session.open_bi(None).await?;
+/// let mut packets = PacketStream::wrap(send, recv, PacketOptions::default());
+/// packets.send_packet(0, bytes::Bytes::from_static(b"ping"), Default::default()).await?;
+/// if let Some(p) = packets.receive_packet().await? {
 ///     println!("{} bytes", p.payload.len());
 /// }
 /// packets.close().await?;
@@ -174,15 +174,9 @@ pub struct PacketStream {
 }
 
 impl PacketStream {
-    /// Wraps a bidirectional stream with the default options.
-    #[must_use]
-    pub fn new(send: SendStream, recv: RecvStream) -> Self {
-        Self::with_options(send, recv, PacketOptions::default())
-    }
-
     /// Wraps a bidirectional stream.
     #[must_use]
-    pub fn with_options(send: SendStream, recv: RecvStream, opts: PacketOptions) -> Self {
+    pub fn wrap(send: SendStream, recv: RecvStream, opts: PacketOptions) -> Self {
         Self {
             tx: PacketSender {
                 send,
@@ -201,49 +195,26 @@ impl PacketStream {
         }
     }
 
-    /// Sends a packet with Context ID 0. See [`PacketSender::send`].
-    ///
-    /// # Errors
-    ///
-    /// As [`PacketSender::send_with_context`].
-    pub async fn send(&mut self, payload: Bytes) -> Result<Sent, PacketError> {
-        self.tx.send(payload).await
-    }
-
-    /// Sends a packet with Context ID `context`. See
-    /// [`PacketSender::send_with_context`].
-    ///
-    /// # Errors
-    ///
-    /// As [`PacketSender::send_with_context`].
-    pub async fn send_with_context(
-        &mut self,
-        context: u64,
-        payload: Bytes,
-    ) -> Result<Sent, PacketError> {
-        self.tx.send_with_context(context, payload).await
-    }
-
     /// Sends a packet using the same local options as a stream datagram.
     ///
     /// # Errors
-    /// Returns the same errors as [`PacketSender::send_with_context`].
-    pub async fn send_packet_with(
+    /// Returns the same errors as [`PacketSender::send_packet`].
+    pub async fn send_packet(
         &mut self,
         context: u64,
         payload: Bytes,
         options: crate::DatagramSendOptions,
     ) -> Result<Sent, PacketError> {
-        self.tx.send_packet_with(context, payload, options).await
+        self.tx.send_packet(context, payload, options).await
     }
 
-    /// The next packet. See [`PacketReceiver::recv`].
+    /// The next packet. See [`PacketReceiver::receive_packet`].
     ///
     /// # Errors
     ///
-    /// As [`PacketReceiver::recv`].
-    pub async fn recv(&mut self) -> Result<Option<Packet>, PacketError> {
-        self.rx.recv().await
+    /// As [`PacketReceiver::receive_packet`].
+    pub async fn receive_packet(&mut self) -> Result<Option<Packet>, PacketError> {
+        self.rx.receive_packet().await
     }
 
     /// Ends the sending direction. See [`PacketSender::close`].
@@ -255,28 +226,18 @@ impl PacketStream {
         self.tx.close().await
     }
 
-    /// Sends a packet with Context ID `context` without waiting. See
-    /// [`PacketSender::try_send`].
+    /// [`PacketSender::try_send_packet`].
     ///
     /// # Errors
     ///
-    /// As [`PacketSender::try_send`].
-    pub fn try_send(&mut self, context: u64, payload: Bytes) -> Result<Sent, PacketError> {
-        self.tx.try_send(context, payload)
-    }
-
-    /// [`PacketSender::try_send_with`].
-    ///
-    /// # Errors
-    ///
-    /// As [`PacketSender::try_send`].
-    pub fn try_send_with(
+    /// As [`PacketSender::try_send_packet`].
+    pub fn try_send_packet(
         &mut self,
         context: u64,
         payload: Bytes,
         options: crate::DatagramSendOptions,
     ) -> Result<Sent, PacketError> {
-        self.tx.try_send_with(context, payload, options)
+        self.tx.try_send_packet(context, payload, options)
     }
 
     /// Resets the sending direction. See [`PacketSender::reset`].
@@ -302,13 +263,15 @@ impl PacketStream {
 /// The sending half of a [`PacketStream`].
 ///
 /// Capsules go through the stream's capsule queue in the session, in
-/// order, whole: a blocking [`send`](Self::send) and a
-/// [`try_send`](Self::try_send) share it, and with the stream's queued
+/// order, whole: a blocking [`send`](Self::send_packet) and a
+/// [`try_send`](Self::try_send_packet) share it, and with the stream's queued
 /// datagrams its budget (`DatagramConfig::stream_receive_bytes`, per
 /// stream and direction). A capsule enters the stream's send buffer when
 /// the buffer holds nothing of the stream unsent, or when what is unsent
 /// and the capsule together fit one largest capsule; the rest waits in the
-/// queue, where try entries are evicted oldest first.
+/// queue, where try entries are evicted oldest first. A committed
+/// capsule larger than the available stream space advances in prefixes
+/// without letting a later capsule overtake it.
 #[derive(Debug)]
 pub struct PacketSender {
     send: SendStream,
@@ -338,50 +301,22 @@ fn packet_error_of(e: PacketSendError) -> PacketError {
 }
 
 impl PacketSender {
-    /// Sends a packet with Context ID 0.
-    ///
-    /// # Errors
-    ///
-    /// As [`send_with_context`](Self::send_with_context).
-    pub async fn send(&mut self, payload: Bytes) -> Result<Sent, PacketError> {
-        self.send_with_context(0, payload).await
-    }
-
-    /// Sends a packet with Context ID `context`, as the policy says. A
-    /// datagram never waits; a capsule waits in the stream's capsule queue
-    /// until it is committed whole to the stream's send buffer, ahead of
-    /// try writes queued after it. Cancel-safe: a send cancelled before
-    /// its commit is withdrawn and never sent, and the stream is not reset.
-    ///
-    /// # Errors
-    ///
-    /// [`PacketError::TooLarge`] above the packet bound (or, for
-    /// [`SendPolicy::DatagramOnly`], above the largest datagram; for
-    /// [`SendPolicy::PreferDatagram`], above the current path or record
-    /// limit while within the negotiated structural limit);
-    /// [`PacketError::InvalidContext`]; [`PacketError::NotNegotiated`];
-    /// the stream's or the datagram's error, including the deadline's drop
-    /// of a capsule not committed by then.
-    pub async fn send_with_context(
-        &mut self,
-        context: u64,
-        payload: Bytes,
-    ) -> Result<Sent, PacketError> {
-        self.send_packet_with(context, payload, crate::DatagramSendOptions::default())
-            .await
-    }
-
     /// Sends a packet using the same local options as a stream datagram.
     ///
     /// # Errors
-    /// Returns the same errors as [`PacketSender::send_with_context`].
-    pub async fn send_packet_with(
+    /// Returns the same errors as [`PacketSender::send_packet`].
+    pub async fn send_packet(
         &mut self,
         context: u64,
         payload: Bytes,
         options: crate::DatagramSendOptions,
     ) -> Result<Sent, PacketError> {
-        let (id, deadline) = match self.admit(context, payload, options, true)? {
+        self.validate(context, payload.len())?;
+        let (id, deadline) = match self
+            .send
+            .send_packet_wait(context, payload, options, self.policy, self.max)
+            .await?
+        {
             PacketSent::Waiting { id, deadline } => (id, deadline),
             sent => return Ok(form(sent)),
         };
@@ -417,61 +352,48 @@ impl PacketSender {
         }
     }
 
-    /// Sends a packet with Context ID `context` as the policy says, without
-    /// waiting: as a datagram, as a capsule committed to the stream's send
-    /// buffer, or as a capsule queued behind earlier ones
-    /// ([`Sent::CapsuleQueued`]). The oldest queued packets of the stream
-    /// make room for it; one larger than the whole budget is taken alone.
-    ///
-    /// # Errors
-    ///
-    /// As [`send_with_context`](Self::send_with_context), at once: a later
-    /// drop of a queued capsule is counted, not reported.
-    pub fn try_send(&mut self, context: u64, payload: Bytes) -> Result<Sent, PacketError> {
-        self.try_send_with(context, payload, crate::DatagramSendOptions::default())
-    }
-
-    /// [`try_send`](Self::try_send) with the same local options as a stream
+    /// [`try_send`](Self::try_send_packet) with the same local options as a stream
     /// datagram.
     ///
     /// # Errors
     ///
-    /// As [`try_send`](Self::try_send).
-    pub fn try_send_with(
+    /// As [`try_send`](Self::try_send_packet).
+    pub fn try_send_packet(
         &mut self,
         context: u64,
         payload: Bytes,
         options: crate::DatagramSendOptions,
     ) -> Result<Sent, PacketError> {
-        self.admit(context, payload, options, false).map(form)
+        self.validate(context, payload.len())?;
+        self.send
+            .send_packet(
+                context,
+                payload,
+                options,
+                self.policy,
+                (
+                    self.max,
+                    false,
+                    &mut crate::proto::memory::WritePlan::default(),
+                ),
+                None,
+            )
+            .map(form)
+            .map_err(Into::into)
     }
 
-    fn admit(
-        &self,
-        context: u64,
-        payload: Bytes,
-        options: crate::DatagramSendOptions,
-        blocking: bool,
-    ) -> Result<PacketSent, PacketError> {
+    fn validate(&self, context: u64, len: usize) -> Result<(), PacketError> {
         if context > varint::MAX {
             return Err(PacketError::InvalidContext);
         }
-        if payload.len() > self.max {
+        if len > self.max {
             return Err(PacketError::TooLarge { max: self.max });
         }
-        match self
-            .send
-            .send_packet(context, payload, options, self.policy, (self.max, blocking))
-        {
-            Ok(sent) => Ok(sent),
-            Err(DatagramError::TooLarge { max }) => Err(PacketError::TooLarge { max }),
-            Err(DatagramError::NotNegotiated) => Err(PacketError::NotNegotiated),
-            Err(error) => Err(error.into()),
-        }
+        Ok(())
     }
 
     /// Ends the sending direction cleanly: the peer's
-    /// [`PacketReceiver::recv`] then returns `None` after the capsules
+    /// [`PacketReceiver::receive_packet`] then returns `None` after the capsules
     /// already committed. Capsules still queued are dropped and counted in
     /// `dropped_closed`.
     ///
@@ -565,7 +487,7 @@ impl PacketReceiver {
     /// The next packet, whichever way it came; `None` once the peer closed
     /// its direction at a capsule boundary and the datagrams already
     /// queued for the stream were delivered. Datagrams arriving after that
-    /// are dropped (EXTENSIONS.md Section 6.4). A payload is a slice of the
+    /// are dropped. A payload is a slice of the
     /// received bytes where it arrived whole, without copying. Cancel-safe.
     ///
     /// # Errors
@@ -574,7 +496,7 @@ impl PacketReceiver {
     /// the stream is then reset and stopped with `ZMUX_PACKET_ERROR`, and
     /// later calls fail the same way. The stream's error, for example its
     /// reset by the peer.
-    pub async fn recv(&mut self) -> Result<Option<Packet>, PacketError> {
+    pub async fn receive_packet(&mut self) -> Result<Option<Packet>, PacketError> {
         match self.state {
             RecvState::Open | RecvState::Draining => {}
             RecvState::Ended => return Ok(None),
@@ -591,7 +513,7 @@ impl PacketReceiver {
         } = self;
         let recv: &RecvStream = recv;
         let mut wait = recv.wait_slot();
-        let mut datagram = pin!(recv.read_datagram());
+        let mut datagram = pin!(recv.receive_datagram());
         poll_fn(|cx| {
             if *state == RecvState::Draining {
                 return Poll::Ready(Ok(drain(
@@ -720,16 +642,19 @@ fn malformed(recv: &RecvStream, state: &mut RecvState) -> PacketError {
     PacketError::Malformed
 }
 
-impl Session {
+impl PacketStream {
     /// Opens a bidirectional stream with `preamble`, waiting for stream
-    /// credit as [`Session::open_bi_with`](Session#method.open_bi_with) does, and wraps it as a
+    /// credit as [`Session::open_bi`](Session#method.open_bi) does, and wraps it as a
     /// [`PacketStream`].
-    pub async fn open_packet_stream(
-        &self,
-        preamble: &Preamble,
+    ///
+    /// # Errors
+    /// Returns the error from opening the underlying stream.
+    pub async fn open(
+        session: &Session,
+        preamble: Option<&Preamble>,
         opts: PacketOptions,
     ) -> Result<PacketStream, OpenError> {
-        let (send, recv) = self.open_bi_with(preamble).await?;
-        Ok(PacketStream::with_options(send, recv, opts))
+        let (send, recv) = session.open_bi(preamble).await?;
+        Ok(PacketStream::wrap(send, recv, opts))
     }
 }

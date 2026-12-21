@@ -19,17 +19,21 @@ use std::task::{Context, Poll};
 
 use tokio::io::{AsyncRead, AsyncWrite, DuplexStream, ReadBuf};
 use tokio::net::TcpListener;
+use zmux::__private::test_hooks::take_write_call_bytes;
 use zmux::sched::Scheduler;
-use zmux::test_hooks::take_write_call_bytes;
 use zmux::{Config, Listener, ListenerConfig, PipeAuth, PipeHint, PipeIo, PipeOptions, Session};
 
 const MIB: usize = 1 << 20;
 
 fn config() -> Config {
     let mut c = Config::default();
-    c.session_policy.limits.steady_attachments = 4;
-    c.pipe_auth = PipeAuth::psk(*b"input-pending---0123456789abcdef").with_end_to_end();
-    c.scheduler = Scheduler::SpreadEta;
+    c.multipath.steady_attachments = 4;
+    c.multipath.pipe_auth = PipeAuth {
+        psk: Some(zmux::JoinSecret::new(*b"input-pending---0123456789abcdef")),
+        end_to_end: true,
+        ..Default::default()
+    };
+    c.scheduling.scheduler = Scheduler::SpreadEta;
     c
 }
 
@@ -105,16 +109,18 @@ async fn bounded_share(pipes: usize, tcp: bool) -> f64 {
     let (a, b) = carriers(tcp, Some(&tl)).await;
     let l = listener.clone();
     tokio::spawn(async move { l.handle_pipe(b, PipeHint::default()).await });
-    let client = Session::connect(a, config()).await.unwrap();
+    let client = Session::start(a, zmux::Role::Client, config())
+        .await
+        .unwrap();
     let server = listener.accept().await.unwrap();
     for _ in 1..pipes {
         let (a, b) = carriers(tcp, Some(&tl)).await;
         let l = listener.clone();
         tokio::spawn(async move { l.handle_pipe(b, PipeHint::default()).await });
-        client.test_begin_join(a, PipeOptions::default()).unwrap();
+        client.test_begin_join(a, &PipeOptions::default()).unwrap();
     }
     let total = 64 * MIB;
-    let (mut send, _) = client.open_bi().await.unwrap();
+    let (mut send, _) = client.open_bi(None).await.unwrap();
     let writer = tokio::spawn(async move {
         let chunk = zmux::Chunk::from(vec![7u8; MIB]);
         for _ in 0..total / MIB {
@@ -137,7 +143,7 @@ async fn bounded_share(pipes: usize, tcp: bool) -> f64 {
     let (all, bounded) = take_write_call_bytes();
     assert_eq!(got, total);
     drop(writer.await.unwrap());
-    client.close().await;
+    client.close(zmux::VarInt::ZERO, b"").await;
     bounded as f64 / all as f64
 }
 

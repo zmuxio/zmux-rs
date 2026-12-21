@@ -17,22 +17,37 @@ use crate::proto::params::{
 
 /// Join credentials: the secret sources this endpoint offers for pipe joins. There is no default:
 /// a configuration that offers multipath without them is refused
-/// ([`crate::ConnectError::InvalidConfig`]).
+/// ([`crate::ConnectError::InvalidConfig`]) before any bytes go out. A
+/// bootstrap on a secure carrier supplies its own secret source.
+/// With a PSK or exporter, declare the bootstrap end to end after
+/// verifying the peer, using [`Self::end_to_end`] or
+/// `Security::declare_end_to_end`.
 #[derive(Clone, Default, PartialEq, Eq)]
 pub struct PipeAuth {
-    pub(crate) exporter: bool,
-    pub(crate) psk: Option<JoinSecret>,
-    pub(crate) deferred_psk: bool,
-    pub(crate) end_to_end: bool,
+    /// Bind joins to the bootstrap carrier exporter.
+    pub exporter: bool,
+    /// Static join key, mutually exclusive with deferred PSK.
+    pub psk: Option<JoinSecret>,
+    /// Request a key supplied later through `set_join_secret`.
+    pub deferred_psk: bool,
+    /// The application has verified the first pipe end to end.
+    pub end_to_end: bool,
 }
 
 /// A pre-shared key: its bytes are overwritten when it is dropped.
 #[derive(Clone, PartialEq, Eq)]
-pub(crate) struct JoinSecret(Vec<u8>);
+pub struct JoinSecret(Vec<u8>);
+
+impl fmt::Debug for JoinSecret {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("JoinSecret(..)")
+    }
+}
 
 impl JoinSecret {
-    pub(crate) fn new(key: Vec<u8>) -> Self {
-        Self(key)
+    /// Owns a key and wipes it on drop.
+    pub fn new(key: impl Into<Vec<u8>>) -> Self {
+        Self(key.into())
     }
 }
 
@@ -50,83 +65,12 @@ impl Drop for JoinSecret {
 }
 
 impl PipeAuth {
-    /// No credentials (the default): multipath cannot be offered.
-    #[must_use]
-    pub fn none() -> Self {
-        Self::default()
-    }
-
-    /// Derives the join secret from the exporter of the innermost
-    /// end-to-end handshake of the bootstrap carriers (E); today its
-    /// source is TLS 1.3 that this process terminates (a TLS connection,
-    /// or the QUIC connection under the carrier). The driver reads the
-    /// value from the bootstrap carrier's exporter; a carrier without one
-    /// is [`crate::ConnectError::InvalidConfig`].
-    #[must_use]
-    pub fn exporter() -> Self {
-        Self {
-            exporter: true,
-            ..Self::default()
-        }
-    }
-
-    /// A pre-shared key of at least 16 bytes (P): static, or derived per
-    /// session by the application from its own authenticated exchange.
-    pub fn psk(key: impl Into<Vec<u8>>) -> Self {
-        Self {
-            psk: Some(JoinSecret::new(key.into())),
-            ..Self::default()
-        }
-    }
-
-    /// A pre-shared key given later with
-    /// [`SessionCore::set_join_secret`](super::SessionCore::set_join_secret),
-    /// for example once the application authenticated the peer. It offers P like a static key.
-    /// Until the key is given, local joins fail with
-    /// [`PipeError::JoinPending`](super::PipeError::JoinPending)
-    /// and the peer's are held for at most the handshake timeout. Excludes
-    /// a static key.
-    #[must_use]
-    pub fn deferred_psk() -> Self {
-        Self {
-            deferred_psk: true,
-            ..Self::default()
-        }
-    }
-
-    /// Adds a deferred pre-shared key to these credentials
-    /// ([`Self::deferred_psk`]).
-    #[must_use]
-    pub fn with_deferred_psk(mut self) -> Self {
-        self.deferred_psk = true;
-        self
-    }
-
     /// Whether these credentials name a secret source: a pre-shared key
-    /// (static or deferred) or the exporter. [`Self::with_end_to_end`] is
+    /// (static or deferred) or the exporter. [`Self::end_to_end`] is
     /// no source.
     #[cfg(all(not(loom), any(feature = "tokio", feature = "blocking")))]
     pub(crate) fn has_source(&self) -> bool {
         self.exporter || self.psk.is_some() || self.deferred_psk
-    }
-
-    /// Declares in advance what
-    /// [`SessionCore::declare_end_to_end`](super::SessionCore::declare_end_to_end) declares:
-    /// the host proved pipe 0 end to end. Without it, a session whose first pipe is
-    /// not on the secure carrier has no join keys. It is no secret source: it only
-    /// releases the join keys of one. On a secure first pipe it is accepted and has
-    /// no effect, so one configuration serves both kinds of first pipe.
-    #[must_use]
-    pub fn with_end_to_end(mut self) -> Self {
-        self.end_to_end = true;
-        self
-    }
-
-    /// Adds a pre-shared key to these credentials.
-    #[must_use]
-    pub fn with_psk(mut self, key: impl Into<Vec<u8>>) -> Self {
-        self.psk = Some(JoinSecret::new(key.into()));
-        self
     }
 
     /// The static pre-shared key, for a test's scripted peer.
@@ -176,7 +120,7 @@ pub enum LogLevel {
     Error,
 }
 
-/// The logger of a session or listener ([`Config::logger`]): a callback
+/// The logger of a session or listener ([`HooksConfig::logger`]): a callback
 /// taking a level and a message, so that zmux depends on no logging crate.
 /// It is called on the thread that logs, a runtime worker included, after
 /// every lock is released, and must not block: a host whose logging waits
@@ -221,7 +165,7 @@ pub struct RecordPolicyInput {
     pub is_first_pipe: bool,
 }
 
-/// Chooses each carrier's record mode at the joiner: [`Config::record_policy`].
+/// Chooses each carrier's record mode at the joiner: [`SecurityConfig::record_policy`].
 /// A choice of [`RecordMode::Unmanaged`](crate::RecordMode::Unmanaged), which
 /// no pipe is joined in, fails the join with the configuration error. It is
 /// asked in the call that adds the pipe and must not block: a host whose
@@ -248,7 +192,7 @@ impl RecordPolicy {
 }
 
 /// The acceptor's check of a Hello's mode, with the session's host value:
-/// [`Config::allow_record_mode`]. Asked outside every lock while the join
+/// [`SecurityConfig::allow_record_mode`]. Asked outside every lock while the join
 /// is read; a later answer is bounded by the join's deadline, and one that
 /// misses it, or panics, refuses the join.
 #[derive(Clone)]
@@ -323,11 +267,16 @@ pub struct JoinAuthorization {
     /// The local admission's authenticated principal of the bootstrap carrier.
     pub principal: Option<crate::AdmittedValue>,
     /// The locally verified sources of the carrier's halves.
-    pub sources: crate::CarrierHalfSources,
+    pub sources: crate::adapter::CarrierHalfSources,
+    /// Attachment proposed for admission.
     pub pipe_id: super::PipeId,
+    /// Halves supplied by this attachment.
     pub direction: super::PipeDirection,
+    /// Protection selected for its records.
     pub record_mode: crate::RecordMode,
+    /// Transport family when known.
     pub carrier_kind: Option<crate::CarrierKind>,
+    /// Value retained by carrier admission.
     pub admitted: Option<crate::proto::admission::AdmittedValue>,
     /// Structure of the authenticated Hello's first batch.
     pub first_batch: JoinFirstBatch,
@@ -350,12 +299,15 @@ pub struct JoinFirstBatch {
 
 /// An acceptor's further check of an authenticated join, called outside the session lock.
 #[derive(Clone)]
-pub struct AuthorizeJoin(Arc<dyn Fn(JoinAuthorization) -> Decision<bool> + Send + Sync>);
+pub struct AuthorizeJoin(
+    Arc<dyn Fn(JoinAuthorization) -> Decision<bool> + Send + Sync>,
+    pub(crate) Option<Arc<dyn std::any::Any + Send + Sync>>,
+);
 
 impl AuthorizeJoin {
     /// The check `f`, given the authenticated join and carrier evidence.
     pub fn new(f: impl Fn(JoinAuthorization) -> bool + Send + Sync + 'static) -> Self {
-        Self(Arc::new(move |p| Decision::Now(f(p))))
+        Self(Arc::new(move |p| Decision::Now(f(p))), None)
     }
 
     /// The check `f`, answering when its future completes.
@@ -363,7 +315,7 @@ impl AuthorizeJoin {
     where
         F: Future<Output = bool> + Send + 'static,
     {
-        Self(Arc::new(move |p| Decision::later(f(p))))
+        Self(Arc::new(move |p| Decision::later(f(p))), None)
     }
 
     /// Asks the check; a panic of the call is `None`.
@@ -392,8 +344,8 @@ impl fmt::Debug for AuthorizeJoin {
 }
 
 /// The liveness settings of a session: the one place of the settings that
-/// judge whether the session and its pipes are alive ([`Config::liveness`],
-/// replaced while the session runs by `Session::set_liveness`). A pipe's
+/// judge whether the session and its pipes are alive ([`SchedulingConfig::liveness`],
+/// replaced while the session runs by `Tuning::set_liveness`). A pipe's
 /// own settings are a [`PipeLiveness`](crate::PipeLiveness).
 ///
 /// ```
@@ -401,12 +353,12 @@ impl fmt::Debug for AuthorizeJoin {
 /// use zmux::{Config, DeadTimeout, Liveness};
 ///
 /// let mut config = Config::default();
-/// config.liveness = Liveness {
+/// config.scheduling.liveness = Liveness {
 ///     keep_alive_period: None,
 ///     dead_timeout: DeadTimeout::After(Duration::from_secs(5)),
 ///     ..Liveness::default()
 /// };
-/// assert!(config.liveness.validate().is_ok());
+/// assert!(config.scheduling.liveness.validate().is_ok());
 /// ```
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct Liveness {
@@ -476,22 +428,31 @@ impl Liveness {
     /// states.
     pub fn validate(&self) -> Result<(), crate::InvalidConfig> {
         let e = crate::InvalidConfig::new;
-        let below = |d: Option<Duration>| d.is_some_and(|d| d < Duration::from_secs(1));
         if self.suspect_floor < Duration::from_millis(50) {
-            return Err(e("liveness.suspect_floor", "below 50 ms"));
+            return Err(e("scheduling.liveness.suspect_floor", "set at least 50 ms")
+                .with_duration(self.suspect_floor));
         }
         self.dead_timeout.validate()?;
         if !(0.0..1.0).contains(&self.probe_jitter) {
-            return Err(e("liveness.probe_jitter", "outside [0, 1)"));
+            return Err(e(
+                "scheduling.liveness.probe_jitter",
+                "set a fraction in [0, 1)",
+            )
+            .with_float(self.probe_jitter));
         }
-        if below(self.keep_alive_period) {
-            return Err(e("liveness.keep_alive_period", "below 1 s"));
-        }
-        if below(self.standby_probe) {
-            return Err(e("liveness.standby_probe", "below 1 s"));
-        }
-        if below(self.probe_interval) {
-            return Err(e("liveness.probe_interval", "below 1 s"));
+        for (name, value) in [
+            (
+                "scheduling.liveness.keep_alive_period",
+                self.keep_alive_period,
+            ),
+            ("scheduling.liveness.standby_probe", self.standby_probe),
+            ("scheduling.liveness.probe_interval", self.probe_interval),
+        ] {
+            if let Some(d) = value
+                && d < Duration::from_secs(1)
+            {
+                return Err(e(name, "set at least 1 s or disable with None").with_duration(d));
+            }
         }
         Ok(())
     }
@@ -519,11 +480,14 @@ pub enum DeadTimeout {
 impl DeadTimeout {
     /// Whether the setting is valid: [`DeadTimeout::After`] at least 1 s.
     pub fn validate(self) -> Result<(), crate::InvalidConfig> {
-        if matches!(self, Self::After(d) if d < Duration::from_secs(1)) {
+        if let Self::After(d) = self
+            && d < Duration::from_secs(1)
+        {
             return Err(crate::InvalidConfig::new(
-                "liveness.dead_timeout",
-                "below 1 s",
-            ));
+                "scheduling.liveness.dead_timeout",
+                "set at least 1 s or use DeadTimeout::Off",
+            )
+            .with_duration(d));
         }
         Ok(())
     }
@@ -563,10 +527,9 @@ impl<T> Inherit<T> {
 /// One field of a [`PipeUpdate`](crate::PipeUpdate): keep the setting
 /// ([`Change::Keep`], the default), clear it back to its default
 /// ([`Change::Clear`]), or set it ([`Change::Set`]).
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum Change<T> {
     /// Leave the setting as it is.
-    #[default]
     Keep,
     /// Return the setting to its default, as the field says.
     Clear,
@@ -574,7 +537,25 @@ pub enum Change<T> {
     Set(T),
 }
 
+#[expect(
+    clippy::derivable_impls,
+    reason = "spelled out to show that T needs no Default"
+)]
+impl<T> Default for Change<T> {
+    fn default() -> Self {
+        Self::Keep
+    }
+}
+
 impl<T> Change<T> {
+    pub(super) fn apply(self, replace: impl FnOnce(Option<T>)) {
+        match self {
+            Self::Keep => {}
+            Self::Set(value) => replace(Some(value)),
+            Self::Clear => replace(None),
+        }
+    }
+
     /// Whether the field changes anything.
     pub fn is_keep(&self) -> bool {
         matches!(self, Self::Keep)
@@ -611,12 +592,12 @@ impl Period {
 /// Section 4.6): the value that grants the peer as many streams as the
 /// protocol can count, which is in effect no limit. It is the top of the
 /// range of [`Config::max_incoming_streams`] and
-/// [`UniCredit::Limit`], and of `Session::raise_incoming_streams`; it is a
+/// [`UniCredit::Limit`], and of `Tuning::raise_incoming_streams`; it is a
 /// value of that range, not a setting (those options have no unlimited
 /// setting, and 0 keeps meaning none).
 pub const MAX_STREAM_CREDIT: u64 = crate::proto::frame::MAX_COUNT;
 
-/// The default of [`Config::datagram_send_bytes`]: 1 MiB.
+/// The default of [`DatagramConfig::send_bytes`]: 1 MiB.
 pub const DEFAULT_DATAGRAM_SEND_BYTES: std::num::NonZeroUsize =
     std::num::NonZeroUsize::new(1024 * 1024).expect("nonzero");
 
@@ -625,17 +606,17 @@ pub const DEFAULT_DATAGRAM_SEND_BYTES: std::num::NonZeroUsize =
 pub const DEFAULT_DATAGRAM_STREAM_BYTES: usize = 512 * 1024;
 
 /// The default datagram entries per stream and direction
-/// ([`Config::datagram_stream_queue`]): 32.
+/// ([`DatagramConfig::stream_queue`]): 32.
 pub const DEFAULT_DATAGRAM_STREAM_QUEUE: usize = 32;
 
-/// The default handshake timeout ([`Config::handshake_timeout`]).
+/// The default handshake timeout ([`TimeoutsConfig::handshake_timeout`]).
 pub const DEFAULT_HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(10);
 
-/// The default join deadline ([`Config::join_timeout`]).
+/// The default join deadline ([`TimeoutsConfig::join_timeout`]).
 pub const DEFAULT_JOIN_TIMEOUT: Duration = Duration::from_secs(10);
 
 /// The default shortest wait between redials: of the
-/// [`redial`](Config#structfield.redial) hook and of a pipe pool.
+/// `redial` hook and of a pipe pool.
 pub const DEFAULT_MIN_BACKOFF: Duration = Duration::from_secs(1);
 
 /// The default longest wait between redials, which also bounds a policy's
@@ -653,7 +634,7 @@ pub const DEFAULT_KEEP_ALIVE_PERIOD: Duration = Duration::from_secs(15);
 /// ([`Liveness::standby_probe`]).
 pub const DEFAULT_STANDBY_PROBE: Duration = Duration::from_secs(1);
 
-/// The default idle timeout ([`Config::max_idle_timeout`]).
+/// The default idle timeout ([`TimeoutsConfig::max_idle_timeout`]).
 pub const DEFAULT_MAX_IDLE_TIMEOUT: Duration = Duration::from_secs(30);
 
 /// The default probe jitter j ([`Liveness::probe_jitter`]).
@@ -781,76 +762,22 @@ pub enum Redundancy {
 /// use zmux::{Config, PipeAuth, sched::Scheduler};
 ///
 /// let mut config = Config::default();
-/// config.session_policy.limits.steady_attachments = 8;
-/// config.resume_timeout = Some(Duration::from_secs(60));
-/// config.pipe_auth = PipeAuth::psk(b"a pre-shared key, 16 bytes or more".to_vec());
-/// config.scheduler = Scheduler::SpreadEta;
+/// config.multipath.steady_attachments = 8;
+/// config.multipath.resume_timeout = Some(Duration::from_secs(60));
+/// config.multipath.pipe_auth = PipeAuth{psk:Some(zmux::JoinSecret::new(b"a pre-shared key, 16 bytes or more".to_vec())),..Default::default()};
+/// config.scheduling.scheduler = Scheduler::SpreadEta;
 /// // Let the preferred tier queue up to 200 ms before a fallback tier
 /// // takes the excess.
-/// config.overflow_delay = Duration::from_millis(200);
+/// config.scheduling.overflow_delay = Duration::from_millis(200);
 /// ```
 #[derive(Debug, Clone)]
 #[non_exhaustive]
 pub struct Config {
-    /// Abandon establishment after this long (default
-    /// [`DEFAULT_HANDSHAKE_TIMEOUT`], 10 s; `None` is no timeout). It
-    /// bounds establishment only: the peer's parameters processed and pipe
-    /// 0's record with the local ones written, which may come after
-    /// [`CoreEvent::Established`](super::CoreEvent::Established).
-    pub handshake_timeout: Option<Duration>,
-    /// The join deadline (default [`DEFAULT_JOIN_TIMEOUT`], 10 s; a
-    /// positive duration of at most [`MAX_JOIN_DEADLINE`](super::MAX_JOIN_DEADLINE),
-    /// 60 s, which session epochs rely on; there is no setting without a timeout): every
-    /// join, lane confirmation and held peer join ends by it, and
-    #[cfg_attr(
-        feature = "tokio",
-        doc = " [`Session`](crate::Session)`::add_pipe` waits at most this"
-    )]
-    #[cfg_attr(
-        not(feature = "tokio"),
-        doc = " `Session``::add_pipe` waits at most this"
-    )]
-    /// long. It does not depend on `handshake_timeout`.
-    pub join_timeout: Duration,
-    /// `max_idle_timeout` (default [`DEFAULT_MAX_IDLE_TIMEOUT`], 30 s; `None`
-    /// is no local limit and announces none). A set duration is at least
-    /// 1 ms and rounds up to the next whole millisecond for the transport
-    /// parameter. The wire value saturates at 2^62 - 1.
-    pub max_idle_timeout: Option<Duration>,
-    /// The liveness settings of the session and the defaults of its pipes
-    /// (default [`Liveness::default`]): keep-alive, the suspicion floor, the
-    /// dead timeout and the probes.
-    pub liveness: Liveness,
-    /// Lifetime of current protocol RTT evidence, defaulting to 30 seconds.
-    pub rtt_evidence_validity: Option<Duration>,
-    /// Advertise support for peer-reported receive quality.
-    pub peer_quality: bool,
-    /// Sliding receive queue-delay window. Zero selects the 30-second default.
-    pub queue_delay_window: Duration,
-    /// Maximum age of peer-reported delivery evidence, defaulting to 60 seconds.
-    pub peer_quality_max_age: Option<Duration>,
-    /// Lifetime of minimum protocol RTT evidence, defaulting to 300 seconds.
-    pub min_rtt_evidence_validity: Option<Duration>,
-    /// Initial stream receive window (default 256 KiB, at least 1).
-    pub initial_stream_receive_window: u64,
-    /// Cap of auto-tuned stream windows (default [`Cap::Auto`]: at least
-    /// [`STREAM_WINDOW_FLOOR`], 64 MiB, K x the BDP of the 1 Gbit/s x
-    /// 100 ms design point, and beyond it as far as auto-tuning asks and
-    /// the memory budget allows).
-    pub max_stream_receive_window: Cap,
-    /// The latency budget B of auto-tuning, a parameter of
-    /// `max_stream_receive_window` (default 100 us): each window is the
-    /// arrival rate times max(4 x `RTT_min`, B).
-    pub latency_budget: Duration,
-    /// Initial session receive window (default 1 MiB, at least 1).
-    pub initial_connection_receive_window: u64,
-    /// Cap of the auto-tuned session window. The default [`Cap::Auto`]
-    /// grows within the space the session can reserve for receive credit.
-    pub max_connection_receive_window: Cap,
     /// Memory budget of a standalone session (default [`DEFAULT_MEMORY_BUDGET`],
     /// 1 GiB per session when omitted). Clone a handle to share commitments,
     /// or use `Some(MemoryBudget::new(None))` for unlimited. Accepted sessions share the
-    /// listener's budget. Admission reserves receive credit before sending
+    /// listener's budget. Leave this unset on templates and selected inbound
+    /// configurations. Admission reserves receive credit before sending
     /// transport parameters. It reduces the initial connection credit to
     /// what fits and refuses the session if it cannot reserve 16 KiB (or the
     /// configured initial window when smaller) of connection credit and carrier working space.
@@ -866,223 +793,37 @@ pub struct Config {
     pub max_incoming_uni_streams: UniCredit,
     /// Announce datagram support (default false).
     pub enable_datagrams: bool,
-    /// Shared limit for queued originals and submitted native originals
-    /// awaiting a carrier outcome (default 64, at least 1). At capacity,
-    /// the oldest queued original makes room. If every slot awaits an
-    /// outcome, new datagrams are dropped. Copies have their own queue
-    /// with the same bound.
-    pub datagram_send_queue: usize,
-    /// Payload bytes the session holds for sending datagrams (default
-    /// [`DEFAULT_DATAGRAM_SEND_BYTES`], 1 MiB): the session queue, every
-    /// stream's send queue, queued and committed unsent capsules, copies and native
-    /// submissions whose carrier outcome is not settled yet, one bound for
-    /// originals and copies together. A session datagram cannot evict
-    /// protected entries and leaves all queues intact on refusal. Packet
-    /// streams evict the oldest eligible entries and then admit even if
-    /// protected entries prevent fitting. Copies never evict originals.
-    /// A single oversized datagram may be held alone.
-    pub datagram_send_bytes: std::num::NonZeroUsize,
-    /// Additional datagram limits and defaults. An unset value uses [`super::DatagramConfig::default`].
-    pub datagram: Option<Arc<super::DatagramConfig>>,
-    /// Received session datagrams (flow 0) waiting for the application
-    /// (default 128, at least 1); the oldest make room.
-    pub datagram_receive_queue: usize,
-    /// Datagram entries held per stream and direction (default `Some(32)`;
-    /// `Some(0)` is the default; `None` sets no per-stream entry bound).
-    /// Receiving, the stream's queued datagrams; sending, its queued and
-    /// natively submitted datagrams and its queued capsules together. The
-    /// stream's oldest evictable entries make room. Without this bound,
-    /// sending is still bound by the session's send limits
-    /// (`datagram_send_queue`, `datagram_send_bytes`) and receiving by the session total.
-    pub datagram_stream_queue: Option<usize>,
-    /// Total payload across stream, session, unopened and receive-limiter queues
-    /// (default 1 MiB, at least 1). The largest queue sheds its oldest packet first.
-    pub datagram_receive_bytes: usize,
-    /// The target queueing delay of every datagram queue: the send queue,
-    /// the session receive queue and each stream's (default `Some(20 ms)`;
-    /// `None` turns the bound off, leaving the count and byte bounds;
-    /// `Some(Duration::ZERO)` is a configuration error). Once the
-    /// datagrams leaving a queue have waited longer than it for 100 ms,
-    /// CoDel (RFC 8289) drops some of them as they leave, more the longer
-    /// the standing delay lasts, each counted as dropped; a datagram alone
-    /// in its queue is never dropped for its delay. A forwarder sets it
-    /// near the delay its traffic tolerates (20 to 50 ms for interactive
-    /// traffic).
-    pub datagram_queue_delay: Option<Duration>,
-    /// Unsent stream bytes shared fairly across directions (default 4 MiB).
-    /// Each direction has a 64 KiB floor subject to its own limit and backing.
-    pub send_buffer: u64,
-    /// The largest Frames field of the records this endpoint sends, before
-    /// the peer's `max_record_size` caps it (default 16382, one TLS record; at least
-    /// 8192, the carrier record floor, and no upper bound: a cap that the peer's limit
-    /// reduces).
-    pub max_send_record: usize,
-    /// Initial local capacity and Join authorization. Runtime changes go
-    /// through the session's policy commit.
-    pub session_policy: SessionPolicy,
-    /// Monotonic clock domain shared with an optional controller and its cache.
-    pub clock_domain: super::ClockDomain,
     /// Captured when a session first updates its local capacity policy.
     pub(crate) initial_capacity: Option<Box<CapacityLimits>>,
-    /// This endpoint's sets of Join Suites and Groups, as `zmux_session_crypto` declares
-    /// them and the join keys and epoch secrets take them: every Suite and Group of this
-    /// build by default. Each set is ascending, without duplicates, and holds Suite 1 and
-    /// Group 2 respectively and only values of this build. An endpoint that requires
-    /// post-quantum joins leaves Group 1 out.
-    pub session_crypto: crate::proto::seal::SessionCrypto,
-    /// When the session starts an epoch exchange on its own:
-    /// every hour, every 2^16 joins, once after the first Sealed or Bound pipe of a session
-    /// whose secret is a TLS exporter's or a pre-shared key's, and once after a
-    /// suspension, by default.
-    pub epoch_policy: crate::proto::session::EpochPolicy,
-    /// The first batch of a Hello, in bytes (default 8 KiB; `None` turns it
-    /// off; a set value is at least 1): larger ones outgrow the first
-    /// congestion window and delay both the Hello and the Reply. The batch is cut to what
-    /// the Hello's handshake message floor of 8192 bytes leaves after its Locator and key
-    /// share. A first batch has no forward secrecy: a host whose data needs it turns it off.
-    pub join_early_hello: Option<usize>,
-    /// Chooses the record mode of each carrier this endpoint joins; unset is always
-    /// Sealed. [`PipeOptions::record_mode`](crate::PipeOptions::record_mode) wins over it.
-    pub record_policy: Option<RecordPolicy>,
-    /// Plans the messages of a Join; unset: none. The kind in its view is the carrier's.
-    pub handshake_shaper: Option<super::shaping::HandshakeShaper>,
-    /// The acceptor's check of a Hello's mode; unset passes only Sealed.
-    pub allow_record_mode: Option<AllowRecordMode>,
-    /// The lanes accepted on each inbound pipe, lane 0 included, a
-    /// limit that applies to every session, single-pipe
-    /// ones included (default [`DEFAULT_MAX_LANES`](crate::DEFAULT_MAX_LANES), 258; any value, and 1 accepts no lanes): the `zmux_max_lanes` this
-    /// endpoint sends. Outbound lanes follow the peer's value and the carrier.
-    pub max_lanes: std::num::NonZeroU64,
-    /// Resume grace period; `None` (the default) disables resume. A set
-    /// period is at least 1 ms: `Some(Duration::ZERO)` is a configuration
-    /// error, and a fraction of a millisecond is rounded up to the
-    /// millisecond the transport parameter carries. The wire value saturates at
-    /// 2^62 - 1. Resume needs a secret
-    /// source, and a session that accepts needs a listener; a dialling
-    /// session should have a redial source
-    /// ([`redial`](Config#structfield.redial) or a pipe pool).
-    pub resume_timeout: Option<Duration>,
-    /// The backoff between two dials of the
-    /// [`redial`](Config#structfield.redial) hook (default
-    /// [`Backoff::default`](crate::Backoff): from [`DEFAULT_MIN_BACKOFF`],
-    /// 1 s, doubling after each failure up to [`DEFAULT_MAX_BACKOFF`],
-    /// 60 s, with [`DEFAULT_BACKOFF_JITTER`](crate::DEFAULT_BACKOFF_JITTER)),
-    /// measured from the start of the previous attempt.
-    pub redial_backoff: crate::Backoff,
-    /// The redial hook: dials a carrier that replaces the session's pipe
-    /// once the session suspends or lacks a direction, for a session that
-    /// runs on one pipe at a time. A dialling session runs it
-    /// (`Session::connect` and `Session::peer`); a session a listener
-    /// accepted never dials, and its peer redials. It runs with
-    /// [`redial_backoff`](Config#structfield.redial_backoff); a refused
-    /// join adds its own backoff, and a dial waits for the longer of the
-    /// two. A multipath session that keeps several pipes uses pipe pools
-    /// instead. The hook is built for the
-    /// driver that runs the session (`Redial::new` for the tokio driver,
-    /// `Redial::blocking` for the std driver); a driver ignores a hook
-    /// built for the other one.
-    pub redial: Option<Redial>,
-    /// The logger: called with a level and a message, outside every lock;
-    /// it must not block. Unset (the default), nothing is logged. zmux logs
-    /// only what the application would otherwise not see: the removal of
-    /// the last pipe of a direction while streams are open,
-    /// [`SessionEvent::ResumeUnattended`](crate::SessionEvent::ResumeUnattended),
-    /// and failures of host callbacks that zmux contains.
-    pub logger: Option<Logger>,
-    /// The session's default send scheduling policy (default `affinity`).
-    pub scheduler: Scheduler,
-    /// The local receive scheduling preference (default `affinity`).
-    pub receive_scheduler: Scheduler,
-    /// Local caps on the direction's shaping policy.
-    pub shaping_limits: Option<Box<super::shaping::Limits>>,
-    /// Gives the shaping configuration's budget, called once when the session is created
-    /// (default: none: the `shaper`'s budget for the direction the session's role
-    /// sends, a client up and a server down, if it has one). It cannot widen
-    /// `shaping_limits`.
-    pub shaping_budget: Option<super::shaping::ShapingBudget>,
-    /// The shaper factory installed when the session is created (default:
-    /// none), as if by `set_shaper`: every pipe of the session, the
-    /// bootstrap pipe of an accepted session and joined pipes included, is
-    /// shaped from its first record. `set_shaper` replaces it.
-    pub shaper: Option<Arc<dyn super::shaping::Factory>>,
-    /// The `spread-eta` chunk size (default 16 KiB), from 1 to 2^31 - 1 bytes.
-    pub spread_chunk: usize,
-    /// The base of the probation of pipes that join or return from
-    /// suspicion, a parameter of `scheduler` (default `Some(Cap::Auto)`: 4 x
-    /// smoothed RTT for the first join of a path without history and max(1
-    /// s, 4 x smoothed RTT) otherwise; `None` turns probation off; a fixed
-    /// base is above zero).
-    pub probation: Option<Cap<Duration>>,
-    /// Opt-in attribution of protocol records.
-    pub accounting: super::AccountingPolicy,
     #[cfg(all(any(feature = "tokio", feature = "blocking"), not(loom)))]
     pub(crate) accounting_tickets: Option<crate::driver::accounting::AccountingTicketSink>,
-    /// The overflow delay D of tier gating: a
-    /// tier is saturated when the data offered to it and queued on its
-    /// pipes would take longer than this to drain at its aggregate rate,
-    /// or data has waited for it longer; only the excess goes to the next
-    /// tier. Default 1 s.
-    pub overflow_delay: Duration,
-    /// The `redundancy` parameter of `scheduler` (default
-    /// [`Redundancy::Urgent`]): which stream directions have copies of
-    /// their chunks sent on a second pipe of the tier; a stream's `set_redundant` overrides it.
-    pub redundancy: Redundancy,
-    /// `allow_connection_window_increase`: when set,
-    /// the session receive window grows only by increases the predicate
-    /// approves. The core keeps at most one proposal outstanding; the
-    /// driver runs the predicate outside every lock.
-    pub allow_connection_window_increase: Option<WindowIncrease>,
-    /// `datagram_limiter`: limiters that police the
-    /// datagrams of each direction; unset (the default) nothing is called.
-    /// The core never calls them: the driver asks them outside every lock
-    /// and passes the verdicts ([`super::SessionCore::send_datagram`],
-    /// [`super::ReceivedDatagram`]).
-    pub datagram_limiter: DatagramLimiter,
-    /// Join credentials (required for multipath).
-    pub pipe_auth: PipeAuth,
-    /// `protocols`: application protocols to
-    /// offer, in preference order, with the `qmux` crate's
-    /// `application_protocols` transport parameter, for carriers without
-    /// TLS. The protocol both offered (the
-    /// accepting side's preference first) is the session's `protocol()`.
-    /// `None` (the default) sends nothing; interoperability only, not part
-    /// of zmux.
-    pub protocols: Option<Vec<String>>,
-    /// `tracer`: observes the session's events, called
-    /// in order outside every lock on the session's hook context. `None` (the default) costs
-    /// nothing.
-    pub tracer: Option<Arc<dyn Tracer>>,
     /// The subscriptions ([`Config::events`]): the sessions queue their
     /// trace records for each.
     pub(crate) subscriptions: Vec<crate::proto::host_events::Sender>,
-    /// `early_data` (default off): stream data before the peer's
-    /// parameters arrive; see [`EarlyData`].
-    pub early_data: EarlyData,
-    /// `before_active` (default none): the host's activation hook, called
-    /// once per accepted pipe (Join acceptor, bootstrap responder) after
-    /// attachment and before the first active record, while the engine does
-    /// no I/O on that carrier. Unset: no hold and unchanged output. The std
-    /// driver offers it to Join acceptors only: its reader threads block in
-    /// the carrier and cannot stop at the bootstrap activation point.
-    #[cfg(all(any(feature = "tokio", feature = "blocking"), not(loom)))]
-    pub before_active: Option<crate::BeforeActive>,
-    /// `before_active_timeout` (default
-    /// [`DEFAULT_BEFORE_ACTIVE_TIMEOUT`](crate::DEFAULT_BEFORE_ACTIVE_TIMEOUT), 10 s;
-    /// `None` is unbounded): after it the hook's
-    /// [`ActiveCancel`](crate::ActiveCancel) fires; the engine still waits
-    /// for its return. It applies only while the hook runs.
-    #[cfg(all(any(feature = "tokio", feature = "blocking"), not(loom)))]
-    pub before_active_timeout: Option<Duration>,
-    /// `inbound_join` (default none): one report per inbound Join that
-    /// passed host authorization, success after the release, or why it
-    /// ended.
-    #[cfg(all(any(feature = "tokio", feature = "blocking"), not(loom)))]
-    pub inbound_join: Option<crate::InboundJoinHook>,
     /// The Session Locator this endpoint announces: set by a listener that
     /// routes joins to the session (and, for the sans-IO core's tests, by
     /// `TestHooks::locator`); empty accepts no joins.
     pub(crate) locator: Vec<u8>,
-    pub(crate) hooks: TestHooks,
+    #[cfg(feature = "test-hooks")]
+    pub(crate) test_hooks: TestHooks,
+    /// Datagram settings.
+    pub datagram: DatagramConfig,
+    /// Hooks settings.
+    pub hooks: HooksConfig,
+    /// Multipath settings.
+    pub multipath: MultipathConfig,
+    /// Runtime settings.
+    pub runtime: RuntimeConfig,
+    /// Scheduling settings.
+    pub scheduling: SchedulingConfig,
+    /// Security settings.
+    pub security: SecurityConfig,
+    /// Shaping settings.
+    pub shaping: ShapingConfig,
+    /// Timeouts settings.
+    pub timeouts: TimeoutsConfig,
+    /// Windows settings.
+    pub windows: WindowsConfig,
 }
 
 /// Carrier 0-RTT under remembered parameters from a plain QMux peer.
@@ -1100,7 +841,7 @@ pub struct EarlyData {
         doc = " [`Session`](crate::Session)`::release_first_flight`,"
     )]
     #[cfg_attr(not(feature = "tokio"), doc = " `Session``::release_first_flight`,")]
-    /// or until [`Config::handshake_timeout`] has passed since the session
+    /// or until [`TimeoutsConfig::handshake_timeout`] has passed since the session
     /// started
     /// ([`SessionStats::first_flight_timeouts`](super::SessionStats::first_flight_timeouts)); the
     /// handshake timeout runs from the release. Streams written before the release leave in the
@@ -1127,7 +868,7 @@ impl EarlyData {
     }
 }
 
-/// The [`redial`](Config#structfield.redial) hook of a session: a dial
+/// The `redial` hook of a session: a dial
 /// function built for the driver that runs the session. Clones share the
 /// function.
 #[derive(Clone)]
@@ -1140,31 +881,44 @@ pub struct Redial {
 /// The reason a session calls its redial hook.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum RedialCause {
+    /// Restore lost coverage.
     Recovery,
+    /// Replace a degraded attachment.
     QualityReplacement,
+    /// Replace the existing attachments after an epoch change.
     ReplacePipes,
 }
 
 /// Session-local identity and reason of a redial hook invocation.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct RedialAttempt {
+    /// Session-local attempt identifier.
     pub id: u64,
+    /// Requested carrier direction.
     pub direction: super::PipeDirection,
+    /// Reason for starting the attempt.
     pub cause: RedialCause,
 }
 
 /// Terminal result of one invocation. Success means the join was confirmed.
 #[derive(Clone, Debug)]
 pub struct RedialResult {
+    /// Opening attempt being reported.
     pub attempt: RedialAttempt,
+    /// Attachments produced by the attempt.
     pub pipe_ids: Vec<super::PipeId>,
+    /// Final disposition of the attempt.
     pub outcome: RedialOutcome,
 }
 
 #[derive(Clone, Debug)]
+/// Result of one carrier opening attempt.
 pub enum RedialOutcome {
+    /// The replacement was attached.
     Attached,
+    /// The attempt failed with the given cause.
     Failed(super::PipeError),
+    /// The attempt was cancelled with the given cause.
     Cancelled(super::PipeError),
 }
 
@@ -1289,102 +1043,29 @@ impl fmt::Debug for Redial {
     }
 }
 
-#[cfg(all(any(feature = "tokio", feature = "blocking"), not(loom)))]
-impl Config {
-    /// With the activation hook ([`Self::before_active`]).
-    #[must_use]
-    pub fn with_before_active(mut self, hook: crate::BeforeActive) -> Self {
-        self.before_active = Some(hook);
-        self
-    }
-
-    /// With the bound of the activation hook ([`Self::before_active_timeout`]);
-    /// `None` is unbounded.
-    #[must_use]
-    pub const fn with_before_active_timeout(mut self, timeout: Option<Duration>) -> Self {
-        self.before_active_timeout = timeout;
-        self
-    }
-
-    /// With the inbound Join report ([`Self::inbound_join`]).
-    #[must_use]
-    pub fn with_inbound_join(mut self, hook: crate::InboundJoinHook) -> Self {
-        self.inbound_join = Some(hook);
-        self
-    }
-}
-
 impl Default for Config {
     fn default() -> Self {
         Self {
-            handshake_timeout: Some(DEFAULT_HANDSHAKE_TIMEOUT),
-            join_timeout: DEFAULT_JOIN_TIMEOUT,
-            max_idle_timeout: Some(DEFAULT_MAX_IDLE_TIMEOUT),
-            liveness: Liveness::default(),
-            rtt_evidence_validity: None,
-            peer_quality: false,
-            queue_delay_window: Duration::ZERO,
-            peer_quality_max_age: None,
-            min_rtt_evidence_validity: None,
-            initial_stream_receive_window: DEFAULT_INITIAL_STREAM_RECEIVE_WINDOW,
-            max_stream_receive_window: Cap::Auto,
-            latency_budget: DEFAULT_LATENCY_BUDGET,
-            initial_connection_receive_window: 1024 * 1024,
-            max_connection_receive_window: Cap::Auto,
             memory_budget: None,
             max_incoming_streams: 256,
             max_incoming_uni_streams: UniCredit::Staged,
             enable_datagrams: false,
-            datagram_send_queue: 64,
-            datagram_send_bytes: DEFAULT_DATAGRAM_SEND_BYTES,
-            datagram: None,
-            datagram_receive_queue: 128,
-            datagram_stream_queue: Some(DEFAULT_DATAGRAM_STREAM_QUEUE),
-            datagram_receive_bytes: 1024 * 1024,
-            datagram_queue_delay: Some(super::codel::DEFAULT_DATAGRAM_QUEUE_DELAY),
-            send_buffer: 4 * 1024 * 1024,
-            max_send_record: crate::util::usize_sat(crate::proto::params::DEFAULT_MAX_RECORD_SIZE),
-            session_policy: SessionPolicy::default(),
-            clock_domain: super::ClockDomain::default(),
             initial_capacity: None,
-            session_crypto: crate::proto::seal::SessionCrypto::local(),
-            epoch_policy: crate::proto::session::EpochPolicy::default(),
-            join_early_hello: Some(8 << 10),
-            record_policy: None,
-            handshake_shaper: None,
-            allow_record_mode: None,
-            max_lanes: crate::proto::params::DEFAULT_MAX_LANES,
-            resume_timeout: None,
-            redial_backoff: crate::Backoff::default(),
-            redial: None,
-            logger: None,
-            scheduler: Scheduler::Affinity,
-            receive_scheduler: Scheduler::Affinity,
-            shaping_limits: None,
-            shaping_budget: None,
-            shaper: None,
-            spread_chunk: 16 * 1024,
-            probation: Some(Cap::Auto),
-            accounting: super::AccountingPolicy::default(),
             #[cfg(all(any(feature = "tokio", feature = "blocking"), not(loom)))]
             accounting_tickets: None,
-            overflow_delay: DEFAULT_OVERFLOW_DELAY,
-            redundancy: Redundancy::Urgent,
-            allow_connection_window_increase: None,
-            datagram_limiter: DatagramLimiter::default(),
-            pipe_auth: PipeAuth::default(),
-            protocols: None,
-            tracer: None,
             subscriptions: Vec::new(),
-            early_data: EarlyData::default(),
-            #[cfg(all(any(feature = "tokio", feature = "blocking"), not(loom)))]
-            before_active: None,
-            #[cfg(all(any(feature = "tokio", feature = "blocking"), not(loom)))]
-            before_active_timeout: Some(crate::DEFAULT_BEFORE_ACTIVE_TIMEOUT),
-            #[cfg(all(any(feature = "tokio", feature = "blocking"), not(loom)))]
-            inbound_join: None,
             locator: Vec::new(),
-            hooks: TestHooks::default(),
+            #[cfg(feature = "test-hooks")]
+            test_hooks: TestHooks::default(),
+            datagram: DatagramConfig::default(),
+            hooks: HooksConfig::default(),
+            multipath: MultipathConfig::default(),
+            runtime: RuntimeConfig::default(),
+            scheduling: SchedulingConfig::default(),
+            security: SecurityConfig::default(),
+            shaping: ShapingConfig::default(),
+            timeouts: TimeoutsConfig::default(),
+            windows: WindowsConfig::default(),
         }
     }
 }
@@ -1395,7 +1076,7 @@ impl Default for Config {
 #[derive(Debug, Clone, Default)]
 #[non_exhaustive]
 #[allow(clippy::struct_excessive_bools, reason = "independent test switches")]
-#[cfg_attr(not(feature = "test-hooks"), allow(unreachable_pub))]
+#[cfg(feature = "test-hooks")]
 pub struct TestHooks {
     /// Send exactly these transport parameters (plus the GREASE one).
     pub transport_parameters: Option<TransportParameters>,
@@ -1430,7 +1111,6 @@ pub struct TestHooks {
     pub unpaced: bool,
     /// Leave all batches to the Tokio driver task so a test can stage
     /// multiple ready writes in one application poll.
-    #[cfg(feature = "test-hooks")]
     pub disable_write_through: bool,
     /// The seed of the idle-probe and keep-alive waits' draws instead of
     /// a random one (each pipe's draws follow from it and the pipe ID).
@@ -1461,7 +1141,7 @@ impl Config {
     #[cfg(all(any(feature = "tokio", feature = "blocking"), not(loom)))]
     #[must_use]
     pub fn with_accounting_tickets(mut self, tickets: &crate::AccountingTickets) -> Self {
-        self.accounting.enabled = true;
+        self.runtime.accounting.enabled = true;
         self.accounting_tickets = Some(tickets.sink());
         self
     }
@@ -1471,9 +1151,9 @@ impl Config {
     /// [`HostEvents`](crate::HostEvents) when it wants, on its own thread,
     /// each trace record with its session's [`SessionId`](crate::SessionId).
     /// Every session of the configuration (and of its clones made after)
-    /// writes to it. The sessions' log lines (beside [`Config::logger`],
+    /// writes to it. The sessions' log lines (beside [`HooksConfig::logger`],
     /// which keeps being called directly) and trace records are queued for
-    /// the subscription directly, beside [`Config::tracer`], which keeps
+    /// the subscription directly, beside [`HooksConfig::tracer`], which keeps
     /// being called (from a queue of its own, each consumer having one queue
     /// and one count of what it dropped). A second call makes a second subscription that also reads
     /// every event. The subscription ends when it is closed
@@ -1502,14 +1182,17 @@ impl Config {
     /// ```
     /// use zmux::{Config, PipeAuth};
     ///
-    /// let config = Config::multipath(PipeAuth::psk(*b"a pre-shared key of 32 bytes...."));
-    /// assert_eq!(config.session_policy.limits.steady_attachments, 8);
+    /// let config = Config::multipath(PipeAuth{psk:Some(zmux::JoinSecret::new(*b"a pre-shared key of 32 bytes....")),..Default::default()});
+    /// assert_eq!(config.multipath.steady_attachments, 8);
     /// ```
     #[must_use]
     pub fn multipath(pipe_auth: PipeAuth) -> Self {
         Self {
-            session_policy: SessionPolicy::with_steady_attachments(8),
-            pipe_auth,
+            multipath: MultipathConfig {
+                steady_attachments: 8,
+                pipe_auth,
+                ..Default::default()
+            },
             ..Self::default()
         }
     }
@@ -1517,30 +1200,34 @@ impl Config {
     /// The locator this endpoint announces: the listener's, else the test
     /// hook's.
     pub(crate) fn own_locator(&self) -> &[u8] {
+        #[cfg(feature = "test-hooks")]
         if self.locator.is_empty() {
-            &self.hooks.locator
-        } else {
-            &self.locator
+            return &self.test_hooks.locator;
         }
+        &self.locator
+    }
+
+    pub(super) fn replay_parameters(&self) -> Option<&TransportParameters> {
+        configured!(None, self.test_hooks.transport_parameters.as_ref())
     }
 
     /// The trace-runner hooks.
     #[cfg(feature = "test-hooks")]
     #[doc(hidden)]
     pub fn test_hooks(&mut self) -> &mut TestHooks {
-        &mut self.hooks
+        &mut self.test_hooks
     }
 
     /// The Maximum Preamble Size this endpoint announces: 4096, or its
     /// smallest initial stream window when that is smaller.
     pub(super) fn preamble_limit(&self) -> u64 {
-        self.initial_stream_receive_window.min(4096)
+        self.windows.initial_stream_receive_window.min(4096)
     }
 
     /// A stream's own cap of auto-tuning: a fixed cap, or none (the
     /// automatic cap is the memory allowance, applied as the window grows).
     pub(crate) fn stream_window_cap(&self) -> u64 {
-        match self.max_stream_receive_window {
+        match self.windows.max_stream_receive_window {
             Cap::Fixed(v) => v,
             Cap::Auto => crate::proto::varint::MAX,
         }
@@ -1548,14 +1235,14 @@ impl Config {
 
     /// Whether this endpoint offers multipath.
     pub(crate) fn offers_multipath(&self) -> bool {
-        self.initial_capacity().steady_attachments > 1 || self.resume_timeout.is_some()
+        self.initial_capacity().steady_attachments > 1 || self.multipath.resume_timeout.is_some()
     }
 
     pub(super) fn initial_capacity(&self) -> CapacityLimits {
         self.initial_capacity
             .as_deref()
             .copied()
-            .unwrap_or(self.session_policy.limits)
+            .unwrap_or(self.multipath.limits())
     }
 
     /// Requested transport parameters before memory admission, with zero
@@ -1574,23 +1261,23 @@ impl Config {
         session_nonce: [u8; 16],
         lane_key: [u8; 16],
     ) -> TransportParameters {
-        if let Some(tp) = &self.hooks.transport_parameters {
+        if let Some(tp) = self.replay_parameters() {
             return tp.clone();
         }
         let idle = self.idle_millis();
-        let window = self.initial_stream_receive_window;
+        let window = self.windows.initial_stream_receive_window;
         let mp = self.offers_multipath();
-        let resume = self.resume_timeout.map(Self::wire_millis);
+        let resume = self.multipath.resume_timeout.map(Self::wire_millis);
         TransportParameters {
             zmux_multipath: mp.then(|| MultipathParameter {
-                secret_flags: self.pipe_auth.flags(),
+                secret_flags: self.multipath.pipe_auth.flags(),
                 session_nonce,
                 locator: Locator::new(self.own_locator()).unwrap_or_default(),
             }),
-            zmux_session_crypto: mp.then(|| self.session_crypto.clone()),
+            zmux_session_crypto: mp.then(|| self.security.session_crypto.clone()),
             zmux_resume: resume.filter(|_| mp),
             max_idle_timeout: (idle > 0).then_some(idle),
-            initial_max_data: Some(self.initial_connection_receive_window),
+            initial_max_data: Some(self.windows.initial_connection_receive_window),
             initial_max_stream_data_bidi_local: Some(window),
             initial_max_stream_data_bidi_remote: Some(window),
             initial_max_stream_data_uni: Some(window),
@@ -1604,10 +1291,10 @@ impl Config {
             zmux_preamble: Some(self.preamble_limit()),
             zmux_priority: true,
             zmux_pipe_ack: true,
-            zmux_peer_quality: self.peer_quality,
+            zmux_peer_quality: self.scheduling.peer_quality,
             zmux_ack_time: true,
             zmux_max_lanes: Some(LanesParameter {
-                max_lanes: self.max_lanes,
+                max_lanes: self.multipath.max_lanes,
                 lane_key,
             }),
             zmux_family: true,
@@ -1617,6 +1304,7 @@ impl Config {
             zmux_carrier_datagrams: self.enable_datagrams && mp,
             zmux_carrier_datagram_padding: self.enable_datagrams && mp,
             application_protocols: self
+                .runtime
                 .protocols
                 .as_ref()
                 .map(|p| p.iter().map(|n| n.as_bytes().to_vec()).collect()),
@@ -1626,7 +1314,8 @@ impl Config {
 
     /// The GREASE parameter: the hook's, or a random one.
     pub(crate) fn grease_parameter(&self, random: u64) -> (u64, Vec<u8>) {
-        if let Some(g) = &self.hooks.grease_tp {
+        #[cfg(feature = "test-hooks")]
+        if let Some(g) = &self.test_hooks.grease_tp {
             return g.clone();
         }
         let n = random & 0xffff_ffff;
@@ -1649,52 +1338,88 @@ impl Config {
         &mut self,
         role: crate::Role,
     ) -> Result<(super::shaping::Budget, super::shaping::Limits), crate::InvalidConfig> {
-        let limits = self.shaping_limits.as_deref().cloned().unwrap_or_default();
+        let limits = self.shaping.limits.as_deref().cloned().unwrap_or_default();
         limits.validate()?;
-        if self.shaper.is_none() {
+        let Some(budget) = self.ask_shaping_budget(role)? else {
             return Ok((super::shaping::Budget::lightweight(), limits));
-        }
-        let budget = self.ask_shaping_budget(role)?;
+        };
         budget.validate_under(&limits)?;
         let sampled = budget.clone();
-        self.shaping_budget = Some(super::shaping::ShapingBudget::new(move || sampled.clone()));
+        self.shaping.budget = Some(super::shaping::ShapingBudget::new(move || sampled.clone()));
         Ok((budget, limits))
     }
 
-    /// One session's budget for an end of `role`: [`Config::shaping_budget`]
-    /// when set, else the shaper's budget for the direction `role` sends.
+    /// One session's budget for an end of `role`: [`ShapingConfig::budget`]
+    /// when set, else with a shaper its budget for the direction `role` sends.
+    /// `None`: the built-in one, which every session starts with.
     pub(crate) fn ask_shaping_budget(
         &self,
         role: crate::Role,
-    ) -> Result<super::shaping::Budget, crate::InvalidConfig> {
-        if let Some(budget) = &self.shaping_budget {
-            return budget.ask();
+    ) -> Result<Option<super::shaping::Budget>, crate::InvalidConfig> {
+        if let Some(budget) = &self.shaping.budget {
+            return budget.ask().map(Some);
         }
-        Ok(self
-            .shaper
-            .as_ref()
-            .and_then(|f| f.direction_budget(role))
-            .map(|b| b.ask())
-            .transpose()?
-            .unwrap_or_default())
+        let Some(shaper) = &self.shaping.shaper else {
+            return Ok(None);
+        };
+        let budget = shaper.direction_budget(role).map(|b| b.ask()).transpose()?;
+        Ok(Some(budget.unwrap_or_default()))
     }
 
-    /// The join deadline ([`Config::join_timeout`]).
+    /// The join deadline ([`TimeoutsConfig::join_timeout`]).
     pub(crate) fn join_wait(&self) -> Duration {
-        self.join_timeout
+        self.timeouts.join_timeout
     }
 
-    /// The handshake timeout in effect: [`Config::handshake_timeout`];
+    /// This configuration as one for the incoming sessions of a listener on
+    /// `clock`, whose own limits bound their setup.
+    #[cfg(all(not(loom), any(feature = "tokio", feature = "blocking")))]
+    pub(crate) fn inbound(
+        mut self,
+        clock: &crate::ClockDomain,
+    ) -> Result<Self, crate::InvalidConfig> {
+        self.check_inbound()?;
+        if self.runtime.clock_domain == crate::ClockDomain::default() {
+            self.runtime.clock_domain = clock.clone();
+        }
+        if self.runtime.clock_domain != *clock {
+            return Err(crate::InvalidConfig::new(
+                "runtime.clock_domain",
+                "use the listener clock or the default domain",
+            ));
+        }
+        Ok(self)
+    }
+
+    /// [`Self::validate`] for incoming sessions.
+    #[cfg(all(not(loom), any(feature = "tokio", feature = "blocking")))]
+    pub(crate) fn check_inbound(&self) -> Result<(), crate::InvalidConfig> {
+        if self.memory_budget.is_some() {
+            return Err(crate::InvalidConfig::new(
+                "memory_budget",
+                "incoming sessions share the listener budget, set ListenerConfig.memory_budget and leave Config.memory_budget unset",
+            ));
+        }
+        if self.timeouts.handshake_timeout != Some(DEFAULT_HANDSHAKE_TIMEOUT) {
+            return Err(crate::InvalidConfig::new(
+                "timeouts.handshake_timeout",
+                "for outgoing sessions: ListenerLimits::handshake_timeout bounds incoming ones",
+            ));
+        }
+        self.validate()
+    }
+
+    /// The handshake timeout in effect: [`TimeoutsConfig::handshake_timeout`];
     /// `Duration::MAX`, a deadline that never comes, for no timeout.
     #[must_use]
     pub fn handshake_wait(&self) -> Duration {
-        self.handshake_timeout.unwrap_or(Duration::MAX)
+        self.timeouts.handshake_timeout.unwrap_or(Duration::MAX)
     }
 
     /// The `max_idle_timeout` this endpoint announces, in milliseconds
     /// (0: none).
     pub(crate) fn idle_millis(&self) -> u64 {
-        self.max_idle_timeout.map_or(0, Self::wire_millis)
+        self.timeouts.max_idle_timeout.map_or(0, Self::wire_millis)
     }
 
     fn wire_millis(duration: Duration) -> u64 {
@@ -1706,29 +1431,22 @@ impl Config {
 
     /// The keep-alive period in effect; `None` when off.
     pub(crate) fn keep_alive(&self) -> Option<Duration> {
-        self.liveness.keep_alive_period
+        self.scheduling.liveness.keep_alive_period
     }
 
     /// The standby probe interval in effect; `None` when off.
     pub(crate) fn standby_probe(&self) -> Option<Duration> {
-        self.liveness.standby_probe
+        self.scheduling.liveness.standby_probe
     }
 
     /// The probe interval of idle pipe pairs in effect.
     pub(crate) fn probe_interval(&self) -> Option<Duration> {
-        self.liveness.probe_interval
-    }
-    /// Effective datagram limits and defaults.
-    #[must_use]
-    pub fn datagram_config(&self) -> &super::DatagramConfig {
-        self.datagram
-            .as_deref()
-            .unwrap_or(&super::datagram::DEFAULT_DATAGRAM_CONFIG)
+        self.scheduling.liveness.probe_interval
     }
 
     /// The per-stream datagram entry bound in effect: `None` without one.
     pub(crate) fn stream_queue_bound(&self) -> Option<usize> {
-        match self.datagram_stream_queue {
+        match self.datagram.stream_queue {
             Some(0) => Some(DEFAULT_DATAGRAM_STREAM_QUEUE),
             bound => bound,
         }
@@ -1738,217 +1456,244 @@ impl Config {
     /// ([`super::DatagramConfig::stream_receive_bytes`], `Some(0)` the
     /// default): `None` without one.
     pub(crate) fn stream_bytes_bound(&self) -> Option<usize> {
-        match self.datagram_config().stream_receive_bytes {
+        match self.datagram.stream_receive_bytes {
             Some(0) => Some(DEFAULT_DATAGRAM_STREAM_BYTES),
             bound => bound,
         }
     }
 
-    /// Customizes the datagram limits and defaults.
-    pub fn datagram_config_mut(&mut self) -> &mut super::DatagramConfig {
-        Arc::make_mut(
-            self.datagram
-                .get_or_insert_with(|| Arc::new(super::DatagramConfig::default())),
-        )
-    }
-
     /// Checks the configuration as creating a session does: the error a
     /// connect, accept or listener with it would fail with, naming the
-    /// field ([`InvalidConfig::field`](crate::InvalidConfig::field)).
+    /// field (`InvalidConfig::field`).
     /// Checks that need the first pipe (its secret source) are left to
     /// the session.
     pub fn validate(&self) -> Result<(), crate::InvalidConfig> {
-        crate::util::checked_clock_deadline(
-            self.clock_domain.now(),
-            self.session_policy.stability.hold_for,
-            "stability.hold_for",
-        )?;
-        if let Some(lifetime) = self.datagram_config().receive_lifetime {
-            crate::util::checked_clock_deadline(
-                self.clock_domain.now(),
-                lifetime,
-                "receive_lifetime",
-            )?;
-        }
         if self.own_locator().len() > Locator::MAX_LEN {
             return Err(crate::InvalidConfig::new("locator", "above 255 bytes"));
         }
-        self.epoch_policy.validate()?;
-        if self.datagram_config().replica_percent > 100 {
-            return Err(crate::InvalidConfig::new("replica_percent", "above 100"));
-        }
-        if !(64..=16_384).contains(&self.datagram_config().dedup_window) {
+        self.security.epoch_policy.validate()?;
+        if self.datagram.copy_budget_percent > 100 {
             return Err(crate::InvalidConfig::new(
-                "datagram_dedup_window",
-                "outside 64..=16384",
-            ));
+                "datagram.copy_budget_percent",
+                "set a percentage in 0..=100",
+            )
+            .with_value(u64::from(self.datagram.copy_budget_percent)));
+        }
+        if !(64..=16_384).contains(&self.datagram.dedup_window) {
+            return Err(crate::InvalidConfig::new(
+                "datagram.dedup_window",
+                "set a window in 64..=16384",
+            )
+            .with_value(self.datagram.dedup_window as u64));
         }
         let fixed = |c: Cap| match c {
             Cap::Auto => u64::MAX,
             Cap::Fixed(v) => v,
         };
-        if self.initial_stream_receive_window == 0 {
+        if self.windows.initial_stream_receive_window == 0 {
             return Err(crate::InvalidConfig::new(
-                "initial_stream_receive_window",
-                "zero",
-            ));
+                "windows.initial_stream_receive_window",
+                "0 is invalid, set a positive value",
+            )
+            .with_value(self.windows.initial_stream_receive_window));
         }
-        if self.initial_stream_receive_window > fixed(self.max_stream_receive_window) {
+        if self.windows.initial_stream_receive_window
+            > fixed(self.windows.max_stream_receive_window)
+        {
             return Err(crate::InvalidConfig::new(
-                "initial_stream_receive_window",
-                "above max_stream_receive_window",
-            ));
+                "windows.initial_stream_receive_window",
+                "reduce to at most windows.max_stream_receive_window",
+            )
+            .with_value(self.windows.initial_stream_receive_window));
         }
-        if self.initial_connection_receive_window == 0 {
+        if self.windows.initial_connection_receive_window == 0 {
             return Err(crate::InvalidConfig::new(
-                "initial_connection_receive_window",
-                "zero",
-            ));
+                "windows.initial_connection_receive_window",
+                "0 is invalid, set a positive value",
+            )
+            .with_value(self.windows.initial_connection_receive_window));
         }
-        if self.initial_connection_receive_window > fixed(self.max_connection_receive_window) {
+        if self.windows.initial_connection_receive_window
+            > fixed(self.windows.max_connection_receive_window)
+        {
             return Err(crate::InvalidConfig::new(
-                "initial_connection_receive_window",
-                "above max_connection_receive_window",
-            ));
+                "windows.initial_connection_receive_window",
+                "reduce to at most windows.max_connection_receive_window",
+            )
+            .with_value(self.windows.initial_connection_receive_window));
         }
         if self.max_incoming_streams > MAX_STREAM_CREDIT {
             return Err(crate::InvalidConfig::new(
                 "max_incoming_streams",
-                "above MAX_STREAM_CREDIT (2^60)",
-            ));
+                "set a stream count in 0..=2^60",
+            )
+            .with_value(self.max_incoming_streams));
         }
-        if matches!(self.max_incoming_uni_streams, UniCredit::Limit(n) if n > MAX_STREAM_CREDIT) {
+        if let UniCredit::Limit(n) = self.max_incoming_uni_streams
+            && n > MAX_STREAM_CREDIT
+        {
             return Err(crate::InvalidConfig::new(
                 "max_incoming_uni_streams",
-                "above MAX_STREAM_CREDIT (2^60)",
-            ));
+                "set a stream count in 0..=2^60",
+            )
+            .with_value(n));
         }
         // Values sent as variable-length integers.
         let varint_max = crate::proto::varint::MAX;
-        let too_large = "too large to encode (above 2^62 - 1)";
+        let too_large = "reduce to at most 2^62 - 1";
         for (field, cap) in [
-            ("max_stream_receive_window", self.max_stream_receive_window),
             (
-                "max_connection_receive_window",
-                self.max_connection_receive_window,
+                "windows.max_stream_receive_window",
+                self.windows.max_stream_receive_window,
+            ),
+            (
+                "windows.max_connection_receive_window",
+                self.windows.max_connection_receive_window,
             ),
         ] {
-            if matches!(cap, Cap::Fixed(v) if v > varint_max) {
-                return Err(crate::InvalidConfig::new(field, too_large));
+            if let Cap::Fixed(v) = cap
+                && v > varint_max
+            {
+                return Err(crate::InvalidConfig::new(field, too_large).with_value(v));
             }
         }
         for (field, v) in [
             (
-                "initial_stream_receive_window",
-                self.initial_stream_receive_window,
+                "windows.initial_stream_receive_window",
+                self.windows.initial_stream_receive_window,
             ),
             (
-                "initial_connection_receive_window",
-                self.initial_connection_receive_window,
+                "windows.initial_connection_receive_window",
+                self.windows.initial_connection_receive_window,
             ),
         ] {
             if v > varint_max {
-                return Err(crate::InvalidConfig::new(field, too_large));
+                return Err(crate::InvalidConfig::new(field, too_large).with_value(v));
             }
         }
-        if !crate::proto::record::supports_record_floor(self.max_send_record) {
-            return Err(crate::InvalidConfig::new("max_send_record", "below 8192"));
+        if !crate::proto::record::supports_record_floor(self.windows.max_send_record) {
+            return Err(crate::InvalidConfig::new(
+                "windows.max_send_record",
+                "set at least 8192 bytes",
+            )
+            .with_value(self.windows.max_send_record as u64));
         }
-        if self.send_buffer == 0 {
-            return Err(crate::InvalidConfig::new("send_buffer", "zero"));
+        if self.windows.send_buffer == 0 {
+            return Err(crate::InvalidConfig::new(
+                "windows.send_buffer",
+                "0 is invalid, set a positive value",
+            ));
         }
         for (field, zero) in [
-            ("datagram_send_queue", self.datagram_send_queue == 0),
-            ("datagram_receive_queue", self.datagram_receive_queue == 0),
-            ("datagram_receive_bytes", self.datagram_receive_bytes == 0),
+            ("datagram.send_queue", self.datagram.send_queue == 0),
+            ("datagram.receive_queue", self.datagram.receive_queue == 0),
+            ("datagram.receive_bytes", self.datagram.receive_bytes == 0),
             (
-                "datagram_queue_delay",
-                self.datagram_queue_delay == Some(Duration::ZERO),
+                "datagram.queue_delay",
+                self.datagram.queue_delay == Some(Duration::ZERO),
             ),
         ] {
             if zero {
-                return Err(crate::InvalidConfig::new(field, "zero"));
+                return Err(crate::InvalidConfig::new(
+                    field,
+                    "0 is invalid, set a positive value",
+                ));
             }
         }
-        self.session_policy.limits.validate()?;
-        if self.max_lanes.get() > varint_max {
-            return Err(crate::InvalidConfig::new("max_lanes", "above 2^62 - 1"));
+        self.multipath.limits().validate()?;
+        if self.multipath.max_lanes.get() > varint_max {
+            return Err(
+                crate::InvalidConfig::new("multipath.max_lanes", "above 2^62 - 1")
+                    .with_value(self.multipath.max_lanes.get()),
+            );
         }
-        if self
-            .max_idle_timeout
-            .is_some_and(|d| d < Duration::from_millis(1))
-        {
-            return Err(crate::InvalidConfig::new("max_idle_timeout", "below 1 ms"));
+        for (field, duration) in [
+            ("timeouts.max_idle_timeout", self.timeouts.max_idle_timeout),
+            ("multipath.resume_timeout", self.multipath.resume_timeout),
+        ] {
+            if let Some(duration) = duration
+                && duration < Duration::from_millis(1)
+            {
+                return Err(crate::InvalidConfig::new(
+                    field,
+                    "set at least 1 ms or disable with None",
+                )
+                .with_duration(duration));
+            }
         }
-        self.liveness.validate()?;
-        if self.join_early_hello == Some(0) {
+        self.scheduling.liveness.validate()?;
+        if self.multipath.join_early_hello == Some(0) {
             return Err(crate::InvalidConfig::new(
-                "join_early_hello",
+                "multipath.join_early_hello",
                 "zero: turn the first batch off with None",
             ));
         }
-        if matches!(self.probation, Some(Cap::Fixed(d)) if d.is_zero()) {
+        if matches!(self.scheduling.probation, Some(Cap::Fixed(d)) if d.is_zero()) {
             return Err(crate::InvalidConfig::new(
-                "probation",
+                "scheduling.probation",
                 "a base of zero: turn probation off with None",
             ));
         }
-        if let Some(limits) = self.shaping_limits.as_deref() {
+        if let Some(limits) = self.shaping.limits.as_deref() {
             limits.validate()?;
         }
-        if !(1..=2_147_483_647).contains(&self.spread_chunk) {
+        if !(1..=2_147_483_647).contains(&self.scheduling.spread_chunk) {
             return Err(crate::InvalidConfig::new(
-                "spread_chunk",
-                "outside 1..=2_147_483_647",
-            ));
+                "scheduling.spread_chunk",
+                "set a chunk size in 1..=2_147_483_647",
+            )
+            .with_value(self.scheduling.spread_chunk as u64));
         }
-        let a = &self.pipe_auth;
-        if a.psk.as_ref().is_some_and(|k| k.len() < 16) {
+        let a = &self.multipath.pipe_auth;
+        if let Some(key) = a.psk.as_ref()
+            && key.len() < 16
+        {
             return Err(crate::InvalidConfig::new(
-                "pipe_auth",
-                "a pre-shared key must hold at least 16 bytes",
-            ));
+                "multipath.pipe_auth.psk",
+                "supply at least 16 bytes",
+            )
+            .with_value(key.len() as u64));
         }
-        if self.session_crypto.check_local().is_err() {
+        if self.security.session_crypto.check_local().is_err() {
             return Err(crate::InvalidConfig::new(
-                "session_crypto",
+                "security.session_crypto",
                 "must hold Suite 1 and Group 2 and only values of this build, ascending, once each",
             ));
         }
         if a.deferred_psk && a.psk.is_some() {
             return Err(crate::InvalidConfig::new(
-                "pipe_auth",
-                "a deferred pre-shared key cannot be combined with a static one",
+                "multipath.pipe_auth.deferred_psk",
+                "clear the static key before enabling deferred authentication",
             ));
         }
         if self
-            .resume_timeout
-            .is_some_and(|t| t < Duration::from_millis(1))
-        {
-            return Err(crate::InvalidConfig::new("resume_timeout", "below 1 ms"));
-        }
-        if self
+            .runtime
             .protocols
             .as_ref()
             .is_some_and(|p| p.is_empty() || p.iter().any(String::is_empty))
         {
             return Err(crate::InvalidConfig::new(
-                "protocols",
-                "must hold at least one non-empty name",
+                "runtime.protocols",
+                "supply a nonempty list of nonempty protocol names or use None",
             ));
         }
-        if self.join_timeout.is_zero() {
-            return Err(crate::InvalidConfig::new("join_timeout", "zero"));
-        }
-        if self.join_timeout > super::MAX_JOIN_DEADLINE {
+        if self.timeouts.join_timeout.is_zero()
+            || self.timeouts.join_timeout > super::MAX_JOIN_TIMEOUT
+        {
             return Err(crate::InvalidConfig::new(
-                "join_timeout",
-                "above the maximum join deadline of 60 s",
-            ));
+                "timeouts.join_timeout",
+                "set a positive duration no greater than 60 s",
+            )
+            .with_duration(self.timeouts.join_timeout));
         }
-        self.redial_backoff
-            .validate()
-            .map_err(|e| crate::InvalidConfig::new("redial_backoff", e.reason()))?;
+        self.multipath.redial_backoff.validate().map_err(|e| {
+            e.at(match e.field() {
+                "Backoff::min" => "multipath.redial_backoff.min",
+                "Backoff::jitter" => "multipath.redial_backoff.jitter",
+                "Backoff::jitter_up" => "multipath.redial_backoff.jitter_up",
+                _ => "multipath.redial_backoff",
+            })
+        })?;
         Ok(())
     }
 
@@ -1957,9 +1702,9 @@ impl Config {
     /// on the secure carrier. An Establish supplies its own exporter.
     #[cfg(all(not(loom), any(feature = "tokio", feature = "blocking")))]
     pub(crate) fn check_source(&self, secure_first_pipe: bool) -> Result<(), crate::InvalidConfig> {
-        if !secure_first_pipe && self.offers_multipath() && !self.pipe_auth.has_source() {
+        if !secure_first_pipe && self.offers_multipath() && !self.multipath.pipe_auth.has_source() {
             return Err(crate::InvalidConfig::new(
-                "pipe_auth",
+                "multipath.pipe_auth",
                 "multipath needs a secret source: a PSK, a deferred PSK, the exporter, or a secure first pipe",
             ));
         }
@@ -1982,7 +1727,7 @@ mod tests {
     #[test]
     fn wire_timeouts_round_up_and_saturate() {
         let mut c = Config::default();
-        c.pipe_auth.psk = Some(super::JoinSecret(vec![42; 32]));
+        c.multipath.pipe_auth.psk = Some(super::JoinSecret(vec![42; 32]));
         let max = (1u64 << 62) - 1;
         for (duration, expected) in [
             (Duration::from_nanos(1), None),
@@ -1995,8 +1740,8 @@ mod tests {
             ),
             (Duration::MAX, Some(max)),
         ] {
-            c.max_idle_timeout = Some(duration);
-            c.resume_timeout = None;
+            c.timeouts.max_idle_timeout = Some(duration);
+            c.multipath.resume_timeout = None;
             assert_eq!(
                 c.validate().is_ok(),
                 expected.is_some(),
@@ -2005,8 +1750,8 @@ mod tests {
             if let Some(ms) = expected {
                 assert_eq!(c.idle_millis(), ms);
             }
-            c.max_idle_timeout = None;
-            c.resume_timeout = Some(duration);
+            c.timeouts.max_idle_timeout = None;
+            c.multipath.resume_timeout = Some(duration);
             assert_eq!(
                 c.validate().is_ok(),
                 expected.is_some(),
@@ -2030,13 +1775,21 @@ mod tests {
             (2_147_483_648, false),
         ] {
             let c = Config {
-                spread_chunk,
+                scheduling: crate::SchedulingConfig {
+                    spread_chunk,
+                    ..Default::default()
+                },
                 ..Config::default()
             };
             if valid {
                 assert_eq!(c.validate(), Ok(()));
             } else {
-                assert_eq!(c.validate().unwrap_err().field(), "spread_chunk");
+                let error = c.validate().unwrap_err();
+                assert_eq!(error.field(), "scheduling.spread_chunk");
+                assert!(error.to_string().contains(&format!(
+                    "scheduling.spread_chunk={}",
+                    c.scheduling.spread_chunk
+                )));
             }
         }
     }
@@ -2054,5 +1807,495 @@ mod tests {
             c.validate(),
             Err(crate::InvalidConfig::new("locator", "above 255 bytes"))
         );
+    }
+}
+
+/// Datagram settings for a session.
+#[derive(Debug, Clone)]
+pub struct DatagramConfig {
+    /// `datagram_limiter`: limiters that police the
+    /// datagrams of each direction; unset (the default) nothing is called.
+    /// The core never calls them: the driver asks them outside every lock
+    /// and passes the verdicts ([`super::SessionCore::try_send_datagram`],
+    /// [`super::ReceivedDatagram`]).
+    pub limiter: DatagramLimiter,
+    /// The target queueing delay of every datagram queue: the send queue,
+    /// the session receive queue and each stream's (default `Some(20 ms)`;
+    /// `None` turns the bound off, leaving the count and byte bounds;
+    /// `Some(Duration::ZERO)` is a configuration error). Once the
+    /// datagrams leaving a queue have waited longer than it for 100 ms,
+    /// CoDel (RFC 8289) drops some of them as they leave, more the longer
+    /// the standing delay lasts, each counted as dropped; a datagram alone
+    /// in its queue is never dropped for its delay. A forwarder sets it
+    /// near the delay its traffic tolerates (20 to 50 ms for interactive
+    /// traffic).
+    pub queue_delay: Option<Duration>,
+    /// Total payload across stream, session, unopened and receive-limiter queues
+    /// (default 1 MiB, at least 1). The largest queue sheds its oldest packet first.
+    pub receive_bytes: usize,
+    /// Received session datagrams (flow 0) waiting for the application
+    /// (default 128, at least 1); the oldest make room.
+    pub receive_queue: usize,
+    /// Payload bytes the session holds for sending datagrams (default
+    /// [`DEFAULT_DATAGRAM_SEND_BYTES`], 1 MiB): the session queue, every
+    /// stream's send queue, queued and committed unsent capsules, copies and native
+    /// submissions whose carrier outcome is not settled yet, one bound for
+    /// originals and copies together. A session datagram cannot evict
+    /// protected entries and leaves all queues intact on refusal. Packet
+    /// streams evict the oldest eligible entries and then admit even if
+    /// protected entries prevent fitting. Copies never evict originals.
+    /// A single oversized datagram may be held alone.
+    pub send_bytes: std::num::NonZeroUsize,
+    /// Shared limit for queued originals and submitted native originals
+    /// awaiting a carrier outcome (default 64, at least 1). At capacity,
+    /// the oldest queued original makes room. If every slot awaits an
+    /// outcome, new datagrams are dropped. Copies have their own queue
+    /// with the same bound.
+    pub send_queue: usize,
+    /// Datagram entries held per stream and direction (default `Some(32)`;
+    /// `Some(0)` is the default; `None` sets no per-stream entry bound).
+    /// Receiving, the stream's queued datagrams; sending, its queued and
+    /// natively submitted datagrams and its queued capsules together. The
+    /// stream's oldest evictable entries make room. Without this bound,
+    /// sending is still bound by the session's send limits
+    /// (`datagram_send_queue`, `datagram_send_bytes`) and receiving by the session total.
+    pub stream_queue: Option<usize>,
+    /// Number of same-family receive sequences to remember (64 to 16,384).
+    pub dedup_window: usize,
+    /// Maximum payload bytes held for one stream in each direction
+    /// (default [`DEFAULT_DATAGRAM_STREAM_BYTES`],
+    /// 512 KiB; `Some(0)` is the default; `None` for no per-stream bound,
+    /// unlimited). Receiving, the
+    /// stream's queued datagrams; sending, its queued and natively
+    /// submitted datagrams, its queued capsules and its committed capsule
+    /// bytes not yet sent. The oldest evictable entries make room; an
+    /// entry larger than the bound is taken alone.
+    pub stream_receive_bytes: Option<usize>,
+    /// Local lifetime of datagrams in a stream's receive queue.
+    /// `None` leaves expiry to the queue's delay policy.
+    pub receive_lifetime: Option<Duration>,
+    /// Maximum datagrams held while waiting for a peer to open their streams.
+    pub hold_packets: Option<usize>,
+    /// Holding lifetime. The default uses one smoothed RTT.
+    pub hold_time: Option<Duration>,
+    /// Maximum total copies of a logical datagram.
+    pub copy_limit: std::num::NonZeroU8,
+    /// Shared outgoing STREAM and datagram allowance, as a percentage of original bytes.
+    pub copy_budget_percent: u8,
+    /// Permits standby paths to carry replicas.
+    pub replica_standby: bool,
+    /// Defaults for datagrams sent in this direction.
+    pub defaults: super::DatagramSendOptions,
+}
+impl Default for DatagramConfig {
+    fn default() -> Self {
+        Self {
+            limiter: DatagramLimiter::default(),
+            queue_delay: Some(super::codel::DEFAULT_DATAGRAM_QUEUE_DELAY),
+            receive_bytes: 1024 * 1024,
+            receive_queue: 128,
+            send_bytes: DEFAULT_DATAGRAM_SEND_BYTES,
+            send_queue: 64,
+            stream_queue: Some(DEFAULT_DATAGRAM_STREAM_QUEUE),
+            dedup_window: 1024,
+            stream_receive_bytes: Some(DEFAULT_DATAGRAM_STREAM_BYTES),
+            receive_lifetime: None,
+            hold_packets: None,
+            hold_time: None,
+            copy_limit: std::num::NonZeroU8::new(2).expect("nonzero default"),
+            copy_budget_percent: 20,
+            replica_standby: false,
+            defaults: super::DatagramSendOptions {
+                deadline: None,
+                carrier: None,
+                copies: None,
+                urgent: None,
+                independent_fate: None,
+            },
+        }
+    }
+}
+/// Hooks settings for a session.
+#[derive(Debug, Clone)]
+#[cfg_attr(
+    not(all(any(feature = "tokio", feature = "blocking"), not(loom))),
+    derive(Default)
+)]
+pub struct HooksConfig {
+    /// `allow_connection_window_increase`: when set,
+    /// the session receive window grows only by increases the predicate
+    /// approves. The core keeps at most one proposal outstanding; the
+    /// driver runs the predicate outside every lock.
+    pub allow_connection_window_increase: Option<WindowIncrease>,
+    /// `before_active_timeout` (default
+    /// [`DEFAULT_BEFORE_ACTIVE_TIMEOUT`](crate::DEFAULT_BEFORE_ACTIVE_TIMEOUT), 10 s;
+    /// `None` is unbounded): after it the hook's
+    /// [`ActiveCancel`](crate::ActiveCancel) fires; the engine still waits
+    /// for its return. It applies only while the hook runs.
+    #[cfg(all(any(feature = "tokio", feature = "blocking"), not(loom)))]
+    pub before_active_timeout: Option<Duration>,
+    /// `before_active` (default none): the host's activation hook, called
+    /// once per accepted pipe (Join acceptor, bootstrap responder) after
+    /// attachment and before the first active record, while the engine does
+    /// no I/O on that carrier. Unset: no hold and unchanged output. The std
+    /// driver offers it to Join acceptors only: its reader threads block in
+    /// the carrier and cannot stop at the bootstrap activation point.
+    #[cfg(all(any(feature = "tokio", feature = "blocking"), not(loom)))]
+    pub before_active: Option<crate::BeforeActive>,
+    /// `inbound_join` (default none): one report per inbound Join that
+    /// passed host authorization, success after the release, or why it
+    /// ended.
+    #[cfg(all(any(feature = "tokio", feature = "blocking"), not(loom)))]
+    pub inbound_join: Option<crate::InboundJoinHook>,
+    /// The logger: called with a level and a message, outside every lock;
+    /// it must not block. Unset (the default), nothing is logged. zmux logs
+    /// only what the application would otherwise not see: the removal of
+    /// the last pipe of a direction while streams are open,
+    /// [`SessionEvent::ResumeUnattended`](crate::SessionEvent::ResumeUnattended),
+    /// and failures of host callbacks that zmux contains.
+    pub logger: Option<Logger>,
+    /// `tracer`: observes the session's events, called
+    /// in order outside every lock on the session's hook context. `None` (the default) costs
+    /// nothing.
+    pub tracer: Option<Arc<dyn Tracer>>,
+}
+#[cfg(all(any(feature = "tokio", feature = "blocking"), not(loom)))]
+impl Default for HooksConfig {
+    fn default() -> Self {
+        Self {
+            allow_connection_window_increase: None,
+            before_active_timeout: Some(crate::DEFAULT_BEFORE_ACTIVE_TIMEOUT),
+            before_active: None,
+            inbound_join: None,
+            logger: None,
+            tracer: None,
+        }
+    }
+}
+// Startup keeps the capacity and policy inputs flat. Each field is listed
+// once for construction, readback and replacement. Revocation is an action
+// on an existing authorization generation, never a stored setting.
+/// Multipath settings for a session.
+#[derive(Debug, Clone)]
+pub struct MultipathConfig {
+    /// The first batch of a Hello, in bytes (default 8 KiB; `None` turns it
+    /// off; a set value is at least 1): larger ones outgrow the first
+    /// congestion window and delay both the Hello and the Reply. The batch is cut to what
+    /// the Hello's handshake message floor of 8192 bytes leaves after its Locator and key
+    /// share. A first batch has no forward secrecy: a host whose data needs it turns it off.
+    pub join_early_hello: Option<usize>,
+    /// The lanes accepted on each inbound pipe, lane 0 included, a
+    /// limit that applies to every session, single-pipe
+    /// ones included (default [`DEFAULT_MAX_LANES`](crate::DEFAULT_MAX_LANES), 258; any value, and 1 accepts no lanes): the `zmux_max_lanes` this
+    /// endpoint sends. Outbound lanes follow the peer's value and the carrier.
+    pub max_lanes: std::num::NonZeroU64,
+    /// The backoff between two dials of the
+    /// `redial` hook (default
+    /// [`Backoff::default`](crate::Backoff): from [`DEFAULT_MIN_BACKOFF`],
+    /// 1 s, doubling after each failure up to [`DEFAULT_MAX_BACKOFF`],
+    /// 60 s, with [`DEFAULT_BACKOFF_JITTER`](crate::DEFAULT_BACKOFF_JITTER)),
+    /// measured from the start of the previous attempt.
+    pub redial_backoff: crate::Backoff,
+    /// The redial hook: dials a carrier that replaces the session's pipe
+    /// once the session suspends or lacks a direction, for a session that
+    /// runs on one pipe at a time. A dialling session runs it
+    /// (`Session::start`); a session a listener
+    /// accepted never dials, and its peer redials. It runs with
+    /// `redial_backoff`; a refused
+    /// join adds its own backoff, and a dial waits for the longer of the
+    /// two. A multipath session that keeps several pipes uses pipe pools
+    /// instead. The hook is built for the
+    /// driver that runs the session (`Redial::new` for the tokio driver,
+    /// `Redial::blocking` for the std driver); a driver ignores a hook
+    /// built for the other one.
+    pub redial: Option<Redial>,
+    /// Resume grace period; `None` (the default) disables resume. A set
+    /// period is at least 1 ms: `Some(Duration::ZERO)` is a configuration
+    /// error, and a fraction of a millisecond is rounded up to the
+    /// millisecond the transport parameter carries. The wire value saturates at
+    /// 2^62 - 1. Resume needs a secret
+    /// source, and a session that accepts needs a listener; a dialling
+    /// session should have a redial source
+    /// (`redial` or a pipe pool). A session controller or an explicit capacity
+    /// change can also open a replacement carrier. Without an active recovery
+    /// source, the session reports [`crate::SessionEvent::ResumeUnattended`].
+    pub resume_timeout: Option<Duration>,
+    /// Join credentials (required for multipath).
+    pub pipe_auth: PipeAuth,
+    /// Initial steady attachments.
+    pub steady_attachments: u32,
+    /// Initial join headroom.
+    pub join_headroom: u32,
+    /// Initial local carriers.
+    pub local_carriers: Option<std::num::NonZeroUsize>,
+    /// Initial pending peer joins.
+    pub pending_peer_joins: std::num::NonZeroUsize,
+    /// Initial recovery burst.
+    pub recovery_burst: std::num::NonZeroUsize,
+    /// Initial revision.
+    pub revision: u64,
+    /// Initial authorize join.
+    pub authorize_join: Option<AuthorizeJoin>,
+    /// Initial join source routes.
+    pub join_source_routes: Option<Arc<std::collections::BTreeSet<Arc<str>>>>,
+    /// Initial candidate exclusions.
+    pub candidate_exclusions:
+        Option<Arc<std::collections::BTreeMap<super::CandidateId, super::DirectionExclusion>>>,
+    /// Initial stability.
+    pub stability: super::StabilityPolicy,
+}
+
+// One list for both projecting and installing the runtime policy. The
+// revocation command belongs exclusively to an update.
+macro_rules! multipath_config {
+    (limits [$($limit:ident),*], policy [$($field:ident),*]) => {
+        impl MultipathConfig {
+            pub(crate) fn limits(&self) -> CapacityLimits {
+                CapacityLimits { $( $limit: self.$limit, )* }
+            }
+            pub(crate) fn policy(&self) -> SessionPolicy {
+                SessionPolicy {
+                    limits: self.limits(),
+                    revoke_join_authorization: false,
+                    $( $field: self.$field.clone(), )*
+                }
+            }
+            pub(crate) fn install(&mut self, policy: SessionPolicy) {
+                $( self.$limit = policy.limits.$limit; )*
+                $( self.$field = policy.$field; )*
+            }
+        }
+        impl Default for MultipathConfig {
+            fn default() -> Self {
+                let policy = SessionPolicy::default();
+                Self {
+                    join_early_hello: Some(8 << 10),
+                    max_lanes: crate::proto::params::DEFAULT_MAX_LANES,
+                    redial_backoff: crate::Backoff::default(),
+                    redial: None,
+                    resume_timeout: None,
+                    pipe_auth: PipeAuth::default(),
+                    $( $limit: policy.limits.$limit, )*
+                    $( $field: policy.$field, )*
+                }
+            }
+        }
+    };
+}
+multipath_config!(
+    limits [steady_attachments, join_headroom, local_carriers, pending_peer_joins, recovery_burst],
+    policy [revision, authorize_join, join_source_routes, candidate_exclusions, stability]
+);
+
+/// Runtime settings for a session.
+#[derive(Debug, Clone, Default)]
+pub struct RuntimeConfig {
+    /// Opt-in attribution of protocol records.
+    pub accounting: super::AccountingPolicy,
+    /// Monotonic clock domain shared with an optional controller and its cache.
+    pub clock_domain: super::ClockDomain,
+    /// `protocols`: application protocols to
+    /// offer, in preference order, with the `qmux` crate's
+    /// `application_protocols` transport parameter, for carriers without
+    /// TLS. The protocol both offered (the
+    /// accepting side's preference first) is the session's `protocol()`.
+    /// `None` (the default) sends nothing; interoperability only, not part
+    /// of zmux.
+    pub protocols: Option<Vec<String>>,
+}
+
+/// Scheduling settings for a session.
+#[derive(Debug, Clone)]
+pub struct SchedulingConfig {
+    /// The liveness settings of the session and the defaults of its pipes
+    /// (default [`Liveness::default`]): keep-alive, the suspicion floor, the
+    /// dead timeout and the probes.
+    pub liveness: Liveness,
+    /// Lifetime of minimum protocol RTT evidence, defaulting to 300 seconds.
+    pub min_rtt_evidence_validity: Option<Duration>,
+    /// The overflow delay D of tier gating: a
+    /// tier is saturated when the data offered to it and queued on its
+    /// pipes would take longer than this to drain at its aggregate rate,
+    /// or data has waited for it longer; only the excess goes to the next
+    /// tier. Default 1 s.
+    pub overflow_delay: Duration,
+    /// Maximum age of peer-reported delivery and loss evidence, defaulting to 60 seconds.
+    pub peer_quality_max_age: Option<Duration>,
+    /// Advertise support for peer-reported receive quality: the peer's
+    /// delivery windows and the loss its carrier counters show, each reported
+    /// without waiting for the other. While the peer acknowledges data this
+    /// endpoint samples the counters of its own carriers for its reports, at
+    /// most once a second and in the background, whether or not the host reads
+    /// statistics.
+    pub peer_quality: bool,
+    /// The base of the probation of pipes that join or return from
+    /// suspicion, a parameter of `scheduler` (default `Some(Cap::Auto)`: 4 x
+    /// smoothed RTT for the first join of a path without history and max(1
+    /// s, 4 x smoothed RTT) otherwise; `None` turns probation off; a fixed
+    /// base is above zero).
+    pub probation: Option<Cap<Duration>>,
+    /// Sliding receive queue-delay window. Zero selects the 30-second default.
+    pub queue_delay_window: Duration,
+    /// The local receive scheduling preference (default `affinity`).
+    pub receive_scheduler: Scheduler,
+    /// The `redundancy` parameter of `scheduler` (default
+    /// [`Redundancy::Urgent`]): which stream directions have copies of
+    /// their chunks sent on a second pipe of the tier; a stream's `set_redundant` overrides it.
+    pub redundancy: Redundancy,
+    /// Lifetime of current protocol RTT evidence, defaulting to 30 seconds.
+    pub rtt_evidence_validity: Option<Duration>,
+    /// The session's default send scheduling policy (default `affinity`).
+    pub scheduler: Scheduler,
+    /// The `spread-eta` chunk size (default 16 KiB), from 1 to 2^31 - 1 bytes.
+    pub spread_chunk: usize,
+}
+impl Default for SchedulingConfig {
+    fn default() -> Self {
+        Self {
+            liveness: Liveness::default(),
+            min_rtt_evidence_validity: None,
+            overflow_delay: DEFAULT_OVERFLOW_DELAY,
+            peer_quality_max_age: None,
+            peer_quality: false,
+            probation: Some(Cap::Auto),
+            queue_delay_window: Duration::ZERO,
+            receive_scheduler: Scheduler::Affinity,
+            redundancy: Redundancy::Urgent,
+            rtt_evidence_validity: None,
+            scheduler: Scheduler::Affinity,
+            spread_chunk: 16 * 1024,
+        }
+    }
+}
+/// Security settings for a session.
+#[derive(Debug, Clone)]
+pub struct SecurityConfig {
+    /// The acceptor's check of a Hello's mode; unset passes only Sealed.
+    pub allow_record_mode: Option<AllowRecordMode>,
+    /// `early_data` (default off): stream data before the peer's
+    /// parameters arrive; see [`EarlyData`].
+    pub early_data: EarlyData,
+    /// When the session starts an epoch exchange on its own:
+    /// every hour, every 2^16 joins, once after the first Sealed or Bound pipe of a session
+    /// whose secret is a TLS exporter's or a pre-shared key's, and once after a
+    /// suspension, by default.
+    pub epoch_policy: crate::proto::session::EpochPolicy,
+    /// Chooses the record mode of each carrier this endpoint joins; unset is always
+    /// Sealed. [`PipeOptions::record_mode`](crate::PipeOptions::record_mode) wins over it.
+    pub record_policy: Option<RecordPolicy>,
+    /// This endpoint's sets of Join Suites and Groups, as `zmux_session_crypto` declares
+    /// them and the join keys and epoch secrets take them: every Suite and Group of this
+    /// build by default. Each set is ascending, without duplicates, and holds Suite 1 and
+    /// Group 2 respectively and only values of this build. An endpoint that requires
+    /// post-quantum joins leaves Group 1 out.
+    pub session_crypto: crate::proto::seal::SessionCrypto,
+}
+impl Default for SecurityConfig {
+    fn default() -> Self {
+        Self {
+            allow_record_mode: None,
+            early_data: EarlyData::default(),
+            epoch_policy: crate::proto::session::EpochPolicy::default(),
+            record_policy: None,
+            session_crypto: crate::proto::seal::SessionCrypto::local(),
+        }
+    }
+}
+/// Shaping settings for a session.
+#[derive(Debug, Clone, Default)]
+pub struct ShapingConfig {
+    /// Gives the shaping configuration's budget, called once when the session is created
+    /// (default: none: the `shaper`'s budget for the direction the session's role
+    /// sends, a client up and a server down, if it has one). It is in force
+    /// without a `shaper` too, and cannot widen `shaping_limits`.
+    pub budget: Option<super::shaping::ShapingBudget>,
+    /// Plans the messages of a Join; unset: none. The kind in its view is the carrier's.
+    pub handshake_shaper: Option<super::shaping::HandshakeShaper>,
+    /// Local caps on the direction's shaping policy.
+    pub limits: Option<Box<super::shaping::Limits>>,
+    /// The shaper factory installed when the session is created (default:
+    /// none), as if by `set_shaper`: every pipe of the session, the
+    /// bootstrap pipe of an accepted session and joined pipes included, is
+    /// shaped from its first record. `set_shaper` replaces it.
+    pub shaper: Option<Arc<dyn super::shaping::Factory>>,
+}
+
+/// Timeouts settings for a session.
+#[derive(Debug, Clone)]
+pub struct TimeoutsConfig {
+    /// Abandon establishment after this long (default
+    /// [`DEFAULT_HANDSHAKE_TIMEOUT`], 10 s; `None` is no timeout). It
+    /// bounds establishment only: the peer's parameters processed and pipe
+    /// 0's record with the local ones written, which may come after
+    /// [`CoreEvent::Established`](super::CoreEvent::Established).
+    pub handshake_timeout: Option<Duration>,
+    /// The join deadline (default [`DEFAULT_JOIN_TIMEOUT`], 10 s; a
+    /// positive duration of at most [`MAX_JOIN_TIMEOUT`](super::MAX_JOIN_TIMEOUT),
+    /// 60 s, which session epochs rely on; there is no setting without a timeout): every
+    /// join, lane confirmation and held peer join ends by it, and
+    #[cfg_attr(
+        feature = "tokio",
+        doc = " [`Session`](crate::Session)`::add_pipe` waits at most this"
+    )]
+    #[cfg_attr(
+        not(feature = "tokio"),
+        doc = " `Session``::add_pipe` waits at most this"
+    )]
+    /// long. It does not depend on `handshake_timeout`.
+    pub join_timeout: Duration,
+    /// `max_idle_timeout` (default [`DEFAULT_MAX_IDLE_TIMEOUT`], 30 s; `None`
+    /// is no local limit and announces none). A set duration is at least
+    /// 1 ms and rounds up to the next whole millisecond for the transport
+    /// parameter. The wire value saturates at 2^62 - 1.
+    pub max_idle_timeout: Option<Duration>,
+}
+impl Default for TimeoutsConfig {
+    fn default() -> Self {
+        Self {
+            handshake_timeout: Some(DEFAULT_HANDSHAKE_TIMEOUT),
+            join_timeout: DEFAULT_JOIN_TIMEOUT,
+            max_idle_timeout: Some(DEFAULT_MAX_IDLE_TIMEOUT),
+        }
+    }
+}
+/// Windows settings for a session.
+#[derive(Debug, Clone)]
+pub struct WindowsConfig {
+    /// Initial session receive window (default 1 MiB, at least 1).
+    pub initial_connection_receive_window: u64,
+    /// Initial stream receive window (default 256 KiB, at least 1).
+    pub initial_stream_receive_window: u64,
+    /// The latency budget B of auto-tuning, a parameter of
+    /// `max_stream_receive_window` (default 100 us): each window is the
+    /// arrival rate times max(4 x `RTT_min`, B).
+    pub latency_budget: Duration,
+    /// Cap of the auto-tuned session window. The default [`Cap::Auto`]
+    /// grows within the space the session can reserve for receive credit.
+    pub max_connection_receive_window: Cap,
+    /// The largest Frames field of the records this endpoint sends, before
+    /// the peer's `max_record_size` caps it (default 16382, one TLS record; at least
+    /// 8192, the carrier record floor, and no upper bound: a cap that the peer's limit
+    /// reduces).
+    pub max_send_record: usize,
+    /// Cap of auto-tuned stream windows (default [`Cap::Auto`]: at least
+    /// [`STREAM_WINDOW_FLOOR`], 64 MiB, K x the BDP of the 1 Gbit/s x
+    /// 100 ms design point, and beyond it as far as auto-tuning asks and
+    /// the memory budget allows).
+    pub max_stream_receive_window: Cap,
+    /// Unsent stream bytes shared fairly across directions (default 4 MiB).
+    /// Each direction has a 64 KiB floor subject to its own limit and backing.
+    pub send_buffer: u64,
+}
+impl Default for WindowsConfig {
+    fn default() -> Self {
+        Self {
+            initial_connection_receive_window: 1024 * 1024,
+            initial_stream_receive_window: DEFAULT_INITIAL_STREAM_RECEIVE_WINDOW,
+            latency_budget: DEFAULT_LATENCY_BUDGET,
+            max_connection_receive_window: Cap::Auto,
+            max_send_record: crate::util::usize_sat(crate::proto::params::DEFAULT_MAX_RECORD_SIZE),
+            max_stream_receive_window: Cap::Auto,
+            send_buffer: 4 * 1024 * 1024,
+        }
     }
 }

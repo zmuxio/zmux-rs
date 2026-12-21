@@ -1,7 +1,7 @@
-//! The carrier contract (`zmux::test_hooks::carrier_conformance`) on
+//! The carrier contract (`zmux::__private::test_hooks::carrier_conformance`) on
 //! WebSocket pipes over in-memory connections.
 
-use zmux::test_hooks::carrier_conformance;
+use zmux::__private::test_hooks::carrier_conformance;
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn websocket_pipes_keep_the_carrier_contract() {

@@ -8,16 +8,16 @@
 //! ([`Carrier::session`]).
 //!
 //! One step from a client to a zmux session, and from a server to the
-//! sessions it accepts: [`connect`] and [`serve`]; with
-//! [`ListenerConfig::admission`](zmux::ListenerConfig::admission), [`serve`] decides on each session request before
+//! sessions it accepts: [`dial`] and [`serve`]; with
+//! `ListenerConfig::admission`, [`serve`] decides on each session request before
 //! it answers it ([`admit`]), on the request head: a client's credential
-//! travels in a request header field ([`Options::with_carrier_credential`]), such
+//! travels in a request header field ([`Options::with_credential`]), such
 //! as a prefix authentication token in `Zmux-Prefix-Auth`, bound to the
 //! QUIC connection with [`dial_over`]. The head may defer the decision to
 //! the session's first bidirectional stream
 //! ([`AdmissionVerdict::Defer`](zmux::AdmissionVerdict::Defer)), which the
 //! listener's fallback may then take over
-//! ([`ListenerConfig::fallback`](zmux::ListenerConfig::fallback),
+//! (`ListenerConfig::fallback`,
 //! [`takeover_session`]). The QUIC endpoints carry the HTTP/3
 //! ALPN identifier `h3` ([`ALPN`]), which names the
 //! HTTP layer; zmux's own identifiers do not apply. Build their transport
@@ -47,7 +47,7 @@
 //!   counts those that named none), so the session's datagrams belong to
 //!   zmux;
 //! - the TLS 1.3 exporter of its QUIC connection (RFC 9001 Section 4), for
-//!   [`zmux::PipeAuth::exporter`] and Bound joins (the carriers declare the
+//!   [`zmux::PipeAuth#structfield.exporter`] and Bound joins (the carriers declare the
 //!   secure carrier's Bound contract; the Binding names the connection, not
 //!   the stream); behind an HTTP/3 front end that terminates TLS the two ends
 //!   export different values, so such deployments use a PSK.
@@ -74,8 +74,9 @@
 //!
 //! let url: zmux_webtransport::Url = "https://example.com/zmux".parse()?;
 //! let mut config = Config::default();
-//! config.pipe_auth = PipeAuth::exporter();
-//! let session = zmux_webtransport::connect(&client, url, &Options::default(), config).await?;
+//! config.multipath.pipe_auth = PipeAuth{exporter:true,..Default::default()};
+//! let pipe = zmux_webtransport::dial(&client, url, &Options::default()).await?;
+//! let session = zmux::Session::start(pipe, zmux::Role::Client, config).await?;
 //! # drop(session);
 //! # Ok(())
 //! # }
@@ -104,10 +105,11 @@ pub use protocol::{
     ALPN, Client, ConnectRejected, ConnectRequest, Request, ResponseCommit, Session, SessionEnd,
     SessionIncoming,
 };
+use zmux::ApplicationErrorCode;
+use zmux::CarrierConnId;
 use zmux::adapter::{Admit, Entry};
-use zmux::adapter::{CarrierConnId, ChannelDemux, MemoryCharge};
-use zmux::proto::ApplicationErrorCode;
-use zmux::{CarrierCredential, CarrierInfo, ConnectError, Listener, PipeHint, PipeIo, Takeover};
+use zmux::adapter::{ChannelDemux, MemoryCharge};
+use zmux::{CarrierCredential, CarrierInfo, Listener, PipeHint, PipeIo, Takeover};
 use zmux_quinn::Handshake;
 pub use zmux_quinn::LaneWindows;
 use zmux_quinn::parts::{self, AcceptQueue, DatagramConn, Datagrams, RecvPart, SendPart};
@@ -126,8 +128,9 @@ pub struct Options {
     pub windows: LaneWindows,
     /// Client: the credential whose header field
     /// ([`CarrierCredential::header`]) goes on each session request (none by
-    /// default).
-    pub carrier_credential: Option<Arc<dyn CarrierCredential>>,
+    /// default). On a session supplied to [`Carrier::new`], this is instead
+    /// the default stream prefix credential for [`Carrier::open_pipe`].
+    pub credential: Option<Arc<dyn CarrierCredential>>,
     /// Client: the bound on a dial, from the connection to the session's
     /// first stream opened (default [`zmux::adapter::DIAL_TIMEOUT`], 10 s);
     /// one not done within it fails with `TimedOut`.
@@ -138,7 +141,7 @@ impl Default for Options {
     fn default() -> Self {
         Self {
             windows: LaneWindows::default(),
-            carrier_credential: None,
+            credential: None,
             timeout: zmux::adapter::DIAL_TIMEOUT,
         }
     }
@@ -168,8 +171,8 @@ impl Options {
     /// Client: with `credential`, presented in a header field of each
     /// session request.
     #[must_use]
-    pub fn with_carrier_credential(mut self, credential: Arc<dyn CarrierCredential>) -> Self {
-        self.carrier_credential = Some(credential);
+    pub fn with_credential(mut self, credential: Arc<dyn CarrierCredential>) -> Self {
+        self.credential = Some(credential);
         self
     }
 
@@ -190,10 +193,10 @@ impl Options {
 
 /// A carrier over a new WebTransport session of `client` to `request` (its
 /// URL): a stream of the session, which carries the pipe's lanes and stays
-/// open while the pipe is used. For [`zmux::SessionController`] and
-/// [`zmux::Session::begin_change`]; to reach the WebTransport session itself,
+/// open while the pipe is used. For [`zmux::control::SessionController`] and
+/// [`zmux::Membership::begin_change`]; to reach the WebTransport session itself,
 /// make it and its carrier ([`Carrier::new`]) instead. The
-/// header field of [`Options::carrier_credential`] goes on the request, the
+/// header field of [`Options::credential`] goes on the request, the
 /// credential given no exporter (the client makes the QUIC connection and
 /// sends the request in one step): a bound one needs [`dial_over`].
 ///
@@ -207,9 +210,18 @@ pub async fn dial(
     request: impl Into<ConnectRequest>,
     options: &Options,
 ) -> io::Result<PipeIo> {
+    dial_request(client, request.into(), options, &zmux::DialRequest::bidi()).await
+}
+
+async fn dial_request(
+    client: &Client,
+    request: ConnectRequest,
+    options: &Options,
+    dial: &zmux::DialRequest,
+) -> io::Result<PipeIo> {
     let request = credential_header(
-        request.into(),
-        options,
+        request,
+        dial.resolve_credential(options.credential.as_ref()),
         &CarrierInfo::new().with_encrypted(),
     )?;
     zmux::adapter::within(options.timeout, async {
@@ -221,7 +233,7 @@ pub async fn dial(
             None,
             options.windows.receive_window(),
         )
-        .open_pipe()
+        .open_pipe(&zmux::DialRequest::bidi())
         .await
     })
     .await
@@ -244,24 +256,28 @@ pub async fn dial_over(
 ) -> io::Result<PipeIo> {
     let window = options.windows.established_receive_window()?;
     let handshake = Handshake::of(&conn);
-    let request = credential_header(request.into(), options, &handshake.carrier_info(&conn))?;
+    let request = credential_header(
+        request.into(),
+        options.credential.as_ref(),
+        &handshake.carrier_info(&conn),
+    )?;
     zmux::adapter::within(options.timeout, async {
         let session = Session::connect(conn, request).await?;
         Carrier::start(session, None, options, None, window)
-            .open_pipe()
+            .open_pipe(&zmux::DialRequest::bidi())
             .await
     })
     .await
 }
 
-/// `request` with the header field of [`Options::carrier_credential`] for a
+/// `request` with the header field of [`Options::credential`] for a
 /// carrier with metadata `info`.
 fn credential_header(
     mut request: ConnectRequest,
-    options: &Options,
+    credential: Option<&Arc<dyn CarrierCredential>>,
     info: &CarrierInfo,
 ) -> io::Result<ConnectRequest> {
-    if let Some(c) = &options.carrier_credential {
+    if let Some(c) = credential {
         let (name, value) = c.header(info)?;
         let invalid = |e| io::Error::new(io::ErrorKind::InvalidInput, e);
         let name =
@@ -272,30 +288,11 @@ fn credential_header(
     Ok(request)
 }
 
-/// Establishes a zmux session over a new WebTransport session ([`dial`],
-/// then [`zmux::Session::connect`]).
-///
-/// # Errors
-///
-/// [`ConnectError::Io`] with an error of [`dial`], and the errors of
-/// [`zmux::Session::connect`].
-pub async fn connect(
-    client: &Client,
-    request: impl Into<ConnectRequest>,
-    options: &Options,
-    config: impl Into<Arc<zmux::Config>>,
-) -> Result<zmux::Session, ConnectError> {
-    let pipe = dial(client, request, options)
-        .await
-        .map_err(|e| ConnectError::Io(Arc::new(e)))?;
-    zmux::Session::connect(pipe, config).await
-}
-
 /// Serves WebTransport on the QUIC connections accepted by `endpoint`
 /// with ALPN `h3`. It runs until the listener or endpoint closes. Each connection
 /// takes its source slot ([`ListenerAdapter::enter`](zmux::adapter::ListenerAdapter::enter)) before its QUIC handshake,
 /// and the handshake and the arrival of its session request run within
-/// the listener's limits ([`Listener::serve_connections`]; one that fails
+/// the listener's limits ([`zmux::adapter::ListenerAdapter::serve_connections`]; one that fails
 /// or misses them counts as a failed handshake); the request is then
 /// decided by [`admit`]. An application that routes by URL accepts the
 /// requests itself and passes them to [`admit`].
@@ -307,32 +304,30 @@ pub async fn serve(listener: Listener, endpoint: quinn::Endpoint, options: Optio
     let l = listener.clone();
     let endpoint = &endpoint;
     let window = options.windows.receive_window();
-    l.serve_connections(
-        move || async move { endpoint.accept().await.map(Ok) },
-        move |incoming: quinn::Incoming| {
-            let entry = listener.adapter().enter(incoming.remote_address(), None);
-            let charge = entry
-                .as_ref()
-                .and_then(|_| listener.adapter().reserve_memory(window).ok());
-            async move {
-                let entry = entry.ok_or(())?;
-                let Some(charge) = charge else {
-                    entry.release();
-                    return Err(());
-                };
-                let conn = incoming.await.map_err(drop)?;
-                let request = Request::accept(conn).await.map_err(drop)?;
-                Ok::<_, ()>((request, entry, charge))
-            }
-        },
-        move |listener, (request, entry, charge): (Request, Entry, _)| {
-            let options = options.clone();
-            async move {
-                let _ = admit_reserved(request, entry, &listener, &options, charge).await;
-            }
-        },
-    )
-    .await;
+    l.adapter()
+        .serve_connections(
+            move || async move { endpoint.accept().await.map(Ok) },
+            move |incoming: quinn::Incoming, guard| {
+                let mut entry = guard.enter(incoming.remote_address(), None);
+                let charge = entry
+                    .as_mut()
+                    .and_then(|entry| entry.reserve_memory(window).ok());
+                async move {
+                    let entry = entry.ok_or(())?;
+                    let charge = charge.ok_or(())?;
+                    let conn = incoming.await.map_err(drop)?;
+                    let request = Request::accept(conn).await.map_err(drop)?;
+                    Ok::<_, ()>((request, entry, charge))
+                }
+            },
+            move |listener, (request, entry, charge): (Request, Entry, _)| {
+                let options = options.clone();
+                async move {
+                    let _ = admit_reserved(request, entry, &listener, &options, charge).await;
+                }
+            },
+        )
+        .await;
 }
 
 /// Decides on a session request by the listener's admission
@@ -388,13 +383,13 @@ pub async fn serve(listener: Listener, endpoint: quinn::Endpoint, options: Optio
 /// Ticket admission checks the bytes of the associated CONNECT stream.
 pub async fn admit(
     request: Request,
-    entry: Entry,
+    mut entry: Entry,
     listener: &Listener,
     options: &Options,
 ) -> io::Result<()> {
     let window = options.windows.established_receive_window()?;
-    let Ok(charge) = listener.adapter().reserve_memory(window) else {
-        entry.release();
+    let Ok(charge) = entry.reserve_memory(window) else {
+        drop(entry);
         return Box::pin(refuse(
             request,
             http::StatusCode::SERVICE_UNAVAILABLE,
@@ -434,7 +429,7 @@ async fn admit_reserved(
         let info = info.with_request_head(Arc::new(connect.clone()), |c, each| {
             zmux::adapter::visit_fields(&c.headers, each);
         });
-        zmux::adapter::while_open(request.cancelled(), Box::pin(entry.decide_upgrade(info))).await
+        zmux::__private::while_open(request.cancelled(), Box::pin(entry.decide_upgrade(info))).await
     };
     let Some(decided) = decided else {
         return Ok(());
@@ -467,7 +462,7 @@ async fn admit_reserved(
         }
         Admit::Stall => {
             let stall = entry.stall(None::<&mut tokio::io::Empty>);
-            zmux::adapter::while_open(request.cancelled(), stall).await;
+            zmux::__private::while_open(request.cancelled(), stall).await;
             request.abort();
         }
         _ => request.abort(),
@@ -516,7 +511,7 @@ async fn admit_first_stream(
     // A deferred decider can still be pending after the first stream arrived.
     // Stop it through its owner when the CONNECT ends, then join its cleanup.
     let mut stopped = std::pin::pin!(service.admission_stopped());
-    if zmux::adapter::while_open(ended, &mut stopped)
+    if zmux::__private::while_open(ended, &mut stopped)
         .await
         .is_none()
     {
@@ -559,10 +554,10 @@ fn source_of(
 async fn refuse(request: Request, status: http::StatusCode, listener: &Listener) -> io::Result<()> {
     let adapter = listener.adapter();
     let clock = adapter.clock_domain();
-    let deadline = clock.now().checked_add(adapter.handshake_timeout());
-    zmux::adapter::while_open(
+    let deadline = adapter.handshake_deadline();
+    zmux::__private::while_open(
         adapter.closed(),
-        zmux::adapter::while_open(clock.sleep_until(deadline), request.reject(status)),
+        zmux::__private::while_open(clock.sleep_until(deadline), request.reject(status)),
     )
     .await
     .flatten()
@@ -591,18 +586,23 @@ async fn refuse(request: Request, status: http::StatusCode, listener: &Listener)
 #[must_use = "the accept loop stops once the carrier and its pipes are gone"]
 pub struct Carrier {
     inner: Arc<Inner>,
+    // A host-bound session can use stream admission. Dialled sessions
+    // have already presented their credential on CONNECT.
+    credential: Option<Arc<dyn CarrierCredential>>,
 }
 
 impl std::fmt::Debug for Carrier {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("Carrier")
-            .field("connection", &self.inner.conn.stable_id())
-            .finish()
+            .field("connection", &self.inner.conn.id())
+            .finish_non_exhaustive()
     }
 }
 
 struct Inner {
     conn: Session,
+    /// What the connection's TLS handshake negotiated.
+    tls: zmux::TlsState,
     /// The session's identity for zmux: this state's allocation.
     id: OnceLock<CarrierConnId>,
     /// The receive window charged to the sessions its pipes carry, without
@@ -641,7 +641,9 @@ impl Carrier {
     /// Returns `InvalidInput` if the actual receive window is missing or invalid.
     pub fn new(session: Session, options: &Options) -> io::Result<Self> {
         let window = options.windows.established_receive_window()?;
-        Ok(Self::start(session, None, options, None, window))
+        let mut carrier = Self::start(session, None, options, None, window);
+        carrier.credential.clone_from(&options.credential);
+        Ok(carrier)
     }
 
     /// The carrier of `session` for `listener`: every stream the peer
@@ -660,13 +662,9 @@ impl Carrier {
     ) -> io::Result<Self> {
         let window = options.windows.established_receive_window()?;
         let charge = listener.adapter().reserve_memory(window)?;
-        Ok(Self::start(
-            session,
-            Some(listener.clone()),
-            options,
-            Some(charge),
-            0,
-        ))
+        let mut carrier = Self::start(session, Some(listener.clone()), options, Some(charge), 0);
+        carrier.credential.clone_from(&options.credential);
+        Ok(carrier)
     }
 
     fn start(
@@ -695,6 +693,7 @@ impl Carrier {
             ));
         }
         let inner = Arc::new(Inner {
+            tls: Handshake::of(&conn).tls_state(b"h3"),
             conn: conn.clone(),
             id: OnceLock::new(),
             own_charge,
@@ -704,7 +703,10 @@ impl Carrier {
             close: parts::ConnectionClose::default(),
         });
         let _ = inner.id.set(CarrierConnId::new(&inner));
-        Self { inner }
+        Self {
+            inner,
+            credential: None,
+        }
     }
 
     /// The WebTransport session, for its own features (statistics,
@@ -724,20 +726,35 @@ impl Carrier {
 
     /// A new pipe on a bidirectional stream of the session: the
     /// bootstrap carrier of a session this endpoint starts, or a pipe it
-    /// joins. Waits for the peer's stream credit.
+    /// joins. Prepares the selected credential prefix before waiting for
+    /// stream credit. A credential already sent on CONNECT is not repeated.
     ///
     /// # Errors
     ///
-    /// `Other` when the stream cannot be opened.
-    pub async fn open_pipe(&self) -> io::Result<PipeIo> {
-        let (send, recv) = self.inner.conn.open_bi().await?;
+    /// Invalid layout, credential preparation, stream opening or prefix write failure.
+    pub async fn open_pipe(&self, request: &zmux::DialRequest) -> io::Result<PipeIo> {
+        if request.split || request.direction != zmux::PipeDirection::Bidi {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "this carrier requires both halves",
+            ));
+        }
+        let conn = &self.inner.conn;
+        let prefix = request
+            .resolve_credential(self.credential.as_ref())
+            .map(|credential| credential.prefix(&Handshake::of(conn).carrier_info(conn)))
+            .transpose()?;
+        let (mut send, recv) = conn.open_bi().await?;
+        if let Some(prefix) = prefix {
+            tokio::io::AsyncWriteExt::write_all(&mut send, &prefix).await?;
+        }
         Ok(self
             .inner
             .pipe(Send::new(WtSend(send)), Recv::new(WtRecv(recv))))
     }
 
     /// The next pipe the peer opened, on a carrier without a listener (for
-    /// [`zmux::Session::accept`]); `None` once the connection is closed.
+    /// [`zmux::Session::start`]); `None` once the connection is closed.
     /// With a listener, the listener takes them. Pipes nobody takes wait,
     /// as many as the connection lets the peer open bidirectional streams
     /// (QUIC `MAX_STREAMS`).
@@ -784,9 +801,9 @@ impl Inner {
         .with_close_code(move |code| {
             closer.close.set_code(code.into_inner());
         });
+        let tls = self.tls.clone();
         self.with_lanes(io)
-            // HTTP/3 runs over ALPN `h3`, as the other QUIC carriers report theirs.
-            .with_terminated_tls(|| Some(zmux::TlsState::new(Some(b"h3".to_vec()), None)))
+            .with_terminated_tls(move || Some(tls.clone()))
             // QUIC protects the records; the Binding is the connection's, not the stream's.
             .with_carrier_secure()
             .with_exporter(move |label, context, out| {
@@ -943,15 +960,27 @@ impl RecvPart for WtRecv {
     }
 }
 
-/// A [`zmux::Candidate`] of [`zmux::CarrierKind::WebTransport`] for carrier
+/// A [`zmux::control::Candidate`] of [`zmux::CarrierKind::WebTransport`] for carrier
 /// modes: a WebTransport session to `url` made by `client` ([`dial`]).
 #[must_use]
-pub fn candidate(client: Client, url: Url, options: &Options) -> zmux::Candidate {
+pub fn candidate(client: Client, url: Url, options: &Options) -> zmux::control::Candidate {
     let options = Arc::new(options.clone());
-    zmux::Candidate::new(zmux::CarrierKind::WebTransport, move || {
-        let (client, url, options) = (client.clone(), url.clone(), options.clone());
-        async move { dial(&client, url, &options).await }
-    })
+    zmux::control::Candidate::new(
+        zmux::CarrierKind::WebTransport.name(),
+        zmux::CarrierKind::WebTransport,
+        zmux::CarrierOpener::single(move |request| {
+            let (client, url, options) = (client.clone(), url.clone(), options.clone());
+            async move {
+                dial_request(
+                    &client,
+                    url.into(),
+                    &options,
+                    &zmux::DialRequest::from(&request),
+                )
+                .await
+            }
+        }),
+    )
 }
 
 #[cfg(test)]

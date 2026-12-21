@@ -18,9 +18,14 @@ const LIMIT: Duration = Duration::from_secs(10);
 
 fn config() -> Config {
     let mut config = Config::default();
-    config.session_policy.limits.steady_attachments = 8;
-    config.pipe_auth =
-        PipeAuth::psk(b"a pre-shared key, 16 bytes or more".to_vec()).with_end_to_end();
+    config.multipath.steady_attachments = 8;
+    config.multipath.pipe_auth = PipeAuth {
+        psk: Some(zmux::JoinSecret::new(
+            b"a pre-shared key, 16 bytes or more".to_vec(),
+        )),
+        end_to_end: true,
+        ..Default::default()
+    };
     config
 }
 
@@ -65,7 +70,7 @@ async fn the_transform_sees_every_carrier_and_the_value_travels() {
             }));
         let (listener, addr) = serve(limits).await;
         let tcp = tokio::net::TcpStream::connect(addr).await.unwrap();
-        let client = Session::connect(PipeIo::from_tcp(tcp), config())
+        let client = Session::start(PipeIo::from_tcp(tcp), zmux::Role::Client, config())
             .await
             .unwrap();
         let server = listener.accept().await.unwrap();
@@ -74,9 +79,9 @@ async fn the_transform_sees_every_carrier_and_the_value_travels() {
         // A join: its own value, the session's unchanged.
         let tcp = tokio::net::TcpStream::connect(addr).await.unwrap();
         let pipe = client
-            .test_begin_join(PipeIo::from_tcp(tcp), PipeOptions::default())
+            .test_begin_join(PipeIo::from_tcp(tcp), &PipeOptions::default())
             .unwrap();
-        pipe.joined().await.unwrap();
+        pipe.wait_joined().await.unwrap();
         eventually(|| server.pipes().len() == 2).await;
         let mut values: Vec<_> = server
             .pipes()
@@ -88,7 +93,7 @@ async fn the_transform_sees_every_carrier_and_the_value_travels() {
         assert_eq!(value_of(server.admitted()), Some(7));
         assert_eq!(*seen.lock().unwrap(), vec![Some(7), Some(8)]);
         // The wrapped carriers carry the session.
-        let (mut send, mut recv) = client.open_bi().await.unwrap();
+        let (mut send, mut recv) = client.open_bi(None).await.unwrap();
         send.write_all(b"ping").await.unwrap();
         send.finish().unwrap();
         let (mut ss, mut sr) = server.accept_bi().await.unwrap();
@@ -121,7 +126,7 @@ async fn a_failed_or_kind_changing_transform_is_a_setup_failure() {
             let tcp = tokio::net::TcpStream::connect(addr).await.unwrap();
             let r = tokio::time::timeout(
                 Duration::from_secs(3),
-                Session::connect(PipeIo::from_tcp(tcp), config()),
+                Session::start(PipeIo::from_tcp(tcp), zmux::Role::Client, config()),
             )
             .await;
             assert!(!matches!(r, Ok(Ok(_))));
@@ -178,7 +183,7 @@ async fn an_unknown_join_gets_no_answer() {
         let lb = Listener::new(config(), ListenerConfig::default())
             .expect("valid listener configuration");
         let tcp = tokio::net::TcpStream::connect(addr).await.unwrap();
-        let client = Session::connect(PipeIo::from_tcp(tcp), config())
+        let client = Session::start(PipeIo::from_tcp(tcp), zmux::Role::Client, config())
             .await
             .unwrap();
         let _server = la.accept().await.unwrap();
@@ -192,14 +197,14 @@ async fn an_unknown_join_gets_no_answer() {
         let handled =
             tokio::spawn(async move { l.handle_pipe(PipeIo::new(tee), PipeHint::default()).await });
         let pipe = client
-            .test_begin_join(PipeIo::new(ours), PipeOptions::default())
+            .test_begin_join(PipeIo::new(ours), &PipeOptions::default())
             .unwrap();
-        let joined = tokio::time::timeout(Duration::from_secs(3), pipe.joined()).await;
+        let joined = tokio::time::timeout(Duration::from_secs(3), pipe.wait_joined()).await;
         assert!(!matches!(joined, Ok(Ok(()))));
         let _ = handled.await;
         assert_eq!(lb.stats().rejected, 1);
         // Only the parameters a listener writes on every new carrier before
-        // classifying it (SPEC.md Section 13.2 rule 7): no answer to the join.
+        // classifying it: no answer to the join.
         let wrote = wrote.lock().unwrap().clone();
         let magic = [0xff, 0x51, 0x53, 0x30, 0x0d, 0x0a, 0x0d, 0x0a];
         assert!(

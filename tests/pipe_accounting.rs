@@ -3,9 +3,10 @@
 use std::sync::Arc;
 use std::time::Duration;
 
+use zmux::adapter::{CarrierHalfSource, CarrierHalfSources};
 use zmux::{
-    AccountingTickets, CarrierHalfSource, CarrierHalfSources, CarrierKind, Config, Listener,
-    ListenerConfig, PipeAuth, PipeHint, PipeId, PipeIo, PipeOptions, Session, SessionId,
+    AccountingTickets, CarrierKind, Config, Listener, ListenerConfig, PipeAuth, PipeHint, PipeId,
+    PipeIo, PipeOptions, Session, SessionId,
 };
 
 fn source(route: &'static str) -> CarrierHalfSource {
@@ -40,14 +41,14 @@ async fn the_bootstrap_ticket_outlives_the_session_and_matches_the_peer_records(
             receive: source("server-receive"),
         });
         let (client, server) = tokio::join!(
-            Session::connect(client, config.clone()),
-            Session::accept(server, config),
+            Session::start(client, zmux::Role::Client, config.clone()),
+            Session::start(server, zmux::Role::Server, config),
         );
         let (client, server) = (client.unwrap(), server.unwrap());
         let bootstrap = PipeId::new(0);
         let (client_number, server_id) = (client.id().get(), server.id());
 
-        let (mut write, mut read) = client.open_bi().await.unwrap();
+        let (mut write, mut read) = client.open_bi(None).await.unwrap();
         write.write_all(b"record accounting").await.unwrap();
         write.finish().unwrap();
         let (mut echo, mut request) = server.accept_bi().await.unwrap();
@@ -73,7 +74,7 @@ async fn the_bootstrap_ticket_outlives_the_session_and_matches_the_peer_records(
         assert_eq!(active.send[0].source, send_source);
         assert_eq!(active.receive[0].source, receive_source);
         assert!(active.send[0].records > 0 && active.receive[0].records > 0);
-        client.close().await;
+        client.close(zmux::VarInt::ZERO, b"").await;
         server.closed().await;
         drop((client, server));
 
@@ -119,11 +120,13 @@ async fn accounting_setup_refuses_missing_or_excess_sources() {
     ] {
         let tickets = AccountingTickets::default();
         let mut config = Config::default().with_accounting_tickets(&tickets);
-        config.accounting.source_limit = limit;
-        config.accounting.strict = strict;
+        config.runtime.accounting.source_limit = limit;
+        config.runtime.accounting.strict = strict;
         let (local, _remote) = tokio::io::duplex(1 << 16);
         let pipe = PipeIo::new(local).with_accounting_sources(sources);
-        let error = Session::connect(pipe, config).await.unwrap_err();
+        let error = Session::start(pipe, zmux::Role::Client, config)
+            .await
+            .unwrap_err();
         assert!(matches!(error, zmux::ConnectError::InvalidConfig(_)));
         assert!(error.to_string().contains(reason), "{error}");
         assert!(tickets.drain().is_empty());
@@ -134,31 +137,37 @@ async fn accounting_setup_refuses_missing_or_excess_sources() {
 async fn both_join_tickets_are_available_after_retirement() {
     tokio::time::timeout(Duration::from_secs(60), async {
         let tickets = AccountingTickets::default();
-        let config = Config::multipath(PipeAuth::psk([9; 32]).with_end_to_end())
-            .with_accounting_tickets(&tickets);
+        let config = Config::multipath(PipeAuth {
+            psk: Some(zmux::JoinSecret::new([9; 32])),
+            end_to_end: true,
+            ..Default::default()
+        })
+        .with_accounting_tickets(&tickets);
         let listener = Listener::new(config.clone(), ListenerConfig::default()).unwrap();
         let (client_io, server_io) = tokio::io::duplex(64 << 10);
-        let (client, server) =
-            tokio::join!(Session::connect(PipeIo::new(client_io), config), async {
+        let (client, server) = tokio::join!(
+            Session::start(PipeIo::new(client_io), zmux::Role::Client, config),
+            async {
                 listener
                     .handle_pipe(PipeIo::new(server_io), PipeHint::default())
                     .await
                     .unwrap();
                 listener.accept().await.unwrap()
-            },);
+            },
+        );
         let client = client.unwrap();
         client.established().await.unwrap();
         server.established().await.unwrap();
 
         let (client_io, server_io) = tokio::io::duplex(64 << 10);
         let join = client
-            .test_begin_join(PipeIo::new(client_io), PipeOptions::default())
+            .test_begin_join(PipeIo::new(client_io), &PipeOptions::default())
             .unwrap();
         listener
             .handle_pipe(PipeIo::new(server_io), PipeHint::default())
             .await
             .unwrap();
-        join.attached().await.unwrap();
+        join.wait_attached().await.unwrap();
         let id = join.id();
         let remote = server.pipe(id).unwrap();
         join.close().unwrap();

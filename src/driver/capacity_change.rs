@@ -78,7 +78,7 @@ pub(super) trait OpenerAdmission: Send + Sync {
     /// Opener entry, with the session's Join refusal backoff and whether
     /// the attempt's deadline has passed.
     fn start(&self, refusal: Option<Instant>, expired: bool) -> Result<(), RetryAdmission>;
-    fn suppress(&self, reason: crate::ControllerBlock);
+    fn suppress(&self, reason: crate::control::ControllerBlock);
     fn host_returned(&self);
     fn replied(&self, at: Instant);
 }
@@ -139,7 +139,7 @@ impl MemberSpec {
 }
 
 /// A batch of additions and planned retirements.
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Clone)]
 pub struct ChangeRequest {
     /// Policy revision observed when planning this batch.
     pub policy_revision: u64,
@@ -153,13 +153,43 @@ pub struct ChangeRequest {
     pub drain: Vec<MemberId>,
     /// Minimum epoch of new Joins, if required.
     pub min_epoch: u64,
+    /// Default credential for this operation, excluded from logs and cache keys.
+    pub credential: Option<Arc<dyn crate::CarrierCredential>>,
+}
+impl fmt::Debug for ChangeRequest {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("ChangeRequest")
+            .field("policy_revision", &self.policy_revision)
+            .field("observed", &self.observed)
+            .field("timeout", &self.timeout)
+            .field("add", &self.add)
+            .field("drain", &self.drain)
+            .field("min_epoch", &self.min_epoch)
+            .finish_non_exhaustive()
+    }
+}
+impl PartialEq for ChangeRequest {
+    fn eq(&self, other: &Self) -> bool {
+        self.policy_revision == other.policy_revision
+            && self.observed == other.observed
+            && self.timeout == other.timeout
+            && self.add == other.add
+            && self.drain == other.drain
+            && self.min_epoch == other.min_epoch
+            && match (&self.credential, &other.credential) {
+                (None, None) => true,
+                (Some(a), Some(b)) => Arc::ptr_eq(a, b),
+                _ => false,
+            }
+    }
 }
 
 impl ChangeRequest {
     /// Prepares a request based on an atomic capacity observation.
     #[must_use]
-    pub fn new(capacity: crate::CapacitySnapshot, timeout: Duration) -> Self {
+    pub fn new<M>(capacity: &crate::CapacitySnapshot<M>, timeout: Duration) -> Self {
         Self {
+            credential: None,
             policy_revision: capacity.policy_revision,
             observed: capacity.observed,
             timeout,
@@ -199,7 +229,7 @@ pub enum OpenStage {
 }
 
 /// The request actually granted to a carrier opener.
-#[derive(Debug, Clone)]
+#[derive(Clone)]
 #[non_exhaustive]
 pub struct OpenRequest {
     /// Identity of this actual opener call.
@@ -214,6 +244,20 @@ pub struct OpenRequest {
     pub layout: Vec<AttachmentSpec>,
     /// Monotonic setup deadline.
     pub deadline: Instant,
+    /// Default credential for this operation, excluded from logs and cache keys.
+    pub credential: Option<Arc<dyn crate::CarrierCredential>>,
+}
+impl fmt::Debug for OpenRequest {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("OpenRequest")
+            .field("attempt", &self.attempt)
+            .field("cause", &self.cause)
+            .field("need", &self.need)
+            .field("stage", &self.stage)
+            .field("layout", &self.layout)
+            .field("deadline", &self.deadline)
+            .finish_non_exhaustive()
+    }
 }
 
 /// The resources already opened, including a possible partially failed open.
@@ -276,6 +320,18 @@ impl<C: Send + 'static> CarrierOpenerFor<C> {
         }))
     }
 
+    /// Opens a single attachment using a request-aware dial function.
+    pub fn single<F, Fut>(open: F) -> Self
+    where
+        F: Fn(OpenRequest) -> Fut + Send + Sync + 'static,
+        Fut: Future<Output = io::Result<C>> + Send + 'static,
+    {
+        Self::new(move |request| {
+            let result = open(request);
+            async move { result.await.map(|carrier| vec![carrier]) }
+        })
+    }
+
     /// Hands over carriers already owned by the caller on the first invocation.
     #[must_use]
     pub fn prepared(carriers: Vec<C>) -> Self {
@@ -288,7 +344,8 @@ impl<C: Send + 'static> CarrierOpenerFor<C> {
         })
     }
 
-    pub(super) async fn open(&self, request: OpenRequest) -> OpenedCarriersFor<C> {
+    /// Opens the requested carriers and transfers even partial results.
+    pub async fn open(&self, request: OpenRequest) -> OpenedCarriersFor<C> {
         let Self(open) = self;
         open(request).await
     }
@@ -599,7 +656,7 @@ impl Queued {
     fn ready<D: Driver>(
         &self,
         state: &State<D>,
-        capacity: crate::CapacitySnapshot,
+        capacity: crate::CapacitySnapshot<()>,
         at: Instant,
     ) -> bool {
         // Before the batch exists: nothing awaited has happened yet.
@@ -669,7 +726,7 @@ impl<'a> Room<'a> {
 
 fn join_room<D: Driver>(
     state: &State<D>,
-    snapshot: crate::CapacitySnapshot,
+    snapshot: crate::CapacitySnapshot<()>,
     room: Room<'_>,
     at: Instant,
 ) -> usize {
@@ -724,7 +781,7 @@ impl Changes {
     fn select<D: Driver>(
         &self,
         state: &State<D>,
-        capacity: crate::CapacitySnapshot,
+        capacity: crate::CapacitySnapshot<()>,
         at: Instant,
     ) -> (Option<u64>, Option<u64>) {
         let missing = capacity.required.difference(capacity.covered);
@@ -876,7 +933,7 @@ fn check_request<D: Driver>(
     if start.is_some_and(|(deadline, at)| at >= deadline) {
         return Err(ChangeError::Deadline);
     }
-    if core.session_policy().revision != request.policy_revision
+    if core.config().multipath.revision != request.policy_revision
         || revision.is_some_and(|rev| {
             state
                 .control
@@ -1087,7 +1144,7 @@ impl Submission {
                     AttemptReason::NoLongerNeeded => RetryAdmission::Unauthorized,
                     _ => RetryAdmission::Stale,
                 };
-                permit.suppress(crate::ControllerBlock::from_admission(blocked));
+                permit.suppress(crate::control::ControllerBlock::from_admission(blocked));
             }
             reason
         })?;
@@ -1193,7 +1250,7 @@ impl Submission {
         let batch = changes.batches.get_mut(&self.batch)?;
         let replacement = !batch.request.drain.is_empty();
         let binding_changed = batch.revision.is_some() && batch.revision != stamp
-            || batch.request.policy_revision != state.core.session_policy().revision;
+            || batch.request.policy_revision != state.core.config().multipath.revision;
         let work = batch.work.get_mut(&self.index)?;
         let attempt = work.attempt.as_ref()?;
         let reason = if binding_changed {
@@ -1351,7 +1408,7 @@ pub struct ChangeResult {
     /// Members that started draining.
     pub draining: Vec<MemberId>,
     /// Capacity after the commit.
-    pub capacity: crate::CapacitySnapshot,
+    pub capacity: crate::CapacitySnapshot<()>,
 }
 
 /// Finds an installed attempt by its host-visible identity.
@@ -1436,28 +1493,29 @@ impl<D: Driver> Session<D> {
     pub(super) async fn add_prepared(
         &self,
         carrier: D::Carrier,
-        options: PipeOptions,
+        mut options: PipeOptions,
     ) -> Result<super::handle::Pipe<D>, ChangeError> {
+        let return_on_reply = std::mem::take(&mut options.return_on_reply);
         let dirs = match options.direction {
             PipeDirection::Out => Directions::SEND,
             PipeDirection::In => Directions::RECEIVE,
             PipeDirection::Bidi => Directions::BOTH,
         };
-        let mut request = ChangeRequest::new(self.capacity(), Duration::ZERO);
+        let mut request = ChangeRequest::new(&self.shared().lock().capacity(), Duration::ZERO);
         request.add.push(MemberSpec {
             candidate: None,
             attachments: vec![AttachmentSpec::new(dirs, options)],
         });
-        let change = self.queue_change(request)?.wait().await?;
-        self.join_prepared(change, carrier).await
+        let change = self.membership().queue_change(request)?.wait().await?;
+        self.join_prepared(change, carrier, return_on_reply).await
     }
 
     async fn join_prepared(
         &self,
         change: CapacityChangeFor<D>,
         carrier: D::Carrier,
+        return_on_reply: bool,
     ) -> Result<super::handle::Pipe<D>, ChangeError> {
-        use super::handle::SessionApi;
         // add_pipe uses the configured Join timeout. There is no caller
         // deadline to report to handles of the pending attachment.
         let attempt = change.start_member_inner(
@@ -1468,6 +1526,19 @@ impl<D: Driver> Session<D> {
             None,
             JoinDeadline::Protocol,
         )?;
+        if return_on_reply {
+            let mut progress = attempt.progress.clone();
+            let pipe = progress
+                .wait_for(|p| !p.replied.is_empty() || p.result.is_some())
+                .await
+                .ok()
+                .filter(|p| p.result.is_none())
+                .and_then(|p| p.replied.first().copied());
+            if let Some(pipe) = pipe.and_then(|id| self.pipe(id)) {
+                self.commit_when_confirmed(change, attempt);
+                return Ok(pipe);
+            }
+        }
         let result = attempt.wait().await;
         // The attempt owner settled the cause under the session lock. A
         // later close or policy change cannot reclassify that outcome.
@@ -1504,11 +1575,12 @@ impl<D: Driver> Session<D> {
         let (capacity, deadline) = self.command(|state| {
             (
                 state.capacity(),
-                deadline.or_else(|| state.now().checked_add(state.core.config().join_wait())),
+                deadline.unwrap_or_else(|| {
+                    crate::util::saturating_deadline(state.now(), state.core.config().join_wait())
+                }),
             )
         });
-        let deadline = deadline.ok_or(ChangeError::Invalid)?;
-        let mut request = ChangeRequest::new(capacity, Duration::ZERO);
+        let mut request = ChangeRequest::new(&capacity, Duration::ZERO);
         request.add.push(MemberSpec {
             candidate: None,
             attachments: vec![AttachmentSpec::new(directions, options)],
@@ -1534,12 +1606,16 @@ impl<D: Driver> Session<D> {
         else {
             return false;
         };
+        self.commit_when_confirmed(change, attempt);
+        true
+    }
+
+    fn commit_when_confirmed(&self, change: CapacityChangeFor<D>, attempt: Attempt) {
         D::spawn_join(self.shared(), async move {
             if attempt.wait().await.reason == AttemptReason::Confirmed {
                 let _ = change.commit();
             }
         });
-        true
     }
 
     /// Waits for a newer capacity observation without losing intervening commits.
@@ -1547,20 +1623,8 @@ impl<D: Driver> Session<D> {
         let mut released = self.shared().lock().observe_carrier_release();
         tokio::select! {
             snapshot = super::handle::capacity_changed(self.shared(), observed) => snapshot,
-            _ = released.changed() => self.capacity(),
+            _ = released.changed() => self.membership().capacity(),
         }
-    }
-
-    /// Reserves capacity for an exact layout and a set of whole member retirements.
-    ///
-    /// # Errors
-    ///
-    /// Returns why admission failed and the session can be observed again.
-    pub fn begin_change(
-        &self,
-        request: ChangeRequest,
-    ) -> Result<CapacityChangeFor<D>, ChangeError> {
-        self.begin_target_change(request, None)
     }
 
     pub(super) fn begin_target_change(
@@ -1571,7 +1635,7 @@ impl<D: Driver> Session<D> {
         let total = layout_size(&request)?;
         let start = self.command(|state| state.now());
         let timeout = self.change_timeout(request.timeout)?;
-        let deadline = start.checked_add(timeout).ok_or(ChangeError::Invalid)?;
+        let deadline = crate::util::saturating_deadline(start, timeout);
         self.admit(
             request,
             revision,
@@ -1584,25 +1648,13 @@ impl<D: Driver> Session<D> {
     }
 
     fn change_timeout(&self, timeout: Duration) -> Result<Duration, ChangeError> {
-        if timeout > crate::proto::session::MAX_JOIN_DEADLINE {
+        if timeout > crate::proto::session::MAX_JOIN_TIMEOUT {
             return Err(ChangeError::Invalid);
         }
         if timeout.is_zero() {
             return Ok(self.shared().lock().core.config().join_wait());
         }
         Ok(timeout)
-    }
-
-    /// Queues a change for capacity admission. Dropping the receipt withdraws its place.
-    ///
-    /// # Errors
-    ///
-    /// Rejects an invalid layout or deadline.
-    pub fn queue_change(
-        &self,
-        request: ChangeRequest,
-    ) -> Result<ChangeAdmissionFor<D>, ChangeError> {
-        self.queue_target_change(request, None)
     }
 
     pub(super) fn queue_target_change(
@@ -1615,11 +1667,10 @@ impl<D: Driver> Session<D> {
         let deadline = if revision.is_some() {
             None
         } else {
-            Some(
-                self.command(|state| state.now())
-                    .checked_add(timeout)
-                    .ok_or(ChangeError::Invalid)?,
-            )
+            Some(crate::util::saturating_deadline(
+                self.command(|state| state.now()),
+                timeout,
+            ))
         };
         let (id, request) = self.command(|state| {
             let changes = &mut state.control.get_or_insert_default().changes;
@@ -1711,18 +1762,15 @@ impl<D: Driver> Session<D> {
                     return Err(ChangeError::Coverage);
                 }
             }
+            let requested_deadline = || crate::util::saturating_deadline(start, request.timeout);
             let cutoff = if let Some((_, _, cutoff)) = continuation {
-                Some(cutoff)
+                cutoff
             } else if revision.is_some() && total != 0 {
-                deadline
-                    .into_iter()
-                    .chain(start.checked_add(request.timeout))
-                    .chain(state.core.attempt_grace_cutoff(start))
-                    .min()
+                super::deadline::earlier(deadline, state.core.attempt_grace_cutoff(start))
+                    .map_or_else(requested_deadline, |at| at.min(requested_deadline()))
             } else {
-                deadline.or_else(|| start.checked_add(request.timeout))
-            }
-            .ok_or(ChangeError::Deadline)?;
+                deadline.unwrap_or_else(requested_deadline)
+            };
             check_request(state, &request, revision, Some((cutoff, start)))?;
             if total > join_room(state, snapshot, Room::of(&request, repairs), start) {
                 return Err(ChangeError::Capacity);
@@ -1812,7 +1860,7 @@ impl<D: Driver> Session<D> {
             verdict: verdict.clone(),
             owned: false,
         };
-        let clock = self.clock_domain();
+        let clock = self.info().clock_domain;
         let shared = Arc::downgrade(self.shared());
         D::spawn_join(self.shared(), async move {
             // The batch's deadline verdict: its own timer, after input
@@ -1903,7 +1951,7 @@ impl<D: Driver> ChangeAdmissionFor<D> {
     /// Returns the admission error when the request expires or loses eligibility.
     pub async fn wait(mut self) -> Result<CapacityChangeFor<D>, ChangeError> {
         let session = self.session.upgrade().ok_or(ChangeError::Cancelled)?;
-        let clock = session.clock_domain();
+        let clock = session.info().clock_domain;
         let shared = session.shared().clone();
         let mut released = shared.lock().observe_carrier_release();
         drop(session);
@@ -2032,6 +2080,7 @@ impl<D: Driver> CapacityChangeFor<D> {
                 work.need = need;
                 let spec = &work.spec;
                 let request = OpenRequest {
+                    credential: batch.request.credential.clone(),
                     attempt: AttemptId(0),
                     cause,
                     need: need.unwrap_or_else(|| spec.expected()),
@@ -2559,30 +2608,6 @@ struct OpenerStatus<'a> {
     progress: &'a watch::Sender<AttemptSnapshot>,
 }
 
-/// A test's hold of an attempt between its opener result and applying it,
-/// per session.
-#[cfg(test)]
-pub(super) mod opener_applied {
-    use std::collections::BTreeMap;
-    use std::sync::{Mutex, mpsc};
-
-    use crate::SessionId;
-
-    static HOLDS: Mutex<BTreeMap<SessionId, mpsc::Receiver<()>>> = Mutex::new(BTreeMap::new());
-
-    /// Holds the session's next attempt until `release` sends or drops.
-    pub(in crate::driver) fn hold(session: SessionId, release: mpsc::Receiver<()>) {
-        HOLDS.lock().unwrap().insert(session, release);
-    }
-
-    pub(super) fn wait(session: SessionId) {
-        let hold = HOLDS.lock().unwrap().remove(&session);
-        if let Some(release) = hold {
-            let _ = release.recv();
-        }
-    }
-}
-
 #[allow(
     clippy::too_many_arguments,
     reason = "one task owns each admitted attempt"
@@ -2605,7 +2630,7 @@ async fn run_attempt<D: Driver>(
     let Some(shared) = weak.shared() else {
         return;
     };
-    let clock = shared.lock().core.config().clock_domain.clone();
+    let clock = shared.lock().core.config().runtime.clock_domain.clone();
     let reason = 'attempt: {
         // The attempt's deadline verdict: its own timer, judged after input
         // already read (a confirmation that arrived first wins).
@@ -2685,7 +2710,7 @@ async fn run_attempt<D: Driver>(
             Ok(_) = cancelled.wait_for(|&stop| stop) => break 'attempt AttemptReason::Cancelled,
             _ = batch_finished.wait_for(|&stop| stop) => break 'attempt AttemptReason::NoLongerNeeded,
         };
-        #[cfg(test)]
+        #[cfg(all(test, feature = "blocking"))]
         {
             let session = shared.lock().session_id();
             opener_applied::wait(session);
@@ -2902,7 +2927,8 @@ async fn a_confirmation_settled_late_stays_confirmed() {
 
     tokio::time::timeout(Duration::from_secs(2), async {
         let (session, _peer, _listener) = session().await;
-        let mut request = ChangeRequest::new(session.capacity(), Duration::from_secs(1));
+        let mut request =
+            ChangeRequest::new(&session.membership().capacity(), Duration::from_secs(1));
         request.add.push(MemberSpec {
             candidate: None,
             attachments: vec![AttachmentSpec::new(
@@ -2910,7 +2936,7 @@ async fn a_confirmation_settled_late_stays_confirmed() {
                 PipeOptions::default(),
             )],
         });
-        let change = session.begin_change(request).unwrap();
+        let change = session.membership().begin_change(request).unwrap();
         let attempt = change
             .start_member(
                 0,
@@ -2942,17 +2968,18 @@ async fn a_stale_confirmation_cannot_settle_after_handoff() {
 
     tokio::time::timeout(Duration::from_secs(2), async {
         let (session, _peer, _listener) = session().await;
-        let ctl = crate::SessionController::new(crate::ControllerOptions::new(
+        let ctl = crate::control::SessionController::new(crate::control::ControllerOptions::new(
             "confirmation-fence",
             Vec::new(),
         ))
         .unwrap();
         let old = ctl
-            .manage(&session, crate::SessionTarget::default())
+            .manage(&session, crate::control::SessionTarget::default(), None)
             .unwrap();
         let generation = old.snapshot().generation;
-        let local_carriers = session.capacity().local_carriers;
-        let mut request = ChangeRequest::new(session.capacity(), Duration::from_secs(1));
+        let local_carriers = session.membership().capacity().local_carriers;
+        let mut request =
+            ChangeRequest::new(&session.membership().capacity(), Duration::from_secs(1));
         request.add.push(MemberSpec {
             candidate: None,
             attachments: vec![AttachmentSpec::new(
@@ -2971,13 +2998,12 @@ async fn a_stale_confirmation_cannot_settle_after_handoff() {
                 }),
             )
             .unwrap();
-        let successor = crate::SessionController::new(crate::ControllerOptions::new(
-            "confirmation-next",
-            Vec::new(),
-        ))
+        let successor = crate::control::SessionController::new(
+            crate::control::ControllerOptions::new("confirmation-next", Vec::new()),
+        )
         .unwrap();
         let _next = successor
-            .take_over(&old, crate::SessionTarget::default())
+            .take_over(&old, crate::control::SessionTarget::default(), None)
             .unwrap();
         session.command(|state| {
             let submission = Submission {
@@ -3001,8 +3027,11 @@ async fn a_stale_confirmation_cannot_settle_after_handoff() {
         assert_eq!(result.generation, Some(generation));
         assert_eq!(result.batch, change.id);
         assert_eq!(result.reason, AttemptReason::Cancelled);
-        assert_eq!(session.capacity().local_carriers, local_carriers);
-        assert_eq!(session.capacity().reserved_attachments, 0);
+        assert_eq!(
+            session.membership().capacity().local_carriers,
+            local_carriers
+        );
+        assert_eq!(session.membership().capacity().reserved_attachments, 0);
     })
     .await
     .unwrap();
@@ -3016,9 +3045,9 @@ mod add_pipe_errors {
     use tokio::io::{AsyncReadExt, duplex};
 
     fn revise(client: &crate::Session) {
-        let mut policy = client.session_policy();
+        let mut policy = client.membership().session_policy();
         policy.revision += 1;
-        client.set_session_policy(policy).unwrap();
+        client.membership().set_session_policy(policy).unwrap();
     }
 
     fn occupy_carriers(client: &crate::Session) -> CarrierReservation {
@@ -3094,8 +3123,88 @@ mod add_pipe_errors {
             .unwrap();
         let _occupied = occupy_carriers(&client);
         let (near, _far) = duplex(65536);
-        let result = client.join_prepared(change, PipeIo::new(near)).await;
+        let result = client.join_prepared(change, PipeIo::new(near), false).await;
         assert!(matches!(result, Err(ChangeError::Capacity)), "{result:?}");
-        assert_eq!(client.capacity().reserved_attachments, 0);
+        assert_eq!(client.membership().capacity().reserved_attachments, 0);
+    }
+}
+
+impl<D: Driver> super::handle::Membership<'_, D> {
+    /// Reserves capacity for an exact layout and a set of whole member retirements.
+    ///
+    /// Start each reserved member with `CapacityChange::start_member`.
+    /// Its `Attempt` exposes verified replies, confirmed attachments and
+    /// the terminal result. Cancelling a wait leaves the attempt available
+    /// to inspect or cancel explicitly.
+    ///
+    #[cfg_attr(
+        feature = "tokio",
+        doc = r#"
+```no_run
+use std::time::Duration;
+use zmux::{AttachmentSpec, AttemptReason, CarrierOpener, ChangeRequest,
+    Directions, MemberSpec, PipeIo, PipeOptions, Session};
+
+async fn attach(session: &Session, second: PipeIo) -> Result<(), Box<dyn std::error::Error>> {
+    let membership = session.membership();
+    let mut request = ChangeRequest::new(&membership.capacity(), Duration::from_secs(10));
+    request.add.push(MemberSpec {
+        candidate: None,
+        attachments: vec![AttachmentSpec::new(
+            Directions::BOTH, PipeOptions::default().with_send_priority(10),
+        )],
+    });
+    let change = membership.begin_change(request)?;
+    let attempt = change.start_member(0, CarrierOpener::prepared(vec![second]))?;
+    let result = attempt.wait().await;
+    if result.reason != AttemptReason::Confirmed {
+        return Err(format!("Join ended with {:?}", result.reason).into());
+    }
+    change.commit()?;
+    Ok(())
+}
+```
+"#
+    )]
+    /// # Errors
+    ///
+    /// Returns why admission failed and the session can be observed again.
+    pub fn begin_change(self, request: ChangeRequest) -> Result<CapacityChangeFor<D>, ChangeError> {
+        self.0.begin_target_change(request, None)
+    }
+    /// Queues a change for capacity admission. Dropping the receipt withdraws its place.
+    ///
+    /// # Errors
+    ///
+    /// Rejects an invalid layout or deadline.
+    pub fn queue_change(
+        self,
+        request: ChangeRequest,
+    ) -> Result<ChangeAdmissionFor<D>, ChangeError> {
+        self.0.queue_target_change(request, None)
+    }
+}
+
+/// A test's hold of an attempt between its opener result and applying it,
+/// per session.
+#[cfg(all(test, feature = "blocking"))]
+pub(super) mod opener_applied {
+    use std::collections::BTreeMap;
+    use std::sync::{Mutex, mpsc};
+
+    use crate::SessionId;
+
+    static HOLDS: Mutex<BTreeMap<SessionId, mpsc::Receiver<()>>> = Mutex::new(BTreeMap::new());
+
+    /// Holds the session's next attempt until `release` sends or drops.
+    pub(in crate::driver) fn hold(session: SessionId, release: mpsc::Receiver<()>) {
+        HOLDS.lock().unwrap().insert(session, release);
+    }
+
+    pub(super) fn wait(session: SessionId) {
+        let hold = HOLDS.lock().unwrap().remove(&session);
+        if let Some(release) = hold {
+            let _ = release.recv();
+        }
     }
 }

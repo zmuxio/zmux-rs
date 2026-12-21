@@ -700,6 +700,11 @@ impl SampleStore<Batch> {
             }
             b.start = old.start;
             b.timed = (0, 0);
+            // The batch keeps what the one it absorbs holds apart from
+            // others: a delivery window that reaches it cannot tell which.
+            b.limits |= old.limits;
+            b.stream |= old.stream;
+            b.coarse = true;
             b.eliciting |= old.eliciting;
             b.watched |= old.watched;
             b.confirmation = None;

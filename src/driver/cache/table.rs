@@ -285,7 +285,7 @@ impl Table {
     }
 
     /// Pinned keys, sorted, for tests.
-    #[cfg(test)]
+    #[cfg(all(test, feature = "tokio"))]
     pub(super) fn pinned_keys(&self) -> Vec<Key> {
         let mut keys: Vec<_> = self
             .slots

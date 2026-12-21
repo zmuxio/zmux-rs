@@ -415,7 +415,7 @@ impl SessionCore {
                 .is_some_and(|tp| o.may_open_lane(tp.max_lanes(), self.now))
             && self
                 .write_domain()
-                .is_none_or(|d| d.write_room().0 >= OutLanes::CONTROL as u64)
+                .is_none_or(|d| d.write_funding().room() >= OutLanes::CONTROL as u64)
     }
 
     /// Where direction `key` writes on `o` now ([`Self::lane_for`]), or
@@ -561,7 +561,7 @@ impl SessionCore {
         {
             return true;
         }
-        o.writable() && self.reinject_room(id) > 0 && self.reinjection_data_pending()
+        o.is_writable() && self.reinject_room(id) > 0 && self.reinjection_data_pending()
     }
 
     /// Whether reinjected stream data or a FIN waits to be written again.

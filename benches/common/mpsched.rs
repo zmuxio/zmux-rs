@@ -7,14 +7,14 @@ use std::time::{Duration, Instant};
 mod join;
 
 use join::{Joined, join_at_once};
-use zmux::ChunkBuffer;
-use zmux::proto::frame::{Dir, Frame, Gates};
-use zmux::proto::listener::{ListenerConfig, ListenerCore};
-use zmux::proto::record::{Event as R, Framing, RecordReader};
-use zmux::proto::session::{
+use zmux::__private::frame::{Dir, Frame, Gates};
+use zmux::__private::listener::{ListenerConfig, ListenerCore};
+use zmux::__private::record::{Event as R, Framing, RecordReader};
+use zmux::__private::session::{
     Config, PipeAuth, PipeId, PipeOptions, PipeWrite, Role, Scheduler, SessionCore, StreamKey,
     TransmitBuf,
 };
+use zmux::adapter::ChunkBuffer;
 
 const BS: Framing = Framing::ByteStream;
 
@@ -149,18 +149,22 @@ pub(super) struct Net {
 
 fn config(policy: &Scheduler, streams: usize, fixed: bool) -> Config {
     let mut c = Config::default();
-    c.session_policy.limits.steady_attachments = 8;
-    c.pipe_auth = PipeAuth::psk(*b"0123456789abcdef0123456789abcdef").with_end_to_end();
-    c.scheduler = policy.clone();
-    c.max_idle_timeout = Some(Duration::from_secs(600));
+    c.multipath.steady_attachments = 8;
+    c.multipath.pipe_auth = PipeAuth {
+        psk: Some(zmux::JoinSecret::new(*b"0123456789abcdef0123456789abcdef")),
+        end_to_end: true,
+        ..Default::default()
+    };
+    c.scheduling.scheduler = policy.clone();
+    c.timeouts.max_idle_timeout = Some(Duration::from_secs(600));
     if streams > 1 {
         c.max_incoming_streams = 1 << 16;
     }
     if fixed {
-        c.initial_connection_receive_window = 32 << 20;
-        c.initial_stream_receive_window = 32 << 20;
-        c.max_stream_receive_window = zmux::Cap::Fixed(32 << 20);
-        c.max_connection_receive_window = zmux::Cap::Fixed(32 << 20);
+        c.windows.initial_connection_receive_window = 32 << 20;
+        c.windows.initial_stream_receive_window = 32 << 20;
+        c.windows.max_stream_receive_window = zmux::Cap::Fixed(32 << 20);
+        c.windows.max_connection_receive_window = zmux::Cap::Fixed(32 << 20);
     }
     c
 }
@@ -216,7 +220,7 @@ impl Net {
                     Some(BS),
                     Some(BS),
                     &PipeOptions::default(),
-                    zmux::proto::seal::RecordMode::Trusted,
+                    zmux::__private::seal::RecordMode::Trusted,
                     None,
                     n.now(),
                 )

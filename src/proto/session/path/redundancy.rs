@@ -9,7 +9,7 @@
 use std::time::Duration;
 
 use crate::proto::session::output::Records;
-use crate::proto::session::pipes::{Attachment, OutPipe, QueuedCopy};
+use crate::proto::session::pipes::{Attachment, OutPipe, QueuedCopy, SentFrame};
 use crate::proto::session::stream::SendPart;
 use crate::proto::session::tier::Gate;
 use crate::proto::session::{Redundancy, Scheduler, SessionCore, StreamKey};
@@ -73,7 +73,7 @@ impl ReplicaBudget {
 
 impl SessionCore {
     fn replicas_enabled(&self) -> bool {
-        self.config.datagram_config().replica_percent != 0
+        self.config.datagram.copy_budget_percent != 0
     }
 
     pub(in crate::proto::session) fn replica_bytes(&mut self, bytes: u64, extra: bool) {
@@ -94,7 +94,7 @@ impl SessionCore {
         if !self.replicas_enabled() {
             return 0;
         }
-        let percent = self.config.datagram_config().replica_percent;
+        let percent = self.config.datagram.copy_budget_percent;
         let second = self.now.saturating_duration_since(self.started).as_secs();
         mp.replica_budget
             .as_ref()
@@ -141,7 +141,7 @@ impl SessionCore {
         candidate.id() != original.id()
             && candidate.out().is_some_and(|o| o.usable(false))
             && if candidate.standby() {
-                self.config.datagram_config().replica_standby
+                self.config.datagram.replica_standby
             } else {
                 tier == original.send_tier() || next_tier == Some(tier)
             }
@@ -192,7 +192,11 @@ fn idle_copied(send: &SendPart, session: Redundancy, policy: &Scheduler) -> bool
 impl SessionCore {
     /// Whether a stream direction's chunks are sent redundantly.
     pub(in crate::proto::session) fn redundant(&self, send: &SendPart) -> bool {
-        redundant(send, self.config.redundancy, &self.config.scheduler)
+        redundant(
+            send,
+            self.config.scheduling.redundancy,
+            &self.config.scheduling.scheduler,
+        )
     }
 
     /// The two pipes of `tier` under `gate` with the smallest `ETA_p(len)`,
@@ -271,7 +275,7 @@ impl SessionCore {
     /// The bound on the copy bytes outstanding: `max(spread_chunk`,
     /// retransmit budget / 64).
     pub(super) fn copy_bound(&self) -> u64 {
-        (self.config.spread_chunk as u64).max(self.retransmit_budget() / 64)
+        (self.config.scheduling.spread_chunk as u64).max(self.retransmit_budget() / 64)
     }
 
     /// Whether a pipe is idle: nothing ack-eliciting unacknowledged and no
@@ -299,7 +303,7 @@ impl SessionCore {
         if !self.replicas_enabled() {
             return;
         }
-        let chunk = self.config.spread_chunk as u64;
+        let chunk = self.config.scheduling.spread_chunk as u64;
         // The first new data of the batch on a pipe idle until it: the
         // frames before it in the batch are not in flight yet. Copies and
         // reinjected data ahead of it in the batch do not count.
@@ -317,7 +321,13 @@ impl SessionCore {
         let redundant = self.redundant(send);
         let (end, fin) = if redundant {
             (off + n, fin)
-        } else if idle > 0 && idle_copied(send, self.config.redundancy, &self.config.scheduler) {
+        } else if idle > 0
+            && idle_copied(
+                send,
+                self.config.scheduling.redundancy,
+                &self.config.scheduling.scheduler,
+            )
+        {
             (off + idle, fin && idle == n)
         } else {
             return;
@@ -413,7 +423,7 @@ impl SessionCore {
     /// Writes the copies queued for pipe `id`, ahead of its other stream
     /// data; those whose data is acknowledged or no longer owed are
     /// dropped, and all of them when the pipe is no longer eligible under
-    /// the tier gate of the write (late binding, rule S2). `false` when
+    /// the tier gate of the write (late binding). `false` when
     /// the batch filled up.
     pub(in crate::proto::session) fn write_copies(&mut self, id: u64, w: &mut Records<'_>) -> bool {
         let lane = self.tx_lane;
@@ -469,6 +479,12 @@ impl SessionCore {
                 return false;
             };
             self.replica_bytes(n, true);
+            if n > 0
+                && let Some((_, SentFrame::Stream { copy, .. })) =
+                    self.mp_mut().batch_mut().txlog.last_mut()
+            {
+                *copy = true;
+            }
             self.mp_mut().counters.bytes_redundant += n;
             let o = self.out_mut(id).expect("present");
             o.redundant(n);
@@ -525,8 +541,8 @@ mod tests {
     #[test]
     fn copy_budget_expires_originals_before_charges() {
         let rate = crate::proto::session::Config::default()
-            .datagram_config()
-            .replica_percent;
+            .datagram
+            .copy_budget_percent;
         assert_eq!(rate, 20);
         let mut budget = ReplicaBudget::default();
         let burst = 100;

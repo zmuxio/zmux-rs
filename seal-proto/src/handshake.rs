@@ -1,6 +1,6 @@
 //! The handshake as states that consume themselves.
 
-use zmux::proto::seal::{
+use zmux::__private::seal::{
     Error, Framing, Opener, Payload, RecordMode, Sealer, Secret, export, frame, put_varint,
 };
 
@@ -94,11 +94,11 @@ impl Pending {
 fn proof_sig_end(payload: &[u8]) -> Option<usize> {
     let mut at = 0;
     while at < payload.len() {
-        let (kind, n) = zmux::proto::seal::get_item_varint(&payload[at..]).ok()?;
+        let (kind, n) = zmux::__private::seal::get_item_varint(&payload[at..]).ok()?;
         at += n;
-        let (len, n) = zmux::proto::seal::get_item_varint(&payload[at..]).ok()?;
+        let (len, n) = zmux::__private::seal::get_item_varint(&payload[at..]).ok()?;
         at += n + usize::try_from(len).ok()?;
-        if kind == zmux::proto::seal::Proof::ITEM {
+        if kind == zmux::__private::seal::Proof::ITEM {
             return (at <= payload.len()).then_some(at);
         }
     }
@@ -879,7 +879,7 @@ impl Complete {
 
 /// The exporter of a finished handshake.
 pub struct HandshakeExporter {
-    hash: &'static zmux::proto::seal::Hash,
+    hash: &'static zmux::__private::seal::Hash,
     secret: Secret,
 }
 
@@ -898,7 +898,7 @@ impl HandshakeExporter {
 #[cfg(test)]
 mod proof_tests {
     use super::proof_sig_end;
-    use zmux::proto::seal::{Proof, encode_payload};
+    use zmux::__private::seal::{Proof, encode_payload};
 
     #[test]
     fn the_signature_ends_the_proof_item_wherever_it_is() {

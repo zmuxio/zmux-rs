@@ -244,11 +244,11 @@ pub enum SessionEvent {
         /// New anchor; `None` when it left the target.
         to: Option<super::CandidateId>,
         /// Commit point of the change.
-        cause: crate::AffinityCause,
+        cause: crate::control::AffinityCause,
         /// For a failover, why the previous anchor was unavailable: one of
         /// `Cooling`, `PeerRetry`, `RefusalBackoff`, `Unauthorized` or
         /// `Coverage`.
-        blocker: Option<crate::ControllerBlock>,
+        blocker: Option<crate::control::ControllerBlock>,
     },
     /// Cover acceptance, rejection or carrier completion.
     Shaping(Box<super::shaping::Event>),
@@ -328,7 +328,7 @@ pub enum SessionEvent {
         source: PrioritySource,
     },
     /// An attachment became held or was released, or who holds it
-    /// changed (MULTIPATH Section 9.1).
+    /// changed.
     PipeHold {
         /// The pipe.
         pipe: PipeId,
@@ -387,7 +387,7 @@ pub enum SessionEvent {
     SessionResumed,
     /// The session, which can rejoin (the peer announced a Session
     /// Locator), suspended while it has neither a
-    /// [`redial`](crate::Config#structfield.redial) hook nor a running pipe
+    /// `redial` hook nor a running pipe
     /// pool: nothing in the library will dial, and the session ends at the
     /// grace period unless the application adds a pipe. It follows
     /// [`SessionEvent::SessionSuspended`]
@@ -415,9 +415,9 @@ pub enum SessionEvent {
     /// the carrier instead of in a record changed
     #[cfg_attr(
         feature = "tokio",
-        doc = " ([`Session::path_datagram_size`](crate::Session#method.path_datagram_size)):"
+        doc = " ([`Session::datagram_path`](crate::Session#method.datagram_path)):"
     )]
-    #[cfg_attr(not(feature = "tokio"), doc = " (`Session::path_datagram_size`):")]
+    #[cfg_attr(not(feature = "tokio"), doc = " (`Session::datagram_path`):")]
     /// the carrier's datagram size changed (path MTU discovery), another
     /// pipe carries the datagrams, or they moved between the carrier's
     /// datagrams and records. It is noticed when the session sends or its

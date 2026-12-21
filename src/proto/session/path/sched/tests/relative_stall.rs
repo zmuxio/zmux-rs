@@ -39,25 +39,25 @@ impl Replay {
             .map_or(Duration::from_secs(30), us);
         let pipes = setup["pipes"].as_array().unwrap();
         let mut cfg = config(Scheduler::SessionAffinity);
-        cfg.liveness.probe_interval = None;
-        cfg.liveness.standby_probe = None;
-        cfg.liveness.keep_alive_period = None;
-        cfg.redundancy = crate::Redundancy::Off;
-        cfg.probation = Some(crate::Cap::Fixed(Duration::from_secs(2)));
-        cfg.max_idle_timeout = Some(idle);
-        cfg.resume_timeout = resume.then_some(Duration::from_secs(30));
-        cfg.hooks.unpaced = true;
-        cfg.hooks.no_first_ping = true;
-        cfg.hooks.probe_seed = Some(0);
-        cfg.hooks.session_nonce = Some([1; 16]);
-        cfg.hooks.role_nonce = Some(1);
-        cfg.hooks.ping_seq_start = Some(1);
-        cfg.hooks.grease_tlv = Some((0x21, Vec::new()));
+        cfg.scheduling.liveness.probe_interval = None;
+        cfg.scheduling.liveness.standby_probe = None;
+        cfg.scheduling.liveness.keep_alive_period = None;
+        cfg.scheduling.redundancy = crate::Redundancy::Off;
+        cfg.scheduling.probation = Some(crate::Cap::Fixed(Duration::from_secs(2)));
+        cfg.timeouts.max_idle_timeout = Some(idle);
+        cfg.multipath.resume_timeout = resume.then_some(Duration::from_secs(30));
+        cfg.test_hooks.unpaced = true;
+        cfg.test_hooks.no_first_ping = true;
+        cfg.test_hooks.probe_seed = Some(0);
+        cfg.test_hooks.session_nonce = Some([1; 16]);
+        cfg.test_hooks.role_nonce = Some(1);
+        cfg.test_hooks.ping_seq_start = Some(1);
+        cfg.test_hooks.grease_tlv = Some((0x21, Vec::new()));
         let start = Instant::now();
         let mut core = SessionCore::new(cfg.clone(), Role::Client, None, start).unwrap();
         cfg.locator = b"server".to_vec();
-        cfg.hooks.session_nonce = Some([2; 16]);
-        cfg.hooks.role_nonce = Some(2);
+        cfg.test_hooks.session_nonce = Some([2; 16]);
+        cfg.test_hooks.role_nonce = Some(2);
         let mut peer = SessionCore::new(cfg, Role::Server, None, start).unwrap();
         let mut listener = ListenerCore::new(ListenerConfig::default());
         core.attach_pipe(PipeId(0), BS, start);
@@ -284,7 +284,15 @@ impl Replay {
             let app = usize::try_from(len).unwrap() - self.core.preamble_len(key);
             assert_eq!(self.core.write(key, &vec![42; app]).unwrap(), app);
             for backup in self.ids.values().copied().filter(|&pipe| pipe != id) {
-                self.core.set_pipe_send_standby(backup, Some(true)).unwrap();
+                self.core
+                    .update_pipe(
+                        backup,
+                        &crate::PipeUpdate {
+                            send_standby: crate::Change::Set(true),
+                            ..Default::default()
+                        },
+                    )
+                    .unwrap();
             }
             let queue = us(&args["queue_delay_us"]);
             let rate = self.core.out_ref(id.get()).unwrap().est().rate;
@@ -295,7 +303,15 @@ impl Replay {
             );
             assert!(self.handoff(id));
             for backup in self.ids.values().copied().filter(|&pipe| pipe != id) {
-                self.core.set_pipe_send_standby(backup, None).unwrap();
+                self.core
+                    .update_pipe(
+                        backup,
+                        &crate::PipeUpdate {
+                            send_standby: crate::Change::Clear,
+                            ..Default::default()
+                        },
+                    )
+                    .unwrap();
             }
             self.core.set_pipe_unsent(id, 0, self.now);
             self.prefix = Some(key);

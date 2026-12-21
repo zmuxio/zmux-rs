@@ -1,4 +1,4 @@
-//! The capsules of a packet stream (EXTENSIONS.md Section 12), without I/O:
+//! The capsules of a packet stream, without I/O:
 //! the RFC 9297 Section 3.2 format, `Type (i), Length (i), Value (..)`,
 //! where the DATAGRAM type 0x00 carries `Context ID (i)` and a payload.
 
@@ -133,7 +133,7 @@ pub(crate) enum Decoded {
     Packet { context: u64, payload: Bytes },
     /// A capsule of another type, skipped whole.
     Skipped,
-    /// The bytes are malformed (Section 12).
+    /// The bytes are malformed.
     Malformed(Fault),
 }
 

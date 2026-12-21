@@ -16,7 +16,7 @@ use super::recv_store::{ReceiveQueue, ReceiveStore, Source};
 use super::tuner::LazyTuner;
 use super::{Backing, Chunk};
 use crate::proto::frame::{Dir, Priority};
-use crate::proto::memory::{Ledger, Reservation, WriteRoot};
+use crate::proto::memory::{Ledger, Reservation, Storage, WritePlan, WriteRoot};
 use crate::proto::meter::{Count, Meter};
 use crate::util::{CapacityPool, usize_sat};
 
@@ -156,6 +156,10 @@ impl ChunkPool {
     }
 
     fn put(&mut self, mut tail: SendTail) {
+        #[cfg(all(any(feature = "tokio", feature = "blocking"), not(loom)))]
+        if self.domain.as_ref().is_some_and(|d| d.starved()) {
+            return;
+        }
         if tail.backing.size != CHUNK
             || self.anchors.len() >= self.cap
             || self.domain.as_ref().is_some_and(|d| d.pressure())
@@ -193,14 +197,14 @@ impl ChunkPool {
         }
         let mut tail = self.anchors.pop()?;
         domain.usage(|u| u.idle -= CHUNK as u64);
-        tail.write = Some(domain.reserve_write_root(tail.backing)?);
+        tail.write = Some(domain.write_funding().fund_root(tail.backing, 0).ok()?);
         Some(tail)
     }
 
     fn allocate(&mut self, size: usize) -> Option<SendTail> {
         let backing = Backing::new(size);
         let write = match &self.domain {
-            Some(domain) => Some(domain.reserve_write_root(backing)?),
+            Some(domain) => Some(domain.write_funding().fund_root(backing, 0).ok()?),
             None => None,
         };
         let bytes = BytesMut::with_capacity(size);
@@ -465,43 +469,22 @@ impl SendBuf {
         (index, usize_sat(pos - start))
     }
 
-    /// Cost of starting an empty buffer, including its first frozen segment.
-    pub(super) fn minimum_copy_cost(&self) -> u64 {
-        let slots = if self.funded_slots() == 0 {
-            4 * size_of::<Seg>()
-        } else {
-            0
-        };
-        (SMALL_CHUNK + slots) as u64 + Ledger::ROOT_COST
-    }
-
-    /// Increment for the next byte while retaining the existing queue.
-    #[cfg(all(any(feature = "tokio", feature = "blocking"), not(loom)))]
-    pub(super) fn next_copy_cost(&self, domain: &Ledger) -> u64 {
-        let slots = self.segs.len() + self.leased() + usize::from(!self.tail.bytes.is_empty());
-        let descriptors = if slots == self.funded_slots() {
-            (slots.saturating_mul(2).max(4) * size_of::<Seg>()) as u64
-        } else {
-            0
-        };
-        if self.tail.bytes.capacity() > self.tail.bytes.len() {
-            return if self.tail.bytes.is_empty() {
-                descriptors
-            } else {
-                0
-            };
-        }
-        let chunk = if slots == 0 && self.kept == 0 {
-            SMALL_CHUNK
+    fn block_size(&self, want: usize) -> usize {
+        if self.segs.is_empty() && self.kept == 0 && self.tail.bytes.is_empty() {
+            want.clamp(SMALL_CHUNK, CHUNK).next_power_of_two()
         } else {
             CHUNK
+        }
+    }
+
+    // Grow the directory before acquiring the new root. Only the net
+    // directory growth overlaps the new root.
+    pub(super) fn push_peak(&self, root: u64) -> u64 {
+        let Some(new) = self.segment_growth(1 + usize::from(!self.tail.bytes.is_empty())) else {
+            return root;
         };
-        let root = if domain.write_room().1 == 0 {
-            Ledger::ROOT_COST
-        } else {
-            0
-        };
-        descriptors + chunk as u64 + root
+        let size = size_of::<Seg>() as u64;
+        (new as u64 * size).max(root.saturating_add((new - self.funded_slots()) as u64 * size))
     }
 
     /// Quote a replacement while the old directory is still live.
@@ -520,21 +503,84 @@ impl SendBuf {
         true
     }
 
-    /// Compute the same segment growth and backing cost as `next_chunk`.
-    /// Most writes fit the current tail without touching the shared ledger.
-    pub(crate) fn copy_room(&self, logical: u64, domain: &Ledger) -> u64 {
+    /// Select the longest prefix against one registry snapshot. If no
+    /// directory replacement is needed, bind a fresh root in that same
+    /// critical section. A repeated view reuses the last segment directly.
+    pub(super) fn plan(
+        &self,
+        logical: u64,
+        domain: &Arc<Ledger>,
+        view: Option<&mut Chunk>,
+        receipt: bool,
+    ) -> WritePlan {
         let tail = (self.tail.bytes.capacity() - self.tail.bytes.len()) as u64;
-        // Freezing a partial tail leaves usable bytes but consumes its
-        // descriptor. A later write must fund another slot before reusing it.
         let mut slots = self.segs.len() + self.leased();
         let mut capacity = self.funded_slots();
         let new_slot = self.tail.bytes.is_empty() && tail != 0;
-        if logical <= tail && (!new_slot || slots < capacity) {
-            return logical;
+        let mut plan = WritePlan::default();
+        if view.is_none() && logical <= tail && (!new_slot || slots < capacity) {
+            plan.consider(logical, 0, Storage::Blocks);
+            return plan;
         }
-        let (mut room, mut cached) = domain.write_room();
+        let directory = self.push_peak(0);
+        if let Some(data) = view.as_ref()
+            && directory == 0
+            && (data.write.as_ref().is_some_and(|r| r.belongs_to(domain))
+                || (data.write.is_none()
+                    && self
+                        .segs
+                        .back()
+                        .is_some_and(|s| s.bytes.backing == data.backing)))
+        {
+            plan.consider(logical, 0, Storage::Shared);
+            return plan;
+        }
+        let funding = domain.write_funding();
+        let (mut room, mut cached) = (funding.room(), funding.cached());
+        let overhead = if cached == 0 { Ledger::ROOT_COST } else { 0 };
+        let mut compact = false;
+        if let Some(data) = view {
+            compact = data.write.as_ref().is_some_and(|root| {
+                !root.belongs_to(domain) && (!data.bytes.is_unique() || !root.transferable())
+            });
+            if !compact {
+                let need = self.push_peak(funding.root(data));
+                if need <= room {
+                    if directory == 0 && data.write.is_none() && data.owner.strong_count() == 0 {
+                        data.write = Some(funding.fund_root(data.backing, 0).expect("priced root"));
+                    }
+                    plan.consider(logical, need, Storage::Shared);
+                    return plan;
+                }
+                plan.consider(0, need, Storage::Shared);
+            }
+        }
+        drop(funding);
+        // A foreign alias or delivery receipt can require a separately
+        // owned exact copy. Ordinary copies use the existing tail first.
+        if receipt || compact {
+            let need = self.push_peak(1 + overhead);
+            let len = if room >= need {
+                let growth = self
+                    .segment_growth(1 + usize::from(!self.tail.bytes.is_empty()))
+                    .map_or(0, |n| ((n - capacity) * size_of::<Seg>()) as u64);
+                logical.min(room.saturating_sub(growth + overhead))
+            } else {
+                0
+            };
+            plan.consider(len, need, Storage::Exact);
+            if receipt {
+                return plan;
+            }
+        }
+        let need = if tail > 0 {
+            if new_slot { directory } else { 0 }
+        } else {
+            self.push_peak(self.block_size(1) as u64 + overhead)
+        };
+        plan.consider(0, need, Storage::Blocks);
         if new_slot && slots == capacity && !Self::quote_growth(&mut capacity, &mut room) {
-            return 0;
+            return plan;
         }
         slots += usize::from(!self.tail.bytes.is_empty() || new_slot);
         let mut available = tail;
@@ -559,7 +605,7 @@ impl SendBuf {
             }
             if count == 0 {
                 // A first tail can be smaller than one full chunk.
-                if slots == 0 && self.kept == 0 {
+                if available == 0 && self.block_size(1) == SMALL_CHUNK {
                     let bytes = room.saturating_sub(overhead);
                     if bytes >= SMALL_CHUNK as u64 {
                         available += 1u64 << bytes.ilog2();
@@ -571,7 +617,28 @@ impl SendBuf {
             room -= count as u64 * price;
             slots += count;
         }
-        available.min(logical)
+        plan.consider(available.min(logical), need, Storage::Blocks);
+        plan
+    }
+
+    /// Owner copies pay for both the overlapping directory replacement
+    /// and the new backing before allocating the payload.
+    pub(super) fn exact_copy(&mut self, data: &Chunk, n: usize, pool: &ChunkPool) -> Option<Chunk> {
+        if !self.reserve_segments(1 + usize::from(!self.tail.bytes.is_empty()), pool) {
+            return None;
+        }
+        let backing = Backing::new(n);
+        let write = pool
+            .domain
+            .as_ref()?
+            .write_funding()
+            .fund_root(backing, 0)
+            .ok()?;
+        let mut copy = Chunk::backed(Bytes::copy_from_slice(&data[..n]), backing);
+        copy.write = Some(write);
+        #[cfg(all(feature = "tokio", not(loom)))]
+        copy.handoff.clone_from(&data.handoff);
+        Some(copy)
     }
 
     pub(crate) fn push_slice(&mut self, mut data: &[u8], pool: &mut ChunkPool) -> usize {
@@ -603,11 +670,7 @@ impl SendBuf {
         if !self.reserve_segments(1, pool) {
             return false;
         }
-        let size = if self.segs.is_empty() && self.kept == 0 {
-            want.clamp(SMALL_CHUNK, CHUNK).next_power_of_two()
-        } else {
-            CHUNK
-        };
+        let size = self.block_size(want);
         if self
             .tail
             .bytes
@@ -1174,14 +1237,20 @@ pub(crate) enum SendOutcome {
 pub(crate) struct Waits {
     /// A write waits for send-buffer space.
     pub(crate) waiting: bool,
-    /// Counted in the session's `send_holders` (holds more than the floor, or
-    /// a write waits).
+    /// The last enqueue exceeded the small-direction floor. Draining
+    /// that queue does not start a new exchange.
+    pub(crate) bulk: bool,
+    /// Counted in the session's `send_holders` (holds more than the floor).
     pub(crate) holding: bool,
     /// Bytes counted in the session's `small_held` (a direction within its
-    /// floor and with no write waiting).
+    /// floor).
     pub(crate) small: u64,
     /// Multipath: how long data waits.
     pub(crate) age: Option<Box<Age>>,
+    /// Where the direction is counted while stream credit holds its data
+    /// back (`SessionCore::sync_credit`); a pipe's is
+    /// [`SendMp::credit_pipe`].
+    pub(crate) credit: super::credit_hold::Hold,
 }
 
 /// A continuous episode of queue limitation. Handoffs are measured in
@@ -1400,6 +1469,8 @@ pub(crate) struct SendMp {
     /// datagrams follow it there until the opening is acknowledged.
     pub(crate) open_pipe: Option<u64>,
     pub(crate) open_acked: bool,
+    /// The pipe the direction is counted on ([`Waits::credit`]).
+    pub(crate) credit_pipe: u64,
     /// The STREAM frames of the direction in the pipes' logs: the first transmissions in offset
     /// order, the copies (reinjected, opportunistic and redundant) in order of their ends,
     /// and the end of the first transmissions logged.
@@ -1587,6 +1658,7 @@ impl SendMp {
         picked: None,
         open_pipe: None,
         open_acked: false,
+        credit_pipe: 0,
         carried: VecDeque::new(),
         carry_space: None,
         copies: VecDeque::new(),
@@ -2315,7 +2387,7 @@ pub(crate) struct Stream {
     /// the multipath pick queue or in the call under way.
     pub(crate) pick_queued: Cell<bool>,
     /// The preamble's contents and the `PRIORITY_UPDATE` state: most streams have none.
-    extra: Option<Box<StreamExtra>>,
+    pub(super) extra: Option<Box<StreamExtra>>,
 }
 
 /// The preamble's contents and the `PRIORITY_UPDATE` state: most streams have
@@ -2374,7 +2446,7 @@ pub(crate) struct StreamDatagrams {
     pub(super) queue: VecDeque<QueuedStreamDatagram>,
     /// The entry for this queue in the session's expiry index.
     pub(super) expiry: Option<Instant>,
-    /// The queue's delay bound ([`Config::datagram_queue_delay`](super::Config::datagram_queue_delay)).
+    /// The queue's delay bound (`DatagramConfig::queue_delay`).
     pub(crate) codel: super::codel::Codel,
     /// Counts.
     pub(crate) counts: DatagramCounts,
@@ -2808,7 +2880,7 @@ mod tests {
             assert_eq!(buf.segs.capacity(), 0);
             assert_eq!(budget.snapshot().metadata_reserve, 3 * bytes);
             assert_eq!(budget.snapshot().live_unique_backing, 0);
-            assert_eq!(buf.copy_room(1, &domain), 0);
+            assert_eq!(buf.plan(1, &domain, None, false).len, 0);
             buf.return_segments(1, false);
             assert_eq!(budget.used(), 3 * bytes);
             assert_eq!(buf.lease_peak(0, 1, true), (0, 0));
@@ -2831,10 +2903,10 @@ mod tests {
         let budget = crate::MemoryBudget::new(None);
         let domain = budget.0.session();
         let buf = SendBuf::default();
-        let min = buf.minimum_copy_cost();
+        let min = buf.plan(4096, &domain, None, false).need;
         for (extra, expected) in [(0, 1024), (1023, 1024), (1024, 2048)] {
             budget.set_limit(Some(min + extra)).unwrap();
-            assert_eq!(buf.copy_room(4096, &domain), expected);
+            assert_eq!(buf.plan(4096, &domain, None, false).len, expected);
         }
     }
 
@@ -2863,13 +2935,16 @@ mod tests {
         }
         assert_eq!(buf.segs.len(), buf.segs.capacity());
         assert!(buf.tail.bytes.is_empty() && buf.tail.bytes.capacity() > 0);
-        assert_eq!(buf.copy_room(64 << 10, &domain), 64 << 10);
+        assert_eq!(buf.plan(64 << 10, &domain, None, false).len, 64 << 10);
         budget.set_limit(Some(budget.used())).unwrap();
-        assert_eq!(buf.copy_room(1, &domain), 0);
-        assert_eq!(buf.copy_room(CHUNK as u64, &domain), 0);
+        assert_eq!(buf.plan(1, &domain, None, false).len, 0);
+        assert_eq!(buf.plan(CHUNK as u64, &domain, None, false).len, 0);
         assert_eq!(buf.push_slice(&[2], &mut pool), 0);
         budget.set_limit(None).unwrap();
-        assert_eq!(buf.copy_room(CHUNK as u64, &domain), CHUNK as u64);
+        assert_eq!(
+            buf.plan(CHUNK as u64, &domain, None, false).len,
+            CHUNK as u64
+        );
         assert_eq!(buf.push_slice(&[2], &mut pool), 1);
         assert_eq!(&buf.take_shared(1, true, &mut pool)[..], &[2]);
         assert_eq!(buf.segs.len(), 5);

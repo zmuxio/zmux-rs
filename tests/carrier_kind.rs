@@ -1,6 +1,6 @@
 //! The carrier kind: carried from `PipeIo::with_carrier` to the shaper
 //! factory (`ShapedPipe::carrier`), pipe statistics and pipe events, on
-//! both ends and for joined pipes; `Config::shaper` shapes an accepted
+//! both ends and for joined pipes; `ShapingConfig::shaper` shapes an accepted
 //! session from its first record.
 
 mod common;
@@ -10,10 +10,11 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use tokio::net::{TcpListener, TcpStream};
+use zmux::control::Candidate;
 use zmux::shaping::{Caps, Factory, ShapedPipe, Shaper};
 use zmux::{
-    Candidate, CarrierKind, Config, Listener, ListenerConfig, PipeAuth, PipeHint, PipeId, PipeIo,
-    PipeOptions, Session, SessionEvent,
+    CarrierKind, Config, Listener, ListenerConfig, PipeAuth, PipeHint, PipeId, PipeIo, PipeOptions,
+    Session, SessionEvent,
 };
 
 /// Records every pipe it is asked for and counts the records it plans.
@@ -70,9 +71,13 @@ impl Recording {
 
 fn config(shaper: Option<Arc<Recording>>) -> Config {
     let mut c = Config::default();
-    c.session_policy.limits.steady_attachments = 4;
-    c.pipe_auth = PipeAuth::psk(*b"carrier-kind-psk-0123456789abcde").with_end_to_end();
-    c.shaper = shaper.map(|s| s as Arc<dyn Factory>);
+    c.multipath.steady_attachments = 4;
+    c.multipath.pipe_auth = PipeAuth {
+        psk: Some(zmux::JoinSecret::new(*b"carrier-kind-psk-0123456789abcde")),
+        end_to_end: true,
+        ..Default::default()
+    };
+    c.shaping.shaper = shaper.map(|s| s as Arc<dyn Factory>);
     c
 }
 
@@ -96,7 +101,7 @@ async fn port(listener: &Listener, kind: Option<CarrierKind>) -> std::net::Socke
 }
 
 async fn exchange(session: &Session) {
-    let (mut send, mut recv) = session.open_bi().await.unwrap();
+    let (mut send, mut recv) = session.open_bi(None).await.unwrap();
     send.write_all(b"ping").await.unwrap();
     send.finish().unwrap();
     let got = recv.read_to_end(64).await.unwrap();
@@ -131,9 +136,13 @@ async fn kinds_reach_the_factories_of_both_ends() {
     let first = PipeIo::from_tcp(TcpStream::connect(ws).await.unwrap())
         .with_carrier(CarrierKind::WebSocket);
     assert_eq!(first.carrier(), Some(CarrierKind::WebSocket));
-    let client = Session::connect(first, config(Some(client_shaper.clone())))
-        .await
-        .unwrap();
+    let client = Session::start(
+        first,
+        zmux::Role::Client,
+        config(Some(client_shaper.clone())),
+    )
+    .await
+    .unwrap();
     let server = listener.accept().await.unwrap();
     let server_events = server.clone();
     echo(server.clone());
@@ -158,10 +167,10 @@ async fn kinds_reach_the_factories_of_both_ends() {
         .test_begin_join(
             PipeIo::from_tcp(TcpStream::connect(quic).await.unwrap())
                 .with_carrier(CarrierKind::Quic),
-            PipeOptions::new(),
+            &PipeOptions::new(),
         )
         .unwrap();
-    tokio::time::timeout(Duration::from_secs(10), joined.joined())
+    tokio::time::timeout(Duration::from_secs(10), joined.wait_joined())
         .await
         .expect("joined in time")
         .unwrap();
@@ -202,7 +211,7 @@ async fn kinds_reach_the_factories_of_both_ends() {
     .await
     .expect("an event in time");
     assert_eq!(kind, Some(CarrierKind::Quic));
-    client.close().await;
+    client.close(zmux::VarInt::ZERO, b"").await;
     listener.close();
 }
 
@@ -217,8 +226,9 @@ async fn raw_tcp_is_of_kind_raw() {
     )
     .expect("valid listener configuration");
     let addr = port(&listener, None).await;
-    let client = Session::connect(
+    let client = Session::start(
         PipeIo::from_tcp(TcpStream::connect(addr).await.unwrap()),
+        zmux::Role::Client,
         config(Some(client_shaper.clone())),
     )
     .await
@@ -233,7 +243,7 @@ async fn raw_tcp_is_of_kind_raw() {
         server.pipe(zero).unwrap().stats().unwrap().carrier,
         Some(CarrierKind::Raw)
     );
-    client.close().await;
+    client.close(zmux::VarInt::ZERO, b"").await;
     listener.close();
 }
 
@@ -241,9 +251,26 @@ async fn raw_tcp_is_of_kind_raw() {
 /// pipe a mode upgrade adds is shaped as its new kind.
 #[tokio::test]
 async fn candidates_label_their_carriers() {
-    let c = Candidate::new(CarrierKind::Http3, || async {
-        let (a, _b) = tokio::io::duplex(64);
-        Ok(PipeIo::new(a).with_carrier(CarrierKind::Streaming))
-    });
-    assert_eq!(c.dial().await.unwrap().carrier(), Some(CarrierKind::Http3));
+    let c = Candidate::new(
+        "test",
+        CarrierKind::Http3,
+        zmux::CarrierOpener::single(|_| async {
+            let (a, _b) = tokio::io::duplex(64);
+            Ok(PipeIo::new(a).with_carrier(CarrierKind::Streaming))
+        }),
+    );
+    assert_eq!(
+        c.opener()
+            .open(zmux::OpenRequest::bootstrap(
+                zmux::AttemptId(1),
+                std::time::Instant::now() + zmux::DEFAULT_HANDSHAKE_TIMEOUT,
+                None
+            ))
+            .await
+            .carriers
+            .pop()
+            .unwrap()
+            .carrier(),
+        Some(CarrierKind::Http3)
+    );
 }

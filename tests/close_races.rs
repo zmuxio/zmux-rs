@@ -101,11 +101,11 @@ const RACES: [Race; 9] = [
 fn config() -> Config {
     let mut c = small_windows(Config::default());
     // Writes wait for room (cancellable) well before the transfer ends.
-    c.send_buffer = 64 * 1024;
+    c.windows.send_buffer = 64 * 1024;
     c.enable_datagrams = true;
     c.max_incoming_streams = 4;
     c.max_incoming_uni_streams = zmux::UniCredit::Limit(1);
-    c.max_idle_timeout = Some(Duration::from_secs(5));
+    c.timeouts.max_idle_timeout = Some(Duration::from_secs(5));
     c
 }
 
@@ -116,7 +116,7 @@ async fn race_once(kind: Kind, race: Race, seed: u64, grace: Duration) {
     let ((a, ca), (b, _cb)) = duplex(16 * 1024);
     let (local, peer) = connect(a, b, config(), config()).await;
     // Streams the waits use, with the peer's ends.
-    let (mut l_send, l_recv) = local.open_bi().await.expect("open");
+    let (mut l_send, l_recv) = local.open_bi(None).await.expect("open");
     l_send.write_all(b"x").await.expect("write");
     let (mut p_send, mut p_recv) = peer.accept_bi().await.expect("accept");
     let mut one = [0u8; 1];
@@ -149,15 +149,15 @@ async fn race_once(kind: Kind, race: Race, seed: u64, grace: Duration) {
             }
             Kind::OpenBi => Box::pin(async move {
                 // The peer allows one stream, open already.
-                format!("{:?}", s.open_bi().await.map(|_| ()))
+                format!("{:?}", s.open_bi(None).await.map(|_| ()))
             }),
             Kind::OpenUni => Box::pin(async move {
-                let first = s.open_uni().await;
+                let first = s.open_uni(None).await;
                 let mut first = first.map_err(|e| format!("{e:?}"));
                 if let Ok(f) = &mut first {
                     let _ = f.write_all(b"u").await;
                 }
-                format!("{:?}", s.open_uni().await.map(|_| ()))
+                format!("{:?}", s.open_uni(None).await.map(|_| ()))
             }),
             Kind::AcceptBi => {
                 Box::pin(async move { format!("{:?}", s.accept_bi().await.map(|_| ())) })
@@ -165,18 +165,28 @@ async fn race_once(kind: Kind, race: Race, seed: u64, grace: Duration) {
             Kind::AcceptUni => {
                 Box::pin(async move { format!("{:?}", s.accept_uni().await.map(|_| ())) })
             }
-            Kind::Datagram => Box::pin(async move { format!("{:?}", s.read_datagram().await) }),
+            Kind::Datagram => Box::pin(async move { format!("{:?}", s.receive_datagram().await) }),
             Kind::StreamDatagram => {
                 let r = l_recv.take().unwrap();
-                Box::pin(async move { format!("{:?}", r.read_datagram().await) })
+                Box::pin(async move { format!("{:?}", r.receive_datagram().await) })
             }
             Kind::DatagramSpace => {
                 ca.stall(true);
                 for _ in 0..2000 {
-                    let _ = s.send_datagram(Bytes::from_static(b"d"));
+                    let _ = s.try_send_datagram(
+                        Bytes::from_static(b"d"),
+                        zmux::DatagramSendOptions::default(),
+                    );
                 }
                 Box::pin(async move {
-                    format!("{:?}", s.send_datagram_wait(Bytes::from_static(b"w")).await)
+                    format!(
+                        "{:?}",
+                        s.send_datagram_wait(
+                            Bytes::from_static(b"w"),
+                            zmux::DatagramSendOptions::default()
+                        )
+                        .await
+                    )
                 })
             }
             Kind::SessionEvent => Box::pin(async move { format!("{:?}", s.next_event().await) }),
@@ -270,8 +280,8 @@ async fn race_once(kind: Kind, race: Race, seed: u64, grace: Duration) {
         Err(e) if e.is_cancelled() => assert_eq!(race, Race::Cancel, "seed {seed}"),
         Err(e) => panic!("seed {seed}: {kind:?} raced with {race:?}: the wait panicked: {e}"),
     }
-    local.close().await;
-    peer.close().await;
+    local.close(VarInt::ZERO, b"").await;
+    peer.close(VarInt::ZERO, b"").await;
     drop((l_send, l_recv, p_send, p_recv));
     watchdog(10, "closed", local.closing()).await;
     watchdog(10, "peer closed", peer.closing()).await;
@@ -332,7 +342,7 @@ fn cancelled_reads_and_writes_lose_nothing() {
         let base = snapshot();
         let ((a, _), (b, _)) = duplex(8 * 1024);
         let (client, server) = connect(a, b, config(), config()).await;
-        let (mut send, r_end) = client.open_bi().await.unwrap();
+        let (mut send, r_end) = client.open_bi(None).await.unwrap();
         send.write_all(b"\0").await.unwrap();
         let (s_end, mut recv) = server.accept_bi().await.unwrap();
         let total = soak(4 << 20) as u64;
@@ -388,7 +398,7 @@ fn cancelled_reads_and_writes_lose_nothing() {
         let t = (client.debug_tables(), server.debug_tables());
         assert!(t.0.waits == 0 && t.1.waits == 0, "stale waits: {t:?}");
         drop((recv, r_end, s_end));
-        client.close().await;
+        client.close(VarInt::ZERO, b"").await;
         drop((client, server));
         settle(base, 10, "end").await;
     });
@@ -413,7 +423,7 @@ fn cancelled_accepts_and_opens_lose_nothing() {
                 let mut cancelled = 0;
                 while (opened.len() as u64) < n {
                     let t = cancel_point(&mut rng);
-                    match tokio::time::timeout(t, c.open_bi()).await {
+                    match tokio::time::timeout(t, c.open_bi(None)).await {
                         Ok(Ok((mut s, _r))) => {
                             let id = s.pin_id().unwrap().into_inner();
                             s.write_all(&id.to_le_bytes()).await.unwrap();
@@ -454,7 +464,7 @@ fn cancelled_accepts_and_opens_lose_nothing() {
             cancelled > 10 && o_cancelled > 10,
             "cancellations: {cancelled} accepts, {o_cancelled} opens"
         );
-        client.close().await;
+        client.close(VarInt::ZERO, b"").await;
         drop((client, server));
         settle(base, 10, "end").await;
     });
@@ -491,7 +501,7 @@ fn multiple_waiters_are_all_served_or_released() {
                 let c = client.clone();
                 tokio::spawn(async move {
                     tokio::time::sleep(Duration::from_micros(i as u64)).await;
-                    let (mut s, r) = c.open_bi().await.ok()?;
+                    let (mut s, r) = c.open_bi(None).await.ok()?;
                     s.write_all(&[i as u8]).await.ok()?;
                     // Hold the stream until the acceptor read it.
                     tokio::time::sleep(Duration::from_millis(1)).await;
@@ -506,7 +516,7 @@ fn multiple_waiters_are_all_served_or_released() {
         let readers: Vec<_> = (0..N)
             .map(|_| {
                 let s = server.clone();
-                tokio::spawn(async move { s.read_datagram().await.ok() })
+                tokio::spawn(async move { s.receive_datagram().await.ok() })
             })
             .collect();
         // Waiters for the end: all released by the close.
@@ -534,7 +544,12 @@ fn multiple_waiters_are_all_served_or_released() {
             assert!(watchdog(10, "opener", o).await.unwrap().is_some());
         }
         for i in 0..N {
-            client.send_datagram(Bytes::from(vec![i as u8; 8])).unwrap();
+            client
+                .try_send_datagram(
+                    Bytes::from(vec![i as u8; 8]),
+                    zmux::DatagramSendOptions::default(),
+                )
+                .unwrap();
         }
         let mut got = std::collections::BTreeSet::new();
         for r in readers {

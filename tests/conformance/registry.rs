@@ -1,4 +1,4 @@
-//! The codepoint tables of `zmux::proto` against assets/registry.json, in
+//! The codepoint tables of `zmux::__private` against assets/registry.json, in
 //! both directions: a value added, removed or changed on either side fails.
 
 #![allow(
@@ -7,11 +7,11 @@
 )]
 
 use serde_json::Value;
-use zmux::proto::error::{APPLICATION_ERRORS, ApplicationErrorCode, TRANSPORT_ERRORS};
-use zmux::proto::frame::{FrameType, JoinDirection, LANE_KEY_LEN, MAX_LOCATOR_LEN};
-use zmux::proto::params;
-use zmux::proto::payload::{self, PREAMBLE_TLVS, TlvStatus};
-use zmux::proto::{ident, keys, oob};
+use zmux::__private::error::{APPLICATION_ERRORS, ApplicationErrorCode, TRANSPORT_ERRORS};
+use zmux::__private::frame::{FrameType, JoinDirection, LANE_KEY_LEN, MAX_LOCATOR_LEN};
+use zmux::__private::params;
+use zmux::__private::payload::{self, PREAMBLE_TLVS, TlvStatus};
+use zmux::__private::{ident, keys, oob};
 
 use crate::support::read_json;
 

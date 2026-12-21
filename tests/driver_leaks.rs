@@ -4,20 +4,20 @@
 
 use std::time::{Duration, Instant};
 
-use zmux::proto::session::WindowIncrease;
-use zmux::test_hooks::resources;
+use zmux::__private::session::WindowIncrease;
+use zmux::__private::test_hooks::resources;
 use zmux::{Config, Listener, ListenerConfig, PipeAuth, PipeHint, PipeIo, Session};
 
 /// A receiver config whose window growth goes through a predicate, with a
 /// long auto-tuning RTT so that it wants to grow.
 fn hooked() -> Config {
     let mut c = Config::default();
-    c.allow_connection_window_increase = Some(WindowIncrease::new(|_| true));
+    c.hooks.allow_connection_window_increase = Some(WindowIncrease::new(|_| true));
     c.test_hooks().rtt = Some(Duration::from_millis(5));
     // A small window that a transfer outgrows, so that the first proposal
     // (which starts the hook task) comes early.
-    c.initial_connection_receive_window = 16 * 1024;
-    c.initial_stream_receive_window = 16 * 1024;
+    c.windows.initial_connection_receive_window = 16 * 1024;
+    c.windows.initial_stream_receive_window = 16 * 1024;
     c
 }
 
@@ -45,18 +45,17 @@ fn tasks_and_threads_end_with_their_sessions() {
     rt.block_on(async {
         for i in 0..20 {
             let (a, b) = tokio::io::duplex(64 * 1024);
-            let server =
-                tokio::spawn(
-                    async move { Session::accept(PipeIo::new(b), Config::default()).await },
-                );
-            let client = Session::connect(PipeIo::new(a), Config::default())
+            let server = tokio::spawn(async move {
+                Session::start(PipeIo::new(b), zmux::Role::Server, Config::default()).await
+            });
+            let client = Session::start(PipeIo::new(a), zmux::Role::Client, Config::default())
                 .await
                 .unwrap();
             let server = server.await.unwrap().unwrap();
-            let (mut send, _recv) = client.open_bi().await.unwrap();
+            let (mut send, _recv) = client.open_bi(None).await.unwrap();
             send.write_all(b"x").await.unwrap();
             match i % 3 {
-                0 => client.close().await,
+                0 => client.close(zmux::VarInt::ZERO, b"").await,
                 1 => drop((client, send)),
                 _ => server.abort(1u32.into(), b"bye"),
             }
@@ -71,13 +70,14 @@ fn tasks_and_threads_end_with_their_sessions() {
     rt.block_on(async {
         for i in 0..4u32 {
             let (a, b) = tokio::io::duplex(1 << 20);
-            let receiver =
-                tokio::spawn(async move { Session::accept(PipeIo::new(b), hooked()).await });
-            let sender = Session::connect(PipeIo::new(a), Config::default())
+            let receiver = tokio::spawn(async move {
+                Session::start(PipeIo::new(b), zmux::Role::Server, hooked()).await
+            });
+            let sender = Session::start(PipeIo::new(a), zmux::Role::Client, Config::default())
                 .await
                 .unwrap();
             let receiver = receiver.await.unwrap().unwrap();
-            let (mut send, _r) = sender.open_bi().await.unwrap();
+            let (mut send, _r) = sender.open_bi(None).await.unwrap();
             tokio::spawn(async move {
                 let chunk = vec![0u8; 256 * 1024];
                 for _ in 0..128 {
@@ -91,7 +91,7 @@ fn tasks_and_threads_end_with_their_sessions() {
             let _ = recv.read_to_end(usize::MAX).await;
             assert!(resources().hooks > hooks, "a hook task runs");
             if i.is_multiple_of(2) {
-                receiver.close().await;
+                receiver.close(zmux::VarInt::ZERO, b"").await;
             } else {
                 // The last handle gone closes the session.
                 drop((receiver, recv, s2));
@@ -99,8 +99,12 @@ fn tasks_and_threads_end_with_their_sessions() {
             }
         }
         let mut c = Config::default();
-        c.session_policy.limits.steady_attachments = 4;
-        c.pipe_auth = PipeAuth::psk(*b"leaks-test-psk--0123456789abcdef").with_end_to_end();
+        c.multipath.steady_attachments = 4;
+        c.multipath.pipe_auth = PipeAuth {
+            psk: Some(zmux::JoinSecret::new(*b"leaks-test-psk--0123456789abcdef")),
+            end_to_end: true,
+            ..Default::default()
+        };
         let listener = Listener::new(c.clone(), ListenerConfig::default())
             .expect("valid listener configuration");
         let carrier = {
@@ -120,14 +124,15 @@ fn tasks_and_threads_end_with_their_sessions() {
             }
         };
         for i in 0..3 {
-            let client = Session::connect(carrier(), c.clone()).await.unwrap();
-            let controller = zmux::SessionController::new(zmux::ControllerOptions::new(
-                format!("leak-test-{i}"),
-                Vec::new(),
-            ))
+            let client = Session::start(carrier(), zmux::Role::Client, c.clone())
+                .await
+                .unwrap();
+            let controller = zmux::control::SessionController::new(
+                zmux::control::ControllerOptions::new(format!("leak-test-{i}"), Vec::new()),
+            )
             .unwrap();
             let handle = controller
-                .manage(&client, zmux::SessionTarget::default())
+                .manage(&client, zmux::control::SessionTarget::default(), None)
                 .unwrap();
             let mut snapshots = handle.subscribe();
             snapshots.changed().await.unwrap();
@@ -135,10 +140,10 @@ fn tasks_and_threads_end_with_their_sessions() {
             match i {
                 0 => controller.close(),
                 1 => handle.release().unwrap(),
-                _ => client.close().await,
+                _ => client.close(zmux::VarInt::ZERO, b"").await,
             }
             handle.done().await;
-            client.close().await;
+            client.close(zmux::VarInt::ZERO, b"").await;
         }
         drop(listener);
     });
@@ -156,12 +161,17 @@ fn tasks_and_threads_end_with_their_sessions() {
         let addr = l.local_addr().unwrap();
         let server = std::thread::spawn(move || {
             let (c, _) = l.accept().unwrap();
-            zmux::blocking::Session::accept(zmux::blocking::PipeIo::from_tcp(c), Config::default())
-                .unwrap()
+            zmux::blocking::Session::start(
+                zmux::blocking::PipeIo::from_tcp(c),
+                zmux::Role::Server,
+                Config::default(),
+            )
+            .unwrap()
         });
         let c = std::net::TcpStream::connect(addr).unwrap();
-        let client = zmux::blocking::Session::connect(
+        let client = zmux::blocking::Session::start(
             zmux::blocking::PipeIo::from_tcp(c),
+            zmux::Role::Client,
             Config::default(),
         )
         .unwrap();
@@ -174,7 +184,7 @@ fn tasks_and_threads_end_with_their_sessions() {
             std::thread::sleep(Duration::from_millis(1));
         }
         if i.is_multiple_of(2) {
-            client.close();
+            client.close(zmux::VarInt::ZERO, b"");
             drop(server);
         } else {
             drop(client);
@@ -190,14 +200,22 @@ fn tasks_and_threads_end_with_their_sessions() {
     let addr = l.local_addr().unwrap();
     let receiver = std::thread::spawn(move || {
         let (c, _) = l.accept().unwrap();
-        zmux::blocking::Session::accept(zmux::blocking::PipeIo::from_tcp(c), hooked()).unwrap()
+        zmux::blocking::Session::start(
+            zmux::blocking::PipeIo::from_tcp(c),
+            zmux::Role::Server,
+            hooked(),
+        )
+        .unwrap()
     });
     let c = std::net::TcpStream::connect(addr).unwrap();
-    let sender =
-        zmux::blocking::Session::connect(zmux::blocking::PipeIo::from_tcp(c), Config::default())
-            .unwrap();
+    let sender = zmux::blocking::Session::start(
+        zmux::blocking::PipeIo::from_tcp(c),
+        zmux::Role::Client,
+        Config::default(),
+    )
+    .unwrap();
     let receiver = receiver.join().unwrap();
-    let (mut send, _r) = sender.open_bi().unwrap();
+    let (mut send, _r) = sender.open_bi(None).unwrap();
     let w = std::thread::spawn(move || {
         let chunk = vec![0u8; 256 * 1024];
         for _ in 0..32 {
@@ -209,7 +227,7 @@ fn tasks_and_threads_end_with_their_sessions() {
     recv.read_to_end(usize::MAX).unwrap();
     w.join().unwrap();
     assert!(resources().hooks > hooks, "a hook thread runs");
-    sender.close();
+    sender.close(zmux::VarInt::ZERO, b"");
     receiver.closing().unwrap();
     drop((receiver, recv));
     settle("hook threads", hooks, || resources().hooks);

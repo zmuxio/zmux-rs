@@ -40,8 +40,11 @@ pub const DEFAULT_FIRST_RECORD_TIMEOUT: Duration = Duration::from_secs(2);
 /// tokio and std listeners' `set_limits`, [`ListenerCore::set_limits`]);
 /// [`ListenerConfig::limits`] gives the initial values.
 ///
+/// A carrier takes its timeouts once, when it arrives; a change applies to
+/// the carriers after it.
+///
 /// The rest of [`ListenerConfig`] is fixed for the listener's life: the
-/// instance id, the hooks and the handshake timeout. The bounds of a session itself are its
+/// instance id and the hooks. The bounds of a session itself are its
 /// [`crate::Config`]: [`ListenerConfig::session_config`], called for every
 /// new session, answers the configuration current at the time.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -55,7 +58,7 @@ pub struct ListenerLimits {
     /// verification and a new session's transport parameters, and through
     /// a stall, until it enters a session or is closed. A new carrier that
     /// finds every slot taken closes the oldest stalled carrier to take
-    /// its slot, or is closed at once (counted as rejected) when none is
+    /// its slot, or is closed at once (counted as refused) when none is
     /// stalled. Stalled carriers hold at most half of the slots (rounded
     /// down, so that with one slot no carrier stalls: a Stall then closes
     /// it at once, as `stall_overflow`).
@@ -70,8 +73,24 @@ pub struct ListenerLimits {
     pub max_pending_per_source: usize,
     /// Suspended sessions held at once (default 1024).
     pub max_suspended: usize,
+    /// Bounds each handshake of a carrier (default 10 s; `None` is no
+    /// bound): its outer handshake, admission response and a handshake an
+    /// inbound transform runs, from its arrival; a split half's wait for
+    /// its partner; and the new session's exchange of transport parameters,
+    /// from the end of the carrier's last handshake. Incoming sessions take
+    /// it from here: the `TimeoutsConfig::handshake_timeout`
+    /// of the listener and of the configurations its hooks select is for
+    /// outgoing sessions and must stay at its default.
+    pub handshake_timeout: Option<Duration>,
     /// The first record or Hello must arrive within this (default 2 s).
     pub first_record_timeout: Duration,
+    /// Bounds a Join that names a session whose parameters went out before
+    /// it was published, from the lookup of its Locator to its end (default
+    /// [`DEFAULT_JOIN_TIMEOUT`](crate::DEFAULT_JOIN_TIMEOUT), positive, at
+    /// most [`MAX_JOIN_TIMEOUT`](crate::MAX_JOIN_TIMEOUT)). A Join to a
+    /// published session has that session's
+    /// `TimeoutsConfig::join_timeout`.
+    pub pending_join_timeout: Duration,
     /// Physical bytes a session may add to its receive-position grant above
     /// the amount admitted at bootstrap. Zero uses a quarter of the current
     /// listener budget (unlimited if the listener budget is unlimited).
@@ -115,7 +134,9 @@ impl Default for ListenerLimits {
             max_pending: Some(DEFAULT_MAX_PENDING),
             max_pending_per_source: 8,
             max_suspended: 1024,
+            handshake_timeout: Some(crate::proto::session::DEFAULT_HANDSHAKE_TIMEOUT),
             first_record_timeout: DEFAULT_FIRST_RECORD_TIMEOUT,
+            pending_join_timeout: crate::proto::session::DEFAULT_JOIN_TIMEOUT,
             session_receive_growth_limit: 0,
             source_prefix_v4: None,
             source_prefix_v6: None,
@@ -134,6 +155,14 @@ impl ListenerLimits {
             return Err(e(
                 "ListenerLimits::max_pending_per_source",
                 "at least 2: a split bootstrap holds two slots",
+            ));
+        }
+        if self.pending_join_timeout.is_zero()
+            || self.pending_join_timeout > crate::proto::session::MAX_JOIN_TIMEOUT
+        {
+            return Err(e(
+                "ListenerLimits::pending_join_timeout",
+                "zero or above MAX_JOIN_TIMEOUT",
             ));
         }
         if self.source_prefix_v4.is_some_and(|p| p > 32) {
@@ -190,8 +219,6 @@ pub struct ListenerConfig {
     /// The bounds the listener's `set_limits` changes while it runs: their
     /// initial values, the listener holding the live ones from then on.
     pub limits: ListenerLimits,
-    /// A pending carrier is closed after this (default 10 s).
-    pub handshake_timeout: Duration,
     /// The listener's own `max_record_size` (default 65535).
     pub max_record_size: u64,
     /// Whether carriers may start new sessions.
@@ -248,12 +275,18 @@ pub struct ListenerConfig {
     /// Called after installation of each admitted bootstrap pipe or Join.
     #[cfg(all(feature = "tokio", not(loom)))]
     pub on_pipe_attached: Option<OnPipeAttached>,
+    /// Chooses the [`Config`](crate::Config) whose transport parameters a
+    /// carrier is sent before the listener knows what it becomes; unset, or
+    /// with no answer, the listener's.
+    pub offer_config: Option<OfferConfigFn>,
     /// Chooses the [`Config`](crate::Config) of each new session (not of a
-    /// join); unset, the listener's.
+    /// join); unset, the offered one, else the listener's.
     pub session_config: Option<SessionConfigFn>,
+    /// Told of every new session that never reaches `accept`.
+    pub on_abandon: Option<AbandonFn>,
     /// The listener's logger (unset: nothing is logged): failures of its
     /// host callbacks that it contains. Its sessions log through their own
-    /// [`Config::logger`](crate::Config#structfield.logger).
+    /// `HooksConfig::logger`.
     pub logger: Option<crate::proto::session::Logger>,
 }
 
@@ -494,98 +527,311 @@ impl std::fmt::Debug for OnReject {
     }
 }
 
-/// What [`ListenerConfig::session_config`] knows of a carrier that starts a
-/// session.
+/// Who a carrier is to the hooks of its setup.
+#[derive(Debug, Clone, Default)]
+#[non_exhaustive]
+pub struct CarrierIdentity {
+    /// The outer carrier, as the admission saw it. An inbound transform
+    /// changes nothing here. While the outer handshake runs (parameters in
+    /// TLS 1.3 half-RTT data), it holds the source, the peer, the server
+    /// name and the application protocol only.
+    pub info: crate::proto::admission::CarrierInfo,
+    /// The value of the admission that accepted the carrier.
+    pub entry: Option<crate::proto::admission::AdmittedValue>,
+    /// The peer the carrier itself authenticated, such as the value a
+    /// secure carrier's gate committed; otherwise `entry`.
+    pub admitted: Option<crate::proto::admission::AdmittedValue>,
+}
+
+/// What a secure carrier's handshake knows of its client when its answer
+/// takes the parameters along.
+#[derive(Debug, Clone, PartialEq, Eq)]
+#[non_exhaustive]
+pub struct SecureLayer {
+    /// The Handle of the client's pre-shared key.
+    pub handle: Vec<u8>,
+    /// The Profile.
+    pub profile: u64,
+    /// The record mode.
+    pub record_mode: crate::proto::seal::RecordMode,
+    /// The identifier of the server's static public key in use.
+    pub server_key_id: [u8; 32],
+}
+
+impl SecureLayer {
+    /// The handshake with these terms.
+    #[must_use]
+    pub const fn new(
+        handle: Vec<u8>,
+        profile: u64,
+        record_mode: crate::proto::seal::RecordMode,
+        server_key_id: [u8; 32],
+    ) -> Self {
+        Self {
+            handle,
+            profile,
+            record_mode,
+            server_key_id,
+        }
+    }
+}
+
+/// What [`ListenerConfig::offer_config`] is asked for.
 #[derive(Debug, Clone)]
 #[non_exhaustive]
-pub struct SessionCarrier {
-    /// The carrier's source, as the admission saw it.
-    pub source: Option<std::net::SocketAddr>,
-    /// The directly connected peer.
-    pub peer: Option<std::net::SocketAddr>,
-    /// The TLS or QUIC handshake this process terminated for the carrier.
-    pub tls: Option<crate::proto::exporter::TlsState>,
-    /// The value of the admission that accepted the carrier.
-    pub admitted: Option<crate::proto::admission::AdmittedValue>,
-    /// The PSK identity (the Handle) of the secure-carrier Establish the
-    /// carrier ran, in Profiles 1 and 3: known once its message 1
-    /// authenticated, before the server's parameters are written.
-    pub psk_identity: Option<Vec<u8>>,
+pub struct OfferRequest {
+    /// The carrier. No client is authenticated yet: `admitted` is `entry`.
+    pub carrier: CarrierIdentity,
+    /// The secure handshake whose answer takes the parameters along; `None`
+    /// when they are a record of their own.
+    pub layer: Option<SecureLayer>,
+}
+
+/// The host's refusal of a new session, by [`ListenerConfig::session_config`]
+/// or by the gate of a secure carrier. A peer that was sent the session
+/// parameters is closed as the variant says; any other carrier closes
+/// without a byte.
+#[derive(Debug, Clone, PartialEq, Eq)]
+#[non_exhaustive]
+pub enum RefusalError {
+    /// An application close with the host's own code and reason.
+    Application {
+        /// The code sent to the peer.
+        code: crate::VarInt,
+        /// The reason sent to the peer, clipped at a UTF-8 boundary to 1024
+        /// bytes.
+        reason: String,
+    },
+    /// The host does not take the session: `CONNECTION_REFUSED`. The text
+    /// stays local.
+    Refused(String),
+    /// The host could not decide, because its own code failed:
+    /// `INTERNAL_ERROR`, as after a panic. The text stays local.
+    Failed(String),
+}
+
+impl RefusalError {
+    /// A refusal with an application close of `code` and `reason`.
+    pub fn application(code: crate::VarInt, reason: impl Into<String>) -> Self {
+        Self::Application {
+            code,
+            reason: reason.into(),
+        }
+    }
+
+    /// A refusal without a code of its own.
+    pub fn refused(why: impl Into<String>) -> Self {
+        Self::Refused(why.into())
+    }
+
+    /// A failure of the host itself.
+    pub fn failed(why: impl Into<String>) -> Self {
+        Self::Failed(why.into())
+    }
+}
+
+impl std::fmt::Display for RefusalError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Application { code, reason } => {
+                write!(f, "session refused (code {code}): {reason}")
+            }
+            Self::Refused(why) => write!(f, "session refused: {why}"),
+            Self::Failed(why) => write!(f, "host failure: {why}"),
+        }
+    }
+}
+
+impl std::error::Error for RefusalError {}
+
+/// What an [`OfferConfigFn`] or a [`SessionConfigFn`] answers: a
+/// configuration, `None` for the one in force without it, or why there is
+/// no session.
+pub type ConfigAnswer = Result<Option<crate::Config>, RefusalError>;
+
+/// The function of [`ListenerConfig::offer_config`].
+///
+/// It runs when the parameters are sent: once for a bidirectional carrier,
+/// whatever the carrier becomes, and not at all while the listener refuses
+/// new sessions. It is called outside every lock, must return promptly and
+/// has no side effect to undo, since most carriers it is asked for may
+/// become no session. `None` selects the listener's configuration. The peer
+/// may act on the parameters it was sent: the session's final configuration
+/// can only raise the stream limits and the connection window. An invalid
+/// configuration, an error of any kind or a panic closes the carrier without
+/// a byte, counted as rejected.
+#[cfg_attr(
+    any(loom, not(any(feature = "tokio", feature = "blocking"))),
+    allow(dead_code)
+)]
+#[derive(Clone)]
+pub struct OfferConfigFn(std::sync::Arc<OfferConfigDyn>);
+
+/// The callable behind an [`OfferConfigFn`].
+pub type OfferConfigDyn =
+    dyn Fn(&OfferRequest) -> Result<Option<ValuedConfig>, RefusalError> + Send + Sync;
+
+/// A configuration and the host's own value for it
+/// ([`SessionRequest::offer_value`]).
+pub type ValuedConfig = (
+    crate::Config,
+    Option<crate::proto::admission::AdmittedValue>,
+);
+
+impl OfferConfigFn {
+    /// Wraps `f`.
+    pub fn new(f: impl Fn(&OfferRequest) -> ConfigAnswer + Send + Sync + 'static) -> Self {
+        Self(std::sync::Arc::new(move |r| Ok(f(r)?.map(|c| (c, None)))))
+    }
+
+    /// Wraps `f`, which gives a value of its own along with each
+    /// configuration: [`ListenerConfig::session_config`] finds it in
+    /// [`SessionRequest::offer_value`].
+    pub fn with_value(
+        f: impl Fn(
+            &OfferRequest,
+        ) -> Result<
+            Option<(crate::Config, crate::proto::admission::AdmittedValue)>,
+            RefusalError,
+        > + Send
+        + Sync
+        + 'static,
+    ) -> Self {
+        Self(std::sync::Arc::new(move |r| {
+            Ok(f(r)?.map(|(c, value)| (c, Some(value))))
+        }))
+    }
+
+    /// The answer, a failure when it panicked.
+    #[cfg(all(not(loom), any(feature = "tokio", feature = "blocking")))]
+    pub(crate) fn ask(&self, request: &OfferRequest) -> Result<Option<ValuedConfig>, RefusalError> {
+        crate::proto::decision::host(|| self.0(request))
+            .unwrap_or_else(|| Err(RefusalError::failed("offer_config panicked")))
+    }
+}
+
+impl std::fmt::Debug for OfferConfigFn {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("OfferConfigFn(..)")
+    }
+}
+
+/// What [`ListenerConfig::session_config`] is asked for.
+#[derive(Debug, Clone)]
+#[non_exhaustive]
+pub struct SessionRequest {
+    /// The carrier of the new session.
+    pub carrier: CarrierIdentity,
+    /// A copy of the configuration whose parameters the peer was sent
+    /// already; `None` when none were.
+    pub offered: Option<crate::Config>,
+    /// The value the host gave along with the offered configuration
+    /// ([`OfferConfigFn::with_value`]).
+    pub offer_value: Option<crate::proto::admission::AdmittedValue>,
 }
 
 /// The function of [`ListenerConfig::session_config`].
 ///
 /// It runs once for every carrier that starts a new session, outside every
-/// lock, and returns the session's configuration, such as an exporter where
-/// TLS ends here and a deferred key where it ends at an intermediary, or
-/// per-session shaping limits; `Ok(None)` selects the listener's. Joins to
-/// the session verify with its own configuration. Settings of the listener
-/// as a whole stay the listener's: its memory budget and the bounds at the
-/// carrier level use the listener's configuration. A configuration invalid
-/// for a server session, an error, a panic and a later answer that misses
-/// the carrier's handshake deadline close the carrier without a byte,
-/// counted as rejected.
+/// lock: once its first record is the peer's parameters, or once its secure
+/// handshake authenticated the client. A join or a lane never asks it. It
+/// returns the session's configuration, such as an exporter where TLS ends
+/// here and a deferred key where it ends at an intermediary, or per-session
+/// shaping limits; `Ok(None)` selects the offered configuration, else the
+/// listener's. Joins to the session verify with its own configuration.
+/// Settings of the listener as a whole stay the listener's: its memory
+/// budget, its clock (unset or the same one here), and every bound of the
+/// setup ([`ListenerLimits`]).
+///
+/// A [`RefusalError`], a configuration invalid for a server session or one
+/// that changes parameters the peer was sent (`CONNECTION_REFUSED`) and a
+/// panic (`INTERNAL_ERROR`) refuse the session, counted as rejected: behind
+/// parameters already sent with that close, otherwise without a byte. A later
+/// answer that misses the handshake deadline ends the setup as timed out.
+#[cfg_attr(
+    any(loom, not(any(feature = "tokio", feature = "blocking"))),
+    allow(dead_code)
+)]
 #[derive(Clone)]
-pub struct SessionConfigFn(pub std::sync::Arc<SessionConfigDyn>);
-
-/// What a [`SessionConfigFn`] answers.
-pub type SessionConfigAnswer = Result<Option<crate::Config>, String>;
+pub struct SessionConfigFn(std::sync::Arc<SessionConfigDyn>);
 
 /// The callable behind a [`SessionConfigFn`].
-pub type SessionConfigDyn = dyn Fn(&SessionCarrier) -> Decision<SessionConfigAnswer> + Send + Sync;
+pub type SessionConfigDyn = dyn Fn(&SessionRequest) -> Decision<ConfigAnswer> + Send + Sync;
 
 impl SessionConfigFn {
     /// Wraps `f`, answering at once.
-    pub fn new(f: impl Fn(&SessionCarrier) -> SessionConfigAnswer + Send + Sync + 'static) -> Self {
-        Self(std::sync::Arc::new(move |c| Decision::Now(f(c))))
+    ///
+    /// ```
+    /// use zmux::{ListenerConfig, RefusalError, SessionConfigFn, VarInt};
+    ///
+    /// let mut listener = ListenerConfig::default();
+    /// listener.session_config = Some(SessionConfigFn::new(|request| {
+    ///     match request.carrier.info.server_name.as_deref() {
+    ///         Some("full.example") => Err(RefusalError::application(VarInt::from_u32(42), "full")),
+    ///         Some(_) => Ok(None),
+    ///         None => Err(RefusalError::refused("no server name")),
+    ///     }
+    /// }));
+    /// ```
+    pub fn new(f: impl Fn(&SessionRequest) -> ConfigAnswer + Send + Sync + 'static) -> Self {
+        Self(std::sync::Arc::new(move |r| Decision::Now(f(r))))
     }
 
     /// Wraps `f`, answering when its future completes; it is given its own
-    /// copy of the carrier's description.
-    pub fn new_async<F>(f: impl Fn(SessionCarrier) -> F + Send + Sync + 'static) -> Self
+    /// copy of the request.
+    pub fn new_async<F>(f: impl Fn(SessionRequest) -> F + Send + Sync + 'static) -> Self
     where
-        F: Future<Output = SessionConfigAnswer> + Send + 'static,
+        F: Future<Output = ConfigAnswer> + Send + 'static,
     {
-        Self(std::sync::Arc::new(move |c| Decision::later(f(c.clone()))))
+        Self(std::sync::Arc::new(move |r| Decision::later(f(r.clone()))))
     }
 
-    /// Asks the function for `carrier`.
+    /// Asks the function; the answer is `None` when it panicked.
     #[cfg(all(not(loom), any(feature = "tokio", feature = "blocking")))]
-    pub(crate) fn ask(&self, carrier: &SessionCarrier) -> Decision<Option<SessionConfigAnswer>> {
-        crate::proto::decision::call(|| self.0(carrier))
-    }
-
-    /// The configuration an answer selects: `Ok(None)` the listener's; an
-    /// error, a panic (`None`), a missed deadline (`None`) or a
-    /// configuration invalid for a session is logged to the listener's
-    /// `logger` and returns `Err`.
-    #[cfg(all(not(loom), any(feature = "tokio", feature = "blocking")))]
-    pub(crate) fn chosen(
-        answer: Option<SessionConfigAnswer>,
-        logger: Option<&crate::proto::session::Logger>,
-    ) -> Result<Option<crate::Config>, ()> {
-        let why = match answer {
-            Some(Ok(None)) => return Ok(None),
-            Some(Ok(Some(c))) => match c.validate() {
-                Ok(()) => return Ok(Some(c)),
-                Err(e) => format!("returned an invalid configuration ({e})"),
-            },
-            Some(Err(e)) => format!("failed: {e}"),
-            None => "panicked or missed the handshake deadline".to_string(),
-        };
-        if let Some(l) = logger {
-            l.log(
-                crate::proto::session::LogLevel::Warn,
-                &format!("zmux: session_config {why}; the carrier is closed"),
-            );
-        }
-        Err(())
+    pub(crate) fn ask(&self, request: &SessionRequest) -> Decision<Option<ConfigAnswer>> {
+        crate::proto::decision::call(|| self.0(request))
     }
 }
 
 impl std::fmt::Debug for SessionConfigFn {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.write_str("SessionConfigFn(..)")
+    }
+}
+
+/// The function of [`ListenerConfig::on_abandon`].
+///
+/// It runs once for each new session (one [`ListenerConfig::session_config`]
+/// is asked about) that does not reach `accept`, a session still in the
+/// accept queue when the listener closes included, with the reason. A host
+/// that holds state for the session releases it here. It is called outside
+/// every lock; a panic is contained and logged.
+#[cfg_attr(
+    any(loom, not(any(feature = "tokio", feature = "blocking"))),
+    allow(dead_code)
+)]
+#[derive(Clone)]
+pub struct AbandonFn(std::sync::Arc<AbandonDyn>);
+
+/// The callable behind an [`AbandonFn`].
+pub type AbandonDyn = dyn Fn(&CarrierIdentity, &HandleError) + Send + Sync;
+
+impl AbandonFn {
+    /// Wraps `f`.
+    pub fn new(f: impl Fn(&CarrierIdentity, &HandleError) + Send + Sync + 'static) -> Self {
+        Self(std::sync::Arc::new(f))
+    }
+
+    /// Calls the function; false when it panicked.
+    #[cfg(all(not(loom), any(feature = "tokio", feature = "blocking")))]
+    pub(crate) fn tell(&self, carrier: &CarrierIdentity, why: &HandleError) -> bool {
+        crate::proto::decision::host(|| self.0(carrier, why)).is_some()
+    }
+}
+
+impl std::fmt::Debug for AbandonFn {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("AbandonFn(..)")
     }
 }
 
@@ -632,7 +878,6 @@ impl Default for ListenerConfig {
     fn default() -> Self {
         Self {
             limits: ListenerLimits::default(),
-            handshake_timeout: Duration::from_secs(10),
             max_record_size: 65535,
             accept_sessions: true,
             max_unaccepted: Some(DEFAULT_MAX_UNACCEPTED),
@@ -647,7 +892,9 @@ impl Default for ListenerConfig {
             on_reject: None,
             #[cfg(all(feature = "tokio", not(loom)))]
             on_pipe_attached: None,
+            offer_config: None,
             session_config: None,
+            on_abandon: None,
             logger: None,
         }
     }
@@ -676,7 +923,7 @@ pub enum Entered {
     /// The source holds its share: close the carrier at once (refused).
     SourceFull,
     /// Every slot of the listener is taken and none is stalled: close
-    /// the carrier at once (rejected).
+    /// the carrier at once (refused).
     Full,
 }
 
@@ -741,9 +988,6 @@ struct Pending {
     /// The slot it gives back when it leaves the listener, if the core
     /// holds it for the carrier ([`ListenerCore::open`]).
     slot: Option<Slot>,
-    opened: Instant,
-    /// The first-record timeout when it arrived.
-    first_timeout: Duration,
     framing: Framing,
     classifier: Classifier,
     buf: Vec<u8>,
@@ -759,22 +1003,6 @@ struct SlotState {
 }
 
 /// Admission of future bootstrap carriers. Shutdown permanently seals the gate.
-#[cfg(any(feature = "blocking", feature = "tokio"))]
-pub(crate) enum BootstrapRefusal {
-    Capacity(&'static str),
-    Drain(bytes::Bytes),
-}
-
-#[cfg(any(feature = "blocking", feature = "tokio"))]
-impl BootstrapRefusal {
-    pub(crate) fn reason(self) -> bytes::Bytes {
-        match self {
-            Self::Capacity(reason) => reason.into(),
-            Self::Drain(reason) => reason,
-        }
-    }
-}
-
 #[derive(Debug, Default)]
 enum BootstrapGate {
     #[default]
@@ -946,19 +1174,27 @@ impl ListenerCore {
         }
     }
 
-    /// Checks the pre-establishment limits.
-    pub fn admit_session(&self, closing: bool) -> Result<(), &'static str> {
-        if closing { Err("draining") } else { Ok(()) }
+    #[cfg(any(feature = "blocking", feature = "tokio"))]
+    pub(crate) fn shutdown_reason(&self) -> Option<bytes::Bytes> {
+        match &self.bootstrap {
+            BootstrapGate::Shutdown(reason) => Some(reason.clone()),
+            _ => None,
+        }
     }
 
-    /// Decides whether the bootstrap can start, before its locator is visible.
     #[cfg(any(feature = "blocking", feature = "tokio"))]
-    pub(crate) fn bootstrap_admission(&self, closing: bool) -> Result<(), BootstrapRefusal> {
-        if let Some(reason) = self.bootstrap_refusal() {
-            return Err(BootstrapRefusal::Drain(reason));
+    pub(crate) fn check_publication(
+        &self,
+        closed: bool,
+        queued: usize,
+    ) -> Result<(), Option<bytes::Bytes>> {
+        if closed || self.shutting_down() {
+            Err(self.shutdown_reason())
+        } else if self.accept_queue_full(queued) {
+            Err(Some("accept queue full".into()))
+        } else {
+            Ok(())
         }
-        self.admit_session(closing)
-            .map_err(BootstrapRefusal::Capacity)
     }
 
     /// Whether another established session fits in the listener's Accept queue.
@@ -1003,25 +1239,19 @@ impl ListenerCore {
     /// counts): its first record may begin a lane, which takes no slot;
     /// one that turns out a join or a new session takes a slot then
     /// ([`ListenerCore::enter`]).
-    pub fn open_stream(&mut self, framing: Framing, now: Instant) -> CarrierId {
-        self.push(None, framing, now, true)
+    pub fn open_stream(&mut self, framing: Framing) -> CarrierId {
+        self.push(None, framing, true)
     }
 
     /// A carrier to classify, holding `slot` ([`ListenerCore::enter`]):
     /// given here, the slot is released when the carrier leaves the
-    /// listener ([`ListenerCore::done`], its timeout, an eviction);
+    /// listener ([`ListenerCore::done`], an eviction);
     /// without one, its holder releases it.
-    pub fn open(&mut self, slot: Option<Slot>, framing: Framing, now: Instant) -> CarrierId {
-        self.push(slot, framing, now, false)
+    pub fn open(&mut self, slot: Option<Slot>, framing: Framing) -> CarrierId {
+        self.push(slot, framing, false)
     }
 
-    fn push(
-        &mut self,
-        slot: Option<Slot>,
-        framing: Framing,
-        now: Instant,
-        stream: bool,
-    ) -> CarrierId {
+    fn push(&mut self, slot: Option<Slot>, framing: Framing, stream: bool) -> CarrierId {
         let id = CarrierId(self.next);
         self.next += 1;
         let classifier = Classifier::new(
@@ -1032,8 +1262,6 @@ impl ListenerCore {
         self.pending.push_back(Pending {
             id,
             slot,
-            opened: now,
-            first_timeout: self.config.limits.first_record_timeout,
             framing,
             classifier: if stream {
                 classifier.with_lanes()
@@ -1378,8 +1606,11 @@ impl ListenerCore {
     }
 
     fn expire_pairs(&mut self, now: Instant) {
+        let Some(limit) = self.config.limits.handshake_timeout else {
+            return;
+        };
         while let Some((&(opened, _), _)) = self.pair_expiry.first_key_value() {
-            if now.saturating_duration_since(opened) < self.config.handshake_timeout {
+            if now.saturating_duration_since(opened) < limit {
                 break;
             }
             let ((_, id), token) = self
@@ -1411,41 +1642,6 @@ impl ListenerCore {
         if self.pairs.get(token).is_some_and(|v| v.owner == id) {
             self.pairs.remove(token);
         }
-    }
-
-    /// The next timeout.
-    #[must_use]
-    pub fn poll_timeout(&self) -> Option<Instant> {
-        self.pending
-            .iter()
-            .filter_map(|p| {
-                // A deadline beyond the clock's range never comes.
-                p.opened.checked_add(if p.first {
-                    self.config.handshake_timeout
-                } else {
-                    p.first_timeout
-                })
-            })
-            .min()
-    }
-
-    /// Carriers whose first-record or handshake timeout expired: close
-    /// them.
-    pub fn expired(&mut self, now: Instant) -> Vec<CarrierId> {
-        let handshake = self.config.handshake_timeout;
-        let mut out = Vec::new();
-        let mut i = 0;
-        while i < self.pending.len() {
-            let p = &self.pending[i];
-            let limit = if p.first { handshake } else { p.first_timeout };
-            if p.opened.checked_add(limit).is_some_and(|t| now >= t) {
-                out.extend(self.remove(i));
-            } else {
-                i += 1;
-            }
-        }
-        self.expire_pairs(now);
-        out
     }
 }
 
@@ -1602,7 +1798,8 @@ pub struct AdmissionStats {
 /// split pipe once paired (a half never paired is an input of its own).
 /// Every input whose outcome is known is counted once, in one of
 /// `sessions`, `joins`, `rejected`, `refused` and `timed_out`;
-/// `setup_failures` counts connections that never became an input, and
+/// `setup_failures` counts connections that never became an input (those
+/// that ran out of time count in `timed_out`), and
 /// `admission` what the listener's admission decided on carriers before
 /// they became inputs.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
@@ -1621,9 +1818,9 @@ pub struct ListenerStats {
     /// Joins accepted into existing sessions, and lanes accepted into
     /// their pipes.
     pub joins: u64,
-    /// Connections never made a pipe input: a failed TLS handshake or its
-    /// timeout (also the handshake a join sent in early data waits for), a
-    /// failed HTTP or WebSocket upgrade, or the setup limit
+    /// Connections never made a pipe input: a failed TLS handshake (also the
+    /// one a join sent in early data waits for), or a failed HTTP or WebSocket
+    /// upgrade
     #[cfg_attr(
         feature = "tokio",
         doc = " ([`ListenerAdapter::count_setup_failure`](crate::adapter::ListenerAdapter::count_setup_failure)). With an admission, a carrier's"
@@ -1642,7 +1839,8 @@ pub struct ListenerStats {
     /// was stalled. An admission's decisions count in [`ListenerStats::admission`]
     /// only, and a stalled carrier closed to make room is not counted again.
     pub rejected: u64,
-    /// Inputs refused at a limit: of the listener, of its source (a
+    /// Inputs refused at a limit: of the listener, its memory budget
+    /// included, with an admission or without, of its source (a
     /// carrier refused its source slot, before any handshake), of the
     /// session (a join closed with `ZMUX_PIPE_RESOURCE_LIMIT`), new sessions
     #[cfg_attr(
@@ -1653,10 +1851,14 @@ pub struct ListenerStats {
         not(feature = "tokio"),
         doc = " during `Listener::shutdown`, or anything after `Listener::close`"
     )]
-    /// ([`HandleError::Refused`]).
+    /// ([`HandleError::Refused`]); and carriers given up after their outer
+    /// handshake, such as by dropping the future that handles them.
     pub refused: u64,
-    /// Inputs without a first record, or join, in time, and split halves
-    /// whose other half did not arrive in time ([`HandleError::TimedOut`]).
+    /// Carriers whose setup outlasted a bound of the listener: the outer
+    /// handshake (TLS, an HTTP upgrade, QUIC; with an admission in
+    /// [`AdmissionStats::handshake_failed`] instead), the carrier's or the
+    /// session's handshake, the first record, a join, or the other half of a
+    /// split carrier ([`HandleError::TimedOut`]).
     pub timed_out: u64,
     /// The most slots of [`ListenerLimits::max_pending`] held simultaneously
     /// over this listener's lifetime, including slots held by stalled carriers.
@@ -1681,19 +1883,25 @@ impl Eq for FallbackError {}
 #[derive(Debug, Clone, PartialEq, Eq)]
 #[non_exhaustive]
 pub enum HandleError {
+    /// A selected session configuration conflicts with the listener.
+    InvalidConfig(crate::InvalidConfig),
     /// The fallback failed. Its host error is available through `Error::source`.
     Fallback(FallbackError),
     /// Closed without a distinguishable reason: unknown, unauthenticated
     /// or replayed, a lane that names no pipe, or not zmux at all.
     Rejected,
+    /// The host refused the new session, or its own code failed while it was
+    /// set up. Counted as rejected.
+    HostRefused(Box<RefusalError>),
     /// At a limit: of the listener for this source, of the session (a
     /// join closed with `ZMUX_PIPE_RESOURCE_LIMIT`), or the listener closed.
     Refused,
-    /// No first record (or join) in time, or a split half whose other half
-    /// did not arrive in time.
+    /// A bound of the listener passed: for the carrier's or the session's
+    /// handshake, the first record, a join, or the other half of a split
+    /// carrier.
     TimedOut,
     /// The carrier's setup did not complete: the handshake that a join
-    /// sent in carrier early data waits for failed or timed out. Counted
+    /// sent in carrier early data waits for failed. Counted
     /// as a setup failure ([`ListenerStats::setup_failures`]) only.
     SetupFailed,
     /// The listener closed or stalled the carrier under its admission policy. Counted in
@@ -1704,7 +1912,9 @@ pub enum HandleError {
 impl std::fmt::Display for HandleError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.write_str(match self {
+            Self::InvalidConfig(error) => return error.fmt(f),
             Self::Fallback(error) => return std::fmt::Display::fmt(&error.0, f),
+            Self::HostRefused(refusal) => return refusal.fmt(f),
             Self::Rejected => "carrier rejected",
             Self::Refused => "carrier refused",
             Self::SetupFailed => "carrier setup failed",
@@ -1716,10 +1926,11 @@ impl std::fmt::Display for HandleError {
 
 impl std::error::Error for HandleError {
     fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
-        if let Self::Fallback(e) = self {
-            Some(e.0.as_ref())
-        } else {
-            None
+        match self {
+            Self::InvalidConfig(e) => Some(e),
+            Self::Fallback(e) => Some(e.0.as_ref()),
+            Self::HostRefused(refusal) => Some(refusal.as_ref()),
+            _ => None,
         }
     }
 }
@@ -1747,7 +1958,7 @@ mod tests {
     #[test]
     fn orphan_pair_expiry_is_consumed() {
         let config = ListenerConfig::default();
-        let limit = config.handshake_timeout;
+        let limit = config.limits.handshake_timeout.unwrap();
         let mut core = ListenerCore::new(config);
         let now = Instant::now();
         core.pair_expiry
@@ -1760,7 +1971,7 @@ mod tests {
     fn expiry_index_contains_only_eligible_split_halves() {
         for active in [0, 1, 128] {
             let config = ListenerConfig::default();
-            let limit = config.handshake_timeout;
+            let limit = config.limits.handshake_timeout.unwrap();
             let mut core = ListenerCore::new(config);
             let now = Instant::now();
             for i in 0..active {
@@ -1802,36 +2013,27 @@ mod tests {
     }
 
     #[test]
-    fn per_source_and_first_record_limits() {
+    fn per_source_limit() {
         let mut l = ListenerCore::new(ListenerConfig::default());
-        let now = Instant::now();
         let a = source_name("a");
         for _ in 0..8 {
             let (slot, _) = taken(l.enter(a));
-            l.open(Some(slot), Framing::ByteStream, now);
+            l.open(Some(slot), Framing::ByteStream);
         }
         assert_eq!(l.enter(a), Entered::SourceFull);
         let (slot, _) = taken(l.enter(source_name("b")));
-        l.open(Some(slot), Framing::ByteStream, now);
-        assert_eq!(
-            l.expired(now + Duration::from_millis(1999)),
-            Vec::<CarrierId>::new()
-        );
-        assert_eq!(l.expired(now + Duration::from_secs(2)).len(), 9);
-        // The carriers' slots went with them.
-        assert_eq!(l.held(a), (0, 0));
+        l.open(Some(slot), Framing::ByteStream);
+        assert_eq!(l.held(a), (9, 8));
     }
 
     /// `set_limits` validates, round-trips, bounds the next decision without
-    /// closing held carriers, and times only later carriers by a new
-    /// `first_record_timeout`.
+    /// closing held carriers.
     #[test]
     fn set_limits_applies_to_what_comes_next() {
         let mut l = ListenerCore::new(ListenerConfig::default());
-        let now = Instant::now();
         let a = source_name("a");
         let (slot, _) = taken(l.enter(a));
-        let old = l.open(Some(slot), Framing::ByteStream, now);
+        l.open(Some(slot), Framing::ByteStream);
         let mut lim = l.config().limits;
         assert_eq!(lim, ListenerLimits::default().resolved());
         lim.max_pending_per_source = 1;
@@ -1843,9 +2045,8 @@ mod tests {
         l.set_limits(lim).unwrap();
         assert_eq!(l.config().limits, lim);
         let (slot, _) = taken(l.enter(a));
-        l.open(Some(slot), Framing::ByteStream, now);
+        l.open(Some(slot), Framing::ByteStream);
         assert_eq!(l.enter(a), Entered::SourceFull);
-        assert_eq!(l.expired(now + Duration::from_secs(3600)), vec![old]);
     }
 
     #[test]
@@ -1855,14 +2056,13 @@ mod tests {
             c.limits.max_pending_per_source = 2;
             c
         });
-        let now = Instant::now();
         let (a, b) = (source_name("a"), source_name("b"));
         let (s1, _) = taken(l.enter(a));
         let (s2, _) = taken(l.enter(a));
         assert_eq!(l.enter(a), Entered::SourceFull);
-        // A slot its holder keeps does not expire with the classification.
-        l.open(None, Framing::ByteStream, now);
-        assert_eq!(l.expired(now + Duration::from_secs(60)).len(), 1);
+        // A slot its holder keeps does not end with the classification.
+        let id = l.open(None, Framing::ByteStream);
+        l.done(id);
         assert_eq!(l.held(a), (2, 2));
         l.release(s1);
         l.release(s1);
@@ -2114,7 +2314,7 @@ mod tests {
     fn garbage_is_rejected() {
         let mut l = ListenerCore::new(ListenerConfig::default());
         let now = Instant::now();
-        let id = l.open(None, Framing::ByteStream, now);
+        let id = l.open(None, Framing::ByteStream);
         assert_eq!(l.data(id, b"GET / HTTP/1.1\r\n", now), Classified::Reject);
     }
 }

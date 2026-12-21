@@ -62,7 +62,10 @@ impl WaitList {
     /// waker while it is still registered.
     pub(crate) fn register(&mut self, ticket: &mut Option<Ticket>, waker: &Waker) {
         if let Some(i) = ticket.and_then(|t| self.find(t)) {
-            self.waiters[i].1.clone_from(waker);
+            if !self.waiters[i].1.will_wake(waker) {
+                let old = std::mem::replace(&mut self.waiters[i].1, waker.clone());
+                crate::lock_scope::retire(old);
+            }
             return;
         }
         let t = Ticket::next();
@@ -74,7 +77,7 @@ impl WaitList {
     pub(crate) fn remove(&mut self, ticket: Ticket) -> bool {
         match self.find(ticket) {
             Some(i) => {
-                self.waiters.remove(i);
+                crate::lock_scope::retire(self.waiters.remove(i).unwrap().1);
                 i == 0
             }
             None => false,
@@ -226,7 +229,7 @@ pub(crate) enum List<K> {
     State,
     /// `next_event` calls.
     Events,
-    /// Pipe state changes (`Pipe::joined`).
+    /// Pipe state changes (`Pipe::wait_joined`).
     Pipes,
     /// Driver-owned carrier handshakes while waiting for join state.
     Join,
@@ -243,6 +246,7 @@ pub(crate) enum List<K> {
     Readable(K),
     /// A stream's writes and its waits for room or capacity.
     Writable(K),
+    Writer(K),
     Stopped(K),
     StreamDatagrams(K),
 }
@@ -264,14 +268,18 @@ impl<K> List<K> {
     fn of_stream(&self) -> bool {
         matches!(
             self,
-            Self::Readable(_) | Self::Writable(_) | Self::Stopped(_) | Self::StreamDatagrams(_)
+            Self::Readable(_)
+                | Self::Writable(_)
+                | Self::Writer(_)
+                | Self::Stopped(_)
+                | Self::StreamDatagrams(_)
         )
     }
 }
 
 #[cfg(all(any(feature = "tokio", feature = "blocking"), not(loom)))]
-type WriteOffers =
-    std::collections::BTreeMap<Ticket, std::sync::Arc<crate::proto::memory::BudgetWait>>;
+type WriteOffers<K> =
+    std::collections::BTreeMap<Ticket, (K, std::sync::Arc<crate::proto::memory::BudgetWait>)>;
 
 /// The blocked operations of a session, woken by the core's events. Every
 /// wait, a stream's reads and writes included, may be shared: it waits in
@@ -284,7 +292,7 @@ type WriteOffers =
 /// rare events goes again once it is empty ([`List::transient`]).
 pub(crate) struct Waiters<K> {
     #[cfg(all(any(feature = "tokio", feature = "blocking"), not(loom)))]
-    offers: Option<Box<WriteOffers>>,
+    offers: Option<Box<WriteOffers<K>>>,
     /// Keep at most four small, empty lists between repeated wakes.
     streams: HashMap<List<K>, WaitList>,
     /// The session's other lists.
@@ -348,7 +356,7 @@ impl<K: Copy + Eq + Hash> Waiters<K> {
         ticket: Ticket,
     ) -> Option<std::sync::Arc<crate::proto::memory::BudgetWait>> {
         let map = self.offers.as_mut()?;
-        let offer = map.remove(&ticket);
+        let offer = map.remove(&ticket).map(|(_, offer)| offer);
         if map.is_empty() {
             self.offers = None;
         }
@@ -357,12 +365,33 @@ impl<K: Copy + Eq + Hash> Waiters<K> {
     #[cfg(all(any(feature = "tokio", feature = "blocking"), not(loom)))]
     pub(crate) fn park_offer(
         &mut self,
+        key: K,
         ticket: Ticket,
         offer: std::sync::Arc<crate::proto::memory::BudgetWait>,
     ) {
         self.offers
             .get_or_insert_with(Box::default)
-            .insert(ticket, offer);
+            .insert(ticket, (key, offer));
+    }
+
+    pub(crate) fn writer(&self, key: K) -> Option<Ticket> {
+        self.streams
+            .get(&List::Writer(key))
+            .and_then(WaitList::first)
+    }
+
+    pub(crate) fn leave_writer(&mut self, key: K, t: Ticket, wakes: &mut WakeList) -> bool {
+        let head = self.writer(key) == Some(t);
+        self.remove(List::Writer(key), t);
+        if head {
+            if let Some(queue) = self.existing(List::Writer(key)) {
+                queue.wake_first(wakes);
+            }
+            if self.writer(key).is_none() {
+                self.wake_list(List::Writable(key), wakes);
+            }
+        }
+        head
     }
 
     /// A wait leaves `list`.
@@ -427,18 +456,28 @@ impl<K: Copy + Eq + Hash> Waiters<K> {
 
     /// The sending handle of a stream is gone; its remaining waits are woken.
     pub(crate) fn forget_send(&mut self, key: K, wakes: &mut WakeList) {
-        for l in [List::Writable(key), List::Stopped(key)] {
+        #[cfg(all(any(feature = "tokio", feature = "blocking"), not(loom)))]
+        if let Some(map) = &mut self.offers {
+            map.retain(|_, (k, _)| *k != key);
+            if map.is_empty() {
+                self.offers = None;
+            }
+        }
+        for l in [List::Writer(key), List::Writable(key), List::Stopped(key)] {
             if let Some(mut w) = self.streams.remove(&l) {
                 w.wake_all(wakes);
             }
         }
     }
 
-    pub(crate) fn readable(&mut self, key: K, wakes: &mut WakeList) {
+    pub(crate) fn wake_readable(&mut self, key: K, wakes: &mut WakeList) {
         self.wake_list(List::Readable(key), wakes);
     }
 
-    pub(crate) fn writable(&mut self, key: K, wakes: &mut WakeList) {
+    pub(crate) fn wake_writable(&mut self, key: K, wakes: &mut WakeList) {
+        if let Some(queue) = self.existing(List::Writer(key)) {
+            queue.wake_first(wakes);
+        }
         self.wake_list(List::Writable(key), wakes);
         self.wake_list(List::Stopped(key), wakes);
     }
@@ -905,7 +944,7 @@ mod tests {
         w.register(List::Writable(7), &mut ta, &wa);
         w.register(List::Writable(7), &mut tb, &wb);
         let mut wakes = WakeList::default();
-        w.writable(7, &mut wakes);
+        w.wake_writable(7, &mut wakes);
         drop(wakes);
         assert_eq!(
             (woken(&a), woken(&b)),
@@ -917,7 +956,7 @@ mod tests {
         w.register(List::Writable(7), &mut tb, &wb);
         w.remove(List::Writable(7), ta.take().unwrap());
         let mut wakes = WakeList::default();
-        w.writable(7, &mut wakes);
+        w.wake_writable(7, &mut wakes);
         drop(wakes);
         assert_eq!(
             (woken(&a), woken(&b)),
@@ -929,7 +968,6 @@ mod tests {
     }
 
     #[test]
-    // HS-54
     fn a_cancelled_done_wait_leaves() {
         let done = PipeDone::default();
         let (c, waker) = counter();

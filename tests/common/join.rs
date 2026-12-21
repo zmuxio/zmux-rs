@@ -9,10 +9,10 @@
 use std::time::Instant;
 use zmux::shaping::UnitPlan;
 
-use zmux::proto::listener::{CarrierId, Classified, Entered, ListenerCore};
-use zmux::proto::record::Framing;
-use zmux::proto::seal::join::JoinHello;
-use zmux::proto::session::{
+use zmux::__private::listener::{CarrierId, Classified, Entered, ListenerCore};
+use zmux::__private::record::Framing;
+use zmux::__private::seal::join::JoinHello;
+use zmux::__private::session::{
     ClaimedHello, ConfirmedJoin, JoinStep, OpenedHello, PeerCarrier, PeerJoin, PipeId, SessionCore,
 };
 
@@ -69,7 +69,7 @@ pub fn feed_join(
             Some(c) => c,
             None => match listener.enter(tag) {
                 Entered::Taken { slot, .. } => {
-                    let id = listener.open(Some(slot), BS, now);
+                    let id = listener.open(Some(slot), BS);
                     st.carrier = Some(id);
                     id
                 }
@@ -93,7 +93,7 @@ pub fn feed_join(
     }
     let carrier = PeerCarrier {
         setup: None,
-        sources: zmux::CarrierHalfSources::default(),
+        sources: zmux::adapter::CarrierHalfSources::default(),
         inbound: Some(BS),
         outbound: Some(BS),
         looped: false,
@@ -154,7 +154,12 @@ pub fn feed_join(
         }
     }
     let join = st.join.take().expect("held above");
-    fed.joined = match session.confirm_join(*join, &carrier, now) {
+    fed.joined = match session.confirm_join(
+        *join,
+        &carrier,
+        &zmux::__private::session::CarrierPayment::default(),
+        now,
+    ) {
         ConfirmedJoin::Attached { pipe, .. } => {
             let rest = std::mem::take(&mut st.buf);
             session.receive(pipe, &rest, now);

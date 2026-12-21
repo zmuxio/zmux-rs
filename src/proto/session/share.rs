@@ -10,7 +10,7 @@ impl SessionCore {
     /// Room for new data on a stream direction, within its own limit, its
     /// fair share and the session buffer (with the 64 KiB floor).
     pub(super) fn send_room(&self, key: StreamKey) -> u64 {
-        self.streams.send_room(key, self.config.send_buffer)
+        self.streams.send_room(key, self.config.windows.send_buffer)
     }
 
     /// Looks at the entries that may have room: those of the writers whose

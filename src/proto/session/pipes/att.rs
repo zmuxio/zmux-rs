@@ -61,6 +61,20 @@ enum PeerAttachment {
     Ended,
 }
 
+/// The counter samples of the physical carrier a pipe sends on, for the loss in
+/// the session's reports.
+#[cfg(all(any(feature = "tokio", feature = "blocking"), not(loom)))]
+#[derive(Debug)]
+pub(crate) struct CarrierCounters {
+    pub(crate) cache: std::sync::Weak<crate::driver::carrier_stats::Cache>,
+    /// The carrier's identity in its samples.
+    pub(crate) carrier: super::super::CarrierConnId,
+    /// The cache's publication number when its sample was last compared.
+    pub(crate) examined: Option<u32>,
+    /// When acknowledged bytes ask for the next sample.
+    pub(crate) sample_due: Instant,
+}
+
 /// The multipath part of an attachment: its fate group, join and failure
 /// state, the `PIPE_ABANDON` exchange and the tier settings.
 #[derive(Debug)]
@@ -79,7 +93,7 @@ struct AttMp {
     replica_domain: Option<std::num::NonZeroU64>,
     physical_connection: Option<Box<super::super::CarrierConnId>>,
     #[cfg(all(any(feature = "tokio", feature = "blocking"), not(loom)))]
-    loss_cache: Option<std::sync::Weak<crate::driver::carrier_stats::Cache>>,
+    counters: Option<Box<CarrierCounters>>,
     /// A peer ID used without attachment state (refused join, or abandoned
     /// before it was seen): only its `PIPE_ABANDON` is kept, while the ID is
     /// in the replay window.
@@ -147,7 +161,7 @@ impl AttMp {
             replica_domain: None,
             physical_connection: None,
             #[cfg(all(any(feature = "tokio", feature = "blocking"), not(loom)))]
-            loss_cache: None,
+            counters: None,
             unattached: false,
             joined: false,
             peer: PeerAttachment::Attached,
@@ -484,28 +498,19 @@ impl Attachment {
     }
 
     #[cfg(all(any(feature = "tokio", feature = "blocking"), not(loom)))]
-    pub(crate) fn set_loss_cache(
-        &mut self,
-        cache: std::sync::Weak<crate::driver::carrier_stats::Cache>,
-    ) {
-        self.mp_mut().loss_cache = Some(cache);
+    pub(crate) fn set_counters(&mut self, counters: CarrierCounters) {
+        self.mp_mut().counters = Some(Box::new(counters));
+    }
+
+    /// The counter samples of the physical carrier this endpoint sends on.
+    #[cfg(all(any(feature = "tokio", feature = "blocking"), not(loom)))]
+    pub(crate) fn counters(&self) -> Option<&CarrierCounters> {
+        self.mp().counters.as_deref()
     }
 
     #[cfg(all(any(feature = "tokio", feature = "blocking"), not(loom)))]
-    pub(in crate::proto::session) fn compatible_loss(
-        &self,
-        delivery: super::super::AckDelivery,
-    ) -> Option<(super::super::CarrierConnId, super::super::CarrierLoss)> {
-        let binding = self
-            .physical_connection()
-            .filter(|connection| connection.is_verified())?;
-        let cache = self.mp().loss_cache.as_ref()?.upgrade()?;
-        let loss = cache.loss(delivery.end)?;
-        (loss.since == delivery.start
-            && loss.at == delivery.end
-            && loss.lost <= loss.sent
-            && loss.sent <= crate::proto::varint::MAX)
-            .then_some((binding.clone(), loss))
+    pub(crate) fn counters_mut(&mut self) -> Option<&mut CarrierCounters> {
+        self.mp.as_deref_mut()?.counters.as_deref_mut()
     }
 
     pub(crate) fn replica_domain(&self) -> Option<std::num::NonZeroU64> {
@@ -705,6 +710,10 @@ impl Attachment {
     }
 
     /// Keeps the options the application adds the pipe with.
+    pub(crate) fn options_mut(&mut self) -> &mut crate::PipeOptions {
+        self.mp_mut().options.get_or_insert_default()
+    }
+
     pub(crate) fn set_options(&mut self, options: &crate::proto::session::PipeOptions) {
         self.mp_mut().options = Some(Box::new(options.clone()));
     }
@@ -758,7 +767,7 @@ impl Attachment {
         let on_self = self
             .out
             .as_ref()
-            .is_some_and(|o| o.is_live() && o.writable());
+            .is_some_and(|o| o.is_live() && o.is_writable());
         let m = self.mp_mut();
         if m.abandon_code.is_none() {
             m.abandon_code = Some(0);
@@ -883,6 +892,23 @@ impl Attachment {
         self.mp().abandon_code.is_some() && self.mp().abandon_acked
     }
 
+    /// Whether the peer has the attachment and receives on it, so that a
+    /// report can name its outbound pipe.
+    #[cfg(all(any(feature = "tokio", feature = "blocking"), not(loom)))]
+    pub(crate) fn reportable(&self) -> bool {
+        let m = self.mp();
+        !m.failed
+            && !m.unattached
+            && !m.abandon_sent
+            && m.abandon_received.is_none()
+            && self.out.as_ref().is_some_and(|out| {
+                matches!(
+                    out.state(),
+                    OutState::Active | OutState::Suspect | OutState::Draining
+                )
+            })
+    }
+
     /// The abandon exchange of the attachment started, by either end.
     pub(crate) fn abandoning(&self) -> bool {
         self.mp().abandon_code.is_some() || self.mp().abandon_received.is_some()
@@ -916,7 +942,7 @@ impl Attachment {
         self.mp().tier.standby().0
     }
 
-    /// Whether the attachment is held (MULTIPATH Section 9.1): either end
+    /// Whether the attachment is held: either end
     /// holds it, and both directions carry only keep-alive frames.
     #[inline]
     pub(crate) fn held(&self) -> bool {
@@ -924,7 +950,7 @@ impl Attachment {
     }
 
     /// Whether the outbound pipe is live and serves the session: live and
-    /// not held (MULTIPATH Section 8.5).
+    /// not held.
     #[inline]
     pub(crate) fn out_serving(&self) -> bool {
         self.out_live() && !self.held()

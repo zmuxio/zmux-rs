@@ -99,18 +99,26 @@ impl AsyncWrite for End {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn write_through_on_a_message_carrier() {
     let (a, b) = pair();
-    let server =
-        tokio::spawn(
-            async move { Session::accept(PipeIo::new(b).records(), Config::default()).await },
-        );
-    let client = Session::connect(PipeIo::new(a).records(), Config::default())
+    let server = tokio::spawn(async move {
+        Session::start(
+            PipeIo::new(b).records(),
+            zmux::Role::Server,
+            Config::default(),
+        )
         .await
-        .unwrap();
+    });
+    let client = Session::start(
+        PipeIo::new(a).records(),
+        zmux::Role::Client,
+        Config::default(),
+    )
+    .await
+    .unwrap();
     let server = server.await.unwrap().unwrap();
     let data: Vec<u8> = (0..4 << 20).map(|i: u32| (i * 7) as u8).collect();
     let expect = data.clone();
     let writer = tokio::spawn(async move {
-        let (mut send, _r) = client.open_bi().await.unwrap();
+        let (mut send, _r) = client.open_bi(None).await.unwrap();
         // Writes of many records each: every write-through takes whole
         // messages past its budget.
         for c in data.chunks(256 * 1024) {
@@ -122,7 +130,7 @@ async fn write_through_on_a_message_carrier() {
     let (_s, mut recv) = server.accept_bi().await.unwrap();
     let got = recv.read_to_end(8 << 20).await.unwrap();
     assert_eq!(got, expect);
-    writer.await.unwrap().close().await;
+    writer.await.unwrap().close(zmux::VarInt::ZERO, b"").await;
 }
 
 /// A writer that takes batches of messages, counting its calls.
@@ -191,12 +199,19 @@ async fn a_batch_of_messages_is_one_write_call() {
         };
         let io = PipeIo::from_chunk_halves(a, writer).records();
         let server = tokio::spawn(async move {
-            Session::accept(PipeIo::new(b).records(), Config::default()).await
+            Session::start(
+                PipeIo::new(b).records(),
+                zmux::Role::Server,
+                Config::default(),
+            )
+            .await
         });
-        let client = Session::connect(io, Config::default()).await.unwrap();
+        let client = Session::start(io, zmux::Role::Client, Config::default())
+            .await
+            .unwrap();
         let server = server.await.unwrap().unwrap();
         let data = vec![9u8; 1 << 20];
-        let (mut send, _r) = client.open_bi().await.unwrap();
+        let (mut send, _r) = client.open_bi(None).await.unwrap();
         let expect = data.clone();
         let w = tokio::spawn(async move {
             send.write_all(&data).await.unwrap();
@@ -214,7 +229,7 @@ async fn a_batch_of_messages_is_one_write_call() {
                 "no call held several messages: {calls:?}"
             );
         }
-        client.close().await;
+        client.close(zmux::VarInt::ZERO, b"").await;
     })
     .await
     .unwrap();
@@ -247,16 +262,21 @@ async fn split_stream_messages_settle_from_the_carrier_batch_receipt() {
         .records()
         .with_write_overhead(7);
     let (client, server) = tokio::join!(
-        Session::connect(io, Config::default()),
-        Session::accept(PipeIo::new(b).records(), Config::default())
+        Session::start(io, zmux::Role::Client, Config::default()),
+        Session::start(
+            PipeIo::new(b).records(),
+            zmux::Role::Server,
+            Config::default()
+        )
     );
     let (client, server) = (client.unwrap(), server.unwrap());
-    let (mut send, _recv) = client.open_bi().await.unwrap();
+    let (mut send, _recv) = client.open_bi(None).await.unwrap();
     send.write_all(b"x").await.unwrap();
     let (_send, mut recv) = server.accept_bi().await.unwrap();
     assert_eq!(recv.read(&mut [0; 1]).await.unwrap(), Some(1));
     calls.lock().unwrap().clear();
     client
+        .shaping()
         .set_shaper(
             Some(Arc::new(|_: &ShapedPipe| {
                 Some(Box::new(Cut) as Box<dyn Shaper>)
@@ -269,7 +289,7 @@ async fn split_stream_messages_settle_from_the_carrier_batch_receipt() {
     let mut got = vec![0; 6000];
     recv.read_exact(&mut got).await.unwrap();
     assert_eq!(got, data);
-    let stats = client.shaping_stats();
+    let stats = client.shaping().stats();
     let messages = calls.lock().unwrap().clone();
     assert_eq!(messages, [2]);
     assert_eq!(stats.record_splits, 1);
@@ -316,7 +336,7 @@ async fn frozen_message_cover_after_the_carrier_takes_the_prefix() {
         let mut client_io = PipeIo::from_chunk_halves(a, writer).records();
         let mut server_io = PipeIo::new(b).records();
         if sealed {
-            use zmux::proto::seal::{Opener, Sealer, aes_256_gcm};
+            use zmux::__private::seal::{Opener, Sealer, aes_256_gcm};
             let protect = |io: PipeIo, send: u8, recv: u8| {
                 io.seal_records(
                     Sealer::new(aes_256_gcm(), vec![send; 32]),
@@ -327,16 +347,17 @@ async fn frozen_message_cover_after_the_carrier_takes_the_prefix() {
             server_io = protect(server_io, 2, 1);
         }
         let (client, server) = tokio::join!(
-            Session::connect(client_io, Config::default()),
-            Session::accept(server_io, Config::default())
+            Session::start(client_io, zmux::Role::Client, Config::default()),
+            Session::start(server_io, zmux::Role::Server, Config::default())
         );
         let (client, server) = (client.unwrap(), server.unwrap());
-        let (mut send, _r) = client.open_bi().await.unwrap();
+        let (mut send, _r) = client.open_bi(None).await.unwrap();
         send.write_all(b"x").await.unwrap();
         let (_s, mut recv) = server.accept_bi().await.unwrap();
         recv.read_exact(&mut [0; 1]).await.unwrap();
         calls.lock().unwrap().clear();
         client
+            .shaping()
             .set_shaper(
                 Some(Arc::new(|_: &ShapedPipe| {
                     Some(Box::new(Delayed) as Box<dyn Shaper>)
@@ -354,7 +375,7 @@ async fn frozen_message_cover_after_the_carrier_takes_the_prefix() {
         let n = recv.read(&mut got).await.unwrap().unwrap();
         assert!(n > 0 && n < got.len());
         assert_eq!(*calls.lock().unwrap(), [1]);
-        let frozen = client.shaping_stats();
+        let frozen = client.shaping().stats();
         assert_eq!(
             (
                 budgets::consumed(&frozen, "cover"),
@@ -364,12 +385,12 @@ async fn frozen_message_cover_after_the_carrier_takes_the_prefix() {
         );
         assert!(budgets::reading(&frozen, "ongoing").reserved_bytes >= 10);
         if replace {
-            client.set_shaper(None, None).unwrap();
+            client.shaping().set_shaper(None, None).unwrap();
         } else {
-            let mut limits = client.shaping_limits();
+            let mut limits = client.shaping().limits();
             limits.max_added_delay = Some(Duration::ZERO);
             budgets::local_window(&mut limits, 10, 0, 100);
-            client.set_shaping_limits(limits).unwrap();
+            client.shaping().set_limits(limits).unwrap();
         }
         recv.read_exact(&mut got[n..]).await.unwrap();
         assert_eq!(got, [9; 200]);
@@ -377,7 +398,7 @@ async fn frozen_message_cover_after_the_carrier_takes_the_prefix() {
             &*calls.lock().unwrap(),
             if replace { &[1, 1][..] } else { &[1, 1, 1][..] }
         );
-        let final_stats = client.shaping_stats();
+        let final_stats = client.shaping().stats();
         assert_eq!(
             (
                 budgets::consumed(&final_stats, "cover"),

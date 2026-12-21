@@ -30,8 +30,8 @@ mod mp_net;
 
 use basics::{Rng, seeds};
 use mp_net::{A, B, MpNet};
-use zmux::proto::frame::Dir;
-use zmux::proto::session::{
+use zmux::__private::frame::Dir;
+use zmux::__private::session::{
     Config, CoreEvent, InboundState, OutboundState, PipeAuth, PipeHalf, PipeId, PipeOptions,
     StreamKey,
 };
@@ -53,10 +53,14 @@ type Net = MpNet<(), Seen>;
 
 fn config() -> Config {
     let mut c = Config::default();
-    c.session_policy.limits.steady_attachments = 4;
-    c.pipe_auth = PipeAuth::psk(*b"0123456789abcdef0123456789abcdef").with_end_to_end();
-    c.max_idle_timeout = Some(Duration::from_secs(60));
-    c.liveness.suspect_floor = Duration::from_millis(100);
+    c.multipath.steady_attachments = 4;
+    c.multipath.pipe_auth = PipeAuth {
+        psk: Some(zmux::JoinSecret::new(*b"0123456789abcdef0123456789abcdef")),
+        end_to_end: true,
+        ..Default::default()
+    };
+    c.timeouts.max_idle_timeout = Some(Duration::from_secs(60));
+    c.scheduling.liveness.suspect_floor = Duration::from_millis(100);
     c
 }
 

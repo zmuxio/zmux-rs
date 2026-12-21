@@ -77,6 +77,9 @@ mod contracts;
 use contracts::fixture;
 
 #[cfg(all(any(feature = "tokio", feature = "blocking"), not(loom)))]
+#[cfg(all(any(feature = "tokio", feature = "blocking"), not(loom)))]
+pub(crate) mod bootstrap;
+#[cfg(all(any(feature = "tokio", feature = "blocking"), not(loom)))]
 pub(crate) mod capacity_change;
 #[cfg(all(any(feature = "tokio", feature = "blocking"), not(loom)))]
 pub(crate) mod carrier_stats;
@@ -110,8 +113,6 @@ mod loom;
 pub(crate) mod packet;
 #[cfg(all(feature = "tokio", not(loom)))]
 mod precise;
-#[cfg(all(any(feature = "tokio", feature = "blocking"), not(loom)))]
-pub(crate) mod present;
 #[cfg(all(any(feature = "tokio", feature = "blocking"), not(loom)))]
 pub(crate) mod resources;
 #[cfg(all(any(feature = "tokio", feature = "blocking"), not(loom)))]
@@ -226,27 +227,6 @@ fn sealed_failure(f: crate::proto::seal::SealedFailure) -> std::io::Error {
     }
 }
 
-/// The end of listener setup, or no deadline when it exceeds the clock range.
-#[cfg(all(feature = "tokio", not(loom)))]
-#[doc(hidden)]
-#[must_use]
-pub fn handshake_deadline(
-    start: std::time::Instant,
-    limit: std::time::Duration,
-) -> Option<std::time::Instant> {
-    start.checked_add(limit)
-}
-
-/// Compatibility helper for standalone adapters with a Tokio deadline.
-/// An owned protocol wait uses the listener's or session's clock directly.
-#[cfg(all(feature = "tokio", not(loom)))]
-#[doc(hidden)]
-pub async fn wait_deadline(end: Option<::tokio::time::Instant>) {
-    crate::ClockDomain::default()
-        .sleep_until(end.map(::tokio::time::Instant::into_std))
-        .await;
-}
-
 /// The room of one read of a handshake (a join's, a transform's) on either
 /// driver: a whole unit of a message carrier fits, and on a byte stream a
 /// length-prefixed unit with room to spare.
@@ -352,40 +332,16 @@ impl fmt::Display for StreamId {
 
 pub use crate::proto::session::PipeDirection;
 
-/// What a dial is for: the halves the carrier provides. The argument of a
-#[cfg_attr(feature = "tokio", doc = " [`Dial`](crate::Dial) function.")]
-#[cfg_attr(not(feature = "tokio"), doc = " `Dial` function.")]
-#[derive(Debug, Clone, PartialEq, Eq)]
-#[non_exhaustive]
-pub struct DialRequest {
-    /// The halves the carrier provides.
-    pub direction: PipeDirection,
-    /// Set when the dial was called through the session's redial hook.
-    pub redial: Option<crate::RedialAttempt>,
-}
-
-impl DialRequest {
-    /// A request for a carrier with both halves (a rejoin, a pool's dial).
-    #[must_use]
-    pub fn bidi() -> Self {
-        Self::new(PipeDirection::Bidi)
-    }
-
-    /// A request for a carrier of `direction`.
-    #[must_use]
-    pub fn new(direction: PipeDirection) -> Self {
-        Self {
-            direction,
-            redial: None,
-        }
-    }
-}
+#[cfg(all(any(feature = "tokio", feature = "blocking"), not(loom)))]
+mod dial_request;
+#[cfg(all(any(feature = "tokio", feature = "blocking"), not(loom)))]
+pub use dial_request::DialRequest;
 
 /// A session with role auto: its role depends on the peer, so it cannot
 /// send early data; without a listener it may become the accepting side,
 /// which cannot resume.
 pub(crate) fn check_peer(config: &crate::Config) -> Result<(), crate::ConnectError> {
-    if config.resume_timeout.is_some() {
+    if config.multipath.resume_timeout.is_some() {
         return Err(crate::ConnectError::InvalidConfig(
             crate::InvalidConfig::new(
                 "resume_timeout",
@@ -496,4 +452,16 @@ pub(crate) fn check_accept(config: &crate::Config) -> Result<(), crate::ConnectE
         ));
     }
     Ok(())
+}
+
+fn start_role(config: &crate::Config, role: Role) -> Result<Option<Role>, crate::ConnectError> {
+    match role {
+        Role::Client => {}
+        Role::Server => check_accept(config)?,
+        Role::Auto => {
+            check_peer(config)?;
+            return Ok(None);
+        }
+    }
+    Ok(Some(role))
 }

@@ -1,6 +1,7 @@
 //! Ownership of a listener admission. A `Slot` is a lookup key in `ListenerCore`.
 //! Only Reservation owns the right to return it. Neither Reservation nor Setup is Clone.
 use std::sync::{Arc, Weak};
+use std::time::{Duration, Instant};
 
 use super::attachment::Attachment;
 use crate::proto::listener::{
@@ -61,8 +62,9 @@ pub(super) fn update_listener_limits<S>(
     Ok(account.trim_to(limits.max_suspended))
 }
 
-/// A native listener critical section. Like the session lock, this marks the
-/// lock scope until the underlying guard has been released.
+/// A native critical section of a listener or of one carrier's setup. Like
+/// the session lock, this marks the lock scope until the underlying guard
+/// has been released: no host code runs inside.
 pub(super) struct ListenerLock<'a, T> {
     guard: std::sync::MutexGuard<'a, T>,
     #[cfg(debug_assertions)]
@@ -236,6 +238,24 @@ impl<O: Owner> Owner for &mut O {
     fn authority(&mut self) -> &mut Authority<Self::Table> {
         (**self).authority()
     }
+}
+
+/// When the stall of a carrier refused at `refused` ends, whatever the host
+/// still does about it: a Join (Profile 2) after the listener's join
+/// timeout, any other carrier after the handshake timeout, at most the
+/// listener's longest stall.
+pub(super) fn stall_end(
+    refused: Instant,
+    info: &crate::RejectInfo,
+    join: Duration,
+    handshake: Option<Duration>,
+    most: Duration,
+) -> Option<Instant> {
+    refused.checked_add(if info.profile == Some(2) {
+        join
+    } else {
+        handshake.map_or(most, |t| t.min(most))
+    })
 }
 
 /// The listener's cleanup worker owns this carrier and reservation together.
@@ -690,7 +710,7 @@ impl<T: SlotTable> Drop for Authority<T> {
 
 /// Observe cancellation before polling the next pre-handoff setup step. A
 /// synchronous publication that completes in that poll wins irrevocably.
-pub(crate) async fn while_open<T>(stop: impl Future, work: impl Future<Output = T>) -> Option<T> {
+pub async fn while_open<T>(stop: impl Future, work: impl Future<Output = T>) -> Option<T> {
     let mut stop = std::pin::pin!(stop);
     let mut work = std::pin::pin!(work);
     std::future::poll_fn(|cx| {
@@ -787,6 +807,12 @@ impl<S> Drop for SessionRegistration<S> {
 
 pub(super) struct Sessions<D: super::handle::Driver>(Arc<SessionMap<super::handle::Shared<D>>>);
 
+impl<D: super::handle::Driver> Clone for Sessions<D> {
+    fn clone(&self) -> Self {
+        Self(self.0.clone())
+    }
+}
+
 impl<D: super::handle::Driver> Default for Sessions<D> {
     fn default() -> Self {
         Self(Arc::default())
@@ -830,6 +856,15 @@ impl<D: super::handle::Driver> Sessions<D> {
             .ok_or(crate::HandleError::Rejected)
     }
 
+    /// Whether the session left its establishment.
+    pub(super) fn published(&self, id: crate::SessionId) -> bool {
+        self.0
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .get(&id)
+            .is_some_and(|(_, owner)| *owner != SessionOwner::Establishing)
+    }
+
     pub(super) fn accept(&self, id: crate::SessionId) {
         // A session already queued may have ended before the application took it.
         self.mark(id, SessionOwner::Accepted);
@@ -843,6 +878,24 @@ impl<D: super::handle::Driver> Sessions<D> {
             .filter(|v| v.1 == owner)
             .map(|v| v.0.clone())
             .collect()
+    }
+
+    /// Capture under the listener lock, then close and notify the host outside it.
+    pub(super) fn close_unaccepted(
+        &self,
+        queued: std::collections::VecDeque<super::bootstrap::Queued<super::handle::Session<D>>>,
+        core: &ListenerCore,
+    ) -> impl FnOnce() + use<D> {
+        let establishing = self.establishing();
+        let reason = core.shutdown_reason();
+        move || {
+            for session in establishing {
+                session.close_unaccepted(reason.clone());
+            }
+            for entry in queued {
+                entry.session.shared().close_unaccepted(reason.clone());
+            }
+        }
     }
 
     pub(super) fn establishing(&self) -> Vec<Arc<super::handle::Shared<D>>> {
@@ -861,42 +914,52 @@ impl<D: super::handle::Driver> Sessions<D> {
     }
 }
 
-/// A refusal before a session could be charged: announce no usable credit.
-/// A message carrier supplies its own record delimiter.
-pub(super) fn bootstrap_refusal_record(
+/// No grant is needed for a carrier that ends immediately after its parameters.
+pub(super) fn bootstrap_refusal_records(
     framing: crate::proto::record::Framing,
-    out: &mut [u8; 128],
-) -> &[u8] {
+    close: &crate::proto::setup::Close,
+    config: &crate::Config,
+    secure: bool,
+) -> Vec<Vec<u8>> {
     use crate::proto::frame::{ConnectionClose, Frame, QxTransportParameters};
-    use crate::proto::params::{RoleParameter, TransportParameters};
     use crate::proto::record::{Framing, RecordBuilder};
+    use crate::proto::session::{clip_reason, random_key};
+    use crate::proto::setup::Close;
 
-    let mut block = [0; 16];
-    let parameters = TransportParameters {
-        zmux_role: Some(RoleParameter::Responder),
-        zmux_family: true,
-        ..TransportParameters::default()
-    };
-    let n = parameters
+    let mut parameters = config.transport_parameters(None, random_key(), random_key());
+    if secure && let Some(mp) = parameters.zmux_multipath.as_mut() {
+        mp.secret_flags = crate::proto::keys::secret_flags::EXPORTER;
+    }
+    let mut block = vec![0; parameters.encoded_len(None)];
+    parameters
         .encode(None, &mut block)
-        .expect("refusal parameters fit");
-    let mut record = RecordBuilder::new(out, 126).expect("refusal record fits");
-    let parameters = Frame::TransportParameters(QxTransportParameters::from_block(&block[..n]));
-    let refusal = Frame::ConnectionClose(ConnectionClose {
-        application: false,
-        error_code: crate::proto::TransportErrorCode::CONNECTION_REFUSED.0,
-        frame_type: 0,
-        reason: b"memory budget",
-    });
-    record.push(&parameters).expect("refusal parameters fit");
-    record.push(&refusal).expect("refusal close fits");
-    let len = record.finish().expect("valid refusal record");
-    let start = if framing == Framing::Records {
-        len - parameters.encoded_len() - refusal.encoded_len()
-    } else {
-        0
+        .expect("sized parameters");
+    let (application, error_code, reason) = match close {
+        Close::Transport(code, reason) => (false, code.0, clip_reason(reason)),
+        Close::Application(code, reason) => (true, code.into_inner(), clip_reason(reason)),
     };
-    &out[start..len]
+    let parameters = Frame::TransportParameters(QxTransportParameters::from_block(&block));
+    let refusal = Frame::ConnectionClose(ConnectionClose {
+        application,
+        error_code,
+        frame_type: 0,
+        reason,
+    });
+    [parameters, refusal]
+        .iter()
+        .map(|frame| {
+            let frames = frame.encoded_len();
+            let mut out = vec![0; frames + 8];
+            let mut record = RecordBuilder::new(&mut out, frames).expect("refusal record fits");
+            record.push(frame).expect("sized frame");
+            let len = record.finish().expect("valid refusal record");
+            out.truncate(len);
+            if framing == Framing::Records {
+                out.drain(..len - frames);
+            }
+            out
+        })
+        .collect()
 }
 
 #[cfg(all(test, feature = "tokio"))]
@@ -930,7 +993,6 @@ mod tests {
     }
 
     #[test]
-    // HS-04, HS-43
     fn every_handoff_checks_stop_and_both_withdrawals_at_commit() {
         for fate in [
             Fate::Publish,

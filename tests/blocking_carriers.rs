@@ -19,7 +19,8 @@ use std::sync::{Arc, Condvar, Mutex, mpsc};
 use std::thread;
 use std::time::{Duration, Instant};
 
-use zmux::blocking::{Listener, PipeHint, PipeIo, Session, WaitError};
+use zmux::blocking::adapter::PipeHint;
+use zmux::blocking::{Listener, PipeIo, Session, WaitError};
 use zmux::{
     ClockDomain, Config, ConnectError, HandleError, ListenerConfig, MonotonicClock, PipeAuth,
     PipeError, PipeId, PipeOptions, SessionEvent, SessionState, VarInt,
@@ -52,8 +53,12 @@ fn tcp_pair() -> (TcpStream, TcpStream) {
 
 fn multipath() -> Config {
     let mut c = Config::default();
-    c.session_policy.limits.steady_attachments = 4;
-    c.pipe_auth = PipeAuth::psk(PSK).with_end_to_end();
+    c.multipath.steady_attachments = 4;
+    c.multipath.pipe_auth = PipeAuth {
+        psk: Some(zmux::JoinSecret::new(PSK)),
+        end_to_end: true,
+        ..Default::default()
+    };
     c
 }
 
@@ -255,15 +260,15 @@ fn connect_and_accept_release_a_failed_carrier_once() {
     watchdog(30, "connect and accept", || {
         type Start = fn(PipeIo, Config) -> Result<Session, WaitError<ConnectError>>;
         let starts: [(&str, Start); 2] = [
-            ("connect", |p, c| Session::connect(p, c)),
-            ("accept", |p, c| Session::accept(p, c)),
+            ("connect", |p, c| Session::start(p, zmux::Role::Client, c)),
+            ("accept", |p, c| Session::start(p, zmux::Role::Server, c)),
         ];
         for (name, start) in starts {
             // An invalid configuration: refused before anything runs.
             let (a, _b) = tcp_pair();
             let (io, c) = counted(a);
             let mut bad = Config::default();
-            bad.session_policy.limits.steady_attachments = 0;
+            bad.multipath.steady_attachments = 0;
             assert!(matches!(
                 start(io, bad),
                 Err(WaitError::Failed(ConnectError::InvalidConfig(_)))
@@ -285,7 +290,7 @@ fn connect_and_accept_release_a_failed_carrier_once() {
             let (a, _b) = tcp_pair();
             let (io, c) = counted(a);
             let mut quick = Config::default();
-            quick.handshake_timeout = Some(Duration::from_millis(100));
+            quick.timeouts.handshake_timeout = Some(Duration::from_millis(100));
             assert!(start(io, quick).is_err());
             released(&c, &format!("{name}: handshake timeout"));
         }
@@ -309,8 +314,11 @@ fn add_pipe_releases_a_failed_carrier_once() {
     watchdog(30, "add_pipe", || {
         // Without multipath: refused at once.
         let (a, b) = tcp_pair();
-        let server = thread::spawn(move || Session::accept(PipeIo::from_tcp(b), Config::default()));
-        let client = Session::connect(PipeIo::from_tcp(a), Config::default()).unwrap();
+        let server = thread::spawn(move || {
+            Session::start(PipeIo::from_tcp(b), zmux::Role::Server, Config::default())
+        });
+        let client =
+            Session::start(PipeIo::from_tcp(a), zmux::Role::Client, Config::default()).unwrap();
         let _server = server.join().unwrap().unwrap();
         let (x, _y) = tcp_pair();
         let (io, c) = counted(x);
@@ -319,13 +327,17 @@ fn add_pipe_releases_a_failed_carrier_once() {
             Some(WaitError::Failed(zmux::ChangeError::NotNegotiated))
         ));
         released(&c, "add_pipe without multipath");
-        client.close();
+        client.close(VarInt::ZERO, b"");
         // A multipath session on a listener.
         let mut quick = multipath();
-        quick.join_timeout = Duration::from_millis(300);
+        quick.timeouts.join_timeout = Duration::from_millis(300);
         let (l, addr) = listening(multipath());
-        let client =
-            Session::connect(PipeIo::from_tcp(TcpStream::connect(addr).unwrap()), quick).unwrap();
+        let client = Session::start(
+            PipeIo::from_tcp(TcpStream::connect(addr).unwrap()),
+            zmux::Role::Client,
+            quick,
+        )
+        .unwrap();
         let _server = l
             .accept_timeout(Duration::from_secs(5))
             .ok()
@@ -362,13 +374,13 @@ fn add_pipe_releases_a_failed_carrier_once() {
             .map(|p| p.pipe)
             .collect();
         assert_eq!(live, [PipeId::new(0)]);
-        client.close();
+        client.close(VarInt::ZERO, b"");
         l.close();
     });
 }
 
 /// Holds the flush of the listener's Join reply: the second, after the
-/// parameters every new carrier gets first (SPEC.md Section 13.2 rule 7).
+/// parameters every new carrier gets first.
 struct ReplyWriter {
     buffered: io::BufWriter<TcpStream>,
     flushes: usize,
@@ -392,16 +404,15 @@ impl Write for ReplyWriter {
 }
 
 #[test]
-// HS-04
 fn authenticated_refusal_returns_before_reply_flush() {
     watchdog(10, "authenticated refusal", || {
         let mut config = multipath();
-        config.session_policy.limits.steady_attachments = 2;
-        config.session_policy.limits.join_headroom = 0;
+        config.multipath.steady_attachments = 2;
+        config.multipath.join_headroom = 0;
         let (listener, addr) = listening(config);
         let dial = || PipeIo::from_tcp(TcpStream::connect(addr).unwrap());
         let config = multipath();
-        let client = Session::connect(dial(), config).unwrap();
+        let client = Session::start(dial(), zmux::Role::Client, config).unwrap();
         let _server = listener.accept().unwrap();
         let (local, peer) = tcp_pair();
         let joined = {
@@ -434,7 +445,7 @@ fn authenticated_refusal_returns_before_reply_flush() {
             result.send(l.handle_pipe(io, PipeHint::default())).unwrap();
         });
         let refused = client
-            .test_begin_join(PipeIo::from_tcp(near), PipeOptions::default())
+            .test_begin_join(PipeIo::from_tcp(near), &PipeOptions::default())
             .unwrap();
         flushing.recv_timeout(Duration::from_secs(3)).unwrap();
         assert_eq!(
@@ -471,7 +482,7 @@ fn authenticated_refusal_returns_before_reply_flush() {
         assert!(!probe());
         release.send(()).unwrap();
         assert!(matches!(
-            refused.joined(),
+            refused.wait_joined(),
             Err(WaitError::Failed(PipeError::Failed(
                 zmux::PipeFailure::JoinRefused
             )))
@@ -507,8 +518,9 @@ fn pipe_closed_waits_for_the_blocking_reader() {
     }
     watchdog(10, "pipe reader cleanup", || {
         let (listener, addr) = listening(multipath());
-        let client = Session::connect(
+        let client = Session::start(
             PipeIo::from_tcp(TcpStream::connect(addr).unwrap()),
+            zmux::Role::Client,
             multipath(),
         )
         .unwrap();
@@ -550,9 +562,7 @@ fn a_listener_releases_a_failed_carrier_once() {
     watchdog(30, "listener", || {
         let mut limits = ListenerConfig::default();
         limits.limits.first_record_timeout = Duration::from_millis(100);
-        let mut config = Config::default();
-        config.handshake_timeout = Some(Duration::from_millis(200));
-        let l = Listener::new(config, limits, None).unwrap();
+        let l = Listener::new(Config::default(), limits, None).unwrap();
         // Not zmux.
         let (a, mut b) = tcp_pair();
         b.write_all(&[0xff; 64]).unwrap();
@@ -575,9 +585,9 @@ fn a_listener_releases_a_failed_carrier_once() {
         let (io, c) = counted(a);
         let client = thread::spawn(move || {
             let mut quick = Config::default();
-            quick.handshake_timeout = Some(Duration::from_millis(50));
+            quick.timeouts.handshake_timeout = Some(Duration::from_millis(50));
             // The client gives up first and closes; the listener's session fails.
-            let _ = Session::connect(PipeIo::from_tcp(b), quick);
+            let _ = Session::start(PipeIo::from_tcp(b), zmux::Role::Client, quick);
         });
         let r = l.handle_pipe(io, PipeHint::default());
         client.join().unwrap();
@@ -605,7 +615,7 @@ fn a_listener_releases_a_failed_carrier_once() {
 fn a_later_reject_policy_ends_with_the_listener() {
     watchdog(30, "later reject", || {
         let mut limits = ListenerConfig::default();
-        limits.handshake_timeout = Duration::from_secs(30);
+        limits.limits.handshake_timeout = Some(Duration::from_secs(30));
         let (entered, pending) = mpsc::channel();
         let hold = Arc::new(());
         limits.on_reject = Some(zmux::OnReject::new_async({
@@ -621,9 +631,12 @@ fn a_later_reject_policy_ends_with_the_listener() {
                 }
             }
         }));
-        let l = Listener::new(Config::default(), limits, None).unwrap();
-        let (a, mut b) = tcp_pair();
-        b.write_all(&[0xff; 64]).unwrap();
+        let refuse = zmux::blocking::InboundTransform::new(|pipe, _| {
+            let error = zmux::RejectError::new(Some(1), None, "auth");
+            Err(zmux::__private::listener::Refused::error(error, pipe))
+        });
+        let l = Listener::new(Config::default(), limits, Some(refuse)).unwrap();
+        let (a, _b) = tcp_pair();
         let handler = {
             let l = l.clone();
             thread::spawn(move || l.handle_pipe(PipeIo::from_tcp(a), PipeHint::default()))
@@ -646,15 +659,17 @@ fn counted_session() -> (Session, Session, Arc<Counts>) {
 /// [`counted_session`] with the client's own configuration.
 fn counted_session_with(client: Config) -> (Session, Session, Arc<Counts>) {
     let (a, b) = tcp_pair();
-    let server = thread::spawn(move || Session::accept(PipeIo::from_tcp(b), Config::default()));
+    let server = thread::spawn(move || {
+        Session::start(PipeIo::from_tcp(b), zmux::Role::Server, Config::default())
+    });
     let (io, counts) = counted(a);
-    let client = Session::connect(io, client).unwrap();
+    let client = Session::start(io, zmux::Role::Client, client).unwrap();
     (client, server.join().unwrap().unwrap(), counts)
 }
 
 fn wait_closed(s: &Session, secs: u64) -> Instant {
     let end = Instant::now() + Duration::from_secs(secs);
-    while s.state() != SessionState::Closed {
+    while s.info().state != SessionState::Closed {
         assert!(Instant::now() < end, "the session did not end");
         thread::sleep(Duration::from_millis(1));
     }
@@ -688,13 +703,13 @@ fn a_coded_close_delivers_its_code_and_the_wait_confirms_it() {
         let mut c = Config::default();
         c.test_hooks().linger_timeout = Some(Duration::from_secs(3600));
         let (client, server, _counts) = counted_session_with(c);
-        let (mut w, _r) = client.open_bi().unwrap();
+        let (mut w, _r) = client.open_bi(None).unwrap();
         w.write_all(&[5; 100_000]).unwrap();
         w.finish().unwrap();
         // Accepted before the close: a later accept fails with the session's error.
         let (_sw, mut r) = server.accept_bi_timeout(Duration::from_secs(5)).unwrap();
-        client.close_with_error(VarInt::from_u32(0x2a), b"bye");
-        client.close();
+        client.close(VarInt::from_u32(0x2a), b"bye");
+        client.close(VarInt::ZERO, b"");
         let got = r.read_to_end(200_000).unwrap();
         assert_eq!(got, [5; 100_000]);
         let e = server.closing_timeout(Duration::from_secs(5)).unwrap();
@@ -718,20 +733,20 @@ fn close_is_bounded_while_writes_block() {
         let (clock, domain) = clock::ManualClock::domain(Duration::ZERO);
         let deadline = domain.now() + handoff;
         let mut config = Config::default();
-        config.clock_domain = domain;
+        config.runtime.clock_domain = domain;
         config.test_hooks().close_handoff_limit = Some(handoff);
         config.test_hooks().linger_timeout = Some(Duration::from_secs(3));
         let (client, _server, counts) = counted_session_with(config);
         counts.blocked.store(true, Ordering::SeqCst);
         let closing = {
             let client = client.clone();
-            thread::spawn(move || client.close())
+            thread::spawn(move || client.close(VarInt::ZERO, b""))
         };
         counts.wait_for(|| counts.writing.load(Ordering::SeqCst));
         client.closing().unwrap();
         let before = deadline.checked_sub(Duration::from_nanos(1)).unwrap();
         clock.advance(before.saturating_duration_since(clock.now()));
-        assert_eq!(client.state(), SessionState::Closing);
+        assert_eq!(client.info().state, SessionState::Closing);
         assert!(!counts.is_shut());
         clock.advance(Duration::from_nanos(1));
         closing.join().unwrap();
@@ -750,7 +765,7 @@ fn abort_ends_while_writes_block() {
         let (client, _server, counts) = counted_session();
         counts.blocked.store(true, Ordering::SeqCst);
         // A write the carrier never completes, ahead of CONNECTION_CLOSE.
-        let (mut w, _r) = client.open_bi().unwrap();
+        let (mut w, _r) = client.open_bi(None).unwrap();
         let _ = w.write_all(&[1; 1000]);
         thread::sleep(Duration::from_millis(50));
         let begun = Instant::now();
@@ -773,11 +788,11 @@ fn abort_ends_while_writes_block() {
 fn idle_close_ends_while_writes_block() {
     watchdog(20, "idle close while writes block", || {
         let mut c = Config::default();
-        c.max_idle_timeout = Some(Duration::from_millis(300));
-        c.liveness.keep_alive_period = None;
+        c.timeouts.max_idle_timeout = Some(Duration::from_millis(300));
+        c.scheduling.liveness.keep_alive_period = None;
         let (client, _server, counts) = counted_session_with(c);
         counts.blocked.store(true, Ordering::SeqCst);
-        let (mut w, _r) = client.open_bi().unwrap();
+        let (mut w, _r) = client.open_bi(None).unwrap();
         let _ = w.write_all(&[1; 1000]);
         let begun = Instant::now();
         let ended = wait_closed(&client, 8);
@@ -800,7 +815,7 @@ fn the_linger_runs_from_the_delivery() {
         let (client, _server, counts) = counted_session();
         counts.muted.store(true, Ordering::SeqCst);
         let begun = Instant::now();
-        client.close();
+        client.close(VarInt::ZERO, b"");
         let returned = Instant::now();
         let ended = wait_closed(&client, 5);
         let delivered = counts
@@ -829,13 +844,13 @@ fn the_linger_runs_from_the_delivery() {
 /// `ResumeUnattended`; a session a listener accepted runs no hook.
 #[test]
 fn the_redial_hook_replaces_a_lost_pipe() {
-    watchdog(30, "redial", || {
+    watchdog(30, "multipath.redial", || {
         let mut server = multipath();
-        server.resume_timeout = Some(Duration::from_secs(10));
+        server.multipath.resume_timeout = Some(Duration::from_secs(10));
         // A hook of the accepting side is never run.
         let ran = Arc::new(AtomicUsize::new(0));
         let r = ran.clone();
-        server.redial = Some(zmux::Redial::blocking(move |_| {
+        server.multipath.redial = Some(zmux::Redial::blocking(move |_| {
             r.fetch_add(1, Ordering::SeqCst);
             Err(io::ErrorKind::Unsupported.into())
         }));
@@ -843,14 +858,18 @@ fn the_redial_hook_replaces_a_lost_pipe() {
         let dials = Arc::new(AtomicUsize::new(0));
         let d = dials.clone();
         let mut client = multipath();
-        client.resume_timeout = Some(Duration::from_secs(10));
-        client.redial_backoff.min = Duration::from_millis(50);
-        client.redial = Some(zmux::Redial::blocking(move |_| {
+        client.multipath.resume_timeout = Some(Duration::from_secs(10));
+        client.multipath.redial_backoff.min = Duration::from_millis(50);
+        client.multipath.redial = Some(zmux::Redial::blocking(move |_| {
             d.fetch_add(1, Ordering::SeqCst);
             Ok(PipeIo::from_tcp(TcpStream::connect(addr)?))
         }));
-        let c =
-            Session::connect(PipeIo::from_tcp(TcpStream::connect(addr).unwrap()), client).unwrap();
+        let c = Session::start(
+            PipeIo::from_tcp(TcpStream::connect(addr).unwrap()),
+            zmux::Role::Client,
+            client,
+        )
+        .unwrap();
         let s = l
             .accept_timeout(Duration::from_secs(5))
             .ok()
@@ -880,7 +899,7 @@ fn the_redial_hook_replaces_a_lost_pipe() {
         );
         assert!(dials.load(Ordering::SeqCst) >= 1);
         // The session works over the replacement.
-        let (mut w, mut rd) = c.open_bi().unwrap();
+        let (mut w, mut rd) = c.open_bi(None).unwrap();
         w.write_all(b"after the redial").unwrap();
         w.finish().unwrap();
         let (mut sw, mut sr) = s.accept_bi().unwrap();
@@ -889,7 +908,7 @@ fn the_redial_hook_replaces_a_lost_pipe() {
         sw.finish().unwrap();
         assert_eq!(rd.read_to_end(1 << 10).unwrap(), b"after the redial");
         assert_eq!(ran.load(Ordering::SeqCst), 0);
-        c.close();
+        c.close(VarInt::ZERO, b"");
         l.close();
     });
 }
@@ -898,45 +917,49 @@ fn the_redial_hook_replaces_a_lost_pipe() {
 /// dialled through the redial hook and joined in the new epoch; without the hook it is the
 /// configuration error.
 #[test]
-// HS-21
 fn replace_pipes_replaces_every_pipe() {
     watchdog(30, "replace_pipes", || {
         let manual = || {
             let mut c = multipath();
-            c.epoch_policy = zmux::EpochPolicy::MANUAL;
-            c.liveness.probe_interval = Some(Duration::from_secs(1));
-            c.liveness.probe_jitter = 0.0;
-            c.session_policy.stability.hold_for = Duration::from_millis(20);
+            c.security.epoch_policy = zmux::EpochPolicy::MANUAL;
+            c.scheduling.liveness.probe_interval = Some(Duration::from_secs(1));
+            c.scheduling.liveness.probe_jitter = 0.0;
+            c.multipath.stability.hold_for = Duration::from_millis(20);
             c
         };
         let (l, addr) = listening(manual());
-        let none = Session::connect(
+        let none = Session::start(
             PipeIo::from_tcp(TcpStream::connect(addr).unwrap()),
+            zmux::Role::Client,
             manual(),
         )
         .unwrap();
         let rejected_peer = l.accept().unwrap();
         assert!(matches!(
-            none.replace_pipes_timeout(Duration::from_secs(5)),
-            Err(WaitError::Failed(PipeError::InvalidOptions(e))) if e.field() == "redial"
+            none.membership().replace_pipes_timeout(Duration::from_secs(5)),
+            Err(WaitError::Failed(PipeError::InvalidOptions(e))) if e.field() == "multipath.redial"
         ));
-        none.close();
+        none.close(VarInt::ZERO, b"");
         drop(rejected_peer);
         let dials = Arc::new(AtomicUsize::new(0));
         let d = dials.clone();
         let mut client = manual();
-        client.redial = Some(zmux::Redial::blocking(move |_| {
+        client.multipath.redial = Some(zmux::Redial::blocking(move |_| {
             d.fetch_add(1, Ordering::SeqCst);
             Ok(PipeIo::from_tcp(TcpStream::connect(addr)?))
         }));
-        let c =
-            Session::connect(PipeIo::from_tcp(TcpStream::connect(addr).unwrap()), client).unwrap();
+        let c = Session::start(
+            PipeIo::from_tcp(TcpStream::connect(addr).unwrap()),
+            zmux::Role::Client,
+            client,
+        )
+        .unwrap();
         let s = l
             .accept_timeout(Duration::from_secs(5))
             .ok()
             .flatten()
             .unwrap();
-        assert_eq!(c.epoch(), Some(0));
+        assert_eq!(c.security().epoch(), Some(0));
         // The exchange runs over a pipe joined Sealed or Bound.
         c.add_pipe(
             PipeIo::from_tcp(TcpStream::connect(addr).unwrap()),
@@ -944,10 +967,13 @@ fn replace_pipes_replaces_every_pipe() {
         )
         .unwrap();
         let before: Vec<_> = c.pipes().iter().map(zmux::blocking::Pipe::id).collect();
-        c.replace_pipes_timeout(Duration::from_secs(20)).unwrap();
-        assert_eq!(c.epoch(), Some(1));
+        c.membership()
+            .replace_pipes_timeout(Duration::from_secs(20))
+            .unwrap();
+        assert_eq!(c.security().epoch(), Some(1));
         assert!(dials.load(Ordering::SeqCst) >= before.len());
         let live: Vec<_> = c
+            .observation()
             .pipe_stats()
             .into_iter()
             .filter(|p| p.outbound == Some(zmux::OutboundState::Active))
@@ -957,7 +983,7 @@ fn replace_pipes_replaces_every_pipe() {
             assert!(!before.contains(&p.pipe), "{p:?}");
             assert_eq!(p.epoch, Some(1), "{p:?}");
         }
-        let (mut w, mut rd) = c.open_bi().unwrap();
+        let (mut w, mut rd) = c.open_bi(None).unwrap();
         w.write_all(b"after the replacement").unwrap();
         w.finish().unwrap();
         let (mut sw, mut sr) = s.accept_bi().unwrap();
@@ -965,7 +991,7 @@ fn replace_pipes_replaces_every_pipe() {
         sw.write_all(&got).unwrap();
         sw.finish().unwrap();
         assert_eq!(rd.read_to_end(1 << 10).unwrap(), b"after the replacement");
-        c.close();
+        c.close(VarInt::ZERO, b"");
         l.close();
     });
 }
@@ -1074,7 +1100,7 @@ fn dropped_streams_are_released_after_pipe_0_went() {
             });
         }
         let dial = || gated(TcpStream::connect(addr).unwrap(), &gate);
-        let c = Session::connect(dial(), multipath()).unwrap();
+        let c = Session::start(dial(), zmux::Role::Client, multipath()).unwrap();
         let s = l
             .accept_timeout(Duration::from_secs(5))
             .ok()
@@ -1092,7 +1118,7 @@ fn dropped_streams_are_released_after_pipe_0_went() {
         }
         // Every kind of handle, each dropped unfinished, on both sides.
         for round in 0..3 {
-            let (mut w, r) = c.open_bi().unwrap();
+            let (mut w, r) = c.open_bi(None).unwrap();
             w.write_all(b"unfinished").unwrap();
             let (sw, mut sr) = s.accept_bi().unwrap();
             let mut buf = [0; 10];
@@ -1110,7 +1136,7 @@ fn dropped_streams_are_released_after_pipe_0_went() {
             all_released(&c, &s, &format!("round {round}"));
         }
         assert!(p1.stats().is_some());
-        c.close();
+        c.close(VarInt::ZERO, b"");
         l.close();
     });
 }
@@ -1119,7 +1145,7 @@ fn dropped_streams_are_released_after_pipe_0_went() {
 fn closing_listener_interrupts_pending_blocking_exporter() {
     watchdog(5, "blocking exporter cancellation", || {
         let mut limits = ListenerConfig::default();
-        limits.handshake_timeout = Duration::MAX;
+        limits.limits.handshake_timeout = None;
         let listener = Listener::new(multipath(), limits, None).unwrap();
         let (local, mut peer) = tcp_pair();
         let (entered, started) = mpsc::channel();
@@ -1140,8 +1166,9 @@ fn closing_listener_interrupts_pending_blocking_exporter() {
 fn one_way_handoff_ends_only_the_unused_tcp_direction() {
     watchdog(8, "directional TCP handoff", || {
         let (listener, addr) = listening(multipath());
-        let client = Session::connect(
+        let client = Session::start(
             PipeIo::from_tcp(TcpStream::connect(addr).unwrap()),
+            zmux::Role::Client,
             multipath(),
         )
         .unwrap();
@@ -1177,11 +1204,11 @@ fn one_way_handoff_ends_only_the_unused_tcp_direction() {
         let _reverse = client
             .add_pipe(PipeIo::from_tcp(TcpStream::connect(addr).unwrap()), reverse)
             .unwrap();
-        added.attached().unwrap();
+        added.wait_attached().unwrap();
         client.pipe(PipeId::new(0)).unwrap().abort().unwrap();
         let payload = vec![83; 32768];
         let before = added.stats().unwrap().bytes_sent;
-        let mut send = client.open_uni().unwrap();
+        let mut send = client.open_uni(None).unwrap();
         send.write_all(&payload).unwrap();
         send.finish().unwrap();
         let mut recv = server.accept_uni().unwrap();
@@ -1220,8 +1247,9 @@ fn confirmed_blocking_join_returns_while_unused_half_drops() {
     }
     watchdog(12, "one-way half cleanup", || {
         let (listener, addr) = listening(multipath());
-        let client = Session::connect(
+        let client = Session::start(
             PipeIo::from_tcp(TcpStream::connect(addr).unwrap()),
+            zmux::Role::Client,
             multipath(),
         )
         .unwrap();
@@ -1252,7 +1280,7 @@ fn confirmed_blocking_join_returns_while_unused_half_drops() {
             let mut options = PipeOptions::new();
             options.direction = direction;
             let _pipe = client
-                .test_begin_join(PipeIo::from_tcp(near), options)
+                .test_begin_join(PipeIo::from_tcp(near), &options)
                 .unwrap();
             dropping.recv_timeout(Duration::from_secs(3)).unwrap();
             handled
@@ -1274,7 +1302,7 @@ fn replacement_carrier_receives_setup_interrupts() {
             self.0.read(b)
         }
     }
-    watchdog(8, "replacement closer", || {
+    watchdog(30, "replacement closer", || {
         for stop in [true, false] {
             let (input, _peer) = tcp_pair();
             let (output, mut actual_peer) = tcp_pair();
@@ -1288,21 +1316,28 @@ fn replacement_carrier_receives_setup_interrupts() {
                 Ok(replacement.lock().unwrap().take().unwrap())
             });
             let mut limits = ListenerConfig::default();
-            limits.limits.first_record_timeout = if stop {
-                Duration::from_secs(30)
-            } else {
-                Duration::from_millis(250)
-            };
-            let listener = Listener::new(multipath(), limits, Some(transform)).unwrap();
+            let timeout = Duration::from_secs(5);
+            limits.limits.first_record_timeout = timeout;
+            let (clock, domain) = clock::ManualClock::domain(Duration::ZERO);
+            let mut config = multipath();
+            config.runtime.clock_domain = domain;
+            let listener = Listener::new(config, limits, Some(transform)).unwrap();
             let l = listener.clone();
             let task =
                 thread::spawn(move || l.handle_pipe(PipeIo::from_tcp(input), PipeHint::default()));
-            entered.recv_timeout(Duration::from_secs(2)).unwrap();
+            entered.recv_timeout(Duration::from_secs(10)).unwrap();
+            // The parameters went to the replacement. They are written beside
+            // the read: an interrupt before them would end the carrier silent.
+            actual_peer.read_exact(&mut [0]).unwrap();
             if stop {
                 listener.close();
+            } else {
+                clock.advance(timeout);
             }
+            // The carrier lingers on the stopped clock until the peer ends it.
+            actual_peer.read_to_end(&mut Vec::new()).unwrap();
+            drop(actual_peer);
             assert!(task.join().unwrap().is_err());
-            assert_eq!(actual_peer.read(&mut [0]).unwrap(), 0);
         }
     });
 }
@@ -1313,7 +1348,7 @@ fn listener_close_before_accept_uses_application_zero() {
         let listener = Listener::new(Config::default(), ListenerConfig::default(), None).unwrap();
         let (a, b) = tcp_pair();
         let client = thread::spawn(move || {
-            Session::connect(PipeIo::from_tcp(a), Config::default()).unwrap()
+            Session::start(PipeIo::from_tcp(a), zmux::Role::Client, Config::default()).unwrap()
         });
         listener
             .handle_pipe(PipeIo::from_tcp(b), PipeHint::default())
@@ -1332,7 +1367,6 @@ fn listener_close_before_accept_uses_application_zero() {
 }
 
 #[test]
-// HS-35
 fn close_during_bootstrap_transport_handoff() {
     struct Gate(TcpStream, Option<Listener>);
     impl Write for Gate {
@@ -1349,8 +1383,9 @@ fn close_during_bootstrap_transport_handoff() {
     watchdog(5, "closing while the session writes its bootstrap", || {
         let listener = Listener::new(Config::default(), ListenerConfig::default(), None).unwrap();
         let (a, b) = tcp_pair();
-        let client =
-            thread::spawn(move || Session::connect(PipeIo::from_tcp(a), Config::default()));
+        let client = thread::spawn(move || {
+            Session::start(PipeIo::from_tcp(a), zmux::Role::Client, Config::default())
+        });
         let closer = b.try_clone().unwrap();
         let reader = b.try_clone().unwrap();
         let pipe =
@@ -1438,7 +1473,9 @@ fn close_before_classification_reaches_the_client() {
         let (closed, listener_reads) = mpsc::channel();
         let injected = a.clone();
         let client_pipe = pipe(Held(a.clone(), Some(client_reads)), a);
-        let client = thread::spawn(move || Session::connect(client_pipe, Config::default()));
+        let client = thread::spawn(move || {
+            Session::start(client_pipe, zmux::Role::Client, Config::default())
+        });
         let server_pipe = pipe(
             Held(b.clone(), Some(listener_reads)),
             Gate(b, Some((listener.clone(), closed, injected))),
@@ -1490,8 +1527,9 @@ fn close_after_classification_reaches_the_client() {
     watchdog(5, "closing after the carrier is classified", || {
         let listener = Listener::new(Config::default(), ListenerConfig::default(), None).unwrap();
         let (a, b) = tcp_pair();
-        let client =
-            thread::spawn(move || Session::connect(PipeIo::from_tcp(a), Config::default()));
+        let client = thread::spawn(move || {
+            Session::start(PipeIo::from_tcp(a), zmux::Role::Client, Config::default())
+        });
         let closer = b.try_clone().unwrap();
         let reader = b.try_clone().unwrap();
         let pipe =
@@ -1532,27 +1570,36 @@ fn shutdown_codes_distinguish_queued_and_accepted_sessions() {
             let l = listener.clone();
             let setup =
                 thread::spawn(move || l.handle_pipe(PipeIo::from_tcp(far), PipeHint::default()));
-            clients.push(Session::connect(PipeIo::from_tcp(near), Config::default()).unwrap());
+            clients.push(
+                Session::start(
+                    PipeIo::from_tcp(near),
+                    zmux::Role::Client,
+                    Config::default(),
+                )
+                .unwrap(),
+            );
             setup.join().unwrap().unwrap();
             if i == 0 {
                 accepted.push(listener.accept().unwrap());
             }
         }
-        listener.shutdown(VarInt::from_u32(79), b"maintenance");
-        for (client, want) in clients.iter().zip([79, 0]) {
-            let error = client.closing_timeout(Duration::from_secs(3)).unwrap();
-            assert!(
-                matches!(error, zmux::SessionError::ApplicationClosed {code, remote: true, ..} if code == VarInt::from_u32(want)),
-                "{error:?}"
-            );
-        }
+        listener
+            .shutdown(VarInt::from_u32(79), b"maintenance")
+            .unwrap();
+        let error = |i: usize| clients[i].closing_timeout(Duration::from_secs(3)).unwrap();
+        assert!(
+            matches!(error(0), zmux::SessionError::ApplicationClosed {code, remote:true,..} if code == VarInt::from_u32(79))
+        );
+        assert!(
+            matches!(error(1), zmux::SessionError::TransportClosed {code, reason, remote:true,..} if code == zmux::TransportErrorCode::CONNECTION_REFUSED && reason.as_ref() == b"maintenance")
+        );
+        assert_eq!(listener.stats().sessions, 2);
     });
 }
 
 /// Confirm traverses a real TCP carrier, but the first record cannot reach the
 /// peer until after the caller's deadline. Keep a public handle across cleanup.
 #[test]
-// HS-23
 fn caller_deadline_aborts_a_locally_installed_replacement() {
     struct RecordsGate {
         stream: SharedSocket,
@@ -1578,7 +1625,7 @@ fn caller_deadline_aborts_a_locally_installed_replacement() {
 
     watchdog(10, "deadline after replacement Confirm", || {
         let mut cfg = multipath();
-        cfg.epoch_policy = zmux::EpochPolicy::MANUAL;
+        cfg.security.epoch_policy = zmux::EpochPolicy::MANUAL;
         let (listener, addr) = listening(cfg.clone());
         let stream = SharedSocket(Arc::new(TcpStream::connect(addr).unwrap()));
         let closer = PipeIo::tcp_closer(stream.0.clone());
@@ -1595,11 +1642,15 @@ fn caller_deadline_aborts_a_locally_installed_replacement() {
         )
         .with_closer(closer);
         let carrier = Mutex::new(Some(io));
-        cfg.redial = Some(zmux::Redial::blocking(move |_| {
+        cfg.multipath.redial = Some(zmux::Redial::blocking(move |_| {
             Ok(carrier.lock().unwrap().take().unwrap())
         }));
-        let client =
-            Session::connect(PipeIo::from_tcp(TcpStream::connect(addr).unwrap()), cfg).unwrap();
+        let client = Session::start(
+            PipeIo::from_tcp(TcpStream::connect(addr).unwrap()),
+            zmux::Role::Client,
+            cfg,
+        )
+        .unwrap();
         let _server = listener.accept().unwrap();
         let old = client
             .add_pipe(
@@ -1608,18 +1659,22 @@ fn caller_deadline_aborts_a_locally_installed_replacement() {
             )
             .unwrap();
         let replacing = client.clone();
-        let task = thread::spawn(move || replacing.replace_pipes_timeout(Duration::from_secs(2)));
+        let task = thread::spawn(move || {
+            replacing
+                .membership()
+                .replace_pipes_timeout(Duration::from_secs(2))
+        });
         entered.recv().unwrap();
         let pipe = client
             .pipes()
             .into_iter()
             .find(|p| p.id() != PipeId::new(0) && p.id() != old.id())
             .unwrap();
-        pipe.joined().unwrap();
+        pipe.wait_joined().unwrap();
         assert!(!pipe.stats().unwrap().peer_attached);
         assert!(matches!(task.join().unwrap(), Err(WaitError::TimedOut)));
         assert!(matches!(
-            pipe.attached(),
+            pipe.wait_attached(),
             Err(WaitError::Failed(PipeError::Failed(
                 zmux::PipeFailure::CallerDeadline
             )))
@@ -1633,7 +1688,7 @@ fn caller_deadline_aborts_a_locally_installed_replacement() {
             )))
         ));
         assert!(matches!(
-            pipe.attached(),
+            pipe.wait_attached(),
             Err(WaitError::Failed(PipeError::Failed(
                 zmux::PipeFailure::CallerDeadline
             )))
@@ -1646,9 +1701,10 @@ fn blocking_capacity_change_uses_the_shared_attempt_executor() {
     watchdog(10, "blocking capacity transaction", || {
         let (listener, addr) = listening(multipath());
         let connect = || PipeIo::from_tcp(TcpStream::connect(addr).unwrap());
-        let client = Session::connect(connect(), multipath()).unwrap();
+        let client = Session::start(connect(), zmux::Role::Client, multipath()).unwrap();
         let peer = listener.accept().unwrap();
-        let mut request = zmux::ChangeRequest::new(client.capacity(), Duration::from_secs(4));
+        let mut request =
+            zmux::ChangeRequest::new(&client.membership().capacity(), Duration::from_secs(4));
         request.add.push(zmux::MemberSpec {
             candidate: None,
             attachments: vec![zmux::AttachmentSpec::new(
@@ -1656,7 +1712,7 @@ fn blocking_capacity_change_uses_the_shared_attempt_executor() {
                 PipeOptions::default(),
             )],
         });
-        let change = client.begin_change(request).unwrap();
+        let change = client.membership().begin_change(request).unwrap();
         let attempt = change
             .start_member(
                 0,

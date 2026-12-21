@@ -15,10 +15,10 @@ use std::collections::{BTreeMap, VecDeque};
 use std::ops::{Deref, DerefMut};
 use std::time::{Duration, Instant};
 
-use zmux::proto::listener::{ListenerConfig, ListenerCore};
-use zmux::proto::record::Framing;
-use zmux::proto::seal::RecordMode;
-use zmux::proto::session::{
+use zmux::__private::listener::{ListenerConfig, ListenerCore};
+use zmux::__private::record::Framing;
+use zmux::__private::seal::RecordMode;
+use zmux::__private::session::{
     Config, CoreEvent, PickRequest, PipeEnd, PipeHalf, PipeId, PipeOptions, PipeWrite, Role,
     SessionCore, State, Transmit, TransmitBuf,
 };
@@ -630,21 +630,11 @@ impl<X: Observe, S> MpNet<X, S> {
         l.socket_closed(side);
     }
 
-    /// Time passes: both ends' and the listener's timers run.
+    /// Time passes: both ends' timers run.
     pub(crate) fn advance(&mut self, ms: u64) {
         self.now += Duration::from_millis(ms);
         for s in &mut self.ends {
             s.handle_timeout(self.now);
-        }
-        for c in self.listener.expired(self.now) {
-            let link = self
-                .links
-                .iter()
-                .find(|(_, l)| l.accepting.carrier == Some(c))
-                .map(|(k, _)| *k);
-            if let Some(id) = link {
-                self.listener_close(id, Joined::Dropped);
-            }
         }
         self.handle_events();
     }

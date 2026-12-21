@@ -270,22 +270,11 @@ impl SessionCore {
         self.quality.as_deref()?.floor.as_ref().map(|f| f.asked)
     }
 
-    /// Sets the quality band of one pipe: [`Inherit::Session`] follows the
-    /// session's band, `Set(Some(b))` is its own band, and `Set(None)`
-    /// turns its reports off whatever the session's band is. A band that
-    /// is not [valid](QualityBand::validate) changes nothing:
-    /// [`PipeError::InvalidOptions`].
-    pub fn set_pipe_quality_band(
+    pub(super) fn apply_pipe_quality_band(
         &mut self,
         pipe: PipeId,
         band: Inherit<Option<QualityBand>>,
-    ) -> Result<(), PipeError> {
-        if let Inherit::Set(b) = &band {
-            check_band(b.as_ref())?;
-        }
-        if self.att(pipe.0).is_none() {
-            return Err(PipeError::UnknownPipe);
-        }
+    ) {
         let p = self
             .quality
             .get_or_insert_default()
@@ -295,7 +284,6 @@ impl SessionCore {
         p.own = band;
         p.recentre();
         self.quality_settled();
-        Ok(())
     }
 
     /// The band setting the pipe holds: [`Inherit::Session`] follows the
@@ -721,7 +709,13 @@ mod tests {
                 Err(PipeError::InvalidOptions(_))
             ));
             assert!(matches!(
-                a.set_pipe_quality_band(PipeId(2), Inherit::Set(Some(bad))),
+                a.update_pipe(
+                    PipeId(2),
+                    &crate::PipeUpdate {
+                        quality_band: crate::Change::Set(Some(bad)),
+                        ..Default::default()
+                    }
+                ),
                 Err(PipeError::InvalidOptions(_))
             ));
         }
@@ -743,9 +737,12 @@ mod tests {
         assert!(a.quality.is_none() && events(&mut a).is_empty());
         a.set_quality_band(Some(QualityBand::new(Some(MS), Some(1.5))))
             .unwrap();
-        a.set_pipe_quality_band(
+        a.update_pipe(
             PipeId(2),
-            Inherit::Set(Some(QualityBand::new(None, Some(2.0)))),
+            &crate::PipeUpdate {
+                quality_band: crate::Change::Set(Some(QualityBand::new(None, Some(2.0)))),
+                ..Default::default()
+            },
         )
         .unwrap();
         a.set_capacity_floor(Some(CapacityFloor::new(1))).unwrap();
@@ -754,11 +751,23 @@ mod tests {
         a.set_quality_band(None).unwrap();
         a.set_capacity_floor(None).unwrap();
         assert!(a.quality.is_some(), "pipe 2 still has its own band");
-        a.set_pipe_quality_band(PipeId(2), Inherit::Session)
-            .unwrap();
+        a.update_pipe(
+            PipeId(2),
+            &crate::PipeUpdate {
+                quality_band: crate::Change::Clear,
+                ..Default::default()
+            },
+        )
+        .unwrap();
         assert!(a.quality.is_none());
         assert!(matches!(
-            a.set_pipe_quality_band(PipeId(4), Inherit::Session),
+            a.update_pipe(
+                PipeId(4),
+                &crate::PipeUpdate {
+                    quality_band: crate::Change::Clear,
+                    ..Default::default()
+                }
+            ),
             Err(PipeError::UnknownPipe)
         ));
     }
@@ -795,9 +804,12 @@ mod tests {
         a.quality_sample(0, now);
         assert_eq!(events(&mut a), [quality(0, 20 * MS, FAST / 2)]);
         // A pipe's own band wins: one with the RTT half off reports no RTT.
-        a.set_pipe_quality_band(
+        a.update_pipe(
             PipeId(2),
-            Inherit::Set(Some(QualityBand::new(None, Some(1e300)))),
+            &crate::PipeUpdate {
+                quality_band: crate::Change::Set(Some(QualityBand::new(None, Some(1e300)))),
+                ..Default::default()
+            },
         )
         .unwrap();
         set_srtt(&mut a, 2, 500 * MS);
@@ -805,13 +817,25 @@ mod tests {
         assert_eq!(events(&mut a), Vec::<CoreEvent>::new());
         // Off for pipe 0 under the session's band: no report, whatever
         // its estimates do; following the session again reports anew.
-        a.set_pipe_quality_band(PipeId(0), Inherit::Set(None))
-            .unwrap();
+        a.update_pipe(
+            PipeId(0),
+            &crate::PipeUpdate {
+                quality_band: crate::Change::Set(None),
+                ..Default::default()
+            },
+        )
+        .unwrap();
         set_srtt(&mut a, 0, 500 * MS);
         a.quality_sample(0, now);
         assert_eq!(events(&mut a), Vec::<CoreEvent>::new());
-        a.set_pipe_quality_band(PipeId(0), Inherit::Session)
-            .unwrap();
+        a.update_pipe(
+            PipeId(0),
+            &crate::PipeUpdate {
+                quality_band: crate::Change::Clear,
+                ..Default::default()
+            },
+        )
+        .unwrap();
         a.quality_sample(0, now);
         set_srtt(&mut a, 0, 900 * MS);
         a.quality_sample(0, now);
@@ -884,22 +908,50 @@ mod tests {
         a.set_capacity_floor(Some(CapacityFloor::new(FAST + FAST / 2)))
             .unwrap();
         assert_eq!(events(&mut a), Vec::<CoreEvent>::new());
-        a.set_pipe_send_standby(PipeId(2), Some(true)).unwrap();
+        a.update_pipe(
+            PipeId(2),
+            &crate::PipeUpdate {
+                send_standby: crate::Change::Set(true),
+                ..Default::default()
+            },
+        )
+        .unwrap();
         let now = a.now;
         assert_eq!(a.poll_timeout(), Some(now));
         a.handle_timeout(now);
         assert_eq!(events(&mut a), [CoreEvent::CapacityBelow { rate: FAST }]);
         assert_ne!(a.poll_timeout(), Some(now));
         // Back to two pipes: restored.
-        a.set_pipe_send_standby(PipeId(2), Some(false)).unwrap();
+        a.update_pipe(
+            PipeId(2),
+            &crate::PipeUpdate {
+                send_standby: crate::Change::Set(false),
+                ..Default::default()
+            },
+        )
+        .unwrap();
         a.handle_timeout(now);
         assert_eq!(
             events(&mut a),
             [CoreEvent::CapacityRestored { rate: 2 * FAST }]
         );
         // On failover (only standby pipes usable) nothing counts.
-        a.set_pipe_send_standby(PipeId(0), Some(true)).unwrap();
-        a.set_pipe_send_standby(PipeId(2), Some(true)).unwrap();
+        a.update_pipe(
+            PipeId(0),
+            &crate::PipeUpdate {
+                send_standby: crate::Change::Set(true),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        a.update_pipe(
+            PipeId(2),
+            &crate::PipeUpdate {
+                send_standby: crate::Change::Set(true),
+                ..Default::default()
+            },
+        )
+        .unwrap();
         a.handle_timeout(now);
         assert_eq!(events(&mut a), [CoreEvent::CapacityBelow { rate: 0 }]);
     }

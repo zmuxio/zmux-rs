@@ -16,9 +16,8 @@ use hyper::body::Incoming;
 use hyper::service::service_fn;
 use hyper_util::rt::{TokioExecutor, TokioIo};
 use tokio::io::{AsyncRead, AsyncWrite};
-use tokio::net::{TcpListener, TcpStream};
+use zmux::CarrierConnId;
 use zmux::adapter::Admit;
-use zmux::adapter::CarrierConnId;
 use zmux::{CarrierInfo, Listener, PipeHint, PipeIo};
 
 use crate::body::{self, BodyReader, PipeBody, ReplayBody};
@@ -83,7 +82,7 @@ impl Fallback {
         peer: Option<SocketAddr>,
     ) -> Response<PipeBody> {
         let handler = &self.0;
-        zmux::adapter::host_future(|| handler(req, peer))
+        zmux::__private::host_future(|| handler(req, peer))
             .await
             .unwrap_or_else(|| status(StatusCode::INTERNAL_SERVER_ERROR))
     }
@@ -281,7 +280,7 @@ where
         hint
     };
     let bodiless = class == RequestClass::Downlink || body.is_end_stream();
-    let mut reader = BodyReader::new(body);
+    let mut reader = BodyReader::new(body, &parts.extensions);
     let (writer, resp_body, abort) = body::body();
     // The carrier of the class: its halves, the abort of the response
     // body, the connection of HTTP/2.
@@ -291,7 +290,7 @@ where
     let carrier = {
         let abort = abort.clone();
         move |reader: BodyReader<B>, writer: StartWriter, taken_over: bool| {
-            let (reader, probe) = zmux::adapter::SetupRead::new(body::SetupBody::new(reader));
+            let (reader, probe) = zmux::__private::SetupRead::new(body::SetupBody::new(reader));
             let (io, held) = match class {
                 // An uplink taken over: its empty response ends once the
                 // host is done with the request body.
@@ -529,107 +528,7 @@ impl zmux::adapter::ChunkWrite for StartWriter {
     }
 }
 
-/// Serves HTTP/1.1 and HTTP/2 (prior knowledge) on a TCP listener until
-/// `listener` is closed ([`serve_with`] without a setup step). A
-/// connection from an intermediary the listener trusts to send the PROXY
-/// protocol ([`zmux::TrustedProxies::proxy_protocol`]) has its header read
-/// first, its client the source of its carriers.
-pub async fn serve(listener: Listener, tcp: TcpListener, options: Options) {
-    let trusted = Arc::new(listener.adapter().trusted_proxies().clone());
-    serve_proxied(
-        listener,
-        || tcp.accept(),
-        move |stream: TcpStream, peer| {
-            let trusted = trusted.clone();
-            async move {
-                let _ = stream.set_nodelay(true);
-                let mut stream = stream;
-                let source = zmux::adapter::proxied_source(&mut stream, peer, &trusted).await?;
-                Ok((stream, source))
-            }
-        },
-        options,
-    )
-    .await;
-}
-
-/// Serves the connections `accept` yields until `listener` is closed: each
-/// is set up by `setup` (for example a TLS handshake, whose ALPN may offer
-/// `h2` and `http/1.1`) within the listener's `handshake_timeout`, then
-/// served in a task of its own ([`serve_connection`]). A connection's
-/// setup holds no listener slot (each request that carries a pipe takes
-/// its own, [`ListenerAdapter::enter`](zmux::adapter::ListenerAdapter::enter)); it is bounded by the handshake timeout.
-/// A connection whose setup fails, is ended or carries no pipe counts in
-/// [`Listener::stats`]. Run it in a task of its own; it ends with
-/// [`Listener::close`].
-///
-/// ```no_run
-/// # async fn example(listener: zmux::Listener, tcp: tokio::net::TcpListener,
-/// #     tls: tokio_rustls::TlsAcceptor) {
-/// // https://: TLS, then HTTP/1.1 or HTTP/2.
-/// zmux_http::serve_with(
-///     listener,
-///     || tcp.accept(),
-///     move |conn, _| {
-///         let accepted = tls.accept(conn);
-///         async move { accepted.await.map(zmux_rustls::TlsConnection::new) }
-///     },
-///     zmux_http::Options::default(),
-/// )
-/// .await;
-/// # }
-/// ```
-pub async fn serve_with<T, IO, A, AF, F, SF>(
-    listener: Listener,
-    accept: A,
-    setup: F,
-    options: Options,
-) where
-    A: FnMut() -> AF,
-    AF: Future<Output = io::Result<(T, SocketAddr)>>,
-    F: Fn(T, SocketAddr) -> SF,
-    SF: Future<Output = io::Result<IO>> + Send + 'static,
-    IO: AsyncRead + AsyncWrite + Send + Unpin + 'static,
-{
-    serve_proxied(
-        listener,
-        accept,
-        move |conn, peer| {
-            let made = setup(conn, peer);
-            async move { Ok((made.await?, peer)) }
-        },
-        options,
-    )
-    .await;
-}
-
-/// [`serve_with`] whose `setup` also gives the connection's source: the
-/// peer, or the client an intermediary reports for it (the PROXY protocol,
-/// [`zmux::adapter::proxied_source`]).
-pub async fn serve_proxied<T, IO, A, AF, F, SF>(
-    listener: Listener,
-    accept: A,
-    setup: F,
-    options: Options,
-) where
-    A: FnMut() -> AF,
-    AF: Future<Output = io::Result<(T, SocketAddr)>>,
-    F: Fn(T, SocketAddr) -> SF,
-    SF: Future<Output = io::Result<(IO, SocketAddr)>> + Send + 'static,
-    IO: AsyncRead + AsyncWrite + Send + Unpin + 'static,
-{
-    let l = listener.clone();
-    let o = Arc::new(options.clone());
-    serve_proxied_with(listener, accept, setup, options, move |req, peer, conn| {
-        let (l, o) = (l.clone(), o.clone());
-        async move { route_request(&l, req, peer, Some(conn), &o).await }
-    })
-    .await;
-}
-
-/// [`serve_proxied`] with `route` in place of [`route_request`]
-/// ([`serve_connection_with`]).
-pub async fn serve_proxied_with<T, IO, A, AF, F, SF, H, HF>(
+pub(crate) async fn serve_proxied_with<T, IO, A, AF, F, SF, H, HF>(
     listener: Listener,
     mut accept: A,
     setup: F,
@@ -647,77 +546,34 @@ pub async fn serve_proxied_with<T, IO, A, AF, F, SF, H, HF>(
     let options = Arc::new(options);
     let route = Arc::new(route);
     let l = listener.clone();
-    l.serve_connections(
-        || {
-            let next = accept();
-            async move { Some(next.await) }
-        },
-        |(conn, peer)| {
-            let (made, guard) = (setup(conn, peer), listener.adapter().setup_guard());
-            async move {
-                let made = made.await?;
-                guard.done();
-                Ok::<_, io::Error>(made)
-            }
-        },
-        move |listener, (io, source): (IO, SocketAddr)| {
-            let (options, route) = (options.clone(), route.clone());
-            async move {
-                serve_connection_with(&listener, io, Some(source), &options, move |r, s, c| {
-                    route(r, s, c)
-                })
-                .await;
-            }
-        },
-    )
-    .await;
+    l.adapter()
+        .serve_connections(
+            || {
+                let next = accept();
+                async move { Some(next.await) }
+            },
+            |(conn, peer), guard| {
+                let made = setup(conn, peer);
+                async move {
+                    let made = made.await?;
+                    guard.done();
+                    Ok::<_, io::Error>(made)
+                }
+            },
+            move |listener, (io, source): (IO, SocketAddr)| {
+                let (options, route) = (options.clone(), route.clone());
+                async move {
+                    serve_connection_with(&listener, io, Some(source), &options, move |r, s, c| {
+                        route(r, s, c)
+                    })
+                    .await;
+                }
+            },
+        )
+        .await;
 }
 
-/// Serves one established connection, HTTP/1.1 or HTTP/2 (prior
-/// knowledge, or as its TLS ALPN chose), until it closes. Requests to
-/// [`Options::path`] are classified by their head ([`classify`]): the
-/// bidirectional, uplink and downlink carriers go to `listener`
-/// ([`handle_request`], which says when they are answered), the requests
-/// of one HTTP/2 connection with the same carrier connection; exchange
-/// requests on a path of [`Options::exchange`] go to it. A carrier request
-/// an intermediary forwarded from early data is answered [`too_early`].
-/// Requests that carry no pipe (other requests, and those handed back)
-/// go to [`Options::fallback`], and are answered with 404 without it;
-/// [`Unhandled::Abort`] ends the request without a response. A connection
-/// that sends no request header within the listener's `handshake_timeout`
-/// (HTTP/1.1), or neither a pipe request nor one the fallback handler
-/// serves within it (either version), is closed and counted as a setup
-/// failure ([`Listener::stats`]). Once it served one, it is closed
-/// gracefully after [`Options::idle_timeout`] without a request or a
-/// response in progress (a carrier's response lasts as long as the
-/// carrier), on both versions. `peer` is the client's address (or the
-/// client a PROXY protocol header reported); a trusted intermediary's
-/// forwarding header field is applied on top ([`request_source`]). A
-/// [`zmux_rustls::TlsConnection`] as `io` adds its binding to the
-/// extensions of each request.
-pub async fn serve_connection<IO>(
-    listener: &Listener,
-    io: IO,
-    peer: Option<SocketAddr>,
-    options: &Options,
-) where
-    IO: AsyncRead + AsyncWrite + Send + Unpin + 'static,
-{
-    let (l, o) = (listener.clone(), Arc::new(options.clone()));
-    serve_connection_with(listener, io, peer, options, move |req, peer, conn| {
-        let (l, o) = (l.clone(), o.clone());
-        async move { route_request(&l, req, peer, Some(conn), &o).await }
-    })
-    .await;
-}
-
-/// [`serve_connection`] with `route` in place of [`route_request`]: it is
-/// given each request, the connection's peer and the connection's
-/// identity, and answers it, or gives it back for
-/// [`Options::fallback`] (only the fallback of `options` is used). HTTP/1.1
-/// upgrades and HTTP/2's extended `CONNECT` are allowed, for routes that
-/// also serve WebSocket.
-pub async fn serve_connection_with<IO, H, HF>(
+pub(crate) async fn serve_connection_with<IO, H, HF>(
     listener: &Listener,
     io: IO,
     peer: Option<SocketAddr>,
@@ -729,8 +585,14 @@ pub async fn serve_connection_with<IO, H, HF>(
     HF: Future<Output = Result<Response<PipeBody>, Unhandled<Incoming>>> + Send + 'static,
 {
     let limit = listener.adapter().handshake_timeout();
-    let clock = listener.adapter().clock_domain();
-    let setup_end = clock.now().checked_add(limit);
+    let clock = listener.adapter().clock_domain().clone();
+    let wait_end = move |now: Instant| limit.and_then(|t| now.checked_add(t));
+    let guard = listener.adapter().setup_guard();
+    let setup_end = guard.deadline();
+    let used = Arc::new(FirstUse {
+        used: AtomicBool::new(false),
+        guard: std::sync::Mutex::new(Some(guard)),
+    });
     let fallback = options.fallback.clone();
     let route = Arc::new(route);
     // The connection's identity for the requests of HTTP/2.
@@ -741,13 +603,17 @@ pub async fn serve_connection_with<IO, H, HF>(
         return;
     };
     let transport = transport.map(Arc::new);
-    let used = Arc::new(AtomicBool::new(false));
     let activity = Arc::new(Activity::new(clock.clone()));
     let (seen, l, act) = (used.clone(), listener.clone(), activity.clone());
     let inbox = Arc::new(HeadInbox::default());
     let heads = inbox.clone();
+    let input = Arc::new(std::sync::OnceLock::<zmux_http_head::InputCheck>::new());
+    let checks = input.clone();
     let service = service_fn(move |mut req: Request<Incoming>| {
         zmux_http_head::track_fallback(req.extensions_mut());
+        if let Some(check) = checks.get() {
+            req.extensions_mut().insert(check.clone());
+        }
         if let Some(transport) = &transport {
             req.extensions_mut().insert(Arc::downgrade(transport));
         }
@@ -762,7 +628,7 @@ pub async fn serve_connection_with<IO, H, HF>(
             conn.clone(),
         );
         // Active from now until the response body is dropped.
-        let mut active = Active::new(act.clone());
+        let mut active = Active::new(act.clone(), seen.clone());
         let heads = heads.clone();
         async move {
             let source = request_source(&l, req.headers(), peer);
@@ -773,12 +639,13 @@ pub async fn serve_connection_with<IO, H, HF>(
             // Routed to zmux while `route` has it: only such requests hold
             // a connection that carries no pipe past its setup end.
             active.route(true);
-            let routed = zmux::adapter::host_future(|| route(req, peer, conn))
+            let routed = zmux::__private::host_future(|| route(req, peer, conn))
                 .await
                 .unwrap_or(Err(Unhandled::Abort));
+            active.answered();
             let mut req = match routed {
                 Ok(resp) => {
-                    seen.store(true, Ordering::Relaxed);
+                    seen.mark();
                     active.tunnel_opened(tunnel && resp.status().is_success());
                     return Ok(resp.map(|mut body| Tracked {
                         upgrade: if tunnel {
@@ -796,7 +663,7 @@ pub async fn serve_connection_with<IO, H, HF>(
                     *req
                 }
                 Err(Unhandled::Abort) => {
-                    seen.store(true, Ordering::Relaxed);
+                    seen.mark();
                     return Err(io::Error::new(
                         io::ErrorKind::ConnectionAborted,
                         "request ended without a response",
@@ -806,7 +673,7 @@ pub async fn serve_connection_with<IO, H, HF>(
             zmux_http_head::finish_fallback(req.extensions_mut(), fallback.is_some());
             let resp = match &fallback {
                 Some(f) => {
-                    seen.store(true, Ordering::Relaxed);
+                    seen.mark();
                     let mut req = req;
                     req.body_mut().stop_with(l.clone());
                     f.serve(req, source).await
@@ -822,94 +689,91 @@ pub async fn serve_connection_with<IO, H, HF>(
             }))
         }
     });
-    let mut builder = hyper_util::server::conn::auto::Builder::new(TokioExecutor::new());
-    builder
-        .http1()
-        .timer(HeaderTimer(clock.clone()))
-        .header_read_timeout(setup_end.map(|_| limit));
-    builder.http2().enable_connect_protocol();
-    let flush = Arc::new(AtomicBool::new(false));
-    let io = FlushIo {
-        io,
-        flushed: flush.clone(),
-    };
-    let served = builder.serve_connection_with_upgrades(TokioIo::new(io), service);
-    let mut receipts = Vec::new();
-    let mut driver_waker: Option<std::task::Waker> = None;
-    let mut served = std::pin::pin!(served);
-    // A connection that carries no pipe within the limit is closed; one
-    // that did, once it has been idle for the idle timeout. Only a request
-    // routed to zmux in progress holds it past the setup end, bounded by its
-    // own deadlines (an exchange request's hold may outlast the setup limit
-    // on a connection of its own, so no fixed cap applies); other requests
-    // (a fallback 404 whose body the peer does not take) never do.
-    loop {
-        // Before its first request is served, both ends are looked at:
-        // the setup's, and the idle timeout's once it served one.
-        let idle_end = options
-            .idle_timeout
-            .and_then(|idle| activity.idle_end(idle));
-        // A routed request in progress is bounded by its own deadlines (an
-        // exchange's hold among them), not by the setup's: past the setup
-        // end the connection is looked at again once the request ended.
-        let busy = activity.routed.load(Ordering::Acquire) > 0;
-        let wake = if used.load(Ordering::Relaxed) {
-            idle_end
-        } else if busy {
-            setup_end
-                .zip(clock.now().checked_add(limit))
-                .map(|(setup, routed)| setup.max(routed))
-        } else {
-            setup_end
-                .into_iter()
-                .chain(idle_end.filter(|at| *at > clock.now()))
-                .min()
+    let idle_timeout = options.idle_timeout;
+    let (driver, check) = crate::input::connection(async move {
+        let mut builder = hyper_util::server::conn::auto::Builder::new(TokioExecutor::new());
+        builder
+            .http1()
+            .timer(HeaderTimer(clock.clone()))
+            .header_read_timeout(limit.filter(|_| setup_end.is_some()));
+        builder.http2().enable_connect_protocol();
+        let flush = Arc::new(AtomicBool::new(false));
+        let io = FlushIo {
+            io: zmux_rustls::Input(io),
+            flushed: flush.clone(),
         };
-        tokio::select! {
-            _ = std::future::poll_fn(|cx| {
-                inbox.receive(cx, &mut driver_waker, &mut receipts);
-                if receipts.is_empty() {
-                    return served.as_mut().poll(cx);
-                }
-                // These bodies were already polled, so Hyper has submitted
-                // their heads. Drive a fresh connection poll: HTTP/2 drains
-                // its pending stream frames, HTTP/1 its buffered response.
-                flush.store(false, Ordering::Relaxed);
-                let result = served.as_mut().poll(cx);
-                if !matches!(result, Poll::Ready(Err(_))) && flush.load(Ordering::Relaxed) {
-                    for receipt in receipts.drain(..) {
-                        receipt.flushed();
+        let served = builder.serve_connection_with_upgrades(TokioIo::new(io), service);
+        let mut receipts = Vec::new();
+        let mut driver_waker: Option<std::task::Waker> = None;
+        let mut served = std::pin::pin!(served);
+        // A connection that carries no pipe within the limit is closed; one
+        // that did, once it has been idle for the idle timeout. Only a request
+        // routed to zmux in progress holds it past the setup end, bounded by its
+        // own deadlines (an exchange request's hold may outlast the setup limit
+        // on a connection of its own, so no fixed cap applies); other requests
+        // (a fallback 404 whose body the peer does not take) never do.
+        loop {
+            // Before its first request is served, both ends are looked at:
+            // the setup's, and the idle timeout's once it served one.
+            let idle_end = idle_timeout.and_then(|idle| activity.idle_end(idle));
+            // A routed request in progress is bounded by its own deadlines (an
+            // exchange's hold among them), not by the setup's: past the setup
+            // end the connection is looked at again once the request ended.
+            let busy = activity.routed.load(Ordering::Acquire) > 0;
+            let wake = if used.get() {
+                idle_end
+            } else if busy {
+                setup_end
+                    .zip(wait_end(clock.now()))
+                    .map(|(setup, routed)| setup.max(routed))
+            } else {
+                setup_end
+                    .into_iter()
+                    .chain(idle_end.filter(|at| *at > clock.now()))
+                    .min()
+            };
+            tokio::select! {
+                _ = std::future::poll_fn(|cx| {
+                    inbox.receive(cx, &mut driver_waker, &mut receipts);
+                    if receipts.is_empty() {
+                        return served.as_mut().poll(cx);
                     }
-                }
-                result
-            }) => break,
-            () = clock.sleep_until(wake) => {}
+                    // These bodies were already polled, so Hyper has submitted
+                    // their heads. Drive a fresh connection poll: HTTP/2 drains
+                    // its pending stream frames, HTTP/1 its buffered response.
+                    flush.store(false, Ordering::Relaxed);
+                    let result = served.as_mut().poll(cx);
+                    if !matches!(result, Poll::Ready(Err(_))) && flush.load(Ordering::Relaxed) {
+                        for receipt in receipts.drain(..) {
+                            receipt.flushed();
+                        }
+                    }
+                    result
+                }) => break,
+                () = clock.sleep_until(wake) => {}
+            }
+            let now = clock.now();
+            let close = if used.get() {
+                idle_timeout
+                    .and_then(|idle| activity.idle_end(idle))
+                    .is_some_and(|at| at <= now)
+            } else {
+                setup_end.is_some_and(|end| now >= end)
+                    && activity.routed.load(Ordering::Acquire) == 0
+            };
+            if close {
+                served.as_mut().graceful_shutdown();
+                let _ = zmux::__private::while_open(clock.sleep_until(wait_end(now)), served).await;
+                break;
+            }
         }
-        let now = clock.now();
-        let close = if used.load(Ordering::Relaxed) {
-            options
-                .idle_timeout
-                .and_then(|idle| activity.idle_end(idle))
-                .is_some_and(|at| at <= now)
-        } else {
-            setup_end.is_some_and(|end| now >= end) && activity.routed.load(Ordering::Acquire) == 0
-        };
-        if close {
-            served.as_mut().graceful_shutdown();
-            let _ =
-                zmux::adapter::while_open(clock.sleep_until(now.checked_add(limit)), served).await;
-            break;
-        }
-    }
-    if !used.load(Ordering::Relaxed) {
-        // Closed without carrying a pipe or answering a request (a 425
-        // answer is counted where it is made).
-        listener.adapter().count_setup_failure();
-    }
+    });
+    let _ = input.set(check);
+    driver.await;
     drop(tag);
 }
 
-/// The route of [`serve_connection`]: a carrier on [`Options::path`]
+/// The route of [`crate::Endpoint::serve_connection`]: a carrier on [`Options::path`]
 /// ([`handle_request`]) or an exchange request on a path of
 /// [`Options::exchange`], classified by the request's head ([`classify`]),
 /// or the request back for the fallback. `peer` is the connection's
@@ -954,6 +818,37 @@ pub async fn route_request(
 
 /// The identity of a served connection.
 struct ConnTag;
+
+/// Whether a connection carried a pipe or had a request answered, and its
+/// setup until then: dropped without, it counts.
+struct FirstUse {
+    used: AtomicBool,
+    guard: std::sync::Mutex<Option<zmux::adapter::SetupGuard>>,
+}
+
+impl FirstUse {
+    fn get(&self) -> bool {
+        self.used.load(Ordering::Relaxed)
+    }
+
+    fn mark(&self) {
+        if !self.used.swap(true, Ordering::Relaxed) {
+            self.settle();
+        }
+    }
+
+    /// What its requests carry counts for the connection.
+    fn settle(&self) {
+        let guard = self
+            .guard
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .take();
+        if let Some(guard) = guard {
+            guard.done();
+        }
+    }
+}
 
 /// Hyper computes and resets header deadlines using this same time base.
 #[derive(Clone)]
@@ -1055,22 +950,36 @@ impl Activity {
 
 /// A request in progress, from its arrival until its response body is
 /// dropped; whether it is routed to zmux.
-struct Active(Arc<Activity>, bool);
+struct Active {
+    activity: Arc<Activity>,
+    routed: bool,
+    /// The connection's, until the route answered.
+    routing: Option<Arc<FirstUse>>,
+}
 
 impl Active {
-    fn new(a: Arc<Activity>) -> Self {
-        a.active.fetch_add(1, Ordering::AcqRel);
-        Self(a, false)
+    fn new(activity: Arc<Activity>, connection: Arc<FirstUse>) -> Self {
+        activity.active.fetch_add(1, Ordering::AcqRel);
+        Self {
+            activity,
+            routed: false,
+            routing: Some(connection),
+        }
+    }
+
+    /// The route is done with the request.
+    fn answered(&mut self) {
+        self.routing = None;
     }
 
     /// Routed to zmux (`true`) or handed back to the fallback.
     fn route(&mut self, routed: bool) {
-        if routed != self.1 {
-            self.1 = routed;
+        if routed != self.routed {
+            self.routed = routed;
             if routed {
-                self.0.routed.fetch_add(1, Ordering::AcqRel);
+                self.activity.routed.fetch_add(1, Ordering::AcqRel);
             } else {
-                self.0.routed.fetch_sub(1, Ordering::AcqRel);
+                self.activity.routed.fetch_sub(1, Ordering::AcqRel);
             }
         }
     }
@@ -1078,15 +987,19 @@ impl Active {
     /// Marks the connection as carrying a tunnel when `opened`.
     fn tunnel_opened(&self, opened: bool) {
         if opened {
-            self.0.tunnel.store(true, Ordering::Relaxed);
+            self.activity.tunnel.store(true, Ordering::Relaxed);
         }
     }
 }
 
 impl Drop for Active {
     fn drop(&mut self) {
+        // Cut off in the listener's hands: its carrier counts.
+        if let Some(connection) = self.routing.take().filter(|_| self.routed) {
+            connection.settle();
+        }
         self.route(false);
-        self.0.ended();
+        self.activity.ended();
     }
 }
 
@@ -1239,9 +1152,9 @@ async fn http_headers_and_setup_share_the_listener_clock() {
     let (clock, domain) = crate::test_clock::ManualClock::domain(Duration::ZERO);
     let mut timers = clock.registrations();
     let mut config = zmux::Config::default();
-    config.clock_domain = domain.clone();
+    config.runtime.clock_domain = domain.clone();
     let listener = Listener::new(config, zmux::ListenerConfig::default()).unwrap();
-    let limit = listener.adapter().handshake_timeout();
+    let limit = listener.adapter().handshake_timeout().unwrap();
     let timer = HeaderTimer(domain.clone());
     let mut header = timer.sleep(limit);
     let mut cx = Context::from_waker(std::task::Waker::noop());
@@ -1249,7 +1162,8 @@ async fn http_headers_and_setup_share_the_listener_clock() {
     assert_eq!(timers.try_recv().unwrap(), domain.now() + limit);
     let (_peer, io) = tokio::io::duplex(256);
     let options = Options::default();
-    let mut served = std::pin::pin!(serve_connection(&listener, io, None, &options));
+    let endpoint = crate::Endpoint::new(listener.clone(), options.clone()).unwrap();
+    let mut served = std::pin::pin!(endpoint.serve_connection(io, None));
     assert!(served.as_mut().poll(&mut cx).is_pending());
     assert_eq!(timers.try_recv().unwrap(), domain.now() + limit);
     clock.advance(limit);
@@ -1259,5 +1173,53 @@ async fn http_headers_and_setup_share_the_listener_clock() {
         clock.advance(limit);
         assert!(served.as_mut().poll(&mut cx).is_ready());
     }
-    assert_eq!(listener.stats().setup_failures, 1);
+    assert_eq!(listener.stats().timed_out, 1);
+}
+
+#[cfg(all(test, unix))]
+#[tokio::test]
+async fn timer_reads_http_request_before_reactor_wake() {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt, ReadBuf};
+    use tokio::net::{TcpListener, TcpStream};
+    let tcp = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let mut peer = TcpStream::connect(tcp.local_addr().unwrap()).await.unwrap();
+    peer.set_nodelay(true).unwrap();
+    let (socket, _) = tcp.accept().await.unwrap();
+    let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+    let server = tokio::spawn(async move {
+        let listener =
+            Listener::new(zmux::Config::default(), zmux::ListenerConfig::default()).unwrap();
+        serve_connection_with(
+            &listener,
+            socket,
+            None,
+            &Options::default(),
+            move |req, _, _| {
+                let (head, body) = req.into_parts();
+                assert!(tx.send(BodyReader::new(body, &head.extensions)).is_ok());
+                std::future::pending()
+            },
+        )
+        .await;
+    });
+    peer.write_all(
+        b"POST / HTTP/1.1\r\nHost: localhost\r\nTransfer-Encoding: chunked\r\n\r\n1\r\na\r\n",
+    )
+    .await
+    .unwrap();
+    let mut body = rx.recv().await.unwrap();
+    assert_eq!(body.read_u8().await.unwrap(), b'a');
+    let mut cx = Context::from_waker(std::task::Waker::noop());
+    let mut data = [0; 5];
+    let mut buf = ReadBuf::new(&mut data);
+    let mut poll = || Pin::new(&mut body).poll_read(&mut cx, &mut buf);
+    assert!(poll().is_pending());
+    peer.write_all(b"5\r\nreply\r\n").await.unwrap();
+    assert!(poll().is_pending());
+    assert!(matches!(
+        zmux::__private::with_timer_input(poll),
+        Poll::Ready(Ok(()))
+    ));
+    assert_eq!(buf.filled(), b"reply");
+    server.abort();
 }

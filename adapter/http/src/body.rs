@@ -478,6 +478,7 @@ impl Drop for PipeBody {
 /// is the end of the stream, its error (a reset, a connection cut
 /// mid-body) an error of the read.
 pub(crate) struct BodyReader<B> {
+    input: Option<zmux_http_head::InputCheck>,
     body: B,
     chunk: Bytes,
     trailers: Option<Box<http::HeaderMap>>,
@@ -485,8 +486,9 @@ pub(crate) struct BodyReader<B> {
 }
 
 impl<B> BodyReader<B> {
-    pub(crate) fn new(body: B) -> Self {
+    pub(crate) fn new(body: B, extensions: &http::Extensions) -> Self {
         Self {
+            input: extensions.get::<zmux_http_head::InputCheck>().cloned(),
             body,
             chunk: Bytes::new(),
             trailers: None,
@@ -644,7 +646,11 @@ where
             if self.ended {
                 return Poll::Ready(Ok(()));
             }
-            match Pin::new(&mut self.body).poll_frame(cx) {
+            let reader = &mut *self;
+            let frame = zmux_http_head::InputCheck::poll(reader.input.as_ref(), || {
+                Pin::new(&mut reader.body).poll_frame(cx)
+            });
+            match frame {
                 Poll::Pending => return Poll::Pending,
                 Poll::Ready(None) => {
                     self.ended = true;
@@ -732,7 +738,7 @@ where
 }
 
 pub(crate) async fn request_gone<B>(
-    probe: zmux::adapter::ReadProbe<SetupBody<B>>,
+    probe: zmux::__private::ReadProbe<SetupBody<B>>,
     response: impl Future,
     transport: Option<std::sync::Weak<zmux_rustls::TcpReset>>,
 ) where
@@ -859,7 +865,7 @@ where
     B: Body + Unpin,
     B::Data: Buf,
 {
-    zmux::adapter::while_open(deadline, async {
+    zmux::__private::while_open(deadline, async {
         while read.len() < len {
             let next = std::future::poll_fn(|cx| Pin::new(&mut *body).poll_frame(cx));
             let Some(Ok(frame)) = next.await else {

@@ -13,7 +13,16 @@ pub(super) fn endpoints_with_alpn(
     opts: &zmux_h3::Options,
     alpn: Vec<Vec<u8>>,
 ) -> (quinn::Endpoint, quinn::Endpoint, SocketAddr) {
-    let (client_tls, tls) = tls::configs(&Ipv4Addr::LOCALHOST.to_string(), alpn);
+    endpoints_for(opts, &Ipv4Addr::LOCALHOST.to_string(), alpn)
+}
+
+/// [`endpoints`] of a server named `name`.
+pub(super) fn endpoints_for(
+    opts: &zmux_h3::Options,
+    name: &str,
+    alpn: Vec<Vec<u8>>,
+) -> (quinn::Endpoint, quinn::Endpoint, SocketAddr) {
+    let (client_tls, tls) = tls::configs(name, alpn);
     let server_config = zmux_h3::server_config(tls, opts).unwrap();
     let server =
         quinn::Endpoint::server(server_config, SocketAddr::from((Ipv4Addr::LOCALHOST, 0))).unwrap();

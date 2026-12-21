@@ -4,11 +4,10 @@
 use std::net::{TcpListener, TcpStream};
 use std::sync::Mutex;
 use std::time::Duration;
-use zmux::blocking::{Candidate, ControllerOptions, Listener, PipeIo, SessionController};
-use zmux::{
-    CarrierKind, ClockDomain, Config, ControllerError, Directions, GroupTarget, MemberQuota,
-    MonotonicClock, PipeAuth, SessionTarget, TargetCandidate,
-};
+use zmux::blocking::control::{Candidate, ControllerOptions, SessionController};
+use zmux::blocking::{Listener, PipeIo};
+use zmux::control::{ControllerError, GroupTarget, MemberQuota, SessionTarget, TargetCandidate};
+use zmux::{CarrierKind, ClockDomain, Config, Directions, MonotonicClock, PipeAuth};
 
 #[path = "common/clock.rs"]
 mod clock;
@@ -17,9 +16,13 @@ mod clock;
 fn native_controller_opens_transfers_and_releases() {
     let (clock, domain) = clock::ManualClock::domain(Duration::ZERO);
     let mut config = Config::default();
-    config.session_policy.limits.steady_attachments = 4;
-    config.pipe_auth = PipeAuth::psk([42; 32]).with_end_to_end();
-    config.clock_domain = domain.clone();
+    config.multipath.steady_attachments = 4;
+    config.multipath.pipe_auth = PipeAuth {
+        psk: Some(zmux::JoinSecret::new([42; 32])),
+        end_to_end: true,
+        ..Default::default()
+    };
+    config.runtime.clock_domain = domain.clone();
     let socket = TcpListener::bind("127.0.0.1:0").unwrap();
     let outgoing = Mutex::new(Some(
         TcpStream::connect(socket.local_addr().unwrap()).unwrap(),
@@ -30,15 +33,21 @@ fn native_controller_opens_transfers_and_releases() {
     let handler = std::thread::spawn(move || {
         acceptor.handle_pipe(
             PipeIo::from_tcp(peer_io),
-            zmux::blocking::PipeHint::default(),
+            zmux::blocking::adapter::PipeHint::default(),
         )
     });
-    let candidate = Candidate::new(CarrierKind::WebSocket, move || {
-        Ok(PipeIo::from_tcp(
-            outgoing.lock().unwrap().take().expect("one bootstrap"),
-        ))
-    })
-    .with_identity("primary", "uplink");
+    let candidate = Candidate::new(
+        "primary",
+        CarrierKind::WebSocket,
+        zmux::blocking::CarrierOpener::single(move |_| {
+            std::future::ready({
+                Ok(PipeIo::from_tcp(
+                    outgoing.lock().unwrap().take().expect("one bootstrap"),
+                ))
+            })
+        }),
+    )
+    .with_cache_key("uplink");
     let make_controller = |name: &str| {
         let mut opts = ControllerOptions::new(name, vec![candidate.clone()]);
         opts.clock_domain = domain.clone();
@@ -47,6 +56,7 @@ fn native_controller_opens_transfers_and_releases() {
     let first = make_controller("native-first");
     let next = make_controller("native-next");
     let target = SessionTarget {
+        credential: None,
         revision: 1,
         groups: vec![GroupTarget {
             max_replace_batch: None,
@@ -63,7 +73,7 @@ fn native_controller_opens_transfers_and_releases() {
                     receive: None,
                 }],
             }],
-            rotation: zmux::RotationPolicy::default(),
+            rotation: zmux::control::RotationPolicy::default(),
         }],
         ..SessionTarget::default()
     };
@@ -71,7 +81,7 @@ fn native_controller_opens_transfers_and_releases() {
     let old = old.unwrap();
     let peer = listener.accept().unwrap();
     handler.join().unwrap().unwrap();
-    let successor = next.take_over(&old, target.clone()).unwrap();
+    let successor = next.take_over(&old, target.clone(), None).unwrap();
     assert_eq!(
         successor.snapshot().predecessor,
         Some(old.snapshot().generation)
@@ -81,7 +91,7 @@ fn native_controller_opens_transfers_and_releases() {
     clock.advance(Duration::from_millis(1));
     successor.release().unwrap();
     successor.done_blocking().unwrap();
-    let managed = next.manage(&session, target).unwrap();
+    let managed = next.manage(&session, target, None).unwrap();
     assert!(managed.snapshot().generation > successor.snapshot().generation);
     managed.release().unwrap();
     first.close();
@@ -97,19 +107,25 @@ fn native_controller_opens_transfers_and_releases() {
 fn native_open_timeout_keeps_the_key_until_host_return() {
     use std::sync::mpsc;
     let (clock, domain) = clock::ManualClock::domain(Duration::ZERO);
-    let mut cache_options = zmux::CarrierCacheConfig::default();
+    let mut cache_options = zmux::control::CarrierCacheConfig::default();
     cache_options.clock_domain = domain.clone();
-    let cache = zmux::CarrierCache::new(cache_options).unwrap();
+    let cache = zmux::control::CarrierCache::new(cache_options).unwrap();
     let (entered, started) = mpsc::channel();
     let (release, released) = mpsc::channel();
     let released = Mutex::new(released);
     let kind = CarrierKind::WebSocket;
-    let candidate = Candidate::new(kind, move || {
-        entered.send(()).unwrap();
-        released.lock().unwrap().recv().unwrap();
-        Err(std::io::Error::other("cancelled host returned"))
-    })
-    .with_identity("primary", "uplink");
+    let candidate = Candidate::new(
+        "primary",
+        kind,
+        zmux::blocking::CarrierOpener::single(move |_| {
+            std::future::ready({
+                entered.send(()).unwrap();
+                released.lock().unwrap().recv().unwrap();
+                Err(std::io::Error::other("cancelled host returned"))
+            })
+        }),
+    )
+    .with_cache_key("uplink");
     let mut options = ControllerOptions::new("native-timeout", vec![candidate]);
     options.clock_domain = domain;
     options.cache = Some(cache.clone());

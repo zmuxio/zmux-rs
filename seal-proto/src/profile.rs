@@ -1,9 +1,9 @@
 //! The Establish Profile table.
 
-use zmux::proto::seal::kex::{
+use zmux::__private::seal::kex::{
     self, MLKEM768_CT_LEN, MLKEM768_EK_LEN, MLKEM768_RANDOM_LEN, MLKEM768_SEED_LEN, X25519_LEN,
 };
-use zmux::proto::seal::{Cipher, Error, Hash, SHA256, Secret, aes_256_gcm, chacha20_poly1305};
+use zmux::__private::seal::{Cipher, Error, Hash, SHA256, Secret, aes_256_gcm, chacha20_poly1305};
 
 /// The handshake name a shaper is told for Establish.
 pub const HANDSHAKE_ESTABLISH: &str = "establish";

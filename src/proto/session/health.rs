@@ -596,7 +596,7 @@ impl SessionCore {
         let mut stable = Directions::NONE;
         for a in &self.atts {
             let id = PipeId(a.id());
-            // A held attachment serves no direction (MULTIPATH Section 9.1).
+            // A held attachment serves no direction.
             if except.contains(&id) || a.held() {
                 continue;
             }
@@ -611,6 +611,20 @@ impl SessionCore {
             }
         }
         (covered, stable)
+    }
+
+    /// The generation of the send direction of pipe `id` (0 without
+    /// multipath health): the one a delivery window must not span.
+    pub(super) fn send_generation(&self, id: u64) -> u64 {
+        if self.mp.is_none() {
+            return 0;
+        }
+        let Some(a) = self.att(id).filter(|a| !a.unattached()) else {
+            return 0;
+        };
+        a.health()
+            .and_then(|health| health.rounds(a.out().is_some(), a.inp().is_some())[0])
+            .map_or(0, |round| round.generation)
     }
 
     /// The committed directional health of an existing attachment.
@@ -764,7 +778,7 @@ impl SessionCore {
             for i in 0..self.atts.len() {
                 let a = self.atts.at(i);
                 if a.health()
-                    .and_then(|h| h.deadline(self.config.session_policy.stability.hold_for))
+                    .and_then(|h| h.deadline(self.config.multipath.stability.hold_for))
                     .is_some_and(|due| due <= self.now)
                 {
                     self.sync_pipe_health(a.id());
@@ -918,7 +932,7 @@ impl SessionCore {
                 match round.and_then(|round| Some((round.since, round.proof(out.is_some())?))) {
                     Some((since, proof))
                         if now.saturating_duration_since(since)
-                            >= self.config.session_policy.stability.hold_for =>
+                            >= self.config.multipath.stability.hold_for =>
                     {
                         Evidence::Settled(proof)
                     }

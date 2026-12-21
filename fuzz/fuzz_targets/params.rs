@@ -3,8 +3,8 @@
 #![no_main]
 
 use libfuzzer_sys::fuzz_target;
-use zmux::proto::TransportErrorCode;
-use zmux::proto::params::TransportParameters;
+use zmux::TransportErrorCode;
+use zmux::__private::params::TransportParameters;
 
 fuzz_target!(|data: &[u8]| {
     match TransportParameters::decode(data) {

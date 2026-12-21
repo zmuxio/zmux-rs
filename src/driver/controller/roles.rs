@@ -196,6 +196,6 @@ mod vectors {
     include!("roles_vectors.rs");
 }
 
-#[cfg(test)]
+#[cfg(all(test, feature = "tokio"))]
 #[path = "roles_managed.rs"]
 mod managed;

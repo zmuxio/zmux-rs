@@ -13,6 +13,25 @@ use std::time::{Duration, Instant};
 use hmac::{Hmac, KeyInit, Mac};
 use sha2::Sha256;
 
+/// For APIs requiring a concrete instant, keep an unrepresentable wait
+/// blocked through the clock range. Optional timers use `checked_add` directly.
+pub(crate) fn saturating_deadline(now: Instant, delay: Duration) -> Instant {
+    if let Some(at) = now.checked_add(delay) {
+        return at;
+    }
+    let mut lower = Duration::ZERO;
+    let mut upper = delay;
+    while upper.saturating_sub(lower) > Duration::from_nanos(1) {
+        let midpoint = lower + upper.saturating_sub(lower) / 2;
+        if now.checked_add(midpoint).is_some() {
+            lower = midpoint;
+        } else {
+            upper = midpoint;
+        }
+    }
+    now + lower
+}
+
 /// One reusable page of scratch entries across adjacent ACK or write rounds.
 pub(crate) const SCRATCH_PAGE: usize = 4096;
 
@@ -208,15 +227,6 @@ pub(crate) fn saturating_secs(secs: f64) -> Duration {
     Duration::try_from_secs_f64(secs).unwrap_or(Duration::MAX)
 }
 
-pub(crate) fn checked_clock_deadline(
-    now: Instant,
-    duration: Duration,
-    field: &'static str,
-) -> Result<Instant, crate::InvalidConfig> {
-    now.checked_add(duration)
-        .ok_or_else(|| crate::InvalidConfig::new(field, "exceeds the configured clock"))
-}
-
 /// The time `bytes` take at `rate` bytes per second (a rate of 0 counts
 /// as 1), saturating at `Duration::MAX`.
 pub(crate) fn drain_time(bytes: u64, rate: u64) -> Duration {
@@ -240,7 +250,7 @@ pub(crate) fn fill_random_or_fallback(out: &mut [u8]) {
 
 /// A random `u64` from the system's source; should that fail, from a
 /// process-local randomly seeded one: for values that need to differ but
-/// guard nothing (key material uses `zmux::proto::seal::fill_random`).
+/// guard nothing (key material uses `zmux::__private::seal::fill_random`).
 #[must_use]
 pub fn random_u64() -> u64 {
     let mut b = [0u8; 8];

@@ -3,7 +3,7 @@
 //! The zmux secure carrier over zmux carriers (see the zmux specification): the client's
 //! [`establish`] and the server's [`ServerConfig::transform`], the trust of [`Verifier`] and
 //! [`Gate`], with the built-in [`PinVerifier`]. The result is a carrier
-//! for `Session::connect`, or a listener's `inbound_transform`; a session on it takes its
+//! for `Session::start`, or a listener's `inbound_transform`; a session on it takes its
 //! secret from the handshake's exporter. Joins are the core's.
 
 #[cfg(feature = "blocking")]
@@ -22,17 +22,17 @@ pub use server::{
 };
 pub use trust::{
     Admission, AppData, AppDataRequest, AppDataSource, BoxFuture, ConfigError, Credential, Gate,
-    InvalidResolution, KeySigner, PinVerifier, Principal, RefusalError, Resolution, Signer,
-    Verifier, VerifyError, VerifyInput, VerifyVerdict, static_key_id,
+    InvalidResolution, KeySigner, PinVerifier, Principal, Resolution, Signer, Verifier,
+    VerifyError, VerifyInput, VerifyVerdict, static_key_id,
 };
 pub use zmux_seal_proto::{
     DEFAULT_MAX_APP_DATA, Error, HandlePsk, KEYALG_MLDSA44, KEYALG_X25519, KeyAlg, KeyId, KeyUse,
     Profile, SigningKey, derive_handle_psk, key_id,
 };
 
-/// The largest handshake unit ([`zmux::proto::seal::MAX_UNIT`]) plus the
+/// The largest handshake unit ([`zmux::__private::seal::MAX_UNIT`]) plus the
 /// header before it, the bound of one read of a handshake frame.
-pub(crate) const MAX_FRAME: usize = zmux::proto::seal::MAX_UNIT + 512;
+pub(crate) const MAX_FRAME: usize = zmux::__private::seal::MAX_UNIT + 512;
 
 /// Type 0 of a handshake payload: padding.
 pub(crate) const PADDING_ITEM: u64 = 0;
@@ -97,21 +97,21 @@ pub(crate) fn handshake_payload(
 ) -> Result<Vec<u8>, Error> {
     let mut pad = vec![0; padding.unwrap_or(0)];
     if random {
-        zmux::proto::seal::fill_random(&mut pad)?;
+        zmux::__private::seal::fill_random(&mut pad)?;
     }
     let mut all: Vec<(u64, &[u8])> = Vec::with_capacity(items.len() + 1);
     if padding.is_some() {
         all.push((PADDING_ITEM, &pad));
     }
     all.extend_from_slice(items);
-    Ok(zmux::proto::seal::encode_payload(&all))
+    Ok(zmux::__private::seal::encode_payload(&all))
 }
 
 /// Encodes a credential as the value of the credential item: `CredType ‖ Credential`.
 pub(crate) fn credential_value(credential: Option<&(u64, Vec<u8>)>) -> Vec<u8> {
     let mut out = Vec::new();
     if let Some((kind, data)) = credential {
-        zmux::proto::seal::put_varint(&mut out, *kind);
+        zmux::__private::seal::put_varint(&mut out, *kind);
         out.extend_from_slice(data);
     }
     out
@@ -125,7 +125,7 @@ pub(crate) fn proof_placeholder(signer: Option<&std::sync::Arc<dyn Signer>>) -> 
     };
     let (key_alg, key) = signer.proof_key();
     let sig = vec![0; KeyAlg::from_value(key_alg).map_or(0, KeyAlg::sig_len)];
-    zmux::proto::seal::Proof {
+    zmux::__private::seal::Proof {
         key_alg,
         key,
         sig: &sig,

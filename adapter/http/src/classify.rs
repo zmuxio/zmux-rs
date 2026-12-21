@@ -31,7 +31,7 @@ impl PairField {
                 format!("pairing field {name:?} {why}"),
             )
         };
-        zmux::proto::prefix_auth::check_custom_header(name).map_err(invalid)?;
+        zmux::__private::prefix_auth::check_custom_header(name).map_err(invalid)?;
         HeaderName::from_bytes(name.as_bytes())
             .map(Self)
             .map_err(|_| invalid("is not a header field name"))

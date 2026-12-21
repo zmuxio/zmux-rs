@@ -34,12 +34,12 @@ use common::{
 };
 use tokio::sync::Notify;
 use tokio::task::JoinHandle;
+use zmux::ApplicationErrorCode;
 use zmux::helpers::{SpliceAbort, SpliceEnd, SpliceError, SpliceOptions, SpliceResult, splice};
-use zmux::proto::ApplicationErrorCode;
 use zmux::sched::Scheduler;
 use zmux::{
     Cap, Change, Config, Limiter, Listener, ListenerConfig, OutboundState, Pipe, PipeAuth,
-    PipeHint, PipeId, PipeIo, PipeOptions, PipeUpdate, Session, VarInt,
+    PipeHint, PipeId, PipeOptions, PipeUpdate, Session, VarInt,
 };
 
 fn carrier_failed() -> VarInt {
@@ -48,10 +48,14 @@ fn carrier_failed() -> VarInt {
 
 fn nested_config() -> Config {
     let mut c = Config::default();
-    c.session_policy.limits.steady_attachments = 8;
-    c.pipe_auth = PipeAuth::psk(*b"relay-psk-------0123456789abcdef").with_end_to_end();
+    c.multipath.steady_attachments = 8;
+    c.multipath.pipe_auth = PipeAuth {
+        psk: Some(zmux::JoinSecret::new(*b"relay-psk-------0123456789abcdef")),
+        end_to_end: true,
+        ..Default::default()
+    };
     // Every pipe carries data: a relayed pipe fails with data in flight.
-    c.scheduler = Scheduler::SpreadRoundRobin;
+    c.scheduling.scheduler = Scheduler::SpreadRoundRobin;
     c
 }
 
@@ -59,7 +63,7 @@ fn nested_config() -> Config {
 /// the relay's bound is known.
 fn hop_config() -> Config {
     let mut c = Config::default();
-    c.max_stream_receive_window = Cap::Fixed(256 * 1024);
+    c.windows.max_stream_receive_window = Cap::Fixed(256 * 1024);
     c
 }
 
@@ -80,7 +84,9 @@ impl Nested {
         tokio::spawn(async move {
             let _ = l.handle_pipe(b, PipeHint::default()).await;
         });
-        let x = Session::connect(a, nested_config()).await.unwrap();
+        let x = Session::start(a, zmux::Role::Client, nested_config())
+            .await
+            .unwrap();
         let y = listener.accept().await.unwrap();
         Self { x, y, listener }
     }
@@ -169,7 +175,7 @@ impl Relay {
             tokio::spawn(async move {
                 while let Ok((s_in, r_in)) = rx.accept_bi().await {
                     // The whole preamble goes on: PIPE_CARRIER, TLVs.
-                    let Ok((s_out, r_out)) = ry.open_bi_with(&r_in.preamble()).await else {
+                    let Ok((s_out, r_out)) = ry.open_bi(Some(&r_in.preamble())).await else {
                         return;
                     };
                     let mut opts = SpliceOptions::default();
@@ -190,7 +196,7 @@ impl Relay {
                     let l = l.clone();
                     tokio::spawn(async move {
                         let _ = l
-                            .handle_pipe(PipeIo::from_stream(send, recv), PipeHint::default())
+                            .handle_pipe(zmux::stream_pipe(send, recv), PipeHint::default())
                             .await;
                     });
                 }
@@ -230,7 +236,7 @@ impl Relay {
             .open_pipe_stream(&zmux::Preamble::new().with_tlv(0x1002, [8]))
             .await
             .unwrap();
-        x.test_begin_join(pipe, opts).unwrap()
+        x.test_begin_join(pipe, &opts).unwrap()
     }
 
     /// The last splice's result.
@@ -240,8 +246,8 @@ impl Relay {
     }
 
     async fn close(self) {
-        self.xr.close().await;
-        self.ry.close().await;
+        self.xr.close(VarInt::ZERO, b"").await;
+        self.ry.close(VarInt::ZERO, b"").await;
         let handles: Vec<_> = self.splices.lock().unwrap().drain(..).collect();
         for h in handles {
             let _ = watchdog(10, "splices end", h).await;
@@ -272,7 +278,7 @@ async fn echo(x: &Session, y: &Session, len: usize, seed: usize) {
             send.finish().unwrap();
         })
     };
-    let (mut send, mut recv) = x.open_bi().await.unwrap();
+    let (mut send, mut recv) = x.open_bi(None).await.unwrap();
     let data: Vec<u8> = (0..len).map(|i| (i * 13 + seed + i / 4093) as u8).collect();
     let writer = {
         let data = data.clone();
@@ -405,7 +411,7 @@ fn relay_events_at_random_points_of_a_bulk_transfer() {
             let reinjected = n.x.stats().bytes_reinjected + n.y.stats().bytes_reinjected;
             assert!(reinjected > 0, "the nested session reinjected");
             steady.close().await;
-            n.x.close().await;
+            n.x.close(VarInt::ZERO, b"").await;
             n.listener.close();
         }
         settle(base, 20, "relay events").await;
@@ -472,7 +478,7 @@ fn a_stalled_downstream_fails_the_relayed_pipe_and_every_hop_releases_its_credit
             stop.store(true, Ordering::SeqCst);
             watchdog(60, "bulk transfer", transfer).await.unwrap();
             relay.close().await;
-            n.x.close().await;
+            n.x.close(VarInt::ZERO, b"").await;
             n.listener.close();
         }
         settle(base, 20, "stall").await;
@@ -492,7 +498,7 @@ fn cancelling_a_splice_in_a_limiter_wait_refunds_its_unsent_bytes() {
             let pipe = relay
                 .begin_join(&n.x, PipeOptions::default().with_probation(None))
                 .await;
-            watchdog(10, "relay attached", pipe.attached())
+            watchdog(10, "relay attached", pipe.wait_attached())
                 .await
                 .unwrap();
             n.x.pipe(PipeId::new(0))
@@ -503,7 +509,7 @@ fn cancelling_a_splice_in_a_limiter_wait_refunds_its_unsent_bytes() {
                 })
                 .unwrap();
 
-            let mut send = n.x.open_uni().await.unwrap();
+            let mut send = n.x.open_uni(None).await.unwrap();
             send.write_all(PREFIX).await.unwrap();
             let mut recv = watchdog(10, "accept relayed stream", n.y.accept_uni())
                 .await
@@ -561,7 +567,7 @@ fn cancelling_a_splice_in_a_limiter_wait_refunds_its_unsent_bytes() {
                 settled.first_carrier_bytes
             );
             watchdog(10, "direct pipe still works", echo(&n.x, &n.y, 32, 0)).await;
-            n.x.close().await;
+            n.x.close(VarInt::ZERO, b"").await;
             n.listener.close();
         }
         settle(base, 20, "cancelled splice").await;

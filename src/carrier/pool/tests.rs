@@ -171,7 +171,11 @@ async fn leases_bind_bootstrap_and_join_pipes_across_sessions() {
     }
 
     tokio::time::timeout(Duration::from_secs(5), async {
-        let config = Config::multipath(PipeAuth::psk([9; 32]).with_end_to_end());
+        let config = Config::multipath(PipeAuth {
+            psk: Some(crate::JoinSecret::new([9; 32])),
+            end_to_end: true,
+            ..Default::default()
+        });
         let listener = Listener::new(config.clone(), ListenerConfig::default()).unwrap();
         let (finished, done) = oneshot::channel();
         let finished = Mutex::new(Some(finished));
@@ -199,9 +203,11 @@ async fn leases_bind_bootstrap_and_join_pipes_across_sessions() {
         );
         let lease = pool.get().await.unwrap();
         let group = lease.fate_group().get();
-        let first = Session::connect(open(lease), config.clone()).await.unwrap();
+        let first = Session::start(open(lease), crate::Role::Client, config.clone())
+            .await
+            .unwrap();
         let first_peer = listener.accept().await.unwrap();
-        let second = Session::connect(open(pool.get().await.unwrap()), config)
+        let second = Session::start(open(pool.get().await.unwrap()), crate::Role::Client, config)
             .await
             .unwrap();
         let second_peer = listener.accept().await.unwrap();
@@ -209,13 +215,16 @@ async fn leases_bind_bootstrap_and_join_pipes_across_sessions() {
             .add_pipe(open(pool.get().await.unwrap()), PipeOptions::new())
             .await
             .unwrap();
-        joined.joined().await.unwrap();
+        joined.wait_joined().await.unwrap();
         loop {
-            let capacity = first_peer.capacity();
+            let capacity = first_peer.membership().capacity();
             if capacity.peer_attachments >= 2 {
                 break;
             }
-            first_peer.capacity_changed(capacity.observed).await;
+            first_peer
+                .membership()
+                .capacity_changed(capacity.observed)
+                .await;
         }
 
         for pipe in [

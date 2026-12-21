@@ -1,6 +1,6 @@
 //! A join that arrives as carrier early data is offered only once the
 //! carrier's handshake completed; one whose handshake does not complete
-//! within the listener's handshake timeout is a setup failure and counted
+//! within the listener's handshake timeout is a timeout and counted
 //! nowhere else in the statistics.
 
 #[path = "common/clock.rs"]
@@ -19,36 +19,42 @@ use zmux::{
 
 fn config() -> Config {
     let mut c = Config::default();
-    c.session_policy.limits.steady_attachments = 4;
-    c.pipe_auth = PipeAuth::psk(*b"early-join-test-psk-0123456789ab").with_end_to_end();
+    c.multipath.steady_attachments = 4;
+    c.multipath.pipe_auth = PipeAuth {
+        psk: Some(zmux::JoinSecret::new(*b"early-join-test-psk-0123456789ab")),
+        end_to_end: true,
+        ..Default::default()
+    };
     c
 }
 
 const WATCHDOG: Duration = Duration::from_secs(30);
 
 #[tokio::test]
-async fn an_early_join_whose_handshake_never_completes_is_a_setup_failure() {
+async fn an_early_join_whose_handshake_never_completes_times_out() {
     tokio::time::timeout(WATCHDOG, async {
         let wait = Duration::from_secs(41);
         let (clock, domain) = ManualClock::domain(Duration::from_secs(120));
         let mut accepting = config();
-        accepting.clock_domain = domain.clone();
-        accepting.join_timeout = Duration::from_secs(60);
+        accepting.runtime.clock_domain = domain.clone();
+        accepting.timeouts.join_timeout = Duration::from_secs(60);
         let mut listener_config = ListenerConfig::default();
-        listener_config.handshake_timeout = wait;
+        listener_config.limits.handshake_timeout = Some(wait);
         let listener = Listener::new(accepting, listener_config).unwrap();
         let (c0, s0) = tokio::io::duplex(1 << 16);
         let l = listener.clone();
         tokio::spawn(async move { l.handle_pipe(PipeIo::new(s0), PipeHint::default()).await });
         let mut dialing = config();
-        dialing.join_timeout = Duration::from_secs(60);
-        let client = Session::connect(PipeIo::new(c0), dialing).await.unwrap();
+        dialing.timeouts.join_timeout = Duration::from_secs(60);
+        let client = Session::start(PipeIo::new(c0), zmux::Role::Client, dialing)
+            .await
+            .unwrap();
         let _server = listener.accept().await.unwrap();
         let mut timers = clock.registrations();
         let deadline = domain.now() + wait;
         let (c1, s1) = tokio::io::duplex(1 << 16);
         let _pipe = client
-            .test_begin_join(PipeIo::new(c1), zmux::PipeOptions::new())
+            .test_begin_join(PipeIo::new(c1), &zmux::PipeOptions::new())
             .unwrap();
         // The server's carrier took the join as early data, and its
         // handshake never completes.
@@ -58,14 +64,14 @@ async fn an_early_join_whose_handshake_never_completes_is_a_setup_failure() {
             tokio::spawn(async move { accepting.handle_pipe(io, PipeHint::default()).await });
         while timers.recv().await.unwrap() != deadline {}
         clock.advance(wait);
-        assert_eq!(handling.await.unwrap(), Err(HandleError::SetupFailed));
+        assert_eq!(handling.await.unwrap(), Err(HandleError::TimedOut));
         let st = listener.stats();
-        assert_eq!(st.setup_failures, 1);
+        assert_eq!(st.setup_failures, 0);
         assert_eq!(
             (st.sessions, st.joins, st.rejected, st.refused, st.timed_out),
-            (1, 0, 0, 0, 0)
+            (1, 0, 0, 0, 1)
         );
-        client.close().await;
+        client.close(zmux::VarInt::ZERO, b"").await;
         listener.close();
     })
     .await
@@ -80,11 +86,13 @@ async fn an_early_join_goes_on_once_the_handshake_completed() {
         let (c0, s0) = tokio::io::duplex(1 << 16);
         let l = listener.clone();
         tokio::spawn(async move { l.handle_pipe(PipeIo::new(s0), PipeHint::default()).await });
-        let client = Session::connect(PipeIo::new(c0), config()).await.unwrap();
+        let client = Session::start(PipeIo::new(c0), zmux::Role::Client, config())
+            .await
+            .unwrap();
         let _server = listener.accept().await.unwrap();
         let (c1, s1) = tokio::io::duplex(1 << 16);
         let pipe = client
-            .test_begin_join(PipeIo::new(c1), zmux::PipeOptions::new())
+            .test_begin_join(PipeIo::new(c1), &zmux::PipeOptions::new())
             .unwrap();
         let started = Arc::new(Notify::new());
         let (complete, finish) = tokio::sync::watch::channel(false);
@@ -102,11 +110,11 @@ async fn an_early_join_goes_on_once_the_handshake_completed() {
         started.notified().await;
         assert_eq!(listener.stats().joins, 0);
         complete.send_replace(true);
-        pipe.joined().await.unwrap();
+        pipe.wait_joined().await.unwrap();
         handling.await.unwrap().unwrap();
         assert_eq!(listener.stats().joins, 1);
         assert_eq!(listener.stats().setup_failures, 0);
-        client.close().await;
+        client.close(zmux::VarInt::ZERO, b"").await;
         listener.close();
     })
     .await
@@ -119,11 +127,13 @@ async fn listener_close_interrupts_named_early_join() {
     let (c0, s0) = tokio::io::duplex(1 << 16);
     let l = listener.clone();
     tokio::spawn(async move { l.handle_pipe(PipeIo::new(s0), PipeHint::default()).await });
-    let client = Session::connect(PipeIo::new(c0), config()).await.unwrap();
+    let client = Session::start(PipeIo::new(c0), zmux::Role::Client, config())
+        .await
+        .unwrap();
     let _server = listener.accept().await.unwrap();
     let (near, far) = tokio::io::duplex(1 << 16);
     let _pipe = client
-        .test_begin_join(PipeIo::new(near), zmux::PipeOptions::new())
+        .test_begin_join(PipeIo::new(near), &zmux::PipeOptions::new())
         .unwrap();
     let started = Arc::new(Notify::new());
     let entered = started.clone();

@@ -28,12 +28,12 @@ use super::capacity_change::{
 use super::choice::{
     BootstrapError, Candidate, ChoiceSource, FeedbackSource, MemberFaults, score_order,
 };
-use super::handle::{Driver, Session, SessionApi, State};
+use super::handle::{Driver, Session, State};
 use super::handle::{WeakSession, capacity_changed};
+use crate::control::{CarrierCache, CarrierCacheConfig};
 use crate::{
-    CandidateId, CapacitySnapshot, CarrierCache, CarrierCacheConfig, ClockDomain, Config,
-    Directions, InvalidConfig, MemberId, MemberSnapshot, Multipath, PathPreference, PipeId,
-    RetryAdmission,
+    CandidateId, CapacitySnapshot, ClockDomain, Config, Directions, InvalidConfig, MemberId,
+    MemberSnapshot, Multipath, PathPreference, PipeId, RetryAdmission,
 };
 
 /// Candidate permitted to satisfy a quota.
@@ -126,7 +126,7 @@ pub struct CandidateAvoidance {
 }
 
 /// One version of a session's desired membership.
-#[derive(Debug, Clone, Default, PartialEq, Eq)]
+#[derive(Clone, Default)]
 pub struct SessionTarget {
     /// Strictly increasing revision. Equal revisions are idempotent for identical content.
     pub revision: u64,
@@ -134,7 +134,31 @@ pub struct SessionTarget {
     pub groups: Vec<GroupTarget>,
     /// Explicit retirement and replacement requests.
     pub replace: Vec<ReplaceIntent>,
+    /// Default credential for this operation, excluded from logs and cache keys.
+    pub credential: Option<Arc<dyn crate::CarrierCredential>>,
 }
+impl fmt::Debug for SessionTarget {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("SessionTarget")
+            .field("revision", &self.revision)
+            .field("groups", &self.groups)
+            .field("replace", &self.replace)
+            .finish_non_exhaustive()
+    }
+}
+impl PartialEq for SessionTarget {
+    fn eq(&self, other: &Self) -> bool {
+        self.revision == other.revision
+            && self.groups == other.groups
+            && self.replace == other.replace
+            && match (&self.credential, &other.credential) {
+                (None, None) => true,
+                (Some(a), Some(b)) => Arc::ptr_eq(a, b),
+                _ => false,
+            }
+    }
+}
+impl Eq for SessionTarget {}
 
 impl SessionTarget {
     fn requires_members(&self) -> bool {
@@ -158,10 +182,7 @@ impl SessionTarget {
         for group in &self.groups {
             if group.id.is_empty()
                 || !group_ids.insert(&group.id)
-                || group
-                    .rotation
-                    .max_age
-                    .is_some_and(|d| d.is_zero() || controller.clock.now().checked_add(d).is_none())
+                || group.rotation.max_age.is_some_and(|d| d.is_zero())
                 || group.rotation.send_bytes == Some(0)
                 || group.rotation.receive_bytes == Some(0)
             {
@@ -174,10 +195,6 @@ impl SessionTarget {
                     || quota.directions == Directions::NONE
                     || (quota.count != 0 && quota.candidates.is_empty())
                     || quota.primary_percent > 100
-                    || quota.affinity.is_some_and(|affinity| {
-                        matches!(affinity.return_hold, Some(ReturnHold::After(hold))
-                            if controller.clock.now().checked_add(hold).is_none())
-                    })
                 {
                     return Err(ControllerError::Invalid("invalid quota"));
                 }
@@ -231,6 +248,9 @@ pub enum ChoicePolicy {
 }
 
 /// Bounds actual controller work shared by all sessions in a domain.
+///
+/// The defaults allow 64 pending owners, 4 concurrent carrier openers
+/// and 8 attachment reservations for cleanup.
 #[derive(Debug, Clone)]
 pub struct ControllerLimits {
     /// Number of openers that may be running together.
@@ -338,7 +358,15 @@ impl fmt::Display for ControllerError {
     }
 }
 
-impl std::error::Error for ControllerError {}
+impl std::error::Error for ControllerError {
+    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+        match self {
+            Self::Config(error) => Some(error),
+            Self::Bootstrap(error) => Some(error),
+            _ => None,
+        }
+    }
+}
 
 /// Why the current target cannot advance: one closed set with stable names
 /// ([`ControllerBlock::name`]), the same in every binding. Suppression
@@ -537,7 +565,7 @@ pub struct ReplacementState {
 fn replacement_states(
     target: &SessionTarget,
     members: &[MemberSnapshot],
-    capacity: CapacitySnapshot,
+    capacity: CapacitySnapshot<()>,
     replaced: &BTreeSet<MemberId>,
 ) -> Vec<ReplacementState> {
     target
@@ -603,7 +631,7 @@ pub struct ControllerSnapshot {
     /// Installed target revision.
     pub revision: u64,
     /// Core capacity and coverage.
-    pub capacity: CapacitySnapshot,
+    pub capacity: CapacitySnapshot<()>,
     /// Core member table.
     pub members: Vec<MemberSnapshot>,
     /// Per-attachment health and quality at the same owner observation as the member table.
@@ -668,7 +696,7 @@ impl DialSchedule {
     fn resolve_degradation(
         &self,
         session: crate::SessionId,
-        capacity: CapacitySnapshot,
+        capacity: CapacitySnapshot<()>,
         (members, stats): (&[MemberSnapshot], &[crate::PipeStats]),
         now: Instant,
     ) {
@@ -777,6 +805,15 @@ impl DialGate {
 
 #[derive(Debug, Clone)]
 /// A domain controller that can establish and manage multiple sessions.
+///
+/// Register each carrier mode as a [`Candidate`] with its identity, kind
+/// and opener. [`Self::open`] establishes the first carrier and
+/// [`Self::manage`] takes over maintenance of a live multipath session.
+/// Submit [`SessionTarget`] revisions to grow or replace members. The
+/// controller protects direction coverage and shares retry admission across
+/// its sessions under [`ControllerOptions::limits`]. Persist carrier
+/// history between processes with [`CarrierCache::export`] and
+/// [`CarrierCache::import`].
 pub struct SessionController<D: Driver>(Arc<Controller<D>>);
 
 struct Controller<D: Driver> {
@@ -858,26 +895,15 @@ impl<D: Driver> SessionController<D> {
         }
         if options.domain.is_empty()
             || options.limits.attempt_timeout.is_zero()
-            || options.limits.attempt_timeout > crate::proto::session::MAX_JOIN_DEADLINE
-            || options
-                .clock_domain
-                .now()
-                .checked_add(options.limits.attempt_timeout)
-                .is_none()
+            || options.limits.attempt_timeout > crate::proto::session::MAX_JOIN_TIMEOUT
         {
             return Err(ControllerError::Invalid("invalid domain or limits"));
         }
         let mut by_id = BTreeMap::new();
         let mut ids = Vec::new();
         for (index, candidate) in options.candidates.iter().enumerate() {
-            let id = candidate
-                .id
-                .as_ref()
-                .ok_or(ControllerError::Invalid("missing candidate id"))?;
-            let key = candidate
-                .cache_key
-                .as_ref()
-                .ok_or(ControllerError::Invalid("missing cache key"))?;
+            let id = &candidate.id;
+            let key = candidate.key();
             if id.0.is_empty()
                 || key.is_empty()
                 || by_id.insert(id.clone(), index).is_some()
@@ -960,39 +986,39 @@ impl<D: Driver> SessionController<D> {
         target: SessionTarget,
     ) -> Result<(Session<D>, Option<SessionControl<D>>), ControllerError> {
         target.validate(&self.0)?;
-        if config.clock_domain != ClockDomain::default() && config.clock_domain != self.0.clock {
+        if config.runtime.clock_domain != ClockDomain::default()
+            && config.runtime.clock_domain != self.0.clock
+        {
             return Err(ControllerError::ClockDomainMismatch);
         }
-        config.clock_domain.clone_from(&self.0.clock);
+        config.runtime.clock_domain.clone_from(&self.0.clock);
         config.validate().map_err(ControllerError::Config)?;
-        config.early_data = crate::EarlyData::default();
+        config.security.early_data = crate::EarlyData::default();
         let config = Arc::new(config);
         let owner = self.0.domain.owner();
         owner.enqueue()?;
-        let mut trials = Vec::new();
+        let mut trials = BootstrapError::default();
         let mut closed = self.0.closed.subscribe();
         let established = tokio::select! {
             biased;
             _ = closed.wait_for(|&closed| closed) => return Err(ControllerError::Closed),
-            result = self.0.source.race_bootstrap(&config, &owner, &mut trials) => result,
+            result = self.0.source.race_bootstrap(&config,target.credential.clone(), &owner, &mut trials) => result,
         };
         let Some((index, session, sequence)) = established else {
-            if trials.is_empty()
+            if trials.results.is_empty()
                 && let Some(next) = self.0.source.next_dial_after()
             {
                 return Err(ControllerError::DialAfter(next));
             }
-            return Err(ControllerError::Bootstrap(BootstrapError {
-                results: trials,
-            }));
+            return Err(ControllerError::Bootstrap(trials));
         };
         let candidate = self.0.candidate(index);
         session.assign_bootstrap(self.0.id(index).clone(), sequence);
         session.report_carrier(
-            &trials,
+            &trials.results,
             Some((candidate.kind(), candidate.variant().cloned())),
         );
-        if session.multipath() != Multipath::InUse {
+        if session.info().multipath != Multipath::InUse {
             if target.requires_members() {
                 session.abort_op(crate::VarInt::from_u32(0), b"");
                 return Err(ControllerError::NotNegotiated);
@@ -1008,47 +1034,21 @@ impl<D: Driver> SessionController<D> {
         }
     }
 
-    /// Attaches a controller to an established multipath session.
-    ///
-    /// # Errors
-    ///
-    /// Rejects sessions already managed or in a different clock domain.
-    pub fn manage(
-        &self,
-        session: &Session<D>,
-        target: SessionTarget,
-    ) -> Result<SessionControl<D>, ControllerError> {
-        self.manage_with_bootstrap(session, target, None)
-    }
-
     /// Attaches a controller and optionally attributes the confirmed first pipe.
     ///
     /// # Errors
     ///
     /// Rejects incompatible bootstrap attribution, targets or bindings.
-    pub fn manage_with_bootstrap(
+    pub fn manage(
         &self,
         session: &Session<D>,
         target: SessionTarget,
         bootstrap: Option<&CandidateId>,
     ) -> Result<SessionControl<D>, ControllerError> {
-        if session.multipath() != Multipath::InUse {
+        if session.info().multipath != Multipath::InUse {
             return Err(ControllerError::NotNegotiated);
         }
         self.bind(session, target, None, None, bootstrap)
-    }
-
-    /// Replaces the exact current binding on its existing session.
-    ///
-    /// # Errors
-    ///
-    /// Returns a stale binding error if the expected handle has already been replaced or released.
-    pub fn take_over(
-        &self,
-        previous: &SessionControl<D>,
-        target: SessionTarget,
-    ) -> Result<SessionControl<D>, ControllerError> {
-        self.take_over_with_bootstrap(previous, target, None)
     }
 
     /// Atomically takes over and optionally attributes the confirmed first pipe.
@@ -1056,7 +1056,7 @@ impl<D: Driver> SessionController<D> {
     /// # Errors
     ///
     /// Rejects stale bindings and incompatible bootstrap attribution or targets.
-    pub fn take_over_with_bootstrap(
+    pub fn take_over(
         &self,
         previous: &SessionControl<D>,
         target: SessionTarget,
@@ -1094,7 +1094,7 @@ impl<D: Driver> SessionController<D> {
         bootstrap: Option<&CandidateId>,
     ) -> Result<SessionControl<D>, ControllerError> {
         target.validate(&self.0)?;
-        if session.clock_domain() != self.0.clock {
+        if session.info().clock_domain != self.0.clock {
             return Err(ControllerError::ClockDomainMismatch);
         }
         let _registration = lock(&self.0.registration);
@@ -1200,7 +1200,7 @@ impl<D: Driver> SessionController<D> {
             changes.generation = generation;
             changes.controller = Some((generation, target.revision));
             let mut demand = RecoveryDemand::new(&self.0, &table, owner.starts.clone());
-            demand.refresh(capacity, state.core.session_policy());
+            demand.refresh(capacity, &state.core);
             if let Some(old) = previous
                 && old.controller.cache.shares_history(&self.0.cache)
             {
@@ -1255,7 +1255,7 @@ impl<D: Driver> SessionController<D> {
         let (host_calls_in_flight, cleanup_in_flight) = owner.usage();
         let snapshot = ControllerSnapshot {
             evidence: evidence::capture(
-                SessionApi::id(session),
+                session.id(),
                 (generation, target.revision),
                 capacity,
                 &members,
@@ -1433,7 +1433,13 @@ impl SessionController<super::tokio::Tokio> {
         &self,
         config: Config,
         target: SessionTarget,
-    ) -> Result<(super::tokio::Session, Option<crate::SessionControl>), ControllerError> {
+    ) -> Result<
+        (
+            super::tokio::Session,
+            Option<crate::control::SessionControl>,
+        ),
+        ControllerError,
+    > {
         self.open_async(config, target).await
     }
 }
@@ -1480,7 +1486,7 @@ impl<D: Driver> SessionControl<D> {
     /// Accepts a degradation end time for `candidate` in `directions`
     /// under the session's current scope, as an accepted eligibility
     /// update would, without its evidence check.
-    #[cfg(test)]
+    #[cfg(all(test, feature = "tokio"))]
     pub(in crate::driver) fn accept_degradation(
         &self,
         candidate: &CandidateId,
@@ -1488,7 +1494,7 @@ impl<D: Driver> SessionControl<D> {
         end: Instant,
     ) {
         let session = self.0.session.upgrade().expect("live session");
-        let capacity = session.capacity();
+        let capacity = session.shared().lock().capacity();
         let scope = (capacity.policy_revision, capacity.auth_generation);
         lock(&self.0.dial_after.1).accept_end(candidate, directions, (end, scope));
     }
@@ -1745,12 +1751,17 @@ impl RecoveryDemand {
         self.stamp = None;
     }
 
-    pub(super) fn refresh(&mut self, capacity: CapacitySnapshot, policy: &crate::SessionPolicy) {
+    pub(super) fn refresh(
+        &mut self,
+        capacity: CapacitySnapshot<()>,
+        core: &crate::proto::session::SessionCore,
+    ) {
         let need = capacity.required.difference(capacity.covered);
-        let stamp = (need, policy.revision);
+        let stamp = (need, capacity.policy_revision);
         if self.stamp.replace(stamp) == Some(stamp) {
             return;
         }
+        let policy = core.session_policy();
         let wanted: BTreeSet<_> = self
             .keys
             .iter()
@@ -1782,6 +1793,8 @@ impl Drop for RecoveryDemand {
 #[derive(Default)]
 struct CandidateSelection {
     dial: Option<usize>,
+    /// The start of `dial` moves its quota off the anchor.
+    moves: Option<affinity::Move>,
     retry: Option<(Instant, ControllerBlock)>,
     suppressed: Vec<BlockedStart>,
 }
@@ -1806,7 +1819,7 @@ impl<D: Driver> Controller<D> {
     fn check_envelope(
         &self,
         target: &SessionTarget,
-        capacity: CapacitySnapshot,
+        capacity: CapacitySnapshot<()>,
     ) -> Result<(), ControllerError> {
         let mut remaining = capacity.protocol_envelope;
         for quota in target.groups.iter().flat_map(|group| &group.quotas) {
@@ -1930,8 +1943,12 @@ impl<D: Driver> Controller<D> {
         (anchors, avoided): (&BTreeSet<usize>, &BTreeMap<&CandidateId, Option<Instant>>),
     ) -> CandidateSelection {
         let mut selection = CandidateSelection::default();
-        let policy = session.session_policy();
-        let refusal = session.capacity().peer_retry_at.filter(|&end| at < end);
+        let policy = session.membership().session_policy();
+        let refusal = session
+            .membership()
+            .capacity()
+            .peer_retry_at
+            .filter(|&end| at < end);
         let cutoff = recovery
             .then(|| recovery_cutoff(session, self.timeout))
             .flatten();
@@ -2107,9 +2124,8 @@ impl<D: Driver> Controller<D> {
     /// The start that fills one missing member of a quota.
     fn grow(
         &self,
-        anchors: &Mutex<affinity::Anchors>,
+        anchor: Option<&CandidateId>,
         (schedule, session): (&DialSchedule, &Session<D>),
-        group: &str,
         rule: &MemberQuota,
         at: Instant,
         avoided: &BTreeMap<&CandidateId, Option<Instant>>,
@@ -2125,10 +2141,10 @@ impl<D: Driver> Controller<D> {
             );
         }
         if avoided.is_empty() {
-            return self.affine_start(anchors, (schedule, session), group, rule, at);
+            return self.affine_start(anchor, (schedule, session), rule, at);
         }
         let (filtered, mut suppressed) = self.replacement_quota(session, rule, avoided);
-        let mut selection = self.affine_start(anchors, (schedule, session), group, &filtered, at);
+        let mut selection = self.affine_start(anchor, (schedule, session), &filtered, at);
         if let Some(dial) = selection.dial {
             // Avoided candidates ranked after the starter were not due.
             let rank = |index| self.ordinary_rank(schedule, index, rule, at);
@@ -2164,7 +2180,7 @@ impl<D: Driver> Controller<D> {
         rule: &MemberQuota,
         avoided: &BTreeMap<&CandidateId, Option<Instant>>,
     ) -> (MemberQuota, Vec<BlockedStart>) {
-        let policy = session.session_policy();
+        let policy = session.membership().session_policy();
         let mut filtered = rule.clone();
         let mut suppressed = Vec::new();
         filtered.candidates.retain(|path| {
@@ -2188,15 +2204,13 @@ impl<D: Driver> Controller<D> {
     /// candidate when the anchor is unavailable.
     fn affine_start(
         &self,
-        anchors: &Mutex<affinity::Anchors>,
+        anchor: Option<&CandidateId>,
         (schedule, session): (&DialSchedule, &Session<D>),
-        group: &str,
         rule: &MemberQuota,
         at: Instant,
     ) -> CandidateSelection {
         let none = BTreeSet::new();
-        let anchor = lock(anchors).anchor(group, &rule.id).cloned();
-        let Some(path) = anchor.and_then(|id| rule.candidates.iter().find(|p| p.id == id)) else {
+        let Some(path) = anchor.and_then(|id| rule.candidates.iter().find(|p| p.id == *id)) else {
             return self.choose(
                 (schedule, session),
                 &rule.candidates,
@@ -2225,9 +2239,7 @@ impl<D: Driver> Controller<D> {
             at,
             (&none, &BTreeMap::new()),
         );
-        if let Some(index) = next.dial {
-            lock(anchors).start_failover(group, &rule.id, self.id(index).clone(), blocker);
-        }
+        next.moves = next.dial.map(|_| affinity::Move::Failover(blocker));
         next.suppressed.extend(selection.suppressed);
         if let Some((due, reason)) = selection.retry {
             note_retry(&mut next.retry, due, reason);
@@ -2281,13 +2293,13 @@ impl<D: Driver> Controller<D> {
                 out.candidate = Some(index);
                 out.eligible_at = eligible;
             }
-            if eligible.is_none_or(|due| at >= due)
+            if (since.is_none() || eligible.is_some_and(|due| at >= due))
                 && self
                     .affinity_probe(schedule, session, path, rule.directions, at)
                     .1
                     .is_none()
             {
-                out.ready = Some((index, path.clone()));
+                out.ready = Some(path.clone());
                 break;
             }
         }
@@ -2299,29 +2311,28 @@ impl<D: Driver> Controller<D> {
     /// through the planned replacement path one member at a time.
     fn affine_replace(
         &self,
-        anchors: &Mutex<affinity::Anchors>,
+        anchor: Option<&CandidateId>,
         (schedule, session): (&DialSchedule, &Session<D>),
-        group: &str,
         rule: &MemberQuota,
         held: &[&MemberSnapshot],
         at: Instant,
     ) -> (CandidateSelection, Option<MemberId>) {
-        let Some(anchor_id) = lock(anchors).anchor(group, &rule.id).cloned() else {
+        let Some(anchor_id) = anchor else {
             return (CandidateSelection::default(), None);
         };
-        let Some(path) = rule.candidates.iter().find(|p| p.id == anchor_id) else {
+        let Some(path) = rule.candidates.iter().find(|p| p.id == *anchor_id) else {
             return (CandidateSelection::default(), None);
         };
-        let anchor = self.by_id[&anchor_id];
+        let anchor = self.by_id[anchor_id];
         let mut mixed: Vec<_> = held
             .iter()
-            .filter(|m| m.candidate.as_ref() != Some(&anchor_id))
+            .filter(|m| m.candidate.as_ref() != Some(anchor_id))
             .map(|m| m.id)
             .collect();
         mixed.sort_unstable();
         if let Some(&first) = mixed.first() {
             let settled = held.iter().any(|m| {
-                m.candidate.as_ref() == Some(&anchor_id)
+                m.candidate.as_ref() == Some(anchor_id)
                     && m.held.is_empty()
                     && m.stable.contains(m.expected)
             });
@@ -2332,25 +2343,25 @@ impl<D: Driver> Controller<D> {
             let drain = selection.dial.map(|_| first);
             return (selection, drain);
         }
-        let Some((index, path)) = self
+        let Some(path) = self
             .return_target((schedule, session), rule, anchor, at)
             .ready
         else {
             return (CandidateSelection::default(), None);
         };
-        let (selection, _) = self.affinity_probe(schedule, session, &path, rule.directions, at);
+        let (mut selection, _) = self.affinity_probe(schedule, session, &path, rule.directions, at);
         if selection.dial.is_none() {
             return (selection, None);
         }
         let drain = held
             .iter()
-            .filter(|m| m.candidate.as_ref() == Some(&anchor_id))
+            .filter(|m| m.candidate.as_ref() == Some(anchor_id))
             .map(|m| m.id)
             .min();
         if drain.is_none() {
             return (CandidateSelection::default(), None);
         }
-        lock(anchors).start_return(group, &rule.id, self.id(index).clone());
+        selection.moves = Some(affinity::Move::Return);
         (selection, drain)
     }
 }
@@ -2359,7 +2370,7 @@ impl<D: Driver> Controller<D> {
 struct ReturnTarget {
     candidate: Option<usize>,
     eligible_at: Option<Instant>,
-    ready: Option<(usize, TargetCandidate)>,
+    ready: Option<TargetCandidate>,
 }
 
 fn note_retry(wait: &mut Option<(Instant, ControllerBlock)>, at: Instant, reason: ControllerBlock) {
@@ -2565,7 +2576,7 @@ impl<'a> ReplacementPlan<'a> {
         session: &Session<D>,
         target: &'a SessionTarget,
         (members, stats): (&[MemberSnapshot], &[crate::PipeStats]),
-        (capacity, at): (CapacitySnapshot, Instant),
+        (capacity, at): (CapacitySnapshot<()>, Instant),
     ) -> Self {
         let mut epoch = 0;
         let mut stale = false;
@@ -2585,7 +2596,7 @@ impl<'a> ReplacementPlan<'a> {
                 .observations
                 .iter()
                 .filter(|input| serving(input.member))
-                .all(|input| input.valid(SessionApi::id(session), capacity, members, stats, at))
+                .all(|input| input.valid(session.id(), capacity, members, stats, at))
             {
                 stale = true;
                 session.command(|state| {
@@ -2633,6 +2644,9 @@ struct Plan {
     /// The start: candidate, cause and, for an ordinary start, the
     /// directions whose degradation holds it.
     dial: Option<(usize, AttemptCause, Directions)>,
+    /// The group and quota of a start that moves the quota off its anchor:
+    /// recorded once the start is made.
+    moves: Option<(String, String, affinity::Move)>,
     /// The start fills a quota with a primary percent: the new member joins
     /// with its outbound directions standby until an evaluation admits it.
     standby_start: bool,
@@ -2679,6 +2693,19 @@ impl Plan {
             .find(|d| d.group == group.id && d.quota == rule.id)
             .map_or(0, |d| d.missing);
         *self.in_flight.entry(index).or_default() += missing;
+    }
+
+    /// The pass starts candidate `index` for `rule` of `group`.
+    fn start(
+        &mut self,
+        (group, rule): (&GroupTarget, &MemberQuota),
+        index: usize,
+        moves: Option<affinity::Move>,
+    ) {
+        self.dial = Some((index, AttemptCause::Target, rule.directions));
+        self.moves = moves.map(|why| (group.id.clone(), rule.id.clone(), why));
+        self.standby_start = rule.primary_percent != 0;
+        self.pool = Some(group.id.clone());
     }
 
     /// A target dial that drains a member is a replacement.
@@ -2930,12 +2957,12 @@ impl Plan {
         target: &SessionTarget,
         members: &[MemberSnapshot],
         stats: &[crate::PipeStats],
-        (capacity, at, need): (CapacitySnapshot, Instant, Directions),
+        (capacity, at, need): (CapacitySnapshot<()>, Instant, Directions),
         (launched, last_pool): (&BTreeSet<usize>, Option<&str>),
     ) -> Self {
         let controller = &binding.controller;
         let schedule = &binding.dial_after;
-        schedule.resolve_degradation(SessionApi::id(session), capacity, (members, stats), at);
+        schedule.resolve_degradation(session.id(), capacity, (members, stats), at);
         let ReplacementPlan {
             retiring,
             avoided,
@@ -2959,6 +2986,7 @@ impl Plan {
             deficit: slots.deficits(),
             pool: None,
             dial: None,
+            moves: None,
             standby_start: false,
             needed: need,
             drain: Vec::new(),
@@ -3048,6 +3076,13 @@ impl Plan {
                 .partition_point(|&quota| slots.quotas[quota].0.id.as_str() <= last)
         });
         let order = (pivot..count).chain(0..pivot);
+        // A replacement needs the join room of its candidate's attachments. A
+        // group without it passes the start on to the next one, as every
+        // other gate of a start does.
+        let has_room = |replaced: &[MemberId], index| {
+            let attachments = controller.candidate(index).layout.len();
+            replaced.is_empty() || replacement_size(session, replaced, attachments) != 0
+        };
         for i in order.clone() {
             if slots.members[i].is_some() {
                 continue;
@@ -3060,10 +3095,10 @@ impl Plan {
             } else {
                 &avoided
             };
+            let anchor = binding.anchor(group, rule);
             let selection = controller.grow(
-                &binding.affinity,
+                anchor.as_ref(),
                 (schedule, session),
-                &group.id,
                 rule,
                 at,
                 active_avoidance,
@@ -3071,19 +3106,13 @@ impl Plan {
             if selection.dial.is_none() {
                 plan.note_in_flight(group, rule, &selection);
             }
+            let moves = selection.moves;
             if let Some(index) = plan.consider(selection) {
-                if unrelated_growth {
-                    drain.retain(|id| !retiring.contains(id));
-                    plan.epoch = 0;
-                }
-                plan.dial = Some((index, AttemptCause::Target, rule.directions));
-                plan.standby_start = rule.primary_percent != 0;
-                plan.pool = Some(group.id.clone());
                 let count: usize = group
                     .quotas
                     .iter()
                     .fold(0, |count: usize, quota| count.saturating_add(quota.count));
-                plan.replace_limit = group
+                let replace_limit = group
                     .max_replace_batch
                     .map_or(1, NonZeroUsize::get)
                     .min(count.div_ceil(2))
@@ -3097,6 +3126,22 @@ impl Plan {
                             })
                             .count(),
                     );
+                let replaced: Vec<MemberId> = drain
+                    .iter()
+                    .copied()
+                    .filter(|id| !unrelated_growth || !retiring.contains(id))
+                    .take(replace_limit.max(1))
+                    .collect();
+                if !has_room(&replaced, index) {
+                    plan.blocked.get_or_insert(ControllerBlock::NoJoinCapacity);
+                    continue;
+                }
+                if unrelated_growth {
+                    drain.retain(|id| !retiring.contains(id));
+                    plan.epoch = 0;
+                }
+                plan.start((group, rule), index, moves);
+                plan.replace_limit = replace_limit;
                 break;
             }
         }
@@ -3120,9 +3165,11 @@ impl Plan {
                         quota,
                         at,
                     )) {
-                        plan.dial = Some((candidate, AttemptCause::Target, quota.directions));
-                        plan.standby_start = quota.primary_percent != 0;
-                        plan.pool = Some(group.id.clone());
+                        if !has_room(&[members[index].id], candidate) {
+                            plan.blocked.get_or_insert(ControllerBlock::NoJoinCapacity);
+                            continue;
+                        }
+                        plan.start((group, quota), candidate, None);
                         drain.push(members[index].id);
                         break;
                     }
@@ -3135,20 +3182,23 @@ impl Plan {
                     continue;
                 }
                 let held = slots.quota_members(quota, members);
+                let anchor = binding.anchor(group, rule);
                 let (selection, retire) = controller.affine_replace(
-                    &binding.affinity,
+                    anchor.as_ref(),
                     (schedule, session),
-                    &group.id,
                     rule,
                     &held,
                     at,
                 );
+                let moves = selection.moves;
                 if let Some(candidate) = plan.consider(selection)
                     && let Some(retire) = retire
                 {
-                    plan.dial = Some((candidate, AttemptCause::Target, rule.directions));
-                    plan.standby_start = rule.primary_percent != 0;
-                    plan.pool = Some(group.id.clone());
+                    if !has_room(&[retire], candidate) {
+                        plan.blocked.get_or_insert(ControllerBlock::NoJoinCapacity);
+                        continue;
+                    }
+                    plan.start((group, rule), candidate, moves);
                     drain.push(retire);
                     break;
                 }
@@ -3223,7 +3273,7 @@ impl<D: Driver> Recovery<D> {
 
     fn observe(
         &mut self,
-        capacity: CapacitySnapshot,
+        capacity: CapacitySnapshot<()>,
         members: &[MemberSnapshot],
         last_attempt: &mut Option<crate::AttemptResult>,
     ) -> Directions {
@@ -3367,6 +3417,12 @@ impl<D: Driver> Binding<D> {
                 );
             }
         }
+    }
+
+    /// The anchor of `rule`, which has one only with affinity.
+    fn anchor(&self, group: &GroupTarget, rule: &MemberQuota) -> Option<CandidateId> {
+        rule.affinity?;
+        lock(&self.affinity).anchor(&group.id, &rule.id).cloned()
     }
 
     /// Commits the quota anchors for the observed member table, publishes
@@ -3715,7 +3771,7 @@ impl<D: Driver> Binding<D> {
         } = observed;
         self.snapshot.send_replace(ControllerSnapshot {
             evidence: evidence::capture(
-                SessionApi::id(session),
+                session.id(),
                 (self.generation, revision),
                 capacity,
                 &members,
@@ -3745,7 +3801,7 @@ impl<D: Driver> Binding<D> {
 }
 
 struct SessionObservation {
-    capacity: CapacitySnapshot,
+    capacity: CapacitySnapshot<()>,
     members: Vec<MemberSnapshot>,
     paths: Vec<crate::PipeStats>,
 }
@@ -3895,7 +3951,7 @@ async fn reconcile<D: Driver>(binding: Arc<Binding<D>>) {
                 BatchProgress::Waiting => {}
             }
         } else {
-            let epoch_ready = plan.epoch <= session.epoch().unwrap_or(0);
+            let epoch_ready = plan.epoch <= session.security().epoch().unwrap_or(0);
             if epoch_ready {
                 plan.count_due_starts(&binding, &session, target.revision, None);
             }
@@ -4086,11 +4142,34 @@ fn drive_batch<D: Driver>(
     BatchProgress::Waiting
 }
 
+/// How many of the drained members, in order, one replacement start with
+/// `attachments` attachments replaces at once; zero when the join room admits
+/// none. The room depends on the drained prefix: only the local attachments
+/// of drained members return a steady slot. The core's rule is the one
+/// admission applies to the batch.
+fn replacement_size<D: Driver>(
+    session: &Session<D>,
+    drain: &[MemberId],
+    attachments: usize,
+) -> usize {
+    let state = session.shared().lock();
+    let (now, reserved) = (state.now(), state.reserved_joins());
+    (1..=drain.len())
+        .rev()
+        .find(|&size| {
+            state
+                .core
+                .replacement_join_room(now, &drain[..size], reserved)
+                >= size * attachments
+        })
+        .unwrap_or(0)
+}
+
 fn apply_plan<D: Driver>(
     binding: &Binding<D>,
     session: &Session<D>,
     target: &SessionTarget,
-    capacity: CapacitySnapshot,
+    capacity: CapacitySnapshot<()>,
     plan: &Plan,
     (admission, recovery): (&mut Option<ChangeAdmissionFor<D>>, Option<&mut Recovery<D>>),
 ) -> Result<Option<Batch<D>>, ControllerBlock> {
@@ -4107,7 +4186,8 @@ fn apply_plan<D: Driver>(
     owner
         .enqueue()
         .map_err(|error| ControllerBlock::from_owner(&error))?;
-    let mut request = ChangeRequest::new(capacity, controller.timeout);
+    let mut request = ChangeRequest::new(&capacity, controller.timeout);
+    request.credential.clone_from(&target.credential);
     request.drain.clone_from(&plan.drain);
     request.min_epoch = plan.epoch;
     let Some((index, cause, need)) = plan.dial else {
@@ -4151,22 +4231,7 @@ fn apply_plan<D: Driver>(
     let count = if request.drain.is_empty() {
         1
     } else {
-        // The room depends on the drained prefix: only the local attachments
-        // of drained members return a steady slot. The core's rule is the one
-        // admission applies to the batch.
-        let count = {
-            let state = session.shared().lock();
-            let (now, reserved) = (state.now(), state.reserved_joins());
-            (1..=request.drain.len())
-                .rev()
-                .find(|&size| {
-                    state
-                        .core
-                        .replacement_join_room(now, &request.drain[..size], reserved)
-                        >= size * candidate.layout.len()
-                })
-                .unwrap_or(0)
-        };
+        let count = replacement_size(session, &request.drain, candidate.layout.len());
         if count == 0 {
             *admission = None;
             return Err(ControllerBlock::NoJoinCapacity);
@@ -4257,6 +4322,9 @@ fn apply_plan<D: Driver>(
             }
             count_block(error)
         })?;
+    if let Some((group, quota, why)) = &plan.moves {
+        lock(&binding.affinity).started((group, quota), controller.id(index).clone(), *why);
+    }
     let dial = InProgress {
         attempt,
         index,
@@ -4648,7 +4716,7 @@ impl<D: Driver> State<D> {
             let live = |id: &MemberId| members.iter().any(|member| member.id == *id);
             pool.origins.retain(|id, _| live(id));
             if let Some(feedback) = &mut pool.feedback {
-                let at = self.core.config().clock_domain.now();
+                let at = self.core.config().runtime.clock_domain.now();
                 feedback.members.retain(|id, observer| {
                     let present = live(id);
                     if !present {
@@ -4662,34 +4730,6 @@ impl<D: Driver> State<D> {
 }
 
 impl<D: Driver> Session<D> {
-    /// Updates the receive service preference of an attachment: this
-    /// endpoint's driver orders its reads by it, and its standby flag and
-    /// tier are sent to the peer as the receive request (`PIPE_STATUS`),
-    /// replacing the earlier one. `None` removes the local order and leaves
-    /// the request in force.
-    ///
-    /// # Errors
-    ///
-    /// Returns an error if multipath is unavailable or the pipe has no inbound direction.
-    pub fn set_local_receive_preference(
-        &self,
-        pipe: PipeId,
-        preference: Option<PathPreference>,
-    ) -> Result<(), crate::PipeError> {
-        self.command(|state| {
-            if state.core.set_local_receive_preference(pipe, preference)? {
-                D::wake_driver(state);
-            }
-            Ok(())
-        })
-    }
-
-    /// The local receive preference, when explicitly configured.
-    #[must_use]
-    pub fn local_receive_preference(&self, pipe: PipeId) -> Option<PathPreference> {
-        self.shared().lock().core.local_receive_preference(pipe)
-    }
-
     /// Notifies a capacity change for the binding revision `stamp`; false
     /// when a newer binding or revision owns the session.
     fn notify_role_change(&self, stamp: (u64, u64)) -> bool {
@@ -4792,14 +4832,28 @@ pub(super) mod owner_tests {
         policy: crate::SessionPolicy,
         clock_domain: ClockDomain,
     ) -> (crate::Session, crate::Session, crate::Listener) {
-        let cfg = Config {
-            session_policy: policy,
-            clock_domain,
-            pipe_auth: crate::PipeAuth::psk([42; 32]).with_end_to_end(),
-            resume_timeout: Some(Duration::from_secs(120)),
-            max_idle_timeout: None,
+        let mut cfg = Config {
+            runtime: crate::RuntimeConfig {
+                clock_domain,
+                ..Default::default()
+            },
+            multipath: crate::MultipathConfig {
+                pipe_auth: crate::PipeAuth {
+                    psk: Some(crate::JoinSecret::new([42; 32])),
+                    end_to_end: true,
+                    ..Default::default()
+                },
+                resume_timeout: Some(Duration::from_secs(120)),
+                ..Default::default()
+            },
+            timeouts: crate::TimeoutsConfig {
+                max_idle_timeout: None,
+                ..Default::default()
+            },
+
             ..Config::default()
         };
+        cfg.multipath.install(policy);
         let listener = crate::Listener::new(cfg.clone(), crate::ListenerConfig::default()).unwrap();
         let (a, b) = tokio::io::duplex(64 * 1024);
         let peer = listener.clone();
@@ -4808,8 +4862,9 @@ pub(super) mod owner_tests {
                 .handle_pipe(crate::PipeIo::new(b), crate::PipeHint::default())
                 .await;
         });
-        let client = crate::Session::connect(
+        let client = crate::Session::start(
             crate::PipeIo::new(a).with_carrier(crate::CarrierKind::Streaming),
+            crate::Role::Client,
             cfg,
         )
         .await
@@ -4825,11 +4880,14 @@ pub(super) mod owner_tests {
             let first =
                 SessionController::new(ControllerOptions::new("epoch-fence-first", Vec::new()))
                     .unwrap();
-            let old = first.manage(&session, SessionTarget::default()).unwrap();
+            let old = first
+                .manage(&session, SessionTarget::default(), None)
+                .unwrap();
             let generation = old.snapshot().generation;
-            let cap = session.capacity();
-            let before = session.epoch();
+            let cap = session.membership().capacity();
+            let before = session.security().epoch();
             old.set_target(SessionTarget {
+                credential: None,
                 revision: 1,
                 ..Default::default()
             })
@@ -4844,15 +4902,17 @@ pub(super) mod owner_tests {
                 .take_over(
                     &old,
                     SessionTarget {
+                        credential: None,
                         revision: 1,
                         ..Default::default()
                     },
+                    None,
                 )
                 .unwrap();
             assert!(!session.command(|state| {
                 state.advance_controller_epoch((generation, 1), cap.policy_revision)
             }));
-            assert_eq!(session.epoch(), before);
+            assert_eq!(session.security().epoch(), before);
             assert!(session.command(|state| {
                 state.advance_controller_epoch((next.snapshot().generation, 1), cap.policy_revision)
             }));
@@ -4865,17 +4925,23 @@ pub(super) mod owner_tests {
     async fn dropping_the_session_before_reconcile_withdraws_its_recovery_demand() {
         tokio::time::timeout(Duration::from_secs(2), async {
             let (session, _peer, _listener) = session().await;
-            let candidate = crate::Candidate::new(crate::CarrierKind::Streaming, || async {
-                unreachable!("the caller drops the session before the worker is polled")
-            })
-            .with_identity("demand", "demand");
+            let candidate = crate::control::Candidate::new(
+                "demand",
+                crate::CarrierKind::Streaming,
+                crate::CarrierOpener::single(|_| async {
+                    unreachable!("the caller drops the session before the worker is polled")
+                }),
+            )
+            .with_cache_key("demand");
             let cache = CarrierCache::default();
             let mut opts =
                 ControllerOptions::new("demand-before-reconcile", vec![candidate.clone()]);
             opts.cache = Some(cache.clone());
             let ctl = SessionController::new(opts).unwrap();
             session.pipe(PipeId(0)).unwrap().abort().unwrap();
-            let old = ctl.manage(&session, SessionTarget::default()).unwrap();
+            let old = ctl
+                .manage(&session, SessionTarget::default(), None)
+                .unwrap();
             let permit = cache.begin("demand", &candidate, true, None).unwrap();
             let start = permit.start_handle();
             start.start().unwrap();
@@ -4918,10 +4984,14 @@ pub(super) mod owner_tests {
             let (session, _peer, _listener) = session().await;
             let (other, _other_peer, _other_listener) = self::session().await;
             let candidate = |identity: &str| {
-                crate::Candidate::new(crate::CarrierKind::Streaming, || async {
-                    unreachable!("the test never polls the controller workers")
-                })
-                .with_identity(identity, identity)
+                crate::control::Candidate::new(
+                    identity,
+                    crate::CarrierKind::Streaming,
+                    crate::CarrierOpener::single(|_| async {
+                        unreachable!("the test never polls the controller workers")
+                    }),
+                )
+                .with_cache_key(identity)
             };
             let cache = CarrierCache::default();
             let controller = |domain: &str, identity: &str, pending: usize| {
@@ -4932,19 +5002,22 @@ pub(super) mod owner_tests {
             };
             session.pipe(PipeId(0)).unwrap().abort().unwrap();
             let first = controller("pins-first", "demand", 64);
-            let old = first.manage(&session, SessionTarget::default()).unwrap();
+            let old = first
+                .manage(&session, SessionTarget::default(), None)
+                .unwrap();
             let pinned = cache.checked_pins();
             assert_eq!(pinned.len(), 1);
             assert_eq!(pinned[0].0, "demand");
 
             let full = controller("pins-full", "demand", 1);
-            let _occupant = full.manage(&other, SessionTarget::default()).unwrap();
+            let _occupant = full.manage(&other, SessionTarget::default(), None).unwrap();
             assert!(matches!(
-                full.take_over(&old, SessionTarget::default()),
+                full.take_over(&old, SessionTarget::default(), None),
                 Err(ControllerError::QueueFull)
             ));
             let generation = old.snapshot().generation;
             old.set_target(SessionTarget {
+                credential: None,
                 revision: 1,
                 ..Default::default()
             })
@@ -4953,7 +5026,9 @@ pub(super) mod owner_tests {
             assert_eq!(cache.checked_pins(), pinned);
 
             let same = controller("pins-same", "demand", 64);
-            let next = same.take_over(&old, SessionTarget::default()).unwrap();
+            let next = same
+                .take_over(&old, SessionTarget::default(), None)
+                .unwrap();
             assert_eq!(cache.checked_pins(), pinned);
             assert!(matches!(
                 old.set_target(SessionTarget::default()),
@@ -4961,7 +5036,9 @@ pub(super) mod owner_tests {
             ));
 
             let moved = controller("pins-moved", "elsewhere", 64);
-            let _last = moved.take_over(&next, SessionTarget::default()).unwrap();
+            let _last = moved
+                .take_over(&next, SessionTarget::default(), None)
+                .unwrap();
             let now = cache.checked_pins();
             assert_eq!(now.len(), 1);
             assert_eq!(now[0].0, "elsewhere");
@@ -4971,10 +5048,14 @@ pub(super) mod owner_tests {
     }
 
     fn rekey_candidate(identity: &str, key: &str) -> Candidate<crate::driver::tokio::Tokio> {
-        crate::Candidate::new(crate::CarrierKind::Streaming, || async {
-            unreachable!("the test never opens a carrier")
-        })
-        .with_identity(identity, key)
+        crate::control::Candidate::new(
+            identity,
+            crate::CarrierKind::Streaming,
+            crate::CarrierOpener::single(|_| async {
+                unreachable!("the test never opens a carrier")
+            }),
+        )
+        .with_cache_key(key)
     }
 
     fn new_keys(keys: &[(&str, &str)]) -> BTreeMap<CandidateId, String> {
@@ -5048,7 +5129,9 @@ pub(super) mod owner_tests {
         options.cache = Some(cache.clone());
         let ctl = SessionController::new(options).unwrap();
         session.pipe(PipeId(0)).unwrap().abort().unwrap();
-        let handle = ctl.manage(&session, SessionTarget::default()).unwrap();
+        let handle = ctl
+            .manage(&session, SessionTarget::default(), None)
+            .unwrap();
         let pinned = |cache: &CarrierCache| -> BTreeSet<String> {
             cache.checked_pins().into_iter().map(|key| key.0).collect()
         };
@@ -5127,7 +5210,7 @@ pub(super) mod owner_tests {
         options.cache = Some(cache.clone());
         let ctl = SessionController::new(options).unwrap();
         let handle = ctl
-            .manage_with_bootstrap(&session, SessionTarget::default(), Some(&"m".into()))
+            .manage(&session, SessionTarget::default(), Some(&"m".into()))
             .unwrap();
         ctl.rekey_candidates(new_keys(&[("m", "new")])).unwrap();
         fault_pipe_zero(&session);
@@ -5153,10 +5236,12 @@ pub(super) mod owner_tests {
         };
         let first = controller("rekey-takeover-first", "old");
         let old = first
-            .manage_with_bootstrap(&session, SessionTarget::default(), Some(&"m".into()))
+            .manage(&session, SessionTarget::default(), Some(&"m".into()))
             .unwrap();
         let second = controller("rekey-takeover-second", "new");
-        let next = second.take_over(&old, SessionTarget::default()).unwrap();
+        let next = second
+            .take_over(&old, SessionTarget::default(), None)
+            .unwrap();
         fault_pipe_zero(&session);
         let faults = |key: &str| {
             cache
@@ -5176,10 +5261,14 @@ pub(super) mod owner_tests {
         tokio::time::timeout(Duration::from_secs(2), async {
             let (session, _peer, _listener) = session().await;
             let candidate = |key: &str, kind| {
-                crate::Candidate::new(kind, || async {
-                    unreachable!("the test never polls the controller workers")
-                })
-                .with_identity("boot", key)
+                crate::control::Candidate::new(
+                    "boot",
+                    kind,
+                    crate::CarrierOpener::single(|_| async {
+                        unreachable!("the test never polls the controller workers")
+                    }),
+                )
+                .with_cache_key(key)
             };
             let boot: CandidateId = "boot".into();
             let streaming = crate::CarrierKind::Streaming;
@@ -5188,7 +5277,7 @@ pub(super) mod owner_tests {
                 vec![candidate("key", streaming)],
             ))
             .unwrap()
-            .manage_with_bootstrap(&session, SessionTarget::default(), Some(&boot))
+            .manage(&session, SessionTarget::default(), Some(&boot))
             .unwrap();
             let before = old.snapshot();
             let split = candidate("key", streaming).with_join_opener(
@@ -5199,7 +5288,7 @@ pub(super) mod owner_tests {
                 crate::CarrierOpener::new(|_| std::future::pending::<crate::OpenedCarriers>()),
             );
             let missing: CandidateId = "missing".into();
-            let rows: Vec<(&str, crate::Candidate, Option<&CandidateId>)> = vec![
+            let rows: Vec<(&str, crate::control::Candidate, Option<&CandidateId>)> = vec![
                 (
                     "kind",
                     candidate("key", crate::CarrierKind::Quic),
@@ -5220,11 +5309,12 @@ pub(super) mod owner_tests {
                     ctl.close();
                 }
                 let target = SessionTarget {
+                    credential: None,
                     revision: 1,
                     ..Default::default()
                 };
                 let err = ctl
-                    .take_over_with_bootstrap(&old, target, bootstrap)
+                    .take_over(&old, target, bootstrap)
                     .err()
                     .unwrap_or_else(|| panic!("{row}: the takeover succeeded"));
                 let expected = match row {
@@ -5269,14 +5359,21 @@ pub(super) mod owner_tests {
         tokio::time::timeout(Duration::from_secs(100), async {
             let (session, _peer, _listener) = session().await;
             let calls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
-            let candidate = crate::Candidate::new(crate::CarrierKind::Streaming, {
-                let calls = calls.clone();
-                move || {
-                    calls.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-                    async move { host_opener_bug() }
-                }
-            })
-            .with_identity("hook", "hook");
+            let candidate = crate::control::Candidate::new(
+                "hook",
+                crate::CarrierKind::Streaming,
+                crate::CarrierOpener::single({
+                    let dial = {
+                        let calls = calls.clone();
+                        move || {
+                            calls.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                            async move { host_opener_bug() }
+                        }
+                    };
+                    move |_| dial()
+                }),
+            )
+            .with_cache_key("hook");
             let mut config = CarrierCacheConfig::default();
             config.recovery_sample = || 1.0;
             let cache = CarrierCache::new(config).unwrap();
@@ -5284,7 +5381,9 @@ pub(super) mod owner_tests {
             opts.cache = Some(cache.clone());
             let ctl = SessionController::new(opts).unwrap();
             session.pipe(PipeId(0)).unwrap().abort().unwrap();
-            let handle = ctl.manage(&session, SessionTarget::default()).unwrap();
+            let handle = ctl
+                .manage(&session, SessionTarget::default(), None)
+                .unwrap();
             // Cadence 1 s, 2 s, 4 s: four starts within 8 s.
             tokio::time::sleep(Duration::from_secs(8)).await;
             let calls = calls.load(std::sync::atomic::Ordering::Relaxed);
@@ -5296,7 +5395,7 @@ pub(super) mod owner_tests {
                 "an unattributed failure is not charged"
             );
             // The failed candidates leave no member behind.
-            let members = session.members();
+            let members = session.membership().capacity().members;
             assert!(
                 members
                     .iter()
@@ -5329,11 +5428,11 @@ pub(super) mod owner_tests {
     async fn runtime_stability_hold_still_requires_round_trip() {
         tokio::time::timeout(Duration::from_secs(5), async {
             let (session, _peer, _listener) = session().await;
-            let mut policy = session.session_policy();
+            let mut policy = session.membership().session_policy();
             assert_eq!(policy.stability.hold_for, Duration::from_secs(5));
             policy.revision = 1;
             policy.stability.hold_for = Duration::ZERO;
-            session.set_session_policy(policy).unwrap();
+            session.membership().set_session_policy(policy).unwrap();
             session.command(|state| {
                 state
                     .core
@@ -5384,31 +5483,52 @@ pub(super) mod owner_tests {
             let time = watch::Sender::new(Instant::now());
             let clock = ClockDomain::with_source(Manual(time.clone()));
             let cfg = Config {
-                clock_domain: clock.clone(),
-                pipe_auth: crate::PipeAuth::psk([42; 32]).with_end_to_end(),
-                max_idle_timeout: None,
+                runtime: crate::RuntimeConfig {
+                    clock_domain: clock.clone(),
+                    ..Default::default()
+                },
+                multipath: crate::MultipathConfig {
+                    pipe_auth: crate::PipeAuth {
+                        psk: Some(crate::JoinSecret::new([42; 32])),
+                        end_to_end: true,
+                        ..Default::default()
+                    },
+                    ..Default::default()
+                },
+                timeouts: crate::TimeoutsConfig {
+                    max_idle_timeout: None,
+                    ..Default::default()
+                },
+
                 ..Config::default()
             };
             let listener = crate::Listener::new(
                 Config {
-                    clock_domain: ClockDomain::default(),
+                    runtime: crate::RuntimeConfig {
+                        clock_domain: ClockDomain::default(),
+                        ..Default::default()
+                    },
                     ..cfg.clone()
                 },
                 crate::ListenerConfig::default(),
             )
             .unwrap();
             let joins = listener.clone();
-            let candidate = crate::Candidate::new(crate::CarrierKind::Streaming, move || {
-                let (near, far) = tokio::io::duplex(64 * 1024);
-                let joins = joins.clone();
-                tokio::spawn(async move {
-                    let _ = joins
-                        .handle_pipe(crate::PipeIo::new(far), crate::PipeHint::default())
-                        .await;
-                });
-                async move { Ok(crate::PipeIo::new(near)) }
-            })
-            .with_identity("boot", "boot");
+            let candidate = crate::control::Candidate::new(
+                "boot",
+                crate::CarrierKind::Streaming,
+                crate::CarrierOpener::single(move |_| {
+                    let (near, far) = tokio::io::duplex(64 * 1024);
+                    let joins = joins.clone();
+                    tokio::spawn(async move {
+                        let _ = joins
+                            .handle_pipe(crate::PipeIo::new(far), crate::PipeHint::default())
+                            .await;
+                    });
+                    async move { Ok(crate::PipeIo::new(near)) }
+                }),
+            )
+            .with_cache_key("boot");
             super::super::choice::bootstrap_hook::set(clock.clone(), move |established| {
                 Box::pin(async move {
                     established.await;
@@ -5432,7 +5552,8 @@ pub(super) mod owner_tests {
 
     /// A one-member request with a 10 s deadline.
     fn manual_member(session: &crate::Session) -> CapacityChangeFor<super::super::tokio::Tokio> {
-        let mut request = ChangeRequest::new(session.capacity(), Duration::from_secs(10));
+        let mut request =
+            ChangeRequest::new(&session.membership().capacity(), Duration::from_secs(10));
         request.add.push(MemberSpec {
             candidate: None,
             attachments: vec![crate::AttachmentSpec::new(
@@ -5440,7 +5561,7 @@ pub(super) mod owner_tests {
                 crate::PipeOptions::default(),
             )],
         });
-        session.begin_change(request).unwrap()
+        session.membership().begin_change(request).unwrap()
     }
 
     async fn manual_session(
@@ -5498,7 +5619,8 @@ pub(super) mod owner_tests {
                         async move {
                             let _ = gate.await;
                             Err::<Vec<crate::PipeIo>, _>(
-                                crate::CarrierRetryAfter::new(Duration::from_secs(30)).into(),
+                                crate::control::CarrierRetryAfter::new(Duration::from_secs(30))
+                                    .into(),
                             )
                         }
                     }),
@@ -5544,20 +5666,31 @@ pub(super) mod owner_tests {
             )
             .await;
             let calls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
-            let candidate = crate::Candidate::new(crate::CarrierKind::Streaming, {
-                let calls = calls.clone();
-                move || {
-                    let first = calls.fetch_add(1, std::sync::atomic::Ordering::SeqCst) == 0;
-                    async move {
-                        if first {
-                            Err(crate::CarrierRetryAfter::new(Duration::from_secs(30)).into())
-                        } else {
-                            std::future::pending::<std::io::Result<crate::PipeIo>>().await
+            let candidate = crate::control::Candidate::new(
+                "refusing",
+                crate::CarrierKind::Streaming,
+                crate::CarrierOpener::single({
+                    let dial = {
+                        let calls = calls.clone();
+                        move || {
+                            let first =
+                                calls.fetch_add(1, std::sync::atomic::Ordering::SeqCst) == 0;
+                            async move {
+                                if first {
+                                    Err(crate::control::CarrierRetryAfter::new(
+                                        Duration::from_secs(30),
+                                    )
+                                    .into())
+                                } else {
+                                    std::future::pending::<std::io::Result<crate::PipeIo>>().await
+                                }
+                            }
                         }
-                    }
-                }
-            })
-            .with_identity("refusing", "refusing");
+                    };
+                    move |_| dial()
+                }),
+            )
+            .with_cache_key("refusing");
             let mut config = CarrierCacheConfig::default();
             config.clock_domain = clock.clone();
             config.recovery_sample = held_sample;
@@ -5566,7 +5699,9 @@ pub(super) mod owner_tests {
             opts.clock_domain = clock;
             let ctl = SessionController::new(opts).unwrap();
             session.pipe(PipeId(0)).unwrap().abort().unwrap();
-            let handle = ctl.manage(&session, SessionTarget::default()).unwrap();
+            let handle = ctl
+                .manage(&session, SessionTarget::default(), None)
+                .unwrap();
             while !SAMPLING.load(std::sync::atomic::Ordering::SeqCst) {
                 tokio::time::sleep(Duration::from_millis(1)).await;
             }
@@ -5586,7 +5721,7 @@ pub(super) mod owner_tests {
                 .open_error
                 .as_ref()
                 .and_then(|error| error.get_ref())
-                .and_then(|error| error.downcast_ref::<crate::CarrierRetryAfter>());
+                .and_then(|error| error.downcast_ref::<crate::control::CarrierRetryAfter>());
             assert!(retry.is_some(), "{result:?}");
             assert_eq!(calls.load(std::sync::atomic::Ordering::SeqCst), 1);
             handle.release().unwrap();
@@ -5611,23 +5746,30 @@ pub(super) mod owner_tests {
     }
 
     /// A joining candidate to `listener`.
-    fn joining(listener: &crate::Listener) -> crate::Candidate {
+    fn joining(listener: &crate::Listener) -> crate::control::Candidate {
         let listener = listener.clone();
-        crate::Candidate::new(crate::CarrierKind::Streaming, move || {
-            let (near, far) = tokio::io::duplex(64 * 1024);
-            let joins = listener.clone();
-            tokio::spawn(async move {
-                let _ = joins
-                    .handle_pipe(crate::PipeIo::new(far), crate::PipeHint::default())
-                    .await;
-            });
-            async move { Ok(crate::PipeIo::new(near)) }
-        })
-        .with_identity("next", "next")
+        crate::control::Candidate::new(
+            "next",
+            crate::CarrierKind::Streaming,
+            crate::CarrierOpener::single(move |_| {
+                let (near, far) = tokio::io::duplex(64 * 1024);
+                let joins = listener.clone();
+                tokio::spawn(async move {
+                    let _ = joins
+                        .handle_pipe(crate::PipeIo::new(far), crate::PipeHint::default())
+                        .await;
+                });
+                async move { Ok(crate::PipeIo::new(near)) }
+            }),
+        )
+        .with_cache_key("next")
     }
 
-    fn one_member(session: &crate::Session, candidate: &crate::Candidate) -> ChangeRequest {
-        let mut req = ChangeRequest::new(session.capacity(), Duration::from_secs(10));
+    fn one_member(
+        session: &crate::Session,
+        candidate: &crate::control::Candidate,
+    ) -> ChangeRequest {
+        let mut req = ChangeRequest::new(&session.membership().capacity(), Duration::from_secs(10));
         req.add.push(MemberSpec {
             candidate: Some("next".into()),
             attachments: candidate.layout.clone(),
@@ -5645,6 +5787,7 @@ pub(super) mod owner_tests {
                 session_with_policy(crate::SessionPolicy::with_steady_attachments(4), clock).await;
             let candidate = joining(&listener);
             let change = session
+                .membership()
                 .begin_change(one_member(&session, &candidate))
                 .unwrap();
             let result = change
@@ -5659,7 +5802,14 @@ pub(super) mod owner_tests {
                 .expect("a batch committable before its deadline is committed");
             assert_eq!(committed.draining.len(), 0);
             let member = result.member.unwrap();
-            assert!(session.members().iter().any(|m| m.id == member));
+            assert!(
+                session
+                    .membership()
+                    .capacity()
+                    .members
+                    .iter()
+                    .any(|m| m.id == member)
+            );
         })
         .await
         .unwrap();
@@ -5676,6 +5826,7 @@ pub(super) mod owner_tests {
                 session_with_policy(crate::SessionPolicy::with_steady_attachments(4), clock).await;
             let candidate = joining(&listener);
             let change = session
+                .membership()
                 .begin_change(one_member(&session, &candidate))
                 .unwrap();
             let attempt = change
@@ -5687,7 +5838,7 @@ pub(super) mod owner_tests {
                 )
                 .unwrap();
             assert_eq!(attempt.wait().await.reason, AttemptReason::Deadline);
-            assert_eq!(session.capacity().reserved_attachments, 0);
+            assert_eq!(session.membership().capacity().reserved_attachments, 0);
             assert!(matches!(change.commit(), Err(ChangeError::Deadline)));
         })
         .await
@@ -5709,32 +5860,37 @@ pub(super) mod owner_tests {
             let opened = Arc::new(std::sync::atomic::AtomicUsize::new(0));
             let candidate = {
                 let (control, opened) = (control.clone(), opened.clone());
-                crate::Candidate::new(crate::CarrierKind::Streaming, move || {
-                    if let Some(control) = lock(&control).as_ref() {
-                        opened.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-                        let end =
-                            crate::MonotonicClock::now(&PausedTokioClock) + Duration::from_secs(60);
-                        control.accept_degradation(&"next".into(), Directions::SEND, end);
-                    }
-                    let (near, far) = tokio::io::duplex(64 * 1024);
-                    let joins = listener.clone();
-                    tokio::spawn(async move {
-                        let _ = joins
-                            .handle_pipe(crate::PipeIo::new(far), crate::PipeHint::default())
-                            .await;
-                    });
-                    async move { Ok(crate::PipeIo::new(near)) }
-                })
-                .with_identity("next", "next")
+                crate::control::Candidate::new(
+                    "next",
+                    crate::CarrierKind::Streaming,
+                    crate::CarrierOpener::single(move |_| {
+                        if let Some(control) = lock(&control).as_ref() {
+                            opened.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                            let end = crate::MonotonicClock::now(&PausedTokioClock)
+                                + Duration::from_secs(60);
+                            control.accept_degradation(&"next".into(), Directions::SEND, end);
+                        }
+                        let (near, far) = tokio::io::duplex(64 * 1024);
+                        let joins = listener.clone();
+                        tokio::spawn(async move {
+                            let _ = joins
+                                .handle_pipe(crate::PipeIo::new(far), crate::PipeHint::default())
+                                .await;
+                        });
+                        async move { Ok(crate::PipeIo::new(near)) }
+                    }),
+                )
+                .with_cache_key("next")
             };
             let mut old = Vec::new();
             for _ in 0..3 {
-                let mut req = ChangeRequest::new(session.capacity(), Duration::from_secs(10));
+                let mut req =
+                    ChangeRequest::new(&session.membership().capacity(), Duration::from_secs(10));
                 req.add.push(MemberSpec {
                     candidate: Some("next".into()),
                     attachments: candidate.layout.clone(),
                 });
-                let change = session.begin_change(req).unwrap();
+                let change = session.membership().begin_change(req).unwrap();
                 let result = change
                     .start_member(0, candidate.opener())
                     .unwrap()
@@ -5748,6 +5904,7 @@ pub(super) mod owner_tests {
             opts.clock_domain = clock;
             let ctl = SessionController::new(opts).unwrap();
             let target = SessionTarget {
+                credential: None,
                 revision: 1,
                 groups: vec![GroupTarget {
                     max_replace_batch: NonZeroUsize::new(2),
@@ -5774,7 +5931,7 @@ pub(super) mod owner_tests {
                     observations: Vec::new(),
                 }],
             };
-            let handle = ctl.manage(&session, target).unwrap();
+            let handle = ctl.manage(&session, target, None).unwrap();
             *lock(&control) = Some(handle.clone());
             let mut view = handle.subscribe();
             view.wait_for(|s| s.blocked == Some(ControllerBlock::Cooling))
@@ -5806,7 +5963,7 @@ pub(super) mod owner_tests {
                 let mut policy = crate::SessionPolicy::with_steady_attachments(4);
                 policy.limits.join_headroom = headroom;
                 let (session, _peer, listener) = session_with_policy(policy, clock.clone()).await;
-                let candidate = crate::Candidate::new(crate::CarrierKind::Streaming, move || {
+                let candidate = crate::control::Candidate::new("next",crate::CarrierKind::Streaming,crate::CarrierOpener::single(move |_| {
                     let (near, far) = tokio::io::duplex(64 * 1024);
                     let joins = listener.clone();
                     tokio::spawn(async move {
@@ -5815,17 +5972,16 @@ pub(super) mod owner_tests {
                             .await;
                     });
                     async move { Ok(crate::PipeIo::new(near)) }
-                })
-                .with_identity("next", "next");
-                let initial = session.capacity().local_attachments;
+                })).with_cache_key("next");
+                let initial = session.membership().capacity().local_attachments;
                 let mut old = Vec::new();
                 for _ in 0..old_members {
-                    let mut req = ChangeRequest::new(session.capacity(), Duration::from_secs(10));
+                    let mut req = ChangeRequest::new(&session.membership().capacity(), Duration::from_secs(10));
                     req.add.push(MemberSpec {
                         candidate: Some("next".into()),
                         attachments: candidate.layout.clone(),
                     });
-                    let change = session.begin_change(req).unwrap();
+                    let change = session.membership().begin_change(req).unwrap();
                     let result = change
                         .start_member(0, candidate.opener())
                         .unwrap()
@@ -5838,7 +5994,7 @@ pub(super) mod owner_tests {
                 let mut opts = ControllerOptions::new("batch-headroom", vec![candidate]);
                 opts.clock_domain = clock;
                 let ctl = SessionController::new(opts).unwrap();
-                let target = SessionTarget {
+                let target = SessionTarget {credential:None,
                     revision: 1,
                     groups: vec![GroupTarget {
                         max_replace_batch: requested.and_then(NonZeroUsize::new),
@@ -5865,7 +6021,7 @@ pub(super) mod owner_tests {
                         observations: Vec::new(),
                     }],
                 };
-                let handle = ctl.manage(&session, target).unwrap();
+                let handle = ctl.manage(&session, target, None).unwrap();
                 let mut view = handle.subscribe();
                 let wanted = if expected == 0 {
                     ControllerBlock::NoJoinCapacity
@@ -5898,16 +6054,21 @@ pub(super) mod owner_tests {
                 ClockDomain::default(),
             )
             .await;
-            let candidate = crate::Candidate::new(crate::CarrierKind::Streaming, || async {
-                panic!("the established member occupies steady capacity");
-            })
-            .with_identity("current", "current");
+            let candidate = crate::control::Candidate::new(
+                "current",
+                crate::CarrierKind::Streaming,
+                crate::CarrierOpener::single(|_| async {
+                    panic!("the established member occupies steady capacity");
+                }),
+            )
+            .with_cache_key("current");
             let controller = SessionController::new(ControllerOptions::new(
                 "capacity-blocked-pass",
                 vec![candidate],
             ))
             .unwrap();
             let target = SessionTarget {
+                credential: None,
                 revision: 1,
                 groups: vec![GroupTarget {
                     max_replace_batch: None,
@@ -5929,7 +6090,7 @@ pub(super) mod owner_tests {
                 replace: Vec::new(),
             };
             let handle = controller
-                .manage_with_bootstrap(&session, target, Some(&"current".into()))
+                .manage(&session, target, Some(&"current".into()))
                 .unwrap();
             let mut view = handle.subscribe();
             view.wait_for(|v| v.blocked == Some(ControllerBlock::Capacity))
@@ -5942,7 +6103,7 @@ pub(super) mod owner_tests {
             }
             assert!(passes() - before <= 3);
             assert!(!handle.0.owner.is_pending());
-            assert_eq!(session.capacity().reserved_attachments, 0);
+            assert_eq!(session.membership().capacity().reserved_attachments, 0);
         })
         .await
         .unwrap();
@@ -5952,18 +6113,23 @@ pub(super) mod owner_tests {
     async fn lost_addition_ends_pending_batch_before_deadline() {
         tokio::time::timeout(Duration::from_secs(5), async {
             let (session, _peer, listener) = session().await;
-            let candidate = crate::Candidate::new(crate::CarrierKind::Streaming, move || {
-                let (near, far) = tokio::io::duplex(65536);
-                let listener = listener.clone();
-                tokio::spawn(async move {
-                    let _ = listener
-                        .handle_pipe(crate::PipeIo::new(far), crate::PipeHint::default())
-                        .await;
-                });
-                async move { Ok(crate::PipeIo::new(near)) }
-            })
-            .with_identity("next", "next");
-            let mut request = ChangeRequest::new(session.capacity(), Duration::from_secs(60));
+            let candidate = crate::control::Candidate::new(
+                "next",
+                crate::CarrierKind::Streaming,
+                crate::CarrierOpener::single(move |_| {
+                    let (near, far) = tokio::io::duplex(65536);
+                    let listener = listener.clone();
+                    tokio::spawn(async move {
+                        let _ = listener
+                            .handle_pipe(crate::PipeIo::new(far), crate::PipeHint::default())
+                            .await;
+                    });
+                    async move { Ok(crate::PipeIo::new(near)) }
+                }),
+            )
+            .with_cache_key("next");
+            let mut request =
+                ChangeRequest::new(&session.membership().capacity(), Duration::from_secs(60));
             request.add.resize(
                 2,
                 MemberSpec {
@@ -5971,7 +6137,7 @@ pub(super) mod owner_tests {
                     attachments: candidate.layout.clone(),
                 },
             );
-            let batch = session.begin_change(request).unwrap();
+            let batch = session.membership().begin_change(request).unwrap();
             let first = batch
                 .start_member(0, candidate.opener())
                 .unwrap()
@@ -5988,7 +6154,7 @@ pub(super) mod owner_tests {
             session.pipe(first.pipes[0]).unwrap().abort().unwrap();
             assert_eq!(second.wait().await.reason, AttemptReason::NoLongerNeeded);
             assert!(matches!(batch.commit(), Err(ChangeError::UnknownMember(id)) if id == member));
-            assert_eq!(session.capacity().reserved_attachments, 0);
+            assert_eq!(session.membership().capacity().reserved_attachments, 0);
         })
         .await
         .unwrap();
@@ -6002,25 +6168,30 @@ pub(super) mod owner_tests {
     async fn replacement_commits_when_the_drained_member_already_left() {
         tokio::time::timeout(Duration::from_secs(30), async {
             let (session, _peer, listener) = session().await;
-            let candidate = crate::Candidate::new(crate::CarrierKind::Streaming, move || {
-                let (near, far) = tokio::io::duplex(65536);
-                let listener = listener.clone();
-                tokio::spawn(async move {
-                    let _ = listener
-                        .handle_pipe(crate::PipeIo::new(far), crate::PipeHint::default())
-                        .await;
-                });
-                async move { Ok(crate::PipeIo::new(near)) }
-            })
-            .with_identity("next", "next");
-            let old = session.members()[0].clone();
-            let mut request = ChangeRequest::new(session.capacity(), Duration::from_secs(60));
+            let candidate = crate::control::Candidate::new(
+                "next",
+                crate::CarrierKind::Streaming,
+                crate::CarrierOpener::single(move |_| {
+                    let (near, far) = tokio::io::duplex(65536);
+                    let listener = listener.clone();
+                    tokio::spawn(async move {
+                        let _ = listener
+                            .handle_pipe(crate::PipeIo::new(far), crate::PipeHint::default())
+                            .await;
+                    });
+                    async move { Ok(crate::PipeIo::new(near)) }
+                }),
+            )
+            .with_cache_key("next");
+            let old = session.membership().capacity().members[0].clone();
+            let mut request =
+                ChangeRequest::new(&session.membership().capacity(), Duration::from_secs(60));
             request.add.push(MemberSpec {
                 candidate: Some("next".into()),
                 attachments: candidate.layout.clone(),
             });
             request.drain.push(old.id);
-            let batch = session.begin_change(request).unwrap();
+            let batch = session.membership().begin_change(request).unwrap();
             let added = batch
                 .start_member(0, candidate.opener())
                 .unwrap()
@@ -6032,14 +6203,23 @@ pub(super) mod owner_tests {
                 session.pipe(*pipe).unwrap().abort().unwrap();
             }
             tokio::time::sleep(Duration::from_secs(10)).await;
-            assert!(session.members().iter().all(|m| m.id != old.id));
+            assert!(
+                session
+                    .membership()
+                    .capacity()
+                    .members
+                    .iter()
+                    .all(|m| m.id != old.id)
+            );
             let result = batch
                 .commit()
                 .expect("the drained member is retired already");
             assert_eq!(result.draining.len(), 0);
             assert!(
                 session
-                    .members()
+                    .membership()
+                    .capacity()
+                    .members
                     .iter()
                     .any(|m| m.id == replacement && !m.draining)
             );
@@ -6057,17 +6237,21 @@ pub(super) mod owner_tests {
                 clock.clone(),
             )
             .await;
-            let candidate = crate::Candidate::new(crate::CarrierKind::Streaming, move || {
-                let (near, far) = tokio::io::duplex(65536);
-                let listener = listener.clone();
-                tokio::spawn(async move {
-                    let _ = listener
-                        .handle_pipe(crate::PipeIo::new(far), crate::PipeHint::default())
-                        .await;
-                });
-                async move { Ok(crate::PipeIo::new(near)) }
-            })
-            .with_identity("next", "next");
+            let candidate = crate::control::Candidate::new(
+                "next",
+                crate::CarrierKind::Streaming,
+                crate::CarrierOpener::single(move |_| {
+                    let (near, far) = tokio::io::duplex(65536);
+                    let listener = listener.clone();
+                    tokio::spawn(async move {
+                        let _ = listener
+                            .handle_pipe(crate::PipeIo::new(far), crate::PipeHint::default())
+                            .await;
+                    });
+                    async move { Ok(crate::PipeIo::new(near)) }
+                }),
+            )
+            .with_cache_key("next");
             let mut options = ControllerOptions::new("avoidance-expiry", vec![candidate]);
             options.clock_domain = clock.clone();
             let mut config = CarrierCacheConfig::default();
@@ -6075,9 +6259,10 @@ pub(super) mod owner_tests {
             let cache = CarrierCache::new(config).unwrap();
             options.cache = Some(cache.clone());
             let controller = SessionController::new(options).unwrap();
-            let member = session.members()[0].id;
+            let member = session.membership().capacity().members[0].id;
             let until = clock.now() + Duration::from_secs(2);
             let target = SessionTarget {
+                credential: None,
                 revision: 1,
                 groups: vec![GroupTarget {
                     max_replace_batch: None,
@@ -6107,7 +6292,7 @@ pub(super) mod owner_tests {
                     }],
                 }],
             };
-            let handle = controller.manage(&session, target).unwrap();
+            let handle = controller.manage(&session, target, None).unwrap();
             let mut view = handle.subscribe();
             {
                 let blocked = view
@@ -6149,18 +6334,22 @@ pub(super) mod owner_tests {
         tokio::time::timeout(Duration::from_secs(30), async {
             let candidate = |name: &'static str| {
                 let listener = listener.clone();
-                crate::Candidate::new(crate::CarrierKind::Streaming, move || {
-                    assert_ne!(name, "resident");
-                    let (near, far) = tokio::io::duplex(65536);
-                    let listener = listener.clone();
-                    tokio::spawn(async move {
-                        let _ = listener
-                            .handle_pipe(crate::PipeIo::new(far), crate::PipeHint::default())
-                            .await;
-                    });
-                    async move { Ok(crate::PipeIo::new(near)) }
-                })
-                .with_identity(name, name)
+                crate::control::Candidate::new(
+                    name,
+                    crate::CarrierKind::Streaming,
+                    crate::CarrierOpener::single(move |_| {
+                        assert_ne!(name, "resident");
+                        let (near, far) = tokio::io::duplex(65536);
+                        let listener = listener.clone();
+                        tokio::spawn(async move {
+                            let _ = listener
+                                .handle_pipe(crate::PipeIo::new(far), crate::PipeHint::default())
+                                .await;
+                        });
+                        async move { Ok(crate::PipeIo::new(near)) }
+                    }),
+                )
+                .with_cache_key(name)
             };
             let mut options = ControllerOptions::new(
                 "avoidance-alternative",
@@ -6176,7 +6365,7 @@ pub(super) mod owner_tests {
             options.clock_domain = clock;
             options.cache = Some(cache.clone());
             let controller = SessionController::new(options).unwrap();
-            let member = session.members()[0].id;
+            let member = session.membership().capacity().members[0].id;
             let group = |id: &str, candidates: &[&str]| GroupTarget {
                 id: id.into(),
                 quotas: vec![MemberQuota {
@@ -6198,6 +6387,7 @@ pub(super) mod owner_tests {
                 rotation: RotationPolicy::default(),
             };
             let target = SessionTarget {
+                credential: None,
                 revision: 1,
                 groups: vec![
                     group("growth", &["grow"]),
@@ -6217,7 +6407,7 @@ pub(super) mod owner_tests {
                 }],
             };
             let handle = controller
-                .manage_with_bootstrap(&session, target, Some(&"resident".into()))
+                .manage(&session, target, Some(&"resident".into()))
                 .unwrap();
             let mut view = handle.subscribe();
             let confirmed = view
@@ -6266,13 +6456,27 @@ pub(super) mod owner_tests {
         tokio::time::timeout(Duration::from_secs(20), async {
             let clock = ClockDomain::with_source(Frozen(Instant::now()));
             let mut cfg = Config {
-                pipe_auth: crate::PipeAuth::psk([42; 32]).with_end_to_end(),
-                resume_timeout: Some(Duration::from_secs(120)),
-                max_idle_timeout: None,
-                clock_domain: clock.clone(),
+                multipath: crate::MultipathConfig {
+                    pipe_auth: crate::PipeAuth {
+                        psk: Some(crate::JoinSecret::new([42; 32])),
+                        end_to_end: true,
+                        ..Default::default()
+                    },
+                    resume_timeout: Some(Duration::from_secs(120)),
+                    ..Default::default()
+                },
+                timeouts: crate::TimeoutsConfig {
+                    max_idle_timeout: None,
+                    ..Default::default()
+                },
+                runtime: crate::RuntimeConfig {
+                    clock_domain: clock.clone(),
+                    ..Default::default()
+                },
+
                 ..Config::default()
             };
-            cfg.session_policy.limits.steady_attachments = 6;
+            cfg.multipath.steady_attachments = 6;
             let listener =
                 crate::Listener::new(cfg.clone(), crate::ListenerConfig::default()).unwrap();
             let (a, b) = tokio::io::duplex(64 * 1024);
@@ -6282,33 +6486,39 @@ pub(super) mod owner_tests {
                     .handle_pipe(crate::PipeIo::new(b), crate::PipeHint::default())
                     .await;
             });
-            let session = crate::Session::connect(
+            let session = crate::Session::start(
                 crate::PipeIo::new(a).with_carrier(crate::CarrierKind::Streaming),
+                crate::Role::Client,
                 cfg,
             )
             .await
             .unwrap();
             let _peer = listener.accept().await.unwrap();
             let joins = listener.clone();
-            let candidate = crate::Candidate::new(crate::CarrierKind::Streaming, move || {
-                let (near, far) = tokio::io::duplex(64 * 1024);
-                let joins = joins.clone();
-                tokio::spawn(async move {
-                    let _ = joins
-                        .handle_pipe(crate::PipeIo::new(far), crate::PipeHint::default())
-                        .await;
-                });
-                async move { Ok(crate::PipeIo::new(near)) }
-            })
-            .with_identity("next", "next");
+            let candidate = crate::control::Candidate::new(
+                "next",
+                crate::CarrierKind::Streaming,
+                crate::CarrierOpener::single(move |_| {
+                    let (near, far) = tokio::io::duplex(64 * 1024);
+                    let joins = joins.clone();
+                    tokio::spawn(async move {
+                        let _ = joins
+                            .handle_pipe(crate::PipeIo::new(far), crate::PipeHint::default())
+                            .await;
+                    });
+                    async move { Ok(crate::PipeIo::new(near)) }
+                }),
+            )
+            .with_cache_key("next");
             let mut cache_config = CarrierCacheConfig::default();
             cache_config.clock_domain = clock.clone();
             let mut opts = ControllerOptions::new("renewed-replacement", vec![candidate]);
             opts.clock_domain = clock.clone();
             opts.cache = Some(CarrierCache::new(cache_config).unwrap());
             let ctl = SessionController::new(opts).unwrap();
-            let base = session.members()[0].id;
+            let base = session.membership().capacity().members[0].id;
             let target = |revision| SessionTarget {
+                credential: None,
                 revision,
                 groups: vec![GroupTarget {
                     max_replace_batch: None,
@@ -6335,7 +6545,7 @@ pub(super) mod owner_tests {
                     observations: Vec::new(),
                 }],
             };
-            let handle = ctl.manage(&session, target(1)).unwrap();
+            let handle = ctl.manage(&session, target(1), None).unwrap();
             let mut view = handle.subscribe();
             view.wait_for(|s| s.blocked == Some(ControllerBlock::Stability))
                 .await
@@ -6375,16 +6585,20 @@ pub(super) mod owner_tests {
     async fn confirmed_member_feedback_exists_before_the_worker_runs() {
         tokio::time::timeout(Duration::from_secs(2), async {
             let (session, _peer, _listener) = session().await;
-            let candidate = crate::Candidate::new(crate::CarrierKind::Streaming, || async {
-                unreachable!("no opener before the first fault")
-            })
-            .with_identity("member", "member");
+            let candidate = crate::control::Candidate::new(
+                "member",
+                crate::CarrierKind::Streaming,
+                crate::CarrierOpener::single(|_| async {
+                    unreachable!("no opener before the first fault")
+                }),
+            )
+            .with_cache_key("member");
             let cache = CarrierCache::default();
             let mut options = ControllerOptions::new("feedback-at-confirmation", vec![candidate]);
             options.cache = Some(cache.clone());
             let controller = SessionController::new(options).unwrap();
             let handle = controller
-                .manage_with_bootstrap(&session, SessionTarget::default(), Some(&"member".into()))
+                .manage(&session, SessionTarget::default(), Some(&"member".into()))
                 .unwrap();
             session.command(|state| {
                 let pipe = PipeId(0);
@@ -6421,18 +6635,134 @@ pub(super) mod owner_tests {
         .unwrap();
     }
 
+    /// A start that moves a quota off its anchor is recorded once it is made:
+    /// one the session has no join room for, a return or a failover, leaves
+    /// nothing behind.
+    #[tokio::test(start_paused = true)]
+    async fn a_start_without_join_room_records_no_anchor_move() {
+        for failover in [false, true] {
+            let (session, _peer, _listener) = session().await;
+            let mut policy = session.membership().session_policy();
+            policy.revision += 1;
+            policy.limits.steady_attachments = 4;
+            session.membership().set_session_policy(policy).unwrap();
+            let wide = crate::control::Candidate::new(
+                "wide",
+                crate::CarrierKind::Streaming,
+                crate::CarrierOpener::new(|_| {
+                    std::future::ready(Err::<Vec<crate::PipeIo>, _>(std::io::Error::other(
+                        "no join room",
+                    )))
+                }),
+            )
+            .with_layout(vec![
+                crate::AttachmentSpec::new(
+                    Directions::BOTH,
+                    crate::PipeOptions::new()
+                );
+                8
+            ])
+            .with_tier(u64::from(failover));
+            let member = crate::control::Candidate::new(
+                "member",
+                crate::CarrierKind::Streaming,
+                crate::CarrierOpener::single(|_| async {
+                    unreachable!("the anchor is not started")
+                }),
+            )
+            .with_cache_key("member")
+            .with_tier(u64::from(!failover));
+            let cache = CarrierCache::default();
+            let mut options = ControllerOptions::new("no-room", vec![wide, member]);
+            options.cache = Some(cache.clone());
+            let controller = SessionController::new(options).unwrap();
+            let target = |revision, candidates: &[&str], count| SessionTarget {
+                credential: None,
+                revision,
+                groups: vec![GroupTarget {
+                    max_replace_batch: None,
+                    id: "main".into(),
+                    quotas: vec![MemberQuota {
+                        id: "quota".into(),
+                        count,
+                        directions: Directions::BOTH,
+                        candidates: candidates
+                            .iter()
+                            .map(|&id| TargetCandidate {
+                                id: id.into(),
+                                send: None,
+                                receive: None,
+                            })
+                            .collect(),
+                        affinity: Some(QuotaAffinity::default()),
+                        primary_percent: 0,
+                    }],
+                    rotation: RotationPolicy::default(),
+                }],
+                replace: Vec::new(),
+            };
+            let handle = controller
+                .manage(&session, target(1, &["member"], 1), Some(&"member".into()))
+                .unwrap();
+            let mut view = handle.subscribe();
+            view.wait_for(|s| s.affinity.first().is_some_and(|q| q.anchor.is_some()))
+                .await
+                .unwrap();
+            if failover {
+                let source =
+                    cache.register_report_source("member", crate::CarrierKind::Streaming, "");
+                for sequence in 1..=3 {
+                    cache
+                        .report_from(
+                            &source,
+                            sequence,
+                            crate::control::CacheOutcome::Failed,
+                            crate::control::CarrierObservation::default(),
+                        )
+                        .unwrap();
+                }
+            }
+            handle
+                .set_target(target(2, &["wide", "member"], 1 + usize::from(failover)))
+                .unwrap();
+            let blocked = tokio::time::timeout(
+                Duration::from_mins(1),
+                view.wait_for(|s| {
+                    s.revision == 2
+                        && matches!(
+                            s.blocked,
+                            Some(ControllerBlock::NoJoinCapacity | ControllerBlock::Capacity)
+                        )
+                }),
+            )
+            .await
+            .map(|s| s.unwrap().blocked);
+            assert!(blocked.is_ok(), "{failover}: {:?}", handle.snapshot());
+            assert!(
+                !lock(&handle.0.affinity).moving("main", "quota"),
+                "{failover}"
+            );
+            handle.release().unwrap();
+        }
+    }
+
     #[tokio::test(start_paused = true)]
     async fn affinity_anchor_reaches_snapshot_and_events() {
         tokio::time::timeout(Duration::from_secs(5), async {
             let (session, _peer, _listener) = session().await;
-            let candidate = crate::Candidate::new(crate::CarrierKind::Streaming, || async {
-                unreachable!("the bootstrap member fills the quota")
-            })
-            .with_identity("member", "member");
+            let candidate = crate::control::Candidate::new(
+                "member",
+                crate::CarrierKind::Streaming,
+                crate::CarrierOpener::single(|_| async {
+                    unreachable!("the bootstrap member fills the quota")
+                }),
+            )
+            .with_cache_key("member");
             let controller =
                 SessionController::new(ControllerOptions::new("affinity-wiring", vec![candidate]))
                     .unwrap();
             let target = SessionTarget {
+                credential: None,
                 revision: 1,
                 groups: vec![GroupTarget {
                     max_replace_batch: None,
@@ -6454,7 +6784,7 @@ pub(super) mod owner_tests {
                 replace: Vec::new(),
             };
             let handle = controller
-                .manage_with_bootstrap(&session, target, Some(&"member".into()))
+                .manage(&session, target, Some(&"member".into()))
                 .unwrap();
             let mut view = handle.subscribe();
             let snapshot = view
@@ -6506,20 +6836,18 @@ pub(super) mod owner_tests {
             let calls: Arc<Mutex<Vec<&'static str>>> = Arc::default();
             let candidate = |name: &'static str| {
                 let calls = calls.clone();
-                crate::Candidate::new(crate::CarrierKind::Streaming, || async {
-                    unreachable!("growth uses the opener")
-                })
-                .with_identity(name, name)
-                .with_opener(
-                    vec![crate::AttachmentSpec::new(
-                        Directions::BOTH,
-                        crate::PipeOptions::new(),
-                    )],
+                crate::control::Candidate::new(
+                    name,
+                    crate::CarrierKind::Streaming,
                     crate::CarrierOpener::new(move |_| {
                         lock(&calls).push(name);
                         std::future::pending::<crate::OpenedCarriers>()
                     }),
                 )
+                .with_layout(vec![crate::AttachmentSpec::new(
+                    Directions::BOTH,
+                    crate::PipeOptions::new(),
+                )])
             };
             let mut options =
                 ControllerOptions::new("affinity-in-flight", vec![candidate("x"), candidate("y")]);
@@ -6528,6 +6856,7 @@ pub(super) mod owner_tests {
             options.cache = Some(cache.clone());
             let controller = SessionController::new(options).unwrap();
             let target = SessionTarget {
+                credential: None,
                 revision: 1,
                 groups: vec![GroupTarget {
                     max_replace_batch: None,
@@ -6551,7 +6880,7 @@ pub(super) mod owner_tests {
                 replace: Vec::new(),
             };
             let handle = controller
-                .manage_with_bootstrap(&session, target, Some(&"x".into()))
+                .manage(&session, target, Some(&"x".into()))
                 .unwrap();
             let mut view = handle.subscribe();
             view.wait_for(|s| {
@@ -6608,9 +6937,9 @@ pub(super) mod owner_tests {
             ))
             .unwrap();
             let handle = controller
-                .manage(&session, SessionTarget::default())
+                .manage(&session, SessionTarget::default(), None)
                 .unwrap();
-            let capacity = session.capacity();
+            let capacity = session.shared().lock().capacity();
             let mut view = handle.snapshot();
             let at = session.command(|state| state.now());
             let mut paths = session.command(|state| state.control_paths());
@@ -6618,6 +6947,7 @@ pub(super) mod owner_tests {
             path.ack_delivery = Some(crate::AckDelivery {
                 start: at.checked_sub(Duration::from_millis(10)).unwrap(),
                 end: at,
+                interval: Duration::from_millis(10),
                 delivered: 100,
                 bytes_per_second: 10_000,
                 load: crate::DeliveryLoad::Backlogged,

@@ -71,7 +71,7 @@ func dial(ctx context.Context, url string, reserve bool) error {
 		connection = conn
 		return conn, nil
 	}
-	session, err := zmuxh3.DialSession(ctx, transport, url, nil, nil)
+	session, err := zmuxh3.Dial(ctx, transport, url, nil, nil)
 	if err != nil {
 		return fmt.Errorf("Go CONNECT: %w", err)
 	}

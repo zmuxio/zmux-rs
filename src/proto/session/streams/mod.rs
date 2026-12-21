@@ -8,6 +8,7 @@
 //! the open local receiving parts, the fair share, the queues) with the
 //! streams they count.
 
+mod ended;
 mod flow;
 mod share;
 mod spare;
@@ -31,6 +32,7 @@ type IdMap = HashMap<u64, StreamKey, BuildHasherDefault<IdHasher>>;
 /// Index, queues and recycled buffers that only exist once a stream is used.
 #[derive(Debug, Default)]
 struct StreamIndex {
+    room: Vec<share::RoomRequest>,
     /// Sum before clipping to u64, so closing a large window is exact.
     local_recv_window: u128,
     ids: IdMap,
@@ -38,9 +40,8 @@ struct StreamIndex {
     /// tells): changed only through [`Streams::queue_ctrl`] and
     /// [`Streams::pop_ctrl`].
     ctrl: VecDeque<StreamKey>,
-    /// Peer streams opened above a GOAWAY watermark, to reject once the
-    /// frame that opened them is processed.
-    pending_rejects: Vec<StreamKey>,
+    /// Only needed once we begin rejecting or retiring streams.
+    retirement: Option<Box<Retirement>>,
     /// Buffers of discarded streams for the next ones.
     spare: Spare,
     /// Pinned local streams whose opening frame is not written yet, per type
@@ -48,13 +49,26 @@ struct StreamIndex {
     pinned: [VecDeque<StreamKey>; 2],
 }
 
+#[derive(Debug, Default)]
+struct Retirement {
+    /// Streams above a GOAWAY watermark, rejected after processing the opening frame.
+    pending_rejects: Vec<StreamKey>,
+    ended: ended::Handles,
+}
+
+pub(super) const RETIREMENT: usize = size_of::<Retirement>();
+
 impl StreamIndex {
     fn heap_bytes(&self) -> usize {
-        let keys = self.pending_rejects.capacity()
-            + self.ctrl.capacity()
-            + self.pinned.iter().map(VecDeque::capacity).sum::<usize>();
+        let keys = self.ctrl.capacity() + self.pinned.iter().map(VecDeque::capacity).sum::<usize>();
         size_of::<Self>()
+            + self.room.capacity() * size_of::<share::RoomRequest>()
             + self.spare.heap_bytes()
+            + self.retirement.as_ref().map_or(0, |r| {
+                RETIREMENT
+                    + r.ended.heap_bytes()
+                    + r.pending_rejects.capacity() * size_of::<StreamKey>()
+            })
             + self.ids.capacity() * (size_of::<(u64, StreamKey)>() + 1)
             + keys * size_of::<StreamKey>()
     }
@@ -407,14 +421,23 @@ impl Streams {
         let index = self.index.get_or_insert_default();
         index.ids.insert(id, key);
         if reject {
-            index.pending_rejects.push(key);
+            index
+                .retirement
+                .get_or_insert_default()
+                .pending_rejects
+                .push(key);
         }
         key
     }
 
     /// The next peer stream opened above a GOAWAY watermark, to reject.
     pub(super) fn take_reject(&mut self) -> Option<StreamKey> {
-        self.index.as_mut()?.pending_rejects.pop()
+        self.index
+            .as_mut()?
+            .retirement
+            .as_mut()?
+            .pending_rejects
+            .pop()
     }
 
     /// The index of the next peer stream of type `d` to open implicitly

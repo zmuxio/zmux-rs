@@ -6,7 +6,7 @@
 
 /// The values of one QMux draft version.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct Draft {
+pub(crate) struct Draft {
     /// The draft number (`2` for draft-ietf-quic-qmux-02).
     pub number: u8,
     /// The version's name in negotiation results (`draft-02`).
@@ -31,7 +31,7 @@ pub struct Draft {
 
 /// draft-ietf-quic-qmux-02, whose codepoints are draft-01's: `qmux-01` is
 /// its alias.
-pub const QMUX_02: Draft = Draft {
+pub(crate) const QMUX_02: Draft = Draft {
     number: 2,
     name: "draft-02",
     transport_parameters: 0x3f51_5330_0d0a_0d0a,
@@ -43,13 +43,13 @@ pub const QMUX_02: Draft = Draft {
 };
 
 /// The draft this crate speaks.
-pub const CURRENT: Draft = QMUX_02;
+pub(crate) const CURRENT: Draft = QMUX_02;
 
 impl Draft {
     /// The encoded `QX_TRANSPORT_PARAMETERS` type: the eight bytes that
     /// start a session (an eight-byte variable-length integer).
     #[must_use]
-    pub const fn session_prefix(&self) -> [u8; 8] {
+    pub(crate) const fn session_prefix(&self) -> [u8; 8] {
         (self.transport_parameters | 0xc000_0000_0000_0000).to_be_bytes()
     }
 }

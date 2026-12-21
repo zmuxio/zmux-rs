@@ -1,4 +1,4 @@
-//! The carrier contract (`zmux::test_hooks::carrier_conformance`) on TLS
+//! The carrier contract (`zmux::__private::test_hooks::carrier_conformance`) on TLS
 //! pipes over in-memory connections.
 #![allow(
     deprecated,
@@ -8,7 +8,7 @@
 use std::sync::Arc;
 
 use rustls::pki_types::{CertificateDer, PrivateKeyDer, PrivatePkcs8KeyDer, ServerName};
-use zmux::test_hooks::carrier_conformance;
+use zmux::__private::test_hooks::carrier_conformance;
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn tls_pipes_keep_the_carrier_contract() {

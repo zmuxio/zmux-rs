@@ -12,15 +12,18 @@ use std::time::{Duration, Instant};
 use bytes::Bytes;
 use proptest::prelude::*;
 use proptest::test_runner::FileFailurePersistence;
-use zmux::proto::frame::{
+use zmux::__private::frame::{
     ConnectionClose, DataBlocked, Datagram, Dir, Frame, GoAwayFrame, MaxData, MaxStreamData,
     MaxStreams, Priority, PriorityUpdate, QxPing, ResetStream, ResetStreamAt, StopSending, Stream,
     StreamDataBlocked, StreamsBlocked,
 };
-use zmux::proto::params::TransportParameters;
-use zmux::proto::record::Framing;
-use zmux::proto::session::{Config, PipeEnd, PipeId, Role, SessionCore, StreamKey, TransmitBuf};
-use zmux::proto::{VarInt, varint};
+use zmux::__private::params::TransportParameters;
+use zmux::__private::record::Framing;
+use zmux::__private::session::{
+    Config, PipeEnd, PipeId, Role, SessionCore, StreamKey, TransmitBuf,
+};
+use zmux::__private::varint;
+use zmux::VarInt;
 
 const P0: PipeId = PipeId::new(0);
 
@@ -367,6 +370,7 @@ impl Harness {
                 return;
             }
             self.s.poll_transmit(P0, self.now, &mut self.out);
+            self.s.pipe_written(P0, self.out.stream_len(), self.now);
             while self.s.poll_event().is_some() {}
         }
         panic!("wants_write stays true: {:?}", self.s.stats());
@@ -378,8 +382,8 @@ fn run(ops: &[Op], preamble: bool, datagrams: bool, role: bool) {
     let mut config = Config::default();
     config.max_incoming_streams = 4;
     config.max_incoming_uni_streams = zmux::UniCredit::Limit(4);
-    config.initial_stream_receive_window = 4096;
-    config.initial_connection_receive_window = 20_000;
+    config.windows.initial_stream_receive_window = 4096;
+    config.windows.initial_connection_receive_window = 20_000;
     config.enable_datagrams = datagrams;
     let r = if role { Role::Client } else { Role::Server };
     let mut s = SessionCore::new(config, r, None, now).unwrap();
@@ -484,11 +488,22 @@ fn run(ops: &[Op], preamble: bool, datagrams: bool, role: bool) {
                 let _ = h.s.ping();
             }
             Op::Datagram(i) => {
-                let _ = h.s.send_datagram(Bytes::from_static(b"dgram"), true, h.now);
+                let _ = h.s.try_send_datagram(
+                    Bytes::from_static(b"dgram"),
+                    zmux::DatagramSendOptions::default(),
+                    true,
+                    h.now,
+                );
                 let _ = h.s.recv_datagram(h.now);
                 if let Some(k) = h.handle(*i) {
-                    let _ =
-                        h.s.send_stream_datagram(k, 3, Bytes::from_static(b"sd"), true, h.now);
+                    let _ = h.s.try_send_stream_datagram(
+                        k,
+                        3,
+                        Bytes::from_static(b"sd"),
+                        zmux::DatagramSendOptions::default(),
+                        true,
+                        h.now,
+                    );
                 }
             }
             Op::Shutdown => h.s.shutdown(VarInt::from_u32(0), b"", h.now),

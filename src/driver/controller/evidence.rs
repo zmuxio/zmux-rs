@@ -16,7 +16,7 @@ pub enum QualityMeasurement {
     CurrentRtt,
     /// Same-source protocol baseline.
     BaselineRtt,
-    /// Outgoing ACK-delivery interval.
+    /// Outgoing delivery window.
     Delivery,
     /// An outgoing physical interval on this connection and counter epoch.
     Loss(CarrierConnId, u64),
@@ -25,7 +25,7 @@ pub enum QualityMeasurement {
     /// Local queue delay for an inbound lane.
     QueueDelay(u64),
     /// Peer-reported physical interval on this carrier.
-    PeerLoss(CarrierConnId),
+    PeerLoss(Option<CarrierConnId>),
 }
 
 /// An immutable reference to evidence from a controller snapshot.
@@ -69,7 +69,7 @@ impl ControllerSnapshot {
 pub(super) fn capture(
     session: SessionId,
     (binding, revision): (u64, u64),
-    capacity: CapacitySnapshot,
+    capacity: CapacitySnapshot<()>,
     members: &[MemberSnapshot],
     paths: &[PipeStats],
 ) -> std::sync::Arc<[QualityReference]> {
@@ -202,7 +202,7 @@ impl QualityMeasurement {
     }
 }
 
-fn policy_stamp(capacity: CapacitySnapshot) -> (u64, u64) {
+fn policy_stamp(capacity: CapacitySnapshot<()>) -> (u64, u64) {
     (capacity.policy_revision, capacity.auth_generation)
 }
 
@@ -248,7 +248,7 @@ impl QualityReference {
     pub(super) fn valid(
         &self,
         session: SessionId,
-        capacity: CapacitySnapshot,
+        capacity: CapacitySnapshot<()>,
         members: &[MemberSnapshot],
         paths: &[PipeStats],
         now: Instant,
@@ -276,9 +276,7 @@ impl QualityReference {
                     QualityMeasurement::QueueDelay(lane) => {
                         receive.timing_generations.contains(&(*lane, self.version))
                     }
-                    QualityMeasurement::PeerLoss(connection) => {
-                        receive.connection.as_ref() == Some(connection)
-                    }
+                    QualityMeasurement::PeerLoss(connection) => receive.connection == *connection,
                     _ => true,
                 });
         }
@@ -359,6 +357,7 @@ mod tests {
             valid_until: Some(expires),
             value: PeerDelivery {
                 start: at,
+                interval: Duration::from_millis(250),
                 bytes: 30_000,
                 bytes_per_second: 120_000,
             },
@@ -377,7 +376,7 @@ mod tests {
         });
         receive.timing_generations.push((0, 1));
         let members = core.members();
-        let capacity = core.capacity_snapshot(0, 1);
+        let capacity = core.capacity_snapshot(0, 1, ());
         let references = capture(session, (1, 1), capacity, &members, &paths);
         let get = |field| references.iter().find(|r| r.measurement == field).unwrap();
         let delivery = get(QualityMeasurement::Delivery);

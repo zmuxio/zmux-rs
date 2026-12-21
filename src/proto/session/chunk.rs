@@ -188,7 +188,7 @@ impl Chunk {
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner);
             if payment.is_none() {
-                *payment = domain.reserve_write_root(self.backing);
+                *payment = domain.write_funding().fund_root(self.backing, 0).ok();
             }
             self.write.clone_from(&payment);
             if self.write.is_none() {
@@ -211,7 +211,7 @@ impl Chunk {
             }
             // The source may still have aliases in a different budget.
             let backing = Backing::new(self.len());
-            let Some(write) = domain.reserve_write_root(backing) else {
+            let Some(write) = domain.write_funding().fund_root(backing, 0).ok() else {
                 return false;
             };
             self.owner = Weak::new();
@@ -225,7 +225,8 @@ impl Chunk {
             .and_then(|chunk| chunk.write.as_ref())
             .filter(|root| root.belongs_to(domain))
             .cloned();
-        let Some(root) = shared.or_else(|| domain.reserve_write_root(self.backing)) else {
+        let Some(root) = shared.or_else(|| domain.write_funding().fund_root(self.backing, 0).ok())
+        else {
             return false;
         };
         if let Some(hold) = root.export(Some(domain), self.backing.size) {
@@ -520,7 +521,7 @@ impl ChunkBuffer {
         let write = if let Some(space) = self.space.as_ref() {
             let Some(write) = space
                 .take(backing)
-                .or_else(|| space.domain().reserve_write_root(backing))
+                .or_else(|| space.domain().write_funding().fund_root(backing, 0).ok())
             else {
                 return false;
             };

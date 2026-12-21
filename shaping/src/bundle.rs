@@ -5,7 +5,7 @@ use std::collections::BTreeMap;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
-use zmux::proto::params::MAX_PREAMBLE_FIELD;
+use zmux::__private::params::MAX_PREAMBLE_FIELD;
 use zmux::shaping::{ChargeId, ShapingBudget};
 use zmux::shaping::{Factory, HandshakeShaper, ShapedPipe, Shaper, UnitPlan};
 use zmux::{CarrierKind, Role};
@@ -214,17 +214,17 @@ impl Compiled {
     pub fn session_group(
         &self,
         id: impl Into<String>,
-        candidates: Vec<zmux::TargetCandidate>,
-    ) -> zmux::GroupTarget {
+        candidates: Vec<zmux::control::TargetCandidate>,
+    ) -> zmux::control::GroupTarget {
         let id = id.into();
         if let Some(pool) = &self.pool {
             return pool.session_group(id, candidates, &self.options);
         }
-        zmux::GroupTarget {
+        zmux::control::GroupTarget {
             max_replace_batch: None,
             id,
             quotas: Vec::new(),
-            rotation: zmux::RotationPolicy::default(),
+            rotation: zmux::control::RotationPolicy::default(),
         }
     }
 

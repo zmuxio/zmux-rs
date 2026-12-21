@@ -1,6 +1,6 @@
 //! Derivations of Establish.
 
-use zmux::proto::seal::{Error, SHA256, Secret};
+use zmux::__private::seal::{Error, SHA256, Secret};
 
 use crate::Profile;
 

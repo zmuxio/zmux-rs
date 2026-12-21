@@ -348,6 +348,9 @@ impl Records<'_> {
                     self.out
                         .push_with(header, |dst| h.encode(dst).expect("selected range"));
                     let bytes = usize_sat(h.len);
+                    if flags.paced != 0 {
+                        flags.paced = u32::try_from(header + bytes).expect("bounded frame");
+                    }
                     body.transfer(bytes, Some(self.out));
                     let own = bytes.saturating_sub(preamble.saturating_sub(offset));
                     if flags.data {

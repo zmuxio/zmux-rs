@@ -18,7 +18,7 @@ use std::time::Duration;
 use exchange_proxy::{Faults, Proxy, Rng, Stats};
 use sha2::{Digest, Sha256};
 use tokio::net::TcpListener;
-use zmux::test_hooks::{Resources, resources};
+use zmux::__private::test_hooks::{Resources, resources};
 use zmux::{Cap, Config, Listener, ListenerConfig, Session};
 use zmux_http::{BodyEncoding, ExchangeOptions, ExchangeServer, Options};
 
@@ -76,11 +76,14 @@ async fn server_with(options: ExchangeOptions, limits: ListenerConfig) -> Server
     let exchange = ExchangeServer::new(&listener, options).unwrap();
     let tcp = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let addr = tcp.local_addr().unwrap().to_string();
-    let serving = tokio::spawn(zmux_http::serve(
-        listener.clone(),
-        tcp,
-        Options::default().with_exchange(exchange.clone()),
-    ));
+    let serving = tokio::spawn(
+        zmux_http::Endpoint::new(
+            listener.clone(),
+            Options::default().with_exchange(exchange.clone()),
+        )
+        .unwrap()
+        .serve(tcp),
+    );
     let l = listener.clone();
     let echo = tokio::spawn(async move {
         let mut sessions = tokio::task::JoinSet::new();
@@ -117,7 +120,7 @@ async fn echo(session: &Session, len: usize, seed: u64) {
     let mut rng = Rng::new(seed);
     let data: Vec<u8> = (0..len).map(|_| rng.next().to_le_bytes()[0]).collect();
     let sent = Sha256::digest(&data);
-    let (mut tx, mut rx) = session.open_bi().await.unwrap();
+    let (mut tx, mut rx) = session.open_bi(None).await.unwrap();
     let writer = tokio::spawn(async move {
         for c in data.chunks(100_000) {
             tx.write_all(c).await.unwrap();
@@ -179,7 +182,7 @@ async fn finish(
     base: Snapshot,
     ready: Snapshot,
 ) {
-    client.close().await;
+    client.close(zmux::VarInt::ZERO, b"").await;
     let _ = tokio::time::timeout(Duration::from_secs(15), client.closing()).await;
     drop(client);
     wait_for_resources(
@@ -223,9 +226,13 @@ fn sessions_over_the_carrier() {
             server_options.hold = Duration::from_millis(500);
             let srv = server(server_options).await;
             let ready = snapshot();
-            let client = zmux_http::connect_exchange(&srv.addr, &options, Config::default())
-                .await
-                .unwrap();
+            let client = async {
+                let pipe = zmux_http::dial_exchange(&srv.addr, &options)
+                    .map_err(|e| zmux::ConnectError::Io(std::sync::Arc::new(e)))?;
+                Session::start(pipe, zmux::Role::Client, Config::default()).await
+            }
+            .await
+            .unwrap();
             let streams: Vec<_> = (0..3)
                 .map(|i| {
                     let c = client.clone();
@@ -260,7 +267,9 @@ fn split_up_and_down_targets() {
             &o,
         )
         .unwrap();
-        let client = Session::connect(pipe, Config::default()).await.unwrap();
+        let client = Session::start(pipe, zmux::Role::Client, Config::default())
+            .await
+            .unwrap();
         echo(&client, 2 << 20, 7).await;
         let (u, d) = (up.stats.clone(), down.stats.clone());
         assert!(Stats::get(&u.requests) > 0 && Stats::get(&d.requests) > 0);
@@ -277,9 +286,13 @@ async fn through_proxy(faults: Faults, cut: bool, seed: u64, len: usize) -> std:
     let srv = server(o.clone()).await;
     let proxy = Proxy::start(&srv.addr, faults, seed).await;
     let ready = snapshot();
-    let client = zmux_http::connect_exchange(&proxy.addr, &o, Config::default())
-        .await
-        .unwrap();
+    let client = async {
+        let pipe = zmux_http::dial_exchange(&proxy.addr, &o)
+            .map_err(|e| zmux::ConnectError::Io(std::sync::Arc::new(e)))?;
+        Session::start(pipe, zmux::Role::Client, Config::default()).await
+    }
+    .await
+    .unwrap();
     echo(&client, len, seed).await;
     if cut {
         proxy.stats.cut_next_downlink().await;
@@ -296,14 +309,18 @@ async fn through_proxy(faults: Faults, cut: bool, seed: u64, len: usize) -> std:
 fn an_overflowing_handshake_deadline_allows_an_http1_exchange() {
     run(10, || async {
         let mut limits = ListenerConfig::default();
-        limits.handshake_timeout = Duration::MAX;
+        limits.limits.handshake_timeout = None;
         let options = quick();
         let srv = server_with(options.clone(), limits).await;
-        let client = zmux_http::connect_exchange(&srv.addr, &options, Config::default())
-            .await
-            .unwrap();
+        let client = async {
+            let pipe = zmux_http::dial_exchange(&srv.addr, &options)
+                .map_err(|e| zmux::ConnectError::Io(std::sync::Arc::new(e)))?;
+            Session::start(pipe, zmux::Role::Client, Config::default()).await
+        }
+        .await
+        .unwrap();
         echo(&client, 1024, 7).await;
-        client.close().await;
+        client.close(zmux::VarInt::ZERO, b"").await;
         srv.listener.close();
     });
 }
@@ -320,12 +337,16 @@ fn held_requests_outlive_the_setup_deadline() {
         o.idle_timeout = Duration::from_secs(5);
         o = o.with_down_path(exchange_proxy::DOWN_PATH);
         let mut limits = ListenerConfig::default();
-        limits.handshake_timeout = Duration::from_millis(300);
+        limits.limits.handshake_timeout = Some(Duration::from_millis(300));
         let srv = server_with(o.clone(), limits).await;
         let proxy = Proxy::start(&srv.addr, Faults::default(), 7).await;
-        let client = zmux_http::connect_exchange(&proxy.addr, &o, Config::default())
-            .await
-            .unwrap();
+        let client = async {
+            let pipe = zmux_http::dial_exchange(&proxy.addr, &o)
+                .map_err(|e| zmux::ConnectError::Io(std::sync::Arc::new(e)))?;
+            Session::start(pipe, zmux::Role::Client, Config::default()).await
+        }
+        .await
+        .unwrap();
         echo(&client, 10_000, 7).await;
         // Wait for DOWN responses after the first exchange. Some requests have no
         // data to deliver and must survive the per-connection setup deadline.
@@ -338,7 +359,7 @@ fn held_requests_outlive_the_setup_deadline() {
             0,
             "held requests were cut"
         );
-        client.close().await;
+        client.close(zmux::VarInt::ZERO, b"").await;
     });
 }
 
@@ -465,7 +486,12 @@ fn wrong_psk_fails_the_carrier() {
         let srv = server(quick().with_psk(*b"right")).await;
         let mut o = quick().with_psk(*b"wrong");
         o.deadline = Duration::from_millis(500);
-        let r = zmux_http::connect_exchange(&srv.addr, &o, Config::default()).await;
+        let r = async {
+            let pipe = zmux_http::dial_exchange(&srv.addr, &o)
+                .map_err(|e| zmux::ConnectError::Io(std::sync::Arc::new(e)))?;
+            Session::start(pipe, zmux::Role::Client, Config::default()).await
+        }
+        .await;
         assert!(r.is_err(), "connected with a wrong PSK");
         assert_eq!(srv.exchange.carriers(), 0);
         shut_down(srv).await;
@@ -496,15 +522,19 @@ fn a_close_without_a_server_ends_the_carrier() {
         let mut o = quick();
         o.deadline = Duration::from_secs(300);
         o.request_timeout = Duration::from_secs(300);
-        let client = zmux_http::connect_exchange(&srv.addr, &o, Config::default())
-            .await
-            .unwrap();
+        let client = async {
+            let pipe = zmux_http::dial_exchange(&srv.addr, &o)
+                .map_err(|e| zmux::ConnectError::Io(std::sync::Arc::new(e)))?;
+            Session::start(pipe, zmux::Role::Client, Config::default()).await
+        }
+        .await
+        .unwrap();
         echo(&client, 10_000, 1).await;
         drop(srv);
         tokio::task::spawn_blocking(move || drop(server_rt))
             .await
             .unwrap();
-        client.close().await;
+        client.close(zmux::VarInt::ZERO, b"").await;
         let _ = tokio::time::timeout(Duration::from_secs(15), client.closing()).await;
         drop(client);
         // The server's runtime was joined. Check the remaining client tasks.
@@ -528,10 +558,14 @@ fn oversized_piece_fails_at_the_deadline() {
         let mut o = quick();
         o.up_piece = Cap::Fixed(1 << 20);
         o.deadline = Duration::from_secs(1);
-        let client = zmux_http::connect_exchange(&srv.addr, &o, Config::default())
-            .await
-            .unwrap();
-        let (mut send, recv) = client.open_bi().await.unwrap();
+        let client = async {
+            let pipe = zmux_http::dial_exchange(&srv.addr, &o)
+                .map_err(|e| zmux::ConnectError::Io(std::sync::Arc::new(e)))?;
+            Session::start(pipe, zmux::Role::Client, Config::default()).await
+        }
+        .await
+        .unwrap();
+        let (mut send, recv) = client.open_bi(None).await.unwrap();
         let _ = send.write_all(&vec![7u8; 1 << 20]).await;
         let e = tokio::time::timeout(Duration::from_secs(30), client.closing())
             .await
@@ -579,13 +613,16 @@ fn fallback_gets_requests_with_their_bodies() {
         });
         let tcp = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let addr = tcp.local_addr().unwrap();
-        let serving = tokio::spawn(zmux_http::serve(
-            listener.clone(),
-            tcp,
-            Options::default()
-                .with_exchange(exchange)
-                .with_fallback(fallback),
-        ));
+        let serving = tokio::spawn(
+            zmux_http::Endpoint::new(
+                listener.clone(),
+                Options::default()
+                    .with_exchange(exchange)
+                    .with_fallback(fallback),
+            )
+            .unwrap()
+            .serve(tcp),
+        );
         for (req, want) in [
             (
                 "POST /zmux/exchange?n=1 HTTP/1.1\r\nHost: x\r\nContent-Length: 5\r\nConnection: close\r\n\r\nhello",
@@ -652,9 +689,13 @@ fn an_exchange_pipe_reports_its_backlog() {
         let options = quick();
         let srv = server(options.clone()).await;
         let ready = snapshot();
-        let client = zmux_http::connect_exchange(&srv.addr, &options, Config::default())
-            .await
-            .unwrap();
+        let client = async {
+            let pipe = zmux_http::dial_exchange(&srv.addr, &options)
+                .map_err(|e| zmux::ConnectError::Io(std::sync::Arc::new(e)))?;
+            Session::start(pipe, zmux::Role::Client, Config::default()).await
+        }
+        .await
+        .unwrap();
         tokio::time::timeout(Duration::from_secs(20), async {
             while !client
                 .pipes()

@@ -158,7 +158,9 @@ impl AsyncWrite for StreamWriter {
     ) -> Poll<io::Result<usize>> {
         self.get_mut()
             .send
-            .with_slot(|s, t| s.poll_write_capped(cx.waker(), t, buf))
+            .with_slot(|s, t| {
+                s.poll_write_buf(cx.waker(), t, buf, super::handle::WriteInterest::Transfer)
+            })
             .map_err(io::Error::from)
     }
 

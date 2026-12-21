@@ -77,7 +77,7 @@ mod benchmark {
         let listener = Listener::new(Config::default(), ListenerConfig::default())
             .expect("valid listener configuration");
         tokio::spawn(zmux_quinn::serve(listener.clone(), server, opts.clone()));
-        let c = zmux_quinn::connect(&client, addr, "localhost", &opts, Config::default())
+        let (c, _) = zmux_quinn::connect(&client, addr, "localhost", &opts, Config::default())
             .await
             .unwrap();
         let s = listener.accept().await.unwrap();
@@ -101,7 +101,7 @@ mod benchmark {
             }
             (n, server)
         });
-        let mut s = client.open_uni().await.unwrap();
+        let mut s = client.open_uni(None).await.unwrap();
         let data = vec![1u8; 64 * 1024];
         let chunk = Chunk::from(data.clone());
         let (mut sent, mut t, mut allocs, mut records) = (0u64, Instant::now(), 0, 0);

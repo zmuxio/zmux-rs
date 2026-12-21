@@ -1,9 +1,9 @@
-//! The carrier contract (`zmux::test_hooks::carrier_conformance`) on pipes
+//! The carrier contract (`zmux::__private::test_hooks::carrier_conformance`) on pipes
 //! of QUIC connections over loopback.
 
 mod common;
 
-use zmux::test_hooks::{carrier_conformance, carrier_conformance_byte};
+use zmux::__private::test_hooks::{carrier_conformance, carrier_conformance_byte};
 use zmux_quinn::{Carrier, Options};
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -25,7 +25,7 @@ async fn quic_pipes_keep_the_carrier_contract() {
         async move {
             // The peer sees a stream once it carries data.
             let opened = [carrier_conformance_byte(0)];
-            let a = client.open_pipe_with_prefix(&opened).await.unwrap();
+            let a = client.open_pipe(&opened).await.unwrap();
             let b = server.accept_pipe().await.unwrap();
             (a, b, opened.len())
         }

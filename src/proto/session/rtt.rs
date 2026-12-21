@@ -101,7 +101,7 @@ impl SessionCore {
     /// [`SessionCore::write_call_limit`] for the calls of a batch that follow.
     #[cfg(any(feature = "tokio", feature = "blocking"))]
     pub(crate) fn latency_budget(&self) -> Duration {
-        self.config.latency_budget
+        self.config.windows.latency_budget
     }
 
     /// The size of a new batch for a pipe: `full`, or while input is
@@ -113,7 +113,7 @@ impl SessionCore {
             return full;
         }
         let rate = self.pipe_send_rate(pipe);
-        let r_b = u64_sat(f64_of(rate) * self.config.latency_budget.as_secs_f64());
+        let r_b = u64_sat(f64_of(rate) * self.config.windows.latency_budget.as_secs_f64());
         usize::try_from(r_b.max(BATCH_UNDER_INPUT_MIN))
             .unwrap_or(usize::MAX)
             .min(full)
