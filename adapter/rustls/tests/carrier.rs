@@ -873,7 +873,10 @@ async fn check_timer(mut pipe: PipeIo, mut server: impl tokio::io::AsyncWrite + 
                 assert_eq!(result.unwrap(), 5);
                 return;
             }
-            Poll::Pending => assert!(std::time::Instant::now() < deadline, "the timer read never took the reply"),
+            Poll::Pending => assert!(
+                std::time::Instant::now() < deadline,
+                "the timer read never took the reply"
+            ),
         }
         std::thread::sleep(Duration::from_millis(1));
     }
