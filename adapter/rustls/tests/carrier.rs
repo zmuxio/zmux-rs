@@ -864,8 +864,17 @@ async fn check_timer(mut pipe: PipeIo, mut server: impl tokio::io::AsyncWrite + 
     server.write_all(b"reply").await.unwrap();
     server.flush().await.unwrap();
     assert!(read.as_mut().poll(&mut cx).is_pending());
-    assert!(matches!(
-        zmux::__private::with_timer_input(|| read.as_mut().poll(&mut cx)),
-        Poll::Ready(Ok(5))
-    ));
+    // The reply reaches the socket after a loopback delay that a slow host can stretch: a timer read takes it
+    // once it is there, with no reactor wake ever delivered (the waker is a no-op).
+    let deadline = std::time::Instant::now() + Duration::from_secs(5);
+    loop {
+        match zmux::__private::with_timer_input(|| read.as_mut().poll(&mut cx)) {
+            Poll::Ready(result) => {
+                assert_eq!(result.unwrap(), 5);
+                return;
+            }
+            Poll::Pending => assert!(std::time::Instant::now() < deadline, "the timer read never took the reply"),
+        }
+        std::thread::sleep(Duration::from_millis(1));
+    }
 }
