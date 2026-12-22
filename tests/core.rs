@@ -2,9 +2,10 @@
 //! connected in memory.
 
 use std::sync::Arc;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::Ordering;
 use std::task::{Context, Poll};
 use std::time::Duration;
+use zmux::__private::atomic::AtomicU64;
 
 use bytes::Bytes;
 use zmux::__private::frame::Dir;

@@ -52,7 +52,7 @@ pub(crate) struct Account<S> {
     pub(crate) ledger: Arc<Ledger>,
     /// Reads the live suspended-session limit without a session lock.
     max_suspended: OnceLock<MaxSuspended>,
-    growth: Arc<std::sync::atomic::AtomicI64>,
+    growth: Arc<crate::atomic::AtomicI64>,
     state: Mutex<State<S>>,
 }
 
@@ -70,7 +70,7 @@ impl<S> Account<S> {
         let ledger = budget.unwrap_or_default().0;
         Arc::new(Self {
             ledger,
-            growth: Arc::new(std::sync::atomic::AtomicI64::new(
+            growth: Arc::new(crate::atomic::AtomicI64::new(
                 limits.session_receive_growth_limit,
             )),
             max_suspended: OnceLock::new(),

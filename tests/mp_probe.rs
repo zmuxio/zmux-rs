@@ -4,8 +4,9 @@
 //! pipe pair, the pipes' traffic clock and shaping of the probes.
 
 use std::sync::Arc;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::Ordering;
 use std::time::{Duration, Instant};
+use zmux::__private::atomic::AtomicU64;
 
 #[path = "common/budgets.rs"]
 mod budgets;

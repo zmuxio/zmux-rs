@@ -96,6 +96,7 @@
 // unused there.
 #![cfg_attr(loom, allow(dead_code, unused_imports))]
 #![warn(missing_debug_implementations)]
+mod atomic;
 mod backoff;
 pub mod carrier;
 #[cfg(all(test, zmux_dev_checkout, any(feature = "tokio", feature = "blocking"), not(loom)))]

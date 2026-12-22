@@ -487,7 +487,7 @@ impl SessionId {
     /// A new identity, distinct from every other of the process.
     #[cfg(any(all(any(feature = "tokio", feature = "blocking"), not(loom)), test))]
     pub(crate) fn next() -> Self {
-        static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+        static NEXT: crate::atomic::AtomicU64 = crate::atomic::AtomicU64::new(1);
         Self(NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed))
     }
 

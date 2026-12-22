@@ -5,9 +5,10 @@
 //! closing the connection (no `Content-Length`, no chunked coding). Every
 //! request may meet a fault drawn from a seeded generator.
 
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::Ordering;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
+use zmux::__private::atomic::AtomicU64;
 
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream};

@@ -11,10 +11,11 @@
 //! too would mean one listener over both I/O models, the blocking one emulated with
 //! futures or the other way round, at the cost of a thread or a task per carrier.
 
+use crate::atomic::AtomicU64;
 use std::collections::{HashMap, VecDeque};
 use std::io;
 use std::net::{Shutdown, SocketAddr, TcpListener, TcpStream};
-use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
+use std::sync::atomic::Ordering::Relaxed;
 use std::sync::{Arc, Condvar, Mutex, PoisonError};
 use std::thread;
 use std::time::{Duration, Instant};

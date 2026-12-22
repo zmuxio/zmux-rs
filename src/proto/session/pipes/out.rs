@@ -313,7 +313,7 @@ struct OutMp {
     /// started (in nanoseconds; `u64::MAX`: not yet), so that a
     /// guardrail's budget used up meanwhile does not move the deadline.
     /// Atomic only to be set from a shared borrow; the core is single-owner.
-    probe_hold: std::sync::atomic::AtomicU64,
+    probe_hold: crate::atomic::AtomicU64,
     /// No new stream data until the acknowledged position reaches this
     /// (opportunistic-reinjection penalty).
     penalty_until: Option<u64>,
@@ -438,7 +438,7 @@ impl OutMp {
             probe_jitter: d.probe_jitter,
             probe_rng: d.probe_seed,
             probe_u: 0.0,
-            probe_hold: std::sync::atomic::AtomicU64::new(u64::MAX),
+            probe_hold: crate::atomic::AtomicU64::new(u64::MAX),
             penalty_until: None,
             reinject_hold: None,
             reinject_held: 0,

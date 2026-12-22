@@ -32,8 +32,9 @@ use zmux::{ClockDomain, MonotonicClock};
 
 use std::alloc::{GlobalAlloc, Layout, System};
 use std::sync::Arc;
-use std::sync::atomic::{AtomicI64, Ordering::Relaxed};
+use std::sync::atomic::Ordering::Relaxed;
 use std::time::{Duration, Instant};
+use zmux::__private::atomic::AtomicI64;
 
 use tokio::io::{AsyncReadExt, AsyncWriteExt, DuplexStream};
 use zmux::__private::frame::Dir;

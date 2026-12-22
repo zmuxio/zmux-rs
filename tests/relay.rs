@@ -24,10 +24,11 @@
 
 mod common;
 
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::task::{Context, Poll};
 use std::time::Duration;
+use zmux::__private::atomic::AtomicU64;
 
 use common::{
     Ctl, Rng, connect, duplex, eventually, multi_thread, paused, settle, snapshot, soak, watchdog,

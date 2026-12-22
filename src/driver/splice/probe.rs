@@ -7,7 +7,8 @@
 
 #[cfg(feature = "test-hooks")]
 mod on {
-    use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering::Relaxed};
+    use crate::atomic::AtomicU64;
+    use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering::Relaxed};
     use std::sync::{Arc, OnceLock};
 
     use tokio::sync::Semaphore;

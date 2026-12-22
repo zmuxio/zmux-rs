@@ -5,9 +5,10 @@ use std::collections::HashMap;
 use std::fmt;
 use std::hash::BuildHasherDefault;
 
+use crate::atomic::AtomicU64;
 use crate::proto::session::Backing;
 use crate::util::{CapacityPool, IdHasher};
-use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
@@ -373,7 +374,7 @@ impl Drop for WriteTurn {
 }
 
 use super::listener::PressureEvent;
-use std::sync::atomic::AtomicI64;
+use crate::atomic::AtomicI64;
 
 /// A shared memory commitment limit for standalone sessions and listeners.
 /// Clones refer to the same ledger, including reservations that outlive a session.
@@ -2779,13 +2780,11 @@ impl WriteWorkspace {
         let bytes = (backing.size as u64).checked_add(WriteSlot::OVERHEAD)?;
         let domain = self.domain();
         let mut state = domain.lock();
-        let previous = self
-            .used
-            .try_update(Ordering::AcqRel, Ordering::Acquire, |used| {
+        let previous =
+            crate::atomic::try_update(&self.used, Ordering::AcqRel, Ordering::Acquire, |used| {
                 used.checked_add(bytes).filter(|&next| next <= Self::COST)
-            })
-            .ok();
-        let Some(previous) = previous else {
+            });
+        let Ok(previous) = previous else {
             drop(state);
             *self.blocked.lock().unwrap_or_else(PoisonError::into_inner) =
                 (bytes, Notice::default());
@@ -3268,11 +3267,13 @@ mod tests {
         for root in roots {
             session.receive_roots(root, empty, false, |_| {});
         }
-        assert!(capacity() >= 80);
+        // Slots of removed roots may leave the reported capacity until a
+        // rehash, so only a rehash can change it from here.
+        let kept = capacity();
         session.trim_receive_index(warm);
-        assert!(capacity() >= 80);
+        assert_eq!(capacity(), kept);
         session.trim_receive_index(0);
-        assert!(capacity() < warm);
+        assert!(capacity() < kept);
         session.receive_roots(paid, empty, true, |_| {});
         session.release_idle_index();
         assert!(totals().receive.is_none());

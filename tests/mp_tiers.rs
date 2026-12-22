@@ -532,7 +532,7 @@ fn a_custom_policy_never_puts_new_data_on_a_joining_pipe() {
 }
 
 /// Holds every direction (`Wait`), and counts its calls.
-struct Waits(std::sync::atomic::AtomicU64);
+struct Waits(zmux::__private::atomic::AtomicU64);
 
 impl zmux::__private::session::Pick for Waits {
     fn pick(
@@ -553,7 +553,7 @@ impl zmux::__private::session::Pick for Waits {
 /// fallbacks.
 #[test]
 fn wait_answers_are_not_counted() {
-    let waits = std::sync::Arc::new(Waits(std::sync::atomic::AtomicU64::new(0)));
+    let waits = std::sync::Arc::new(Waits(zmux::__private::atomic::AtomicU64::new(0)));
     let policy = waits.clone();
     let mut n = net(move |c| {
         c.multipath.resume_timeout = Some(Duration::from_secs(30));

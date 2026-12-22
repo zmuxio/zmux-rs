@@ -248,11 +248,12 @@ impl Drop for View {
 #[cfg(test)]
 mod tests {
     use std::{
-        sync::atomic::{AtomicU64, Ordering},
+        sync::atomic::Ordering,
         task::{Context, Poll},
     };
 
     use super::{super::TransmitBuf, *};
+    use crate::atomic::AtomicU64;
 
     #[derive(Default)]
     struct Refunds(AtomicU64);

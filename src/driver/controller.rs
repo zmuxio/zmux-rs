@@ -1297,9 +1297,9 @@ impl<D: Driver> SessionController<D> {
             roles: Mutex::default(),
             replaced: Mutex::default(),
             #[cfg(test)]
-            passes: std::sync::atomic::AtomicU64::new(0),
+            passes: crate::atomic::AtomicU64::new(0),
             #[cfg(test)]
-            role_notices: std::sync::atomic::AtomicU64::new(0),
+            role_notices: crate::atomic::AtomicU64::new(0),
         });
         {
             let mut bound = lock(&self.0.bound);
@@ -1464,10 +1464,10 @@ struct Binding<D: Driver> {
     replaced: Mutex<BTreeSet<MemberId>>,
     /// Passes of the reconcile loop, for tests that bound its wakeups.
     #[cfg(test)]
-    passes: std::sync::atomic::AtomicU64,
+    passes: crate::atomic::AtomicU64,
     /// Capacity notifications of role flips, for tests that count them.
     #[cfg(test)]
-    role_notices: std::sync::atomic::AtomicU64,
+    role_notices: crate::atomic::AtomicU64,
 }
 
 /// The optional controller binding of an established session.

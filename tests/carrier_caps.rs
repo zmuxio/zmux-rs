@@ -10,9 +10,10 @@
     reason = "scenario code: buffers and futures stay on the stack on purpose, long scripted scenarios read top to bottom"
 )]
 
-use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
+use std::sync::atomic::Ordering::Relaxed;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
+use zmux::__private::atomic::AtomicU64;
 
 use zmux::shaping::{Factory, RecordPlan, RecordView, ShapedPipe, Shaper};
 use zmux::{Config, PipeIo, Session};

@@ -6,6 +6,11 @@ pub use crate::proto::{
     record, seal, session, varint,
 };
 
+/// The 64-bit atomics of every target.
+pub mod atomic {
+    pub use crate::atomic::{AtomicI64, AtomicU64};
+}
+
 pub use crate::proto::decision::host_future;
 #[cfg(all(any(feature = "tokio", feature = "blocking"), not(loom)))]
 pub use crate::{

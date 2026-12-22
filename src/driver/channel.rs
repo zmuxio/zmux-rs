@@ -13,12 +13,13 @@
 //!
 //! [`SessionCore::poll_channel`]: crate::proto::session::SessionCore::poll_channel
 
+use crate::atomic::AtomicU64;
 use std::collections::{HashMap, VecDeque};
 use std::fmt;
 use std::future::{Future, poll_fn};
 use std::io;
 use std::pin::Pin;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::Ordering;
 use std::sync::{Arc, Mutex, PoisonError, Weak};
 use std::task::{Context, Poll};
 

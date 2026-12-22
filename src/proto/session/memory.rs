@@ -508,7 +508,7 @@ pub(crate) struct JoinWork {
 
 impl SessionCore {
     #[cfg(all(any(feature = "tokio", feature = "blocking"), not(loom)))]
-    pub(crate) fn link_growth(&mut self, growth: Arc<std::sync::atomic::AtomicI64>) {
+    pub(crate) fn link_growth(&mut self, growth: Arc<crate::atomic::AtomicI64>) {
         if let Some(credit) = &mut self.receive_credit {
             credit.window.growth_limit = Some(growth);
         }
@@ -2112,7 +2112,8 @@ mod turnover {
 
     #[test]
     fn held_and_partial_turnover_obey_the_live_listener_limit() {
-        use std::sync::atomic::{AtomicI64, Ordering};
+        use crate::atomic::AtomicI64;
+        use std::sync::atomic::Ordering;
         let budget = MemoryBudget::new(None);
         let mut cfg = config();
         cfg.max_incoming_streams = 0;

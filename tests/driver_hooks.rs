@@ -11,9 +11,10 @@
 mod clock;
 
 use std::net::SocketAddr;
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
+use zmux::__private::atomic::AtomicU64;
 
 use tokio::net::{TcpListener, TcpStream};
 use zmux::__private::session::{FrameInfo, Pick, PickAnswer, PipeSnapshot, WindowIncrease};

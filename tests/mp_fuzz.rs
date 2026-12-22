@@ -201,7 +201,7 @@ fn stop_code(tag: usize) -> u64 {
 /// on every keep-alive timer and wait for ever.
 #[derive(Debug, Default)]
 struct HashPick {
-    calls: std::sync::atomic::AtomicU64,
+    calls: zmux::__private::atomic::AtomicU64,
 }
 
 impl Pick for HashPick {

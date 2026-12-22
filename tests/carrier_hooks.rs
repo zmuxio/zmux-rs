@@ -471,8 +471,8 @@ fn replay_filter_follows_the_shared_vectors() {
 
 #[tokio::test(start_paused = true)]
 async fn the_cache_takes_reports_per_variant() {
-    use std::sync::atomic::AtomicU64;
     use std::time::SystemTime;
+    use zmux::__private::atomic::AtomicU64;
     use zmux::RetryAdmission;
     use zmux::control::{CarrierCacheConfig, CooldownReason};
 

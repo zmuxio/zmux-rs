@@ -438,7 +438,7 @@ impl Drop for DatagramAllowance {
 fn session_logger(
     config: &Config,
     session: crate::SessionId,
-    dropped: &Arc<std::sync::atomic::AtomicU64>,
+    dropped: &Arc<crate::atomic::AtomicU64>,
 ) -> Option<Logger> {
     if config.subscriptions.is_empty() {
         return config.hooks.logger.clone();
@@ -775,7 +775,7 @@ pub struct State<D: Driver> {
     /// Messages for the configuration's logger, after the unlock.
     logs: LogBatch,
     /// Log lines lost to a full subscription backlog (`log_lines_dropped`).
-    log_dropped: Arc<std::sync::atomic::AtomicU64>,
+    log_dropped: Arc<crate::atomic::AtomicU64>,
     pub(super) io: D::Io,
 }
 
@@ -1054,7 +1054,7 @@ impl<D: Driver> State<D> {
             window_hook.mark_started();
         }
         let datagram_limiter = config.datagram.limiter.clone();
-        let log_dropped = Arc::new(std::sync::atomic::AtomicU64::new(0));
+        let log_dropped = Arc::new(crate::atomic::AtomicU64::new(0));
         let logger = session_logger(config, id, &log_dropped);
         carrier
             .attachment

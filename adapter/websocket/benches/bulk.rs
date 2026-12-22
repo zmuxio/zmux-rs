@@ -6,8 +6,9 @@
 #![allow(clippy::cast_precision_loss, reason = "throughput arithmetic in f64")]
 
 use std::alloc::{GlobalAlloc, Layout, System};
-use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
+use std::sync::atomic::Ordering::Relaxed;
 use std::time::Instant;
+use zmux::__private::atomic::AtomicU64;
 
 use zmux::Chunk;
 use zmux::{Config, Listener, ListenerConfig, Session};

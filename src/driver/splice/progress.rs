@@ -2,9 +2,10 @@
 //! direction, the only source of the result's `bytes` and
 //! `datagram_bytes`, and the optional observer it notifies.
 
+use crate::atomic::AtomicU64;
 use std::fmt;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering::Relaxed};
+use std::sync::atomic::{AtomicBool, Ordering::Relaxed};
 
 use super::SpliceRoute;
 

@@ -2,12 +2,13 @@
 
 use super::controller::domain::{CleanupObserver, Demand, Grant, Owner, confirm};
 use super::controller::{CONTROLLER_STAGGER, ControllerBlock};
+use crate::atomic::{AtomicU64, try_update};
 use std::collections::VecDeque;
 use std::fmt;
 use std::future::Future;
 use std::io;
 use std::pin::Pin;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::Ordering;
 use std::sync::{Arc, Mutex};
 use std::task::Poll;
 use std::time::{Duration, Instant};
@@ -487,9 +488,10 @@ async fn prepare_bootstrap<D: Driver>(
             }
             let _host = super::capacity_change::OpenerLifetime(&host_admission);
             host_admission.start()?;
-            let previous = sequence
-                .try_update(Ordering::Relaxed, Ordering::Relaxed, |id| id.checked_add(1))
-                .map_err(|_| crate::RetryAdmission::Stale)?;
+            let previous = try_update(&sequence, Ordering::Relaxed, Ordering::Relaxed, |id| {
+                id.checked_add(1)
+            })
+            .map_err(|_| crate::RetryAdmission::Stale)?;
             let attempt = AttemptId(previous + 1);
             super::capacity_change::catch_callback(async move {
                 one_bootstrap_carrier(

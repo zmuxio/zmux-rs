@@ -1332,7 +1332,7 @@ mod steady_state {
     fn channel_routing_does_not_allocate() {
         let _serial = serial();
         let demux = zmux::adapter::ChannelDemux::new();
-        let seen = std::sync::Arc::new(std::sync::atomic::AtomicU64::new(0));
+        let seen = std::sync::Arc::new(zmux::__private::atomic::AtomicU64::new(0));
         let s = seen.clone();
         let _reg = demux.register(
             5,

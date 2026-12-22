@@ -1473,8 +1473,9 @@ mod tests {
     use crate::PairField;
     use crate::body::collect;
     use http::StatusCode;
-    use std::sync::atomic::{AtomicU64, Ordering};
+    use std::sync::atomic::Ordering;
     use wire::{Outgoing, Response};
+    use zmux::__private::atomic::AtomicU64;
 
     static NONCES: AtomicU64 = AtomicU64::new(1);
 

@@ -3,7 +3,8 @@
 #![allow(unsafe_code)]
 
 use std::alloc::{GlobalAlloc, Layout, System};
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::Ordering;
+use zmux::__private::atomic::AtomicU64;
 
 use zmux::PipeId;
 use zmux::shaping::{Effects, Event, EventKind, RecordView, Shaper};

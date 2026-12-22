@@ -706,7 +706,7 @@ pub(crate) async fn accept_lanes<C, I>(
 pub struct ConnectionClose {
     owned: std::sync::atomic::AtomicBool,
     host: std::sync::atomic::AtomicBool,
-    code: std::sync::atomic::AtomicU64,
+    code: zmux::__private::atomic::AtomicU64,
     /// Dropped with the carrier state, which its pipes and lanes keep:
     /// its receivers learn that the last of them is gone.
     released: watch::Sender<()>,
@@ -814,7 +814,7 @@ impl<C: DatagramConn> Datagrams<C> {
     pub fn channel(self: &Arc<Self>, id: u64) -> Arc<QuicChannel<C>> {
         Arc::new(QuicChannel {
             datagrams: self.clone(),
-            id: std::sync::atomic::AtomicU64::new(id),
+            id: zmux::__private::atomic::AtomicU64::new(id),
         })
     }
 
@@ -835,7 +835,7 @@ impl<C: DatagramConn> Datagrams<C> {
 /// ([`Datagrams::channel`]).
 pub struct QuicChannel<C: DatagramConn> {
     datagrams: Arc<Datagrams<C>>,
-    id: std::sync::atomic::AtomicU64,
+    id: zmux::__private::atomic::AtomicU64,
 }
 
 impl<C: DatagramConn> std::fmt::Debug for QuicChannel<C> {

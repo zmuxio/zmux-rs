@@ -1,7 +1,8 @@
 //! One completion group for a carrier and all its teardown obligations.
 use super::wake::WakeList;
+use crate::atomic::AtomicU64;
 use crate::proto::session::PipeError;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::Ordering;
 use std::sync::{Arc, Mutex, OnceLock, PoisonError};
 
 /// Join resources whose I/O or callback may outlive protocol state.

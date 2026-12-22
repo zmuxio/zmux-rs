@@ -12,8 +12,9 @@
 mod benchmark {
     use std::alloc::{GlobalAlloc, Layout, System};
     use std::sync::Arc;
-    use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
+    use std::sync::atomic::Ordering::Relaxed;
     use std::time::Instant;
+    use zmux::__private::atomic::AtomicU64;
 
     use rustls::pki_types::{CertificateDer, PrivateKeyDer, PrivatePkcs8KeyDer};
     use zmux::Chunk;

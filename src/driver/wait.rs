@@ -12,11 +12,12 @@
 // the std driver uses the lists and the openers' queue.
 #![cfg_attr(not(feature = "tokio"), allow(dead_code, unused_imports))]
 
+use crate::atomic::AtomicU64;
 use std::collections::{HashMap, VecDeque};
 use std::future::Future;
 use std::hash::Hash;
 use std::pin::Pin;
-use std::sync::atomic::{AtomicU64, Ordering as StdOrdering};
+use std::sync::atomic::Ordering as StdOrdering;
 use std::task::{Context, Poll, Waker};
 
 use super::sync::{Mutex, lock};

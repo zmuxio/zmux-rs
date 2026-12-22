@@ -152,9 +152,9 @@ impl Chunk {
     pub fn fixture_counted(
         data: Vec<u8>,
         capacity: usize,
-        releases: Arc<std::sync::atomic::AtomicU64>,
+        releases: Arc<crate::atomic::AtomicU64>,
     ) -> Self {
-        struct Counted(Vec<u8>, Arc<std::sync::atomic::AtomicU64>);
+        struct Counted(Vec<u8>, Arc<crate::atomic::AtomicU64>);
         impl AsRef<[u8]> for Counted {
             fn as_ref(&self) -> &[u8] {
                 &self.0

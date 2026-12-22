@@ -144,7 +144,8 @@ impl CarrierConnId {
 
     #[cfg(all(any(feature = "tokio", feature = "blocking"), not(loom)))]
     pub(crate) fn sampled() -> Self {
-        use std::sync::atomic::{AtomicU64, Ordering};
+        use crate::atomic::AtomicU64;
+        use std::sync::atomic::Ordering;
         static NEXT: AtomicU64 = AtomicU64::new(1);
         Self::from_sampled(NEXT.fetch_add(1, Ordering::Relaxed))
     }

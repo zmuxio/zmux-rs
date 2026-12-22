@@ -15,9 +15,10 @@
 mod common;
 
 use std::future::{Future, poll_fn};
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::task::{Context, Poll, Waker};
+use zmux::__private::atomic::AtomicU64;
 
 use bytes::Bytes;
 use common::{connect, duplex, multi_thread, watchdog};

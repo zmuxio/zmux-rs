@@ -1,13 +1,11 @@
 use std::{
     fmt,
-    sync::{
-        Arc,
-        atomic::{AtomicU64, Ordering},
-    },
+    sync::{Arc, atomic::Ordering},
 };
 
 use tokio::sync::{OwnedSemaphorePermit, Semaphore, mpsc, oneshot, watch};
 
+use crate::atomic::AtomicU64;
 use crate::{DatagramDrop, DatagramError, VarInt, helpers::SpliceHandoffs};
 
 #[cfg(feature = "test-hooks")]

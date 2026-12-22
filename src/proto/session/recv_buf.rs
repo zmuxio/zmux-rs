@@ -15,7 +15,8 @@ pub(crate) struct Backing {
 
 impl Backing {
     pub(crate) fn new(size: usize) -> Self {
-        use std::sync::atomic::{AtomicU64, Ordering};
+        use crate::atomic::AtomicU64;
+        use std::sync::atomic::Ordering;
         static NEXT: AtomicU64 = AtomicU64::new(1);
         Self {
             id: NEXT.fetch_add(1, Ordering::Relaxed),

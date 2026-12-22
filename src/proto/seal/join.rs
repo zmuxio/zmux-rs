@@ -7,7 +7,8 @@
 //!             -> AwaitConfirm::read_confirm -> Confirmed
 //! ```
 
-use std::sync::atomic::{AtomicU64, Ordering};
+use crate::atomic::AtomicU64;
+use std::sync::atomic::Ordering;
 
 use super::cipher::AES_256_GCM;
 #[cfg(feature = "seal-chacha")]

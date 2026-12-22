@@ -13,7 +13,8 @@
 //! rate divides the increase between two of its own reads by the time
 //! between them, so that readers never disturb each other.
 
-use std::sync::atomic::{AtomicU64, Ordering};
+use crate::atomic::AtomicU64;
+use std::sync::atomic::Ordering;
 
 /// The counters of a [`Meter`].
 ///

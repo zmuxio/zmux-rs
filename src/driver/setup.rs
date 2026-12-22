@@ -4,10 +4,11 @@ use std::sync::{Arc, Weak};
 use std::time::{Duration, Instant};
 
 use super::attachment::Attachment;
+use crate::atomic::AtomicU64;
 use crate::proto::listener::{
     AdmissionStats, CarrierId, Entered, ListenerCore, ListenerLimits, ListenerStats, Slot,
 };
-use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
+use std::sync::atomic::Ordering::Relaxed;
 
 /// Outcome counters common to all listener runtimes.
 #[derive(Default)]

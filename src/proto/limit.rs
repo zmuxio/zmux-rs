@@ -290,8 +290,9 @@ impl fmt::Debug for DatagramLimiter {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::atomic::AtomicU64;
     use std::sync::Mutex;
-    use std::sync::atomic::{AtomicU64, Ordering};
+    use std::sync::atomic::Ordering;
 
     /// A budget that never refills: grants `min..=max` of what is left, or
     /// waits (pending) / returns 0 when less than `min` is left.

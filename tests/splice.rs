@@ -16,10 +16,11 @@
 
 mod common;
 
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::Ordering;
 use std::sync::{Arc, Mutex};
 use std::task::{Context, Poll, Waker};
 use std::time::Duration;
+use zmux::__private::atomic::AtomicU64;
 
 use bytes::Bytes;
 use common::{Ctl, connect, duplex, eventually, multi_thread, settle, snapshot, watchdog};

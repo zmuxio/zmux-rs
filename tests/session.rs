@@ -1500,11 +1500,9 @@ async fn z19_datagram_reservation() {
 
 #[tokio::test(start_paused = true)]
 async fn z19_datagram_authorizes_context_slot_and_token_once() {
-    use std::sync::{
-        Arc,
-        atomic::{AtomicU64, Ordering::SeqCst},
-    };
+    use std::sync::{Arc, atomic::Ordering::SeqCst};
     use std::task::{Context, Poll};
+    use zmux::__private::atomic::AtomicU64;
     struct Tokens(AtomicU64);
     impl zmux::Limiter for Tokens {
         fn poll_acquire(

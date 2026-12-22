@@ -126,8 +126,7 @@ pub struct Tables {
 /// calls that ended at the write-call bound
 /// rather than at the batch's end or the carrier's room.
 #[cfg(feature = "test-hooks")]
-static WRITE_CALLS: [std::sync::atomic::AtomicU64; 2] =
-    [const { std::sync::atomic::AtomicU64::new(0) }; 2];
+static WRITE_CALLS: [crate::atomic::AtomicU64; 2] = [const { crate::atomic::AtomicU64::new(0) }; 2];
 
 /// Counts a write call of `bytes` that `bounded` cut short.
 #[cfg(all(feature = "test-hooks", feature = "tokio"))]
