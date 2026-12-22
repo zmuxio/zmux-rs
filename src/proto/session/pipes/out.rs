@@ -280,8 +280,9 @@ struct OutMp {
     waiting_since: Option<Instant>,
     /// When the carrier's unsent count last decreased.
     unsent_progress: Instant,
-    /// Information up to this position was reinjected already.
+    /// Loss processed through this position since the last recovery.
     reinjected_upto: u64,
+    controls_upto: u64,
     /// Stream data up to this position was re-sent for a penalty already.
     penalty_resent_upto: u64,
     /// When the last ack-eliciting byte was sent.
@@ -423,6 +424,7 @@ impl OutMp {
             unsent_progress: now,
             waiting_since: None,
             reinjected_upto: 0,
+            controls_upto: 0,
             penalty_resent_upto: 0,
             last_eliciting: None,
             boot_wait: false,
@@ -2226,31 +2228,92 @@ impl OutPipe {
                 .is_some_and(|l| l.logs().any(|(n, log)| pending(n, log)))
     }
 
-    /// Adds to `frames` every retained frame beyond the acknowledged
-    /// position of its lane not reinjected yet (once per pipe), and counts
-    /// their stream bytes as reinjected.
-    pub(crate) fn take_reinjection(&mut self, frames: &mut Vec<SentFrame>) {
-        let sent = self.sent;
+    /// The retained log is authoritative even when a stream's optional
+    /// scheduling index has no room. Positions are in send order.
+    pub(crate) fn retained_frames(&self) -> impl Iterator<Item = (u64, SentFrame)> + '_ {
+        std::iter::once((0, &self.mp().log))
+            .chain(self.lanes.as_deref().into_iter().flat_map(OutLanes::logs))
+            .flat_map(|(lane, log)| {
+                let floor = self.lane_floor(lane);
+                log.iter().copied().filter(move |(end, _)| *end > floor)
+            })
+    }
+
+    pub(crate) fn take_reinjection(&mut self, frames: &mut Vec<SentFrame>, defer: bool) -> bool {
         let upto = self.mp().reinjected_upto;
-        let beyond = |floor: u64, log: &FrameLog, frames: &mut Vec<SentFrame>| {
-            let from = floor.max(upto);
-            frames.extend(log.iter().filter(|(end, _)| *end > from).map(|(_, f)| *f));
-        };
-        beyond(self.lane_floor(0), &self.mp().log, frames);
-        if let Some(l) = self.lanes.as_deref() {
-            for (n, log) in l.logs() {
-                beyond(l.floor_of(n).unwrap_or(u64::MAX), log, frames);
+        let controls = self.mp().controls_upto;
+        let mut pending = false;
+        for (end, f) in self.retained_frames() {
+            if f.repeated_control() {
+                if end <= controls {
+                    continue;
+                }
+                if defer {
+                    pending = true;
+                    continue;
+                }
+            } else if end <= upto {
+                continue;
             }
+            frames.push(f);
         }
+        let sent = self.sent;
         let m = self.mp_mut();
         m.reinjected_upto = sent;
-        m.bytes_reinjected += frames
-            .iter()
-            .map(|f| match f {
-                SentFrame::Stream { len, .. } => *len,
-                _ => 0,
-            })
-            .sum::<u64>();
+        if !pending {
+            m.controls_upto = sent;
+        }
+        pending
+    }
+
+    pub(crate) fn restore_retained(&mut self) {
+        let m = self.mp_mut();
+        m.reinjected_upto = 0;
+        m.controls_upto = 0;
+    }
+
+    pub(crate) fn resume_controls(&mut self, frames: &mut Vec<SentFrame>) {
+        let lo = self.mp().controls_upto;
+        let hi = self.mp().reinjected_upto;
+        if lo < hi {
+            frames.extend(self.retained_frames().filter_map(|(end, f)| {
+                (lo < end && end <= hi && f.repeated_control()).then_some(f)
+            }));
+            self.mp_mut().controls_upto = hi;
+        }
+    }
+
+    pub(crate) fn lost_at(&self, end: u64) -> bool {
+        end <= self.mp().reinjected_upto.max(self.mp().penalty_resent_upto)
+    }
+
+    pub(crate) fn count_reinjected(&mut self, bytes: u64) {
+        self.mp_mut().bytes_reinjected += bytes;
+    }
+
+    pub(crate) fn charge_reinjection(
+        &mut self,
+        key: StreamKey,
+        start: u64,
+        end: u64,
+        scan: bool,
+    ) -> Option<u64> {
+        if self.mp().reinjected_upto == 0 {
+            return None;
+        }
+        let lanes = self.lanes.as_deref().map_or(1, OutLanes::next_number);
+        for lane in 0..lanes {
+            let floor = self.lane_floor(lane);
+            let log = match self.lanes.as_deref_mut().and_then(|l| l.log_mut(lane)) {
+                Some(log) => log,
+                None => &mut self.mp_mut().log,
+            };
+            if let Some(next) = log.resend_end(key, floor, start, end, scan) {
+                self.count_reinjected(next - start);
+                return Some(next);
+            }
+        }
+        None
     }
 
     /// The STREAM frames of the directions `moves` names that the pipe sent

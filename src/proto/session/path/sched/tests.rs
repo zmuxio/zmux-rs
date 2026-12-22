@@ -1348,3 +1348,101 @@ fn affinity_bulk_cost_recovers_on_the_first_writable_report() {
         assert_eq!(core.binding_choice(key), Some(preferred));
     }
 }
+
+#[test]
+fn retained_on_recovery_then_failure() {
+    for partial in [false, true] {
+        let ((mut a, k), mut b) = setup_paths(Scheduler::SpreadEta, Some(FAST), 0, false);
+        let now = a.now;
+        let transmit = |a: &mut SessionCore, id, cap| {
+            let mut buf = TransmitBuf::with_capacity(cap);
+            a.poll_transmit(PipeId(id), now, &mut buf);
+            let mut bytes = Vec::new();
+            buf.copy_to_vec(&mut bytes);
+            assert!(!bytes.is_empty(), "the pipe had nothing to send");
+            a.pipe_written(PipeId(id), bytes.len() as u64, now);
+            bytes
+        };
+        let body: Vec<_> = (0..8192).map(|i| u8::try_from(i % 251).unwrap()).collect();
+        a.set_redundant(k, Some(false)).unwrap();
+        a.out_mut(0).unwrap().want_ping(now);
+        b.receive(PipeId(0), &transmit(&mut a, 0, 16384), now);
+        let ack = a.out_ref(0).unwrap().sent();
+        assert_eq!(a.write(k, &body).unwrap(), 8192);
+        a.finish(k).unwrap();
+        let _original = transmit(&mut a, 0, 16384);
+        let original_end = a.streams.send(k).unwrap().offset;
+        assert!(a.streams.send(k).unwrap().fin_sent);
+        a.suspect(0, now);
+        let copy = partial.then(|| transmit(&mut a, 2, 1024));
+        if partial {
+            assert!((1..8192).contains(&a.stats().bytes_reinjected));
+        }
+        a.process_ack(0, 0, ack, Duration::ZERO, None, now);
+        assert!(!a.streams.send(k).unwrap().has_lost());
+        if partial {
+            a.suspect(0, now);
+        }
+        a.write_failed(PipeId(0), std::io::ErrorKind::BrokenPipe, now);
+        if let Some(bytes) = copy {
+            b.receive(PipeId(2), &bytes, now);
+        }
+        for i in 1..=100 {
+            let t = now + i * MS;
+            a.handle_timeout(t);
+            b.handle_timeout(t);
+            pump(&mut a, &mut b, &[2], t);
+        }
+        let peer = b.accept(Dir::Bidi).unwrap().unwrap();
+        let mut got = vec![0; body.len()];
+        assert_eq!(b.read(peer, &mut got).unwrap(), Some((body.len(), true)));
+        assert_eq!(got, body);
+        assert_eq!(a.stats().retained, 0);
+        assert_eq!(a.stats().bytes_reinjected, original_end);
+        assert_eq!(a.stream_stats(k).unwrap().bytes_sent, 16384);
+    }
+}
+
+#[test]
+fn retained_on_recovery_reset_waits_for_another_pipe() {
+    use crate::proto::session::pipes::SentFrame;
+    let (mut a, k) = two_pipes(Scheduler::SpreadEta, Some(FAST), 1);
+    let now = a.now;
+    let exclude = |a: &mut SessionCore, send| {
+        a.set_pipe_topology_exclusion(
+            PipeId(2),
+            crate::DirectionExclusion {
+                send,
+                receive: false,
+            },
+            now,
+        );
+    };
+    let flush = |a: &mut SessionCore, id| {
+        let mut buf = TransmitBuf::with_capacity(16384);
+        a.poll_transmit(PipeId(id), now, &mut buf);
+        let mut bytes = Vec::new();
+        buf.copy_to_vec(&mut bytes);
+        if !bytes.is_empty() {
+            a.pipe_written(PipeId(id), bytes.len() as u64, now);
+        }
+    };
+    let resets = |a: &SessionCore, id| {
+        a.out_ref(id)
+            .unwrap()
+            .retained_frames()
+            .filter(|(_, f)| matches!(f, SentFrame::Reset { key } if *key == k))
+            .count()
+    };
+    exclude(&mut a, true);
+    flush(&mut a, 0);
+    a.reset(k, crate::VarInt::ZERO).unwrap();
+    flush(&mut a, 0);
+    assert_eq!(resets(&a, 0), 1);
+    a.suspect(0, now);
+    flush(&mut a, 0);
+    assert_eq!(resets(&a, 0), 1);
+    exclude(&mut a, false);
+    flush(&mut a, 2);
+    assert_eq!(resets(&a, 2), 1);
+}

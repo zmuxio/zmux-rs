@@ -1,6 +1,6 @@
 [package]
 name = "zmux-http"
-version = "1.4.7"
+version = "1.4.8"
 edition = "2024"
 rust-version = "1.95"
 license = "Apache-2.0"
@@ -19,10 +19,10 @@ http-body = "1.1.0"
 hyper = { version = "1.13.1", features = ["client", "server", "http1", "http2"] }
 hyper-util = { version = "0.1.22", default-features = false, features = ["tokio", "server-auto"] }
 tokio = { version = "1.54.2", default-features = false, features = ["net", "rt", "io-util", "time", "sync", "macros"] }
-zmux = { version = "1.4.7", path = "../.." }
-zmux-http-head = { version = "1.4.7", path = "../http-head" }
-zmux-rustls = { version = "1.4.7", path = "../rustls" }
-zmux-websocket = { version = "1.4.7", path = "../websocket", optional = true, features = ["hyper"] }
+zmux = { version = "1.4.8", path = "../.." }
+zmux-http-head = { version = "1.4.8", path = "../http-head" }
+zmux-rustls = { version = "1.4.8", path = "../rustls" }
+zmux-websocket = { version = "1.4.8", path = "../websocket", optional = true, features = ["hyper"] }
 
 [features]
 # The unified Endpoint also serves WebSocket upgrades.
@@ -34,7 +34,7 @@ zmux-testcert = { path = "../../testcert" }
 rustls = { version = "0.23.49", default-features = false, features = ["ring", "std"] }
 tokio = { version = "1.54.2", features = ["full", "test-util"] }
 tokio-rustls = { version = "0.26.6", default-features = false, features = ["ring"] }
-zmux = { version = "1.4.7", path = "../..", features = ["test-hooks"] }
+zmux = { version = "1.4.8", path = "../..", features = ["test-hooks"] }
 zmux-rustls = { path = "../rustls" }
 tokio-tungstenite = { version = "0.30", default-features = false, features = ["handshake"] }
 

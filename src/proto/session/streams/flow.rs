@@ -513,6 +513,26 @@ impl Streams {
         self.recv_flow.update_settled(waiting);
     }
 
+    // A surviving copy cancels only the repeat of the same limit.
+    pub(in super::super) fn cancel_limit_repeat(
+        &mut self,
+        dir: Option<usize>,
+        value: u64,
+        blocked: bool,
+    ) {
+        match (dir, blocked) {
+            (None, false) if self.recv_flow.limit_sent == value => self.recv_flow.resend = false,
+            (Some(d), false) if self.remote_dirs[d].limit_sent == value => {
+                self.remote_dirs[d].resend = false;
+            }
+            (None, true) if self.send_flow.max == value => self.send_flow.blocked_resend = false,
+            (Some(d), true) if self.local_dirs[d].peer_max == value => {
+                self.local_dirs[d].blocked_resend = false;
+            }
+            _ => {}
+        }
+    }
+
     /// `MAX_DATA` was lost with a pipe.
     pub(in super::super) fn max_data_lost(&mut self) {
         self.recv_flow.resend = true;

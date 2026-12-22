@@ -561,7 +561,11 @@ impl SessionCore {
         {
             return true;
         }
-        o.is_writable() && self.reinject_room(id) > 0 && self.reinjection_data_pending()
+        self.deferred_controls(id)
+            || self.repair_destination(id)
+                && o.is_writable()
+                && self.reinject_room(id) > 0
+                && self.reinjection_data_pending()
     }
 
     /// Whether reinjected stream data or a FIN waits to be written again.

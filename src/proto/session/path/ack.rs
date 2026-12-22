@@ -53,6 +53,16 @@ pub(crate) struct AckState {
     /// Scratch for `PIPE_ACK` entries and acknowledged frames.
     scratch: Vec<PipeAckEntry>,
     frames: Vec<SentFrame>,
+    deferred_controls: bool,
+}
+
+impl SentFrame {
+    pub(crate) fn repeated_control(self) -> bool {
+        !matches!(
+            self,
+            Self::Stream { .. } | Self::Ping { .. } | Self::EpochAnswer { .. }
+        )
+    }
 }
 
 impl AckState {
@@ -69,6 +79,7 @@ impl AckState {
             complete_ack_at: None,
             scratch: Vec::new(),
             frames: Vec::new(),
+            deferred_controls: false,
         }
     }
 
@@ -795,6 +806,9 @@ impl SessionCore {
 
     /// A retained frame was acknowledged.
     fn frame_acked(&mut self, f: SentFrame, now: Instant) {
+        if f.repeated_control() {
+            self.cancel_repair(f);
+        }
         match f {
             SentFrame::Stream {
                 key, off, len, fin, ..
@@ -950,15 +964,205 @@ impl SessionCore {
 
     // ---- reinjection --------------------------------------------------------------
 
-    /// Re-sends the information of every ack-eliciting frame sent on an
-    /// outbound pipe beyond its acknowledged position, once per pipe.
-    pub(in crate::proto::session) fn reinject(&mut self, id: u64, now: Instant) {
+    pub(in crate::proto::session) fn repair_destination(&self, id: u64) -> bool {
+        self.att(id).is_some_and(|a| {
+            !a.held()
+                && !a.health().is_some_and(|h| h.exclusion.send)
+                && a.out().is_some_and(OutPipe::may_carry)
+        })
+    }
+
+    pub(in crate::proto::session) fn deferred_controls(&self, id: u64) -> bool {
+        self.mp
+            .as_deref()
+            .is_some_and(|m| m.acks().deferred_controls)
+            && self.repair_destination(id)
+    }
+
+    pub(in crate::proto::session) fn resume_controls(&mut self, now: Instant) {
+        self.mp_mut().acks_mut().deferred_controls = false;
+        let mut frames = std::mem::take(&mut self.mp_mut().acks_mut().frames);
+        for o in self.atts.outs_mut() {
+            o.resume_controls(&mut frames);
+        }
+        for f in frames.drain(..) {
+            self.reinject_frame(f, now);
+        }
+        self.subtract_live(None, &mut frames);
+        self.return_frames(frames);
+    }
+
+    pub(in crate::proto::session) fn charge_reinjection(
+        &mut self,
+        key: StreamKey,
+        mut start: u64,
+        end: u64,
+    ) {
+        while start < end {
+            // The reverse index survives a failed pipe releasing its log.
+            // Under memory pressure it can omit entries, so also check the logs.
+            let source = self.streams.send(key).and_then(|s| {
+                s.mp()
+                    .carriers(start)
+                    .filter(|c| self.out_ref(c.pipe).is_some_and(|o| o.lost_at(c.pos)))
+                    .last()
+            });
+            if let Some(c) = source {
+                let next = end.min(c.end);
+                self.out_mut(c.pipe)
+                    .expect("indexed pipe")
+                    .count_reinjected(next - start);
+                start = next;
+                continue;
+            }
+            // Probe all cursors before scanning an unrelated pipe's history.
+            let Some(next) = [false, true].into_iter().find_map(|scan| {
+                self.atts
+                    .outs_mut()
+                    .find_map(|o| o.charge_reinjection(key, start, end, scan))
+            }) else {
+                break;
+            };
+            start = next;
+        }
+    }
+
+    // Re-arm the source log. A later loss subtracts surviving copies by
+    // range, even if a copy split one of the original frames.
+    pub(in crate::proto::session) fn restore_retained(&mut self, id: u64) {
+        if self.att(id).is_none_or(|a| {
+            a.health().is_some_and(|h| h.exclusion.send)
+                || a.out().is_none_or(|o| o.state() != OutState::Active)
+        }) {
+            return;
+        }
+        self.out_mut(id).expect("active").restore_retained();
+        let mut frames = std::mem::take(&mut self.mp_mut().acks_mut().frames);
+        self.subtract_pipe(id, &mut frames);
+        self.return_frames(frames);
+    }
+
+    pub(in crate::proto::session) fn subtract_live(
+        &mut self,
+        lost: Option<u64>,
+        frames: &mut Vec<SentFrame>,
+    ) {
+        for i in 0..self.atts.len() {
+            let a = self.atts.at(i);
+            if Some(a.id()) != lost
+                && a.out().is_some_and(OutPipe::may_carry)
+                && !a.health().is_some_and(|h| h.exclusion.send)
+            {
+                self.subtract_pipe(a.id(), frames);
+            }
+        }
+    }
+
+    fn subtract_pipe(&mut self, id: u64, frames: &mut Vec<SentFrame>) {
+        let Some(out) = self.out_ref(id) else {
+            return;
+        };
+        frames.extend(out.retained_frames().map(|(_, f)| f));
+        for f in frames.drain(..) {
+            self.cancel_repair(f);
+        }
+    }
+
+    pub(in crate::proto::session) fn cancel_repair(&mut self, f: SentFrame) {
+        match f {
+            SentFrame::Stream {
+                key, off, len, fin, ..
+            } => {
+                if let Some(send) = self.streams.send_mut(key)
+                    && send.has_lost()
+                {
+                    let m = send.mp_mut();
+                    m.lost.remove(off, off + len);
+                    if fin {
+                        m.fin_lost = false;
+                    }
+                    if !send.has_pending() {
+                        self.unschedule(key);
+                    }
+                }
+            }
+            SentFrame::Reset { key } => {
+                if let Some(s) = self.streams.send_mut(key)
+                    && s.mp().reset_lost
+                {
+                    s.mp_mut().reset_lost = false;
+                }
+            }
+            SentFrame::StopSending { key } => {
+                if let Some(r) = self.streams.recv_mut(key) {
+                    r.stop_pending = false;
+                }
+            }
+            SentFrame::MaxStreamData { key, value } => {
+                if let Some(r) = self.streams.recv_mut(key)
+                    && r.limit == value
+                {
+                    r.resend = false;
+                }
+            }
+            SentFrame::MaxData(v) => self.streams.cancel_limit_repeat(None, v, false),
+            SentFrame::MaxStreams { dir, value } => {
+                self.streams.cancel_limit_repeat(Some(dir), value, false);
+            }
+            SentFrame::DataBlocked(v) => self.streams.cancel_limit_repeat(None, v, true),
+            SentFrame::StreamsBlocked { dir, value } => {
+                self.streams.cancel_limit_repeat(Some(dir), value, true);
+            }
+            SentFrame::StreamDataBlocked { key, value } => {
+                if let Some(s) = self.streams.send_mut(key)
+                    && s.blocked_at == Some(value)
+                {
+                    s.blocked_at = None;
+                    s.blocked_reported = Some(value);
+                }
+            }
+            SentFrame::GoAway(b, u) => {
+                if self.goaway().resend == Some((b, u)) {
+                    self.goaway_mut().resend = None;
+                }
+            }
+            SentFrame::PriorityUpdate { key, seq } => {
+                if let Some(s) = self.streams.get_mut(key)
+                    && s.extra().priority_sent.is_some_and(|(q, _)| q == seq)
+                {
+                    s.extra_mut().priority_resend = false;
+                }
+            }
+            SentFrame::PipeStatus { pipe, seq } => {
+                if let Some(a) = self.att_mut(pipe) {
+                    a.tier_mut().cancel_repeat(seq);
+                }
+            }
+            SentFrame::PipeAbandon { pipe } => {
+                if let Some(a) = self.att_mut(pipe) {
+                    a.cancel_abandon_repeat();
+                }
+            }
+            SentFrame::Ping { .. } | SentFrame::EpochAnswer { .. } => {}
+        }
+    }
+
+    pub(in crate::proto::session) fn reinject(&mut self, id: u64, now: Instant, temporary: bool) {
+        // A suspect pipe can still write control. Keep its repeats in the
+        // log while it would be their only destination.
+        let defer = temporary
+            && !self
+                .atts
+                .iter()
+                .any(|a| a.id() != id && self.repair_destination(a.id()));
         let mut frames = std::mem::take(&mut self.mp_mut().acks_mut().frames);
         let Some(o) = self.out_mut(id) else {
             self.mp_mut().acks_mut().frames = frames;
             return;
         };
-        o.take_reinjection(&mut frames);
+        if o.take_reinjection(&mut frames, defer) {
+            self.mp_mut().acks_mut().deferred_controls = true;
+        }
         self.release_repair_copies(id);
         if frames.is_empty() {
             self.mp_mut().acks_mut().frames = frames;
@@ -968,11 +1172,16 @@ impl SessionCore {
         for f in frames.drain(..) {
             self.reinject_frame(f, now);
         }
+        self.subtract_live(Some(id), &mut frames);
+        self.return_frames(frames);
+        self.check_hold_settled(id);
+    }
+
+    fn return_frames(&mut self, mut frames: Vec<SentFrame>) {
         if frames.capacity() * size_of::<SentFrame>() > crate::util::SCRATCH_PAGE {
             frames.reclaim();
         }
         self.mp_mut().acks_mut().frames = frames;
-        self.check_hold_settled(id);
     }
 
     pub(in crate::proto::session) fn reinject_frame(&mut self, f: SentFrame, now: Instant) {
@@ -1047,8 +1256,8 @@ impl SessionCore {
                     self.streams.queue_ctrl(key);
                 }
             }
-            SentFrame::MaxData => self.streams.max_data_lost(),
-            SentFrame::MaxStreamData { key } => {
+            SentFrame::MaxData(..) => self.streams.max_data_lost(),
+            SentFrame::MaxStreamData { key, .. } => {
                 if let Some(r) = self.streams.recv_mut(key)
                     && r.state == RecvState::Recv
                     && r.cold().stopped.is_none()
@@ -1057,13 +1266,13 @@ impl SessionCore {
                     self.streams.queue_ctrl(key);
                 }
             }
-            SentFrame::MaxStreams { dir } => {
+            SentFrame::MaxStreams { dir, .. } => {
                 if dir == BIDI || dir == UNI {
                     self.streams.max_streams_lost(dir);
                 }
             }
-            SentFrame::DataBlocked => self.streams.data_blocked_lost(),
-            SentFrame::StreamDataBlocked { key } => {
+            SentFrame::DataBlocked(..) => self.streams.data_blocked_lost(),
+            SentFrame::StreamDataBlocked { key, .. } => {
                 if let Some(send) = self.streams.send_mut(key)
                     && send.blocked_reported == Some(send.max_data)
                     && send.offset >= send.max_data
@@ -1073,8 +1282,8 @@ impl SessionCore {
                     self.streams.queue_ctrl(key);
                 }
             }
-            SentFrame::StreamsBlocked { dir } => self.streams.streams_blocked_lost(dir),
-            SentFrame::GoAway => {
+            SentFrame::StreamsBlocked { dir, .. } => self.streams.streams_blocked_lost(dir),
+            SentFrame::GoAway(..) => {
                 if let Some(sent) = self.goaway().sent {
                     self.goaway_mut().resend = Some(sent);
                 }

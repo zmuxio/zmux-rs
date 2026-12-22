@@ -561,7 +561,8 @@ fn pipe_closed_waits_for_the_blocking_reader() {
 fn a_listener_releases_a_failed_carrier_once() {
     watchdog(30, "listener", || {
         let mut limits = ListenerConfig::default();
-        limits.limits.first_record_timeout = Duration::from_millis(100);
+        limits.limits.first_record_timeout = Duration::from_secs(10);
+        let patient = limits.limits;
         let l = Listener::new(Config::default(), limits, None).unwrap();
         // Not zmux.
         let (a, mut b) = tcp_pair();
@@ -573,6 +574,9 @@ fn a_listener_releases_a_failed_carrier_once() {
         );
         released(&c, "listener: not zmux");
         // Silent past the first-record timeout.
+        let mut brief = patient;
+        brief.first_record_timeout = Duration::from_millis(100);
+        l.set_limits(brief).unwrap();
         let (a, _b) = tcp_pair();
         let (io, c) = counted(a);
         assert_eq!(
@@ -580,6 +584,7 @@ fn a_listener_releases_a_failed_carrier_once() {
             Err(HandleError::TimedOut)
         );
         released(&c, "listener: silent");
+        l.set_limits(patient).unwrap();
         // A client whose session handshake stops after its first record.
         let (a, b) = tcp_pair();
         let (io, c) = counted(a);

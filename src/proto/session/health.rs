@@ -712,12 +712,14 @@ impl SessionCore {
         if health.exclusion == exclusion {
             return;
         }
-        let exclude_out = exclusion.send && !health.exclusion.send;
+        let send_changed = exclusion.send != health.exclusion.send;
         let restores_service = (health.exclusion.send && !exclusion.send)
             || (health.exclusion.receive && !exclusion.receive);
         health.exclusion = exclusion;
-        if exclude_out {
-            self.reinject(id.0, now);
+        if send_changed && exclusion.send {
+            self.reinject(id.0, now, true);
+        } else if send_changed {
+            self.restore_retained(id.0);
         }
         self.sync_pipe_health(id.0);
         if restores_service {

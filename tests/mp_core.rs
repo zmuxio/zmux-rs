@@ -31,6 +31,7 @@ struct Book {
     sent: BTreeMap<u64, Vec<u8>>,
     recv: BTreeMap<u64, Vec<u8>>,
     fin: BTreeMap<u64, bool>,
+    received_fin: BTreeMap<u64, bool>,
     a_streams: Vec<(StreamKey, u64)>,
     b_streams: BTreeMap<u64, StreamKey>,
 }
@@ -143,6 +144,9 @@ impl Net {
                     .entry(tag)
                     .or_default()
                     .extend_from_slice(&buf[..n]);
+                if fin {
+                    self.s.received_fin.insert(tag, true);
+                }
                 if fin || n == 0 {
                     break;
                 }
@@ -1297,7 +1301,7 @@ impl mp_net::Observe for Abandons {
 /// displaces the failed pair, or, with `displace`
 /// false, finds room under a cap of 3. Returns the `PIPE_ABANDON(0)` frames A
 /// wrote in all.
-fn abandons_written(hold: bool, displace: bool) -> usize {
+fn abandons_written(hold: bool, displace: bool, alternate: bool) -> usize {
     let mut a_cfg = config(Scheduler::SpreadEta, true);
     a_cfg.multipath.steady_attachments = 1;
     a_cfg.multipath.join_headroom = if displace { 1 } else { 2 };
@@ -1328,7 +1332,7 @@ fn abandons_written(hold: bool, displace: bool) -> usize {
         "PIPE_ABANDON(0) written before the displacement"
     );
     let inbound = n
-        .add_pipe_directed(true, false, &PipeOptions::default())
+        .add_pipe_directed(true, alternate, &PipeOptions::default())
         .unwrap();
     assert!(!n.ends[A].join_deferred(PipeId::new(inbound)));
     assert_eq!(
@@ -1345,6 +1349,9 @@ fn abandons_written(hold: bool, displace: bool) -> usize {
         n.advance(100);
     }
     assert!(n.links[&inbound].attached());
+    if !hold {
+        assert_eq!(n.links[&out].sent.iter().filter(|&&p| p == 0).count(), 1);
+    }
     n.links
         .values()
         .map(|l| l.sent.iter().filter(|&&p| p == 0).count())
@@ -1355,17 +1362,18 @@ fn abandons_written(hold: bool, displace: bool) -> usize {
 /// is never sent. Without the displacement it is.
 #[test]
 fn displacement_drops_a_queued_abandon() {
-    assert_eq!(abandons_written(true, false), 1, "sent without it");
-    assert_eq!(abandons_written(true, true), 0);
+    assert_eq!(abandons_written(true, false, false), 1, "sent without it");
+    assert_eq!(abandons_written(true, true, false), 0);
 }
 
 /// Displacing an attachment drops the `PIPE_ABANDON` it sent and awaits the
-/// acknowledgement of: lost, it is not sent again. Without the
-/// displacement it is.
+/// acknowledgement of. Without displacement it can be repeated only
+/// when the new attachment offers another outbound direction.
 #[test]
 fn displacement_drops_a_retained_abandon() {
-    assert!(abandons_written(false, false) > 1, "re-sent without it");
-    assert_eq!(abandons_written(false, true), 1);
+    assert_eq!(abandons_written(false, false, false), 1);
+    assert_eq!(abandons_written(false, false, true), 2);
+    assert_eq!(abandons_written(false, true, true), 1);
 }
 
 /// A join removed abruptly after its Hello was written stays failed: the
@@ -1992,4 +2000,56 @@ fn peer_close_distinguishes_lost_output_from_successful_reinjection() {
             }
         }
     }
+}
+
+#[test]
+fn retained_on_recovery_slow() {
+    check_recovery(256, false);
+}
+
+#[test]
+fn retained_on_recovery_pause() {
+    check_recovery(32 << 10, false);
+}
+
+#[test]
+fn retained_on_recovery_exclusion() {
+    check_recovery(32 << 10, true);
+}
+
+fn check_recovery(limit: usize, exclude: bool) {
+    let mut n = net(Scheduler::Affinity, false);
+    let pipe = PipeId::new(0);
+    n.open_and_write(256 << 10, true);
+    for _ in 0..12 {
+        n.step(0);
+        n.advance(10);
+    }
+    if exclude {
+        for send in [true, false] {
+            n.ends[A].set_pipe_topology_exclusion(
+                pipe,
+                zmux::DirectionExclusion {
+                    send,
+                    receive: false,
+                },
+                n.now,
+            );
+        }
+    } else if limit > 640 {
+        n.advance(500);
+    }
+    let mut suspect = false;
+    for _ in 0..2400 {
+        suspect |= n.ends[A].pipe_state(pipe, PipeHalf::Outbound)
+            == Some(DirectionState::Outbound(OutboundState::Suspect));
+        n.step(limit.min(8192));
+        n.read_b();
+        n.advance(10);
+    }
+    assert!(exclude || suspect);
+    assert_eq!(n.s.recv, n.s.sent);
+    assert_eq!(n.s.received_fin, n.s.fin);
+    assert_eq!(n.ends[A].stats().retained, 0);
+    assert_eq!(n.ends[A].stats().bytes_reinjected, 0);
 }

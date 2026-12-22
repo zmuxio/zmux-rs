@@ -2,6 +2,7 @@
 //! without copying the suffix. Reuse a page across successive ACK rounds.
 
 use super::{Batch, SentFrame};
+use crate::proto::session::stream::StreamKey;
 use crate::util::{CapacityPool, Reclaim};
 use std::collections::VecDeque;
 use std::sync::{Mutex, PoisonError};
@@ -223,6 +224,7 @@ type Record = (u64, SentFrame);
 #[derive(Debug, Default)]
 pub(super) struct FrameLog {
     fifo: Fifo<Record>,
+    charge_at: usize,
     extra: Option<crate::proto::memory::Reservation>,
 }
 
@@ -314,6 +316,38 @@ impl FrameLog {
 
     pub(super) fn pop_front(&mut self) {
         self.fifo.pop_front();
+        self.charge_at = self.charge_at.saturating_sub(1);
+    }
+
+    // A resend can split or combine records. Try the next expected record
+    // first, then wrap if the scheduler replayed streams out of order.
+    pub(super) fn resend_end(
+        &mut self,
+        key: StreamKey,
+        floor: u64,
+        start: u64,
+        end: u64,
+        scan: bool,
+    ) -> Option<u64> {
+        let cursor = self.charge_at;
+        let indices = (cursor..self.len).chain(0..cursor);
+        for i in indices.take(if scan { self.len } else { 1 }) {
+            if let Some(&(
+                pos,
+                SentFrame::Stream {
+                    key: k, off, len, ..
+                },
+            )) = self.get(i)
+                && pos > floor
+                && k == key
+                && off <= start
+                && start < off + len
+            {
+                self.charge_at = i + usize::from(end >= off + len);
+                return Some(end.min(off + len));
+            }
+        }
+        None
     }
 
     pub(super) fn reclaim(&mut self) {
@@ -726,6 +760,35 @@ mod tests {
     use super::*;
 
     #[test]
+    fn resend_cursor_survives_partial_frames_and_prefix_ack() {
+        let mut log = FrameLog::default();
+        let key = StreamKey {
+            slot: 0,
+            generation: 0,
+        };
+        for off in [0, 10, 20] {
+            log.push_back((
+                off + 10,
+                SentFrame::Stream {
+                    key,
+                    off,
+                    len: 10,
+                    copy: false,
+                    fin: false,
+                },
+            ));
+        }
+        assert_eq!(log.resend_end(key, 0, 0, 12, false), Some(10));
+        assert_eq!(log.resend_end(key, 0, 10, 12, false), Some(12));
+        log.pop_front();
+        assert_eq!(log.resend_end(key, 10, 12, 30, false), Some(20));
+        assert_eq!(log.resend_end(key, 10, 20, 30, false), Some(30));
+        assert_eq!(log.resend_end(key, 10, 20, 30, true), Some(30));
+        assert_eq!(log.resend_end(key, 10, 10, 20, true), Some(20));
+        assert_eq!(log.resend_end(key, 20, 10, 20, true), None);
+    }
+
+    #[test]
     fn mandatory_history_recycles_at_the_limit_and_funds_growth_before_dispatch() {
         let minimum = FrameLog::MINIMUM as u64;
         let budget = crate::MemoryBudget::new(Some(minimum));
@@ -738,7 +801,7 @@ mod tests {
             assert_eq!(n, Record::PAGE);
             for _ in 0..n {
                 next += 1;
-                log.push_back((next, SentFrame::MaxData));
+                log.push_back((next, SentFrame::MaxData(0)));
                 assert_eq!(
                     budget.snapshot().live_unique_backing,
                     log.heap_bytes() as u64
@@ -756,12 +819,12 @@ mod tests {
         }
         assert_eq!(log.room(&ledger), Record::PAGE);
         assert_eq!(budget.used(), minimum);
-        log.push_back((next + 1, SentFrame::MaxData));
+        log.push_back((next + 1, SentFrame::MaxData(0)));
         budget.set_limit(None).unwrap();
         assert_eq!(log.room(&ledger), Record::PAGE);
         assert_eq!(budget.used(), minimum + FrameLog::UNIT as u64);
         for i in 0..Record::PAGE {
-            log.push_back((next + 2 + i as u64, SentFrame::MaxData));
+            log.push_back((next + 2 + i as u64, SentFrame::MaxData(0)));
         }
         assert_eq!(
             budget.snapshot().live_unique_backing,

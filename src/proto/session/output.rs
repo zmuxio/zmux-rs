@@ -676,6 +676,9 @@ impl SessionCore {
         }
         // A held attachment carries only keep-alive frames (rule S1a).
         let held = self.att(id).is_some_and(Attachment::held);
+        if self.deferred_controls(id) {
+            self.resume_controls(now);
+        }
         if joined_first && held {
             self.write_held_frames(id, &mut w, now);
         } else if joined_first {
@@ -985,7 +988,7 @@ impl SessionCore {
                 mpath::CreditCopy::Session => {
                     let maximum = self.streams.recv_flow().limit_sent;
                     w.try_repeated_frame(&Frame::MaxData(MaxData { maximum }))
-                        .then(|| self.log(w, pipes::SentFrame::MaxData))
+                        .then(|| self.log(w, pipes::SentFrame::MaxData(maximum)))
                         .is_some()
                 }
                 mpath::CreditCopy::Streams(d) => {
@@ -994,7 +997,15 @@ impl SessionCore {
                         maximum: self.streams.remote_dir(d).limit_sent,
                     });
                     w.try_repeated_frame(&frame)
-                        .then(|| self.log(w, pipes::SentFrame::MaxStreams { dir: d }))
+                        .then(|| {
+                            self.log(
+                                w,
+                                pipes::SentFrame::MaxStreams {
+                                    dir: d,
+                                    value: self.streams.remote_dir(d).limit_sent,
+                                },
+                            );
+                        })
                         .is_some()
                 }
                 mpath::CreditCopy::Stream(key) => {
@@ -1007,7 +1018,15 @@ impl SessionCore {
                         Some((stream_id, maximum)) => {
                             let f = Frame::MaxStreamData(MaxStreamData { stream_id, maximum });
                             w.try_repeated_frame(&f)
-                                .then(|| self.log(w, pipes::SentFrame::MaxStreamData { key }))
+                                .then(|| {
+                                    self.log(
+                                        w,
+                                        pipes::SentFrame::MaxStreamData {
+                                            key,
+                                            value: maximum,
+                                        },
+                                    );
+                                })
                                 .is_some()
                         }
                         // No longer needed.
@@ -1233,7 +1252,7 @@ impl SessionCore {
                 ) {
                     return;
                 }
-                self.log(w, pipes::SentFrame::MaxData);
+                self.log(w, pipes::SentFrame::MaxData(value));
                 if self.streams.max_data_written(value, now) {
                     self.copy_credit(mpath::CreditCopy::Session);
                 }
@@ -1260,7 +1279,7 @@ impl SessionCore {
                 if !w.try_frame_with_origin(&frame, raise) {
                     return;
                 }
-                self.log(w, pipes::SentFrame::MaxStreams { dir: d });
+                self.log(w, pipes::SentFrame::MaxStreams { dir: d, value });
                 if self.streams.max_streams_written(d, value) {
                     self.copy_credit(mpath::CreditCopy::Streams(d));
                 }
@@ -1277,7 +1296,7 @@ impl SessionCore {
                 ) {
                     return;
                 }
-                self.log(w, pipes::SentFrame::DataBlocked);
+                self.log(w, pipes::SentFrame::DataBlocked(limit));
                 self.streams.data_blocked_written(limit);
             }
             self.streams.data_blocked_settled();
@@ -1296,7 +1315,13 @@ impl SessionCore {
                 if !w.try_frame_with_origin(&frame, ld.blocked_reported != Some(limit)) {
                     return;
                 }
-                self.log(w, pipes::SentFrame::StreamsBlocked { dir: d });
+                self.log(
+                    w,
+                    pipes::SentFrame::StreamsBlocked {
+                        dir: d,
+                        value: limit,
+                    },
+                );
                 self.streams.streams_blocked_written(d, limit);
             }
             self.streams.streams_blocked_settled(d);
@@ -1314,7 +1339,7 @@ impl SessionCore {
             if !w.try_repeated_frame(&frame) {
                 return;
             }
-            self.log(w, pipes::SentFrame::GoAway);
+            self.log(w, pipes::SentFrame::GoAway(bidi, uni));
             self.goaway_mut().resend = None;
             if self.goaway().fence_pending && self.ping.outstanding.is_none() {
                 self.write_ping_request(w, now);
@@ -1329,7 +1354,7 @@ impl SessionCore {
             if !w.try_frame(&frame) {
                 return;
             }
-            self.log(w, pipes::SentFrame::GoAway);
+            self.log(w, pipes::SentFrame::GoAway(bidi, uni));
             self.goaway_mut().pending = None;
             self.goaway_mut().resend = None;
             self.goaway_mut().sent = Some((bidi, uni));
@@ -1425,7 +1450,7 @@ impl SessionCore {
                     if value > old {
                         self.streams.autotune_sent_stream(key, old, now);
                     }
-                    self.log(w, pipes::SentFrame::MaxStreamData { key });
+                    self.log(w, pipes::SentFrame::MaxStreamData { key, value });
                     if bottleneck {
                         self.copy_credit(mpath::CreditCopy::Stream(key));
                     }
@@ -1482,7 +1507,7 @@ impl SessionCore {
                     return Err(Full);
                 }
                 send.blocked_reported = Some(limit);
-                self.log(w, pipes::SentFrame::StreamDataBlocked { key });
+                self.log(w, pipes::SentFrame::StreamDataBlocked { key, value: limit });
             } else {
                 send.blocked_at = None;
             }
@@ -1844,7 +1869,7 @@ impl SessionCore {
                     if let Some(limit) = self.streams.report_data_blocked()
                         && w.try_frame(&Frame::DataBlocked(DataBlocked { limit }))
                     {
-                        self.log(w, pipes::SentFrame::DataBlocked);
+                        self.log(w, pipes::SentFrame::DataBlocked(limit));
                         self.streams.data_blocked_written(limit);
                     }
                     if self.streams.send_flow().exhausted() {
@@ -2068,7 +2093,7 @@ impl SessionCore {
     fn write_close_wait_lost(&mut self, id: u64, w: &mut Records<'_>) {
         if !self
             .out_ref(id)
-            .is_some_and(|o| o.is_live() && o.is_writable())
+            .is_some_and(|o| o.is_writable() && self.repair_destination(id))
         {
             return;
         }
@@ -2150,7 +2175,7 @@ impl SessionCore {
             return Step::Budget;
         }
         let end = end.min(start.saturating_add(room));
-        let Ok((n, fin)) = self.write_copy(key, start, end, fin_ok, w) else {
+        let Ok((n, fin)) = self.write_copy(key, start, end, fin_ok, w, false) else {
             return Step::Full;
         };
         let tx = self.tx;
@@ -2177,6 +2202,7 @@ impl SessionCore {
             send.mp_mut().fin_lost = false;
         }
         let more = send.has_pending();
+        self.charge_reinjection(key, start, start + n);
         self.mp_mut().counters.bytes_reinjected += n;
         if more {
             Step::More { rotate: false }
@@ -2196,6 +2222,7 @@ impl SessionCore {
         end: u64,
         fin_ok: bool,
         w: &mut Records<'_>,
+        replica: bool,
     ) -> Result<(u64, bool), Full> {
         let Some(s) = self.streams.get(key) else {
             return Ok((0, false));
@@ -2290,16 +2317,19 @@ impl SessionCore {
                 });
             }
         }
-        self.log(
-            w,
-            pipes::SentFrame::Stream {
-                key,
-                off: start,
-                len: n,
-                fin,
-                copy: false,
-            },
-        );
+        let frame = pipes::SentFrame::Stream {
+            key,
+            off: start,
+            len: n,
+            fin,
+            copy: false,
+        };
+        self.log(w, frame);
+        // A scheduled repair owns its queue turn until write_lost_frame
+        // returns. Only an independent copy can retire that work here.
+        if replica {
+            self.cancel_repair(frame);
+        }
         self.note_activity(w);
         Ok((n, fin))
     }

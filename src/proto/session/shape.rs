@@ -2634,6 +2634,9 @@ impl SessionCore {
                 }
                 self.transmit_progress(held.lane, &mut delivery.out, 0, true, self.now);
             }
+            if self.mp.is_some() {
+                self.subtract_live(None, &mut Vec::new());
+            }
         }
     }
 

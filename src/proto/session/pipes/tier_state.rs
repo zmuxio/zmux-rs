@@ -332,6 +332,10 @@ impl TierState {
         }
     }
 
+    pub(crate) fn cancel_repeat(&mut self, seq: u64) {
+        self.owed.retain(|e| e.0 != seq);
+    }
+
     /// Only the latest request owed stays (a join was confirmed).
     pub(super) fn keep_latest_request(&mut self) {
         while self.owed.len() > 1 {

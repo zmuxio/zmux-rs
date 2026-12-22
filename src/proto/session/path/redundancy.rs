@@ -473,9 +473,14 @@ impl SessionCore {
                 self.drop_copies(id);
                 return true;
             }
-            let Ok((n, _)) =
-                self.write_copy(c.key(), start, budget_end, fin && budget_end == end, w)
-            else {
+            let Ok((n, _)) = self.write_copy(
+                c.key(),
+                start,
+                budget_end,
+                fin && budget_end == end,
+                w,
+                true,
+            ) else {
                 return false;
             };
             self.replica_bytes(n, true);

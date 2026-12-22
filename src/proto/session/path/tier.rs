@@ -472,6 +472,7 @@ impl SessionCore {
             let o = a.out().expect("control candidates have one");
             (
                 o.control_rank(),
+                a.health().is_some_and(|h| h.exclusion.send),
                 a.standby(),
                 a.send_tier(),
                 owd(o, v.owd_floor),

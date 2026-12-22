@@ -824,6 +824,12 @@ impl Attachment {
         }
     }
 
+    pub(crate) fn cancel_abandon_repeat(&mut self) {
+        if self.mp().abandon_sent {
+            self.mp_mut().abandon_pending = false;
+        }
+    }
+
     /// The peer's `PIPE_ABANDON` with `code`: `false` for a copy of one
     /// received already.
     pub(crate) fn abandon_arrived(&mut self, code: u64) -> bool {

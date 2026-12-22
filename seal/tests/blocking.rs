@@ -177,7 +177,7 @@ fn timeouts_and_refusals() {
     let asked = Arc::new(std::sync::atomic::AtomicUsize::new(0));
     let seen = asked.clone();
     let mut limits = ListenerConfig::default();
-    limits.limits.first_record_timeout = Duration::from_millis(100);
+    limits.limits.first_record_timeout = Duration::from_secs(10);
     limits.on_reject = Some(OnReject::new(move |_| {
         seen.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
         RejectAction::Close

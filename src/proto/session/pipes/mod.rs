@@ -191,21 +191,25 @@ pub(crate) enum SentFrame {
     StopSending {
         key: StreamKey,
     },
-    MaxData,
+    MaxData(u64),
     MaxStreamData {
         key: StreamKey,
+        value: u64,
     },
     MaxStreams {
         dir: usize,
+        value: u64,
     },
-    DataBlocked,
+    DataBlocked(u64),
     StreamDataBlocked {
         key: StreamKey,
+        value: u64,
     },
     StreamsBlocked {
         dir: usize,
+        value: u64,
     },
-    GoAway,
+    GoAway(u64, u64),
     PriorityUpdate {
         key: StreamKey,
         seq: u64,

@@ -2996,7 +2996,7 @@ impl SessionCore {
         let (local, group) = a.fate();
         a.abandon(T::ZMUX_PIPE_FAILED.0);
         if a.out().is_some_and(|o| o.state() != OutState::Failed) {
-            self.reinject(id, now);
+            self.reinject(id, now, false);
             let report = self.atts.at_mut(i).out_mut().expect("present").fail();
             self.set_pacing_deadline(id, None);
             if self.shape.is_some() || self.mp().join_wire.is_some() {
@@ -3069,7 +3069,7 @@ impl SessionCore {
         self.probation_suspect(id, now);
         let primary = self.mp().acks().primary() == Some(id);
         self.pipe_event(id, PipeHalf::Outbound);
-        self.reinject(id, now);
+        self.reinject(id, now, true);
         self.check_standby_takeover();
         if primary {
             // A copy of the snapshot goes out at once.
@@ -3082,6 +3082,7 @@ impl SessionCore {
         if !self.out_mut(id).is_some_and(OutPipe::try_recover) {
             return;
         }
+        self.restore_retained(id);
         // A pipe back from SUSPECT is in probation, and may end a suspension.
         self.probation_recovered(id, now);
         if self.state == State::Suspended {
@@ -3153,7 +3154,7 @@ impl SessionCore {
         let a = self.atts.at(i);
         if a.out().is_some_and(|o| o.state().is_live()) {
             let id = a.id();
-            self.reinject(id, now);
+            self.reinject(id, now, false);
         }
         self.keep_final_pipe(i);
         self.cancel_pipe_lane_open(self.atts.at(i).id());
@@ -3366,7 +3367,7 @@ impl SessionCore {
         // Control information still unacknowledged goes elsewhere; the log
         // stays, so that a late acknowledgement still counts (our own
         // PIPE_ABANDON may be on this pipe).
-        self.reinject(id, now);
+        self.reinject(id, now, false);
         self.out_mut(id).expect("present").close_drained();
         self.push_event(CoreEvent::PipeSendEnded {
             pipe: PipeId(id),

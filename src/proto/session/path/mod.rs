@@ -416,7 +416,8 @@ impl SessionCore {
         if a.held() {
             return self.held_wants_write(a, o, now);
         }
-        if a.abandon_owed(true)
+        if self.deferred_controls(id)
+            || a.abandon_owed(true)
             || self.wants_pipe_ack(id, now)
             || self.ping_due(id, now)
             || self.epoch_owed(id, now)

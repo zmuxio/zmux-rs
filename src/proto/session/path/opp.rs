@@ -331,7 +331,7 @@ impl SessionCore {
             return true;
         };
         let b = copy.range;
-        let Ok((n, _)) = self.write_copy(b.key, b.start, b.end, false, w) else {
+        let Ok((n, _)) = self.write_copy(b.key, b.start, b.end, false, w, true) else {
             return false;
         };
         if n == 0 {
@@ -459,9 +459,10 @@ impl SessionCore {
             o.take_penalty_resend(|k| bound.binary_search(&k).is_ok(), &mut frames);
         }
         let now = self.now;
-        for f in frames {
+        for f in frames.drain(..) {
             self.reinject_frame(f, now);
         }
+        self.subtract_live(Some(id), &mut frames);
     }
 
     /// Records a stream direction that stream credit, or a binding that waits on
