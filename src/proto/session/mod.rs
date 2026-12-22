@@ -78,7 +78,7 @@ mod offer;
 mod opening;
 #[cfg(all(any(feature = "tokio", feature = "blocking"), not(loom)))]
 pub(crate) use memory::JoinWork;
-#[cfg(all(test, feature = "tokio"))]
+#[cfg(all(test, feature = "tokio", not(loom)))]
 pub(crate) use memory::minimum_listener_admission;
 #[cfg(all(any(feature = "tokio", feature = "blocking"), not(loom)))]
 pub(crate) use offer::Offer;
