@@ -795,6 +795,11 @@ impl TransmitBuf {
         &self.records
     }
 
+    /// Whether a record holds what the limiter paces.
+    pub(super) fn carries_paced(&self) -> bool {
+        self.records.iter().any(|r| r.flags.paced != 0)
+    }
+
     /// Data frames and the framing of their records after splitting.
     pub(super) fn paced_bytes(&self) -> u64 {
         self.records

@@ -813,6 +813,7 @@ mod session {
             out.mark_batch(Marks {
                 stream: true,
                 restricted: false,
+                paced: true,
             });
             out.batch_sent(0, 1000, 1, Some(1000), 0);
             out.mp_batch_sent(0, true, None, at);

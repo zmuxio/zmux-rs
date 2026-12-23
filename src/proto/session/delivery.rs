@@ -70,6 +70,9 @@ pub(crate) struct Marks {
     /// may move, a scheduling quota or a custom policy placed it. Redundant
     /// copies are neither stream data nor a restriction.
     pub(crate) restricted: bool,
+    /// The batch carries what the limiter paces: stream data, copies
+    /// included, or datagrams.
+    pub(crate) paced: bool,
 }
 
 /// What an advance of the acknowledged position reached: the limits and

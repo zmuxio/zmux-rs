@@ -226,6 +226,9 @@ pub(crate) struct OutPipe {
     bubbles: Bubbles,
     /// What the session noted of the batch about to be recorded.
     marks: Marks,
+    /// The position after the last batch that carried what the limiter
+    /// paces.
+    paced_end: u64,
     /// Streams bound to this pipe that await stream credit.
     credit_held: u32,
     /// Records written so far.
@@ -530,6 +533,7 @@ impl OutPipe {
             bottleneck_epoch: 0,
             bubbles: Bubbles::default(),
             marks: Marks::default(),
+            paced_end: 0,
             credit_held: 0,
             records: 0,
             limiter: None,
@@ -1689,6 +1693,9 @@ impl OutPipe {
         now: Instant,
     ) {
         let marks = std::mem::take(&mut self.marks);
+        if marks.paced {
+            self.paced_end = self.sent;
+        }
         if let Samples::Omitted(at) = &mut self.batches {
             if eliciting {
                 at.get_or_insert(now);
@@ -1740,7 +1747,12 @@ impl OutPipe {
             first_sent_time: self.est.first_sent_time,
             before_first_ack: self.acked == 0,
             bottleneck_epoch: self.bottleneck_epoch,
-            in_bubble: self.bubbles.any(),
+            // The limiter holds data but lets control pass. Bytes in flight
+            // that are all control take up none of the path's rate, and over
+            // the peer's ACK Delay they would read as a rate of a few bytes
+            // a millisecond: they are application-limited however much data
+            // waits.
+            in_bubble: self.bubbles.any() || self.paced_end <= self.acked,
             limits,
             stream: eliciting && marks.stream,
             coarse: false,
@@ -1773,6 +1785,9 @@ impl OutPipe {
                 // multipath reads it (`covered`). Its marks join the
                 // entry's.
                 let marks = std::mem::take(&mut self.marks);
+                if marks.paced {
+                    self.paced_end = self.sent;
+                }
                 if eliciting {
                     last.limits |= self.bubbles.limits();
                     if marks.restricted {
@@ -3845,9 +3860,11 @@ mod tests {
         let now = Instant::now();
         let mut o = OutPipe::new(Framing::ByteStream, OutState::Active, MS * 100, now);
         let entries = crate::proto::session::pipe_ack::SAMPLE_ENTRIES;
+        o.mark_batch(STREAM);
         o.batch_sent(0, 1000, 1, Some(1000), 0);
         o.record_single_batch(0, true, entries, now);
         single_ack(&mut o, 1000, now + MS * 10);
+        o.mark_batch(STREAM);
         o.batch_sent(0, 1000, 1, Some(1000), 0);
         o.record_single_batch(0, true, entries, now + MS * 10);
         // The writer's turn ends: the batch bound reached while more data
@@ -4170,6 +4187,7 @@ mod tests {
     const STREAM: Marks = Marks {
         stream: true,
         restricted: false,
+        paced: true,
     };
 
     /// Sends a stream batch of `len` bytes under `marks` on lane 0 of the
@@ -4178,6 +4196,54 @@ mod tests {
         o.mark_batch(marks);
         batch(o, 0, len, now);
         *o.batches.back_mut().expect("recorded")
+    }
+
+    /// While the limiter holds stream data, control still passes. A few
+    /// control bytes acknowledged after the peer's ACK Delay are no measure
+    /// of the path and leave `R_p` alone even once the older maximum aged
+    /// out; behind stream data in flight they still measure it.
+    #[test]
+    fn control_sent_while_data_is_held_gives_no_bottleneck_sample() {
+        const CHUNK: u64 = 16 << 10;
+        let t0 = Instant::now();
+        let delay = MS * 25;
+        let held = || {
+            let mut o = pipe(t0);
+            marked(&mut o, CHUNK, STREAM, t0);
+            o.opportunity_ended(true, false);
+            let t = t0 + Duration::from_micros(250);
+            ack(&mut o, 0, CHUNK, t);
+            let peak = o.est().rate;
+            assert_eq!(peak, CHUNK * 4000);
+            // Chunks acknowledged within one clock tick give no sample, but
+            // end round trips: the peak leaves the window.
+            for _ in 0..12 {
+                marked(&mut o, CHUNK, STREAM, t);
+                o.opportunity_ended(true, false);
+                let end = o.sent();
+                ack(&mut o, 0, end, t);
+            }
+            assert_eq!(o.est().rate, peak);
+            (o, peak, t)
+        };
+
+        let (mut o, peak, t) = held();
+        for len in [23, 20] {
+            marked(&mut o, len, Marks::default(), t);
+            o.opportunity_ended(true, false);
+        }
+        let end = o.sent();
+        ack(&mut o, 0, end, t + delay);
+        assert_eq!(o.est().rate, peak, "control alone");
+
+        let (mut o, _, t) = held();
+        marked(&mut o, CHUNK, STREAM, t);
+        o.opportunity_ended(true, false);
+        marked(&mut o, 23, Marks::default(), t);
+        o.opportunity_ended(true, false);
+        let end = o.sent();
+        ack(&mut o, 0, end, t + delay);
+        assert_eq!(o.est().rate, (CHUNK + 23) * 40, "control behind data");
     }
 
     /// The limits a batch records when it is sent: none for a new pipe's
@@ -4202,6 +4268,7 @@ mod tests {
         let restricted = Marks {
             stream: true,
             restricted: true,
+            paced: true,
         };
         assert_eq!(
             marked(&mut o, 100, restricted, now).limits,
@@ -4242,6 +4309,7 @@ mod tests {
             Marks {
                 stream: true,
                 restricted: true,
+                paced: true,
             },
         );
         single(&mut o, STREAM);
@@ -4279,6 +4347,7 @@ mod tests {
         let restricted = Marks {
             stream: true,
             restricted: true,
+            paced: true,
         };
         assert!(!marked(&mut o, 100, STREAM, now).coarse);
         // No room for a second sample: it joins the first.

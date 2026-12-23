@@ -524,7 +524,11 @@ impl SessionCore {
                 })
             });
         let restricted = self.batch_restricted(id);
-        let marks = delivery::Marks { stream, restricted };
+        let marks = delivery::Marks {
+            stream,
+            restricted,
+            paced: out.carries_paced(),
+        };
         let domain = self.mp.as_ref().and_then(|_| self.write_domain()).cloned();
         let Some(o) = self.atts.get_mut(id).and_then(Attachment::out_mut) else {
             return;
