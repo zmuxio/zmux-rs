@@ -8,6 +8,9 @@ use std::time::Duration;
 
 use zmux::{Config, ListenerConfig};
 
+#[path = "common/patient.rs"]
+mod patient;
+
 fn limits(max: usize) -> ListenerConfig {
     let mut l = ListenerConfig::default();
     l.max_unaccepted = Some(max);
@@ -164,7 +167,7 @@ mod blocking {
     #[test]
     fn blocking_shutdown_timeout_falls_back_to_close() {
         for _ in 0..200 {
-            let l = Listener::new(Config::default(), ListenerConfig::default(), None).unwrap();
+            let l = Listener::new(Config::default(), patient::patient(), None).unwrap();
             let tcp = TcpListener::bind("127.0.0.1:0").unwrap();
             let addr = tcp.local_addr().unwrap();
             let listener = l.clone();
@@ -197,7 +200,7 @@ mod blocking {
     #[test]
     fn blocking_shutdown_starts_every_session_before_waiting_for_drain() {
         let watchdog = Duration::from_secs(60);
-        let l = Listener::new(Config::default(), ListenerConfig::default(), None).unwrap();
+        let l = Listener::new(Config::default(), patient::patient(), None).unwrap();
         let addr = serve(&l);
         let mut clients = Vec::new();
         let mut held = Vec::new();

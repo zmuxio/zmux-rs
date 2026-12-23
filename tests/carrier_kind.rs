@@ -261,6 +261,7 @@ async fn candidates_label_their_carriers() {
     );
     assert_eq!(
         c.opener()
+            .unwrap()
             .open(zmux::OpenRequest::bootstrap(
                 zmux::AttemptId(1),
                 std::time::Instant::now() + zmux::DEFAULT_HANDSHAKE_TIMEOUT,

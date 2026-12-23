@@ -9,6 +9,8 @@
 
 #[path = "common/clock.rs"]
 mod clock;
+#[path = "common/patient.rs"]
+mod patient;
 
 use zmux::{ClockDomain, MonotonicClock};
 
@@ -66,7 +68,7 @@ fn record(r: &mut impl Read) -> Vec<u8> {
 #[test]
 fn the_parameters_leave_before_the_peer_writes() {
     bounded(|| {
-        let listener = Listener::new(Config::default(), ListenerConfig::default(), None).unwrap();
+        let listener = Listener::new(Config::default(), patient::patient(), None).unwrap();
         let (mut ours, theirs) = tcp_pair();
         let l = listener.clone();
         let handled =
@@ -102,7 +104,7 @@ fn the_parameters_leave_before_the_peer_writes() {
 #[test]
 fn a_peer_that_writes_first_is_answered() {
     bounded(|| {
-        let listener = Listener::new(Config::default(), ListenerConfig::default(), None).unwrap();
+        let listener = Listener::new(Config::default(), patient::patient(), None).unwrap();
         let (ours, theirs) = tcp_pair();
         let l = listener.clone();
         let handled =
@@ -278,9 +280,7 @@ fn held_join(
     Listener,
     thread::JoinHandle<()>,
 ) {
-    let mut limits = ListenerConfig::default();
-    limits.limits.first_record_timeout = Duration::from_secs(3600);
-    limits.limits.handshake_timeout = Some(Duration::from_secs(3600));
+    let mut limits = patient::patient();
     limits.limits.pending_join_timeout = JOIN_TIMEOUT;
     let listener = Listener::new(joining(Some(domain)), limits, None).unwrap();
     let gate: GateState = Arc::new((Mutex::new(Opened::Closed), Condvar::new()));

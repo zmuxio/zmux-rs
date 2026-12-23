@@ -12,6 +12,7 @@ use crate::proto::keys;
 use crate::proto::params::{Locator, Role, TransportParameters};
 use crate::proto::record::Framing;
 use crate::proto::seal::{Group, RecordMode, SessionCrypto, Suite, session_crypto};
+use crate::proto::session::config::MAX_ONE_WAY_PROBE;
 use crate::proto::session::epoch::Epochs;
 use crate::proto::session::join::{JoinKeys, LocalJoin};
 use crate::proto::session::pipes::{
@@ -24,9 +25,6 @@ use crate::proto::session::{
 };
 use crate::proto::{Error, TransportErrorCode as T, VarInt};
 
-/// The idle-pipe probe interval of attachments without an outbound
-/// direction at the peer: the default of `probe_interval`.
-use crate::proto::session::DEFAULT_PROBE_INTERVAL as PROBE_INTERVAL;
 /// The busy window: a session that sent or received a traffic frame within
 /// it, or was established within it, probes its backup pipes every
 /// `standby_probe`.
@@ -415,7 +413,10 @@ impl PipeLiveness {
         Liveness {
             suspect_floor: self.suspect_floor.or(base.suspect_floor),
             dead_timeout: self.dead_timeout.or(base.dead_timeout),
-            probe_interval: self.probe_interval.or(base.probe_interval),
+            probe_interval: match self.probe_interval {
+                Inherit::Session => base.probe_interval,
+                Inherit::Set(own) => own.map(Cap::Fixed),
+            },
             probe_jitter: self.probe_jitter.or(base.probe_jitter),
             ..base
         }
@@ -2637,6 +2638,7 @@ impl SessionCore {
                 candidate,
                 expected,
                 attachments,
+                kept: false,
             });
             self.set_pipe_topology_exclusion(pipe, exclusion, self.now);
         }
@@ -4370,6 +4372,23 @@ impl SessionCore {
         last.checked_add(idle?)
     }
 
+    /// The session's probe interval of idle pipe pairs in effect; `None`
+    /// when off. Automatic, the probes of an idle session are as far apart
+    /// as its keep-alive may be, so that two ends which agreed on a long
+    /// idle timeout are left alone that long.
+    pub(crate) fn probe_interval(&self) -> Option<Duration> {
+        self.config
+            .scheduling
+            .liveness
+            .probe_interval
+            .map(|k| match k {
+                Cap::Fixed(k) => k,
+                Cap::Auto => self.idle_timeout().map_or(MAX_ONE_WAY_PROBE, |idle| {
+                    (idle / 2).max(Duration::from_secs(1))
+                }),
+            })
+    }
+
     /// The current idle-probe wait of the outbound pipe `o` of `a`; `None` when it is not probed
     /// for idleness. k is the pipe's interval, else the session's (zero: none); an attachment
     /// without an outbound direction at the peer uses at most the 15 s constant, and is always
@@ -4385,9 +4404,9 @@ impl SessionCore {
     fn probe_wait(&self, a: &Attachment, o: &OutPipe) -> Option<Duration> {
         let (interval, jitter, u, usual) = o.probe_settings();
         // The pipe's interval, else the session's; off: no idle probes.
-        let k = interval.map_or_else(|| self.config.probe_interval(), Period::duration);
+        let k = interval.map_or_else(|| self.probe_interval(), Period::duration);
         let k = if a.inp().is_none() {
-            k.map_or(PROBE_INTERVAL, |k| k.min(PROBE_INTERVAL))
+            k.map_or(MAX_ONE_WAY_PROBE, |k| k.min(MAX_ONE_WAY_PROBE))
         } else {
             k?
         };
@@ -4515,8 +4534,8 @@ impl SessionCore {
             .unwrap_or(crate::proto::session::pipes::INITIAL_RTT);
         let slack = Duration::from_secs(2)
             .max(srtt_max * 2)
-            .max(p.gap().saturating_sub(PROBE_INTERVAL));
-        let l_in = PROBE_INTERVAL + Duration::from_millis(125) * n_in + slack;
+            .max(p.gap().saturating_sub(MAX_ONE_WAY_PROBE));
+        let l_in = MAX_ONE_WAY_PROBE + Duration::from_millis(125) * n_in + slack;
         if n_in <= 1 {
             // The last live inbound pipe gets the last-usable-pipe patience.
             let pto = self

@@ -32,7 +32,8 @@ proxies and load balancers that forward HTTP/3 requests.
   exporter for bound tokens.
 - `dial(&endpoint, addr, uri, &options)` opens a pipe on a new connection
   for `Session::start`. `candidate(endpoint, addr, uri, &options)` is a
-  `zmux::control::Candidate` for carrier modes.
+  `zmux::control::Candidate` for carrier modes. Both verify the server for
+  the URI's host, or for `Options::with_server_name`.
 
 The carriers wire the TLS 1.3 exporter of the QUIC connection (for
 `config.multipath.pipe_auth` with `exporter: true` and Bound joins, declared secure with a Binding of the

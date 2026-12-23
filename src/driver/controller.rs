@@ -9,11 +9,14 @@ use std::time::{Duration, Instant};
 use tokio::sync::watch;
 
 mod affinity;
+mod claims;
 pub(super) mod domain;
 mod eligibility;
 mod evidence;
 mod roles;
 pub use affinity::{AffinityCause, AffinitySwitches, QuotaAffinity, QuotaAffinityView, ReturnHold};
+pub use claims::MemberClaim;
+use claims::apply_claims;
 use domain::{Demand, Domain, Owner};
 #[cfg(all(feature = "test-hooks", feature = "tokio"))]
 pub use domain::{DomainView, PermitProbe};
@@ -348,8 +351,13 @@ pub enum ControllerError {
     /// An eligibility update of an older generation, or not after the
     /// last sequence of its generation.
     EligibilityOrder,
-    /// A rekey names a candidate this controller does not have.
+    /// A rekey or a claim names a candidate this controller does not have.
     NoEligibleCandidate,
+    /// A claimed pipe is unknown or gone.
+    Pipe(crate::PipeError),
+    /// An unfinished capacity change occupies a claimed member
+    /// ([`ChangeError::Capacity`]).
+    Change(ChangeError),
 }
 
 impl fmt::Display for ControllerError {
@@ -363,6 +371,8 @@ impl std::error::Error for ControllerError {
         match self {
             Self::Config(error) => Some(error),
             Self::Bootstrap(error) => Some(error),
+            Self::Pipe(error) => Some(error),
+            Self::Change(error) => Some(error),
             _ => None,
         }
     }
@@ -472,7 +482,7 @@ impl ControllerBlock {
             RetryAdmission::PeerRetry => Self::PeerRetry,
             RetryAdmission::RefusalBackoff => Self::RefusalBackoff,
             RetryAdmission::DialAfter => Self::DialAfter,
-            RetryAdmission::Coverage => Self::NoEligibleCandidate,
+            RetryAdmission::Coverage | RetryAdmission::ClaimOnly => Self::NoEligibleCandidate,
             RetryAdmission::Unauthorized => Self::Unauthorized,
             RetryAdmission::CandidateAvoided => Self::CandidateAvoided,
             RetryAdmission::Capacity => Self::Capacity,
@@ -1013,7 +1023,7 @@ impl<D: Driver> SessionController<D> {
             return Err(ControllerError::Bootstrap(trials));
         };
         let candidate = self.0.candidate(index);
-        session.assign_bootstrap(self.0.id(index).clone(), sequence);
+        session.seed_attempts(sequence);
         session.report_carrier(
             &trials.results,
             Some((candidate.kind(), candidate.variant().cloned())),
@@ -1025,7 +1035,8 @@ impl<D: Driver> SessionController<D> {
             }
             return Ok((session, None));
         }
-        match self.bind(&session, target, Some(owner), None, Some(self.0.id(index))) {
+        let first = MemberClaim::new(self.0.id(index).clone(), [PipeId(0)]);
+        match self.bind(&session, target, Some(owner), None, &[first]) {
             Ok(control) => Ok((session, Some(control))),
             Err(error) => {
                 session.abort_op(crate::VarInt::from_u32(0), b"");
@@ -1034,33 +1045,39 @@ impl<D: Driver> SessionController<D> {
         }
     }
 
-    /// Attaches a controller and optionally attributes the confirmed first pipe.
+    /// Attaches a controller to a session. `claims` attributes pipes it did
+    /// not open in the same step, so that its first plan already counts
+    /// them. Every other pipe stays with the host.
     ///
     /// # Errors
     ///
-    /// Rejects incompatible bootstrap attribution, targets or bindings.
+    /// Rejects invalid claims, targets or bindings; the session stays
+    /// unmanaged and its members unchanged.
     pub fn manage(
         &self,
         session: &Session<D>,
         target: SessionTarget,
-        bootstrap: Option<&CandidateId>,
+        claims: &[MemberClaim],
     ) -> Result<SessionControl<D>, ControllerError> {
         if session.info().multipath != Multipath::InUse {
             return Err(ControllerError::NotNegotiated);
         }
-        self.bind(session, target, None, None, bootstrap)
+        self.bind(session, target, None, None, claims)
     }
 
-    /// Atomically takes over and optionally attributes the confirmed first pipe.
+    /// Atomically replaces a binding. `claims` applies as in
+    /// [`Self::manage`]; members the previous controller owned keep their
+    /// candidate without one.
     ///
     /// # Errors
     ///
-    /// Rejects stale bindings and incompatible bootstrap attribution or targets.
+    /// Rejects stale bindings and invalid claims or targets; the previous
+    /// binding stays in charge.
     pub fn take_over(
         &self,
         previous: &SessionControl<D>,
         target: SessionTarget,
-        bootstrap: Option<&CandidateId>,
+        claims: &[MemberClaim],
     ) -> Result<SessionControl<D>, ControllerError> {
         // A fixture holds the takeover after its provisional admission to
         // the new domain, before the commit that compares the binding.
@@ -1082,7 +1099,7 @@ impl<D: Driver> SessionController<D> {
             .session
             .upgrade()
             .ok_or(ControllerError::StaleBinding)?;
-        self.bind(&session, target, owner, Some(&previous.0), bootstrap)
+        self.bind(&session, target, owner, Some(&previous.0), claims)
     }
 
     fn bind(
@@ -1091,7 +1108,7 @@ impl<D: Driver> SessionController<D> {
         target: SessionTarget,
         owner: Option<Owner>,
         previous: Option<&Binding<D>>,
-        bootstrap: Option<&CandidateId>,
+        claims: &[MemberClaim],
     ) -> Result<SessionControl<D>, ControllerError> {
         target.validate(&self.0)?;
         if session.info().clock_domain != self.0.clock {
@@ -1116,7 +1133,7 @@ impl<D: Driver> SessionController<D> {
                 return Err(ControllerError::Closed);
             }
             let capacity = state.capacity();
-            let mut members = state.core.members();
+            let members = state.core.members();
             if target
                 .replace
                 .iter()
@@ -1155,47 +1172,8 @@ impl<D: Driver> SessionController<D> {
                 .generation
                 .checked_add(1)
                 .ok_or(ControllerError::Invalid("binding generation exhausted"))?;
-            if let Some(id) = bootstrap {
-                let candidate = self
-                    .0
-                    .by_id
-                    .get(id)
-                    .map(|&index| table[index].clone())
-                    .ok_or(ControllerError::Invalid(
-                        "bootstrap candidate is unregistered",
-                    ))?;
-                let member = members
-                    .iter_mut()
-                    .find(|member| member.pipes.contains(&PipeId(0)))
-                    .ok_or(ControllerError::Invalid("bootstrap member unavailable"))?;
-                let matches = member.complete
-                    && member.pipes.len() == 1
-                    && member.expected == Directions::BOTH
-                    && member.candidate.as_ref().is_none_or(|old| old == id)
-                    && candidate.can_bootstrap()
-                    && state.core.pipes().iter().any(|pipe| {
-                        pipe.pipe == PipeId(0)
-                            && pipe.carrier == Some(candidate.kind())
-                            && pipe.variant.as_ref() == candidate.variant()
-                    });
-                if !matches {
-                    return Err(ControllerError::Invalid("incompatible bootstrap candidate"));
-                }
-                state.core.assign_member(
-                    PipeId(0),
-                    member.id,
-                    Some(id.clone()),
-                    member.expected,
-                    1,
-                );
-                member.candidate = Some(id.clone());
-                state
-                    .control
-                    .as_mut()
-                    .unwrap()
-                    .origins
-                    .insert(member.id, MemberOrigin::of(&candidate));
-            }
+            let claims = self.0.check_claims(&table, state, claims, true)?;
+            // Everything is checked: from here on nothing fails.
             let changes = &mut state.control.as_mut().expect("prepared control").changes;
             changes.generation = generation;
             changes.controller = Some((generation, target.revision));
@@ -1239,7 +1217,10 @@ impl<D: Driver> SessionController<D> {
                     state.now(),
                 );
             }
+            // The previous binding has withdrawn its changes by now.
+            apply_claims(state, claims);
             state.enroll_confirmed_members(None);
+            let (capacity, members) = (state.capacity(), state.core.members());
             state.app_event(crate::SessionEvent::TargetChanged {
                 generation,
                 revision: target.revision,
@@ -1501,6 +1482,11 @@ impl<D: Driver> SessionControl<D> {
 
     /// Installs one coherent new target revision.
     ///
+    /// While a capacity change that the host began is unfinished, the
+    /// controller still opens missing members, but begins to drain only those
+    /// that a [`ReplaceIntent`] names; a replacement already under way goes
+    /// on. It plans again once that change commits or rolls back.
+    ///
     /// # Errors
     ///
     /// Returns an error for invalid or conflicting targets or a stopped binding.
@@ -1567,6 +1553,105 @@ impl<D: Driver> SessionControl<D> {
                 .retain(|id| target.replace.iter().any(|r| r.members.contains(id)));
             self.0.target.send_replace(target);
             state.notify_capacity_change();
+            Ok(())
+        })
+    }
+
+    /// Attributes pipes the controller did not open to one of its
+    /// candidates, for example one the host added after the binding. The
+    /// member counts from the next plan on. An attempt already running for
+    /// the same quota goes on; a member beyond the quota drains as usual.
+    ///
+    /// Claiming a member that has the candidate sets its
+    /// [`keep`](MemberClaim::keep), and changes nothing when that is the
+    /// same. Keeping a member withdraws an unfinished change of this
+    /// controller that is going to drain it.
+    ///
+    /// # Errors
+    ///
+    /// Nothing changes. [`ControllerError::NoEligibleCandidate`] for an
+    /// unregistered candidate; [`ControllerError::Pipe`] with
+    /// [`PipeError::UnknownPipe`](crate::PipeError::UnknownPipe) for a pipe
+    /// that is unknown or gone; [`ControllerError::Change`] with
+    /// [`ChangeError::Capacity`] while an unfinished capacity change added
+    /// the member or is going to drain it, so that the claim can be repeated
+    /// once the change ended (for a member that has the candidate, a change
+    /// of this controller that is going to drain it does not count);
+    /// [`ControllerError::StaleDecision`] for a member that got the candidate
+    /// under a different registration;
+    /// [`ControllerError::Invalid`] for any other claim that does not hold
+    /// (see [`MemberClaim`]); [`ControllerError::StaleBinding`] or
+    /// [`ControllerError::Closed`] as for any change.
+    pub fn claim(&self, claim: &MemberClaim) -> Result<(), ControllerError> {
+        let controller = &self.0.controller;
+        self.move_members(|state| {
+            let table = controller.source.registry();
+            let claims =
+                controller.check_claims(&table, state, std::slice::from_ref(claim), false)?;
+            let changed = apply_claims(state, claims);
+            if changed {
+                state.enroll_confirmed_members(None);
+            }
+            Ok(changed)
+        })
+    }
+
+    /// Returns an attributed member to the host. It keeps its pipes, its
+    /// member ID, its age and the pipe settings in force; it loses its
+    /// candidate and [`keep`](MemberClaim::keep). Its health feedback ends
+    /// without counting a fault, its rotation limits end, and the quota it
+    /// filled is filled again. An unfinished change of this controller that
+    /// is going to drain the member is withdrawn. Unclaiming a member without
+    /// a candidate changes nothing.
+    ///
+    /// # Errors
+    ///
+    /// Nothing changes. [`ControllerError::Change`] with
+    /// [`ChangeError::UnknownMember`] for a member that is unknown or gone,
+    /// or with [`ChangeError::Capacity`] while an unfinished capacity change
+    /// added the member or one of the host is going to drain it;
+    /// [`ControllerError::Invalid`] for a draining member;
+    /// [`ControllerError::StaleBinding`] or [`ControllerError::Closed`] as
+    /// for any change.
+    pub fn unclaim(&self, member: MemberId) -> Result<(), ControllerError> {
+        self.move_members(|state| {
+            let members = state.core.members();
+            let Some(found) = members.iter().find(|m| m.id == member) else {
+                return Err(ControllerError::Change(ChangeError::UnknownMember(member)));
+            };
+            if found.candidate.is_none() {
+                return Ok(false);
+            }
+            claims::check_movable(state, found)?;
+            let at = state.now();
+            super::capacity_change::withdraw_drains(state, member, at);
+            state.end_member_feedback(member);
+            state.core.unclaim_member(member);
+            Ok(true)
+        })
+    }
+
+    /// One change of who has which member, under the installed target; `apply`
+    /// tells whether the planner has to look again.
+    fn move_members(
+        &self,
+        apply: impl FnOnce(&mut State<D>) -> Result<bool, ControllerError>,
+    ) -> Result<(), ControllerError> {
+        let _install = lock(&self.0.install);
+        if *self.0.stop.borrow() {
+            return Err(ControllerError::StaleBinding);
+        }
+        let session = self.0.session.upgrade().ok_or(ControllerError::Closed)?;
+        session.command(|state| {
+            if !state.controller_current((self.0.generation, self.0.target.borrow().revision)) {
+                return Err(ControllerError::StaleBinding);
+            }
+            if *self.0.controller.closed.borrow() || state.core.error().is_some() {
+                return Err(ControllerError::Closed);
+            }
+            if apply(state)? {
+                state.notify_capacity_change();
+            }
             Ok(())
         })
     }
@@ -1733,6 +1818,7 @@ impl RecoveryDemand {
         table
             .iter()
             .enumerate()
+            .filter(|(_, candidate)| candidate.can_dial())
             .map(|(i, candidate)| {
                 (
                     controller.id(i).clone(),
@@ -1956,6 +2042,9 @@ impl<D: Driver> Controller<D> {
             .iter()
             .filter_map(|path| {
                 let index = self.by_id[&path.id];
+                if !self.candidate(index).can_dial() {
+                    return None;
+                }
                 let expected = self.member_spec(index).expected();
                 let covers_need = if recovery {
                     expected.difference(need) != expected
@@ -2081,6 +2170,12 @@ impl<D: Driver> Controller<D> {
         directions: Directions,
         at: Instant,
     ) -> (CandidateSelection, Option<RetryAdmission>) {
+        if !self.candidate(self.by_id[&path.id]).can_dial() {
+            return (
+                CandidateSelection::default(),
+                Some(RetryAdmission::ClaimOnly),
+            );
+        }
         let selection = self.choose(
             (schedule, session),
             std::slice::from_ref(path),
@@ -2189,7 +2284,10 @@ impl<D: Driver> Controller<D> {
             }
             let index = self.by_id[&path.id];
             let expected = self.member_spec(index).expected();
-            if expected.contains(rule.directions) && policy.allows_candidate(&path.id, expected) {
+            if self.candidate(index).can_dial()
+                && expected.contains(rule.directions)
+                && policy.allows_candidate(&path.id, expected)
+            {
                 suppressed.push(BlockedStart {
                     index,
                     reason: RetryAdmission::CandidateAvoided,
@@ -2275,7 +2373,8 @@ impl<D: Driver> Controller<D> {
             .filter_map(|path| {
                 let index = self.by_id[&path.id];
                 let key = self.order_key(index, at);
-                (key < incumbent).then_some((key, index, path))
+                let ahead = key < incumbent && self.candidate(index).can_dial();
+                ahead.then_some((key, index, path))
             })
             .collect();
         ahead.sort_unstable_by_key(|&(key, ..)| key);
@@ -2314,7 +2413,7 @@ impl<D: Driver> Controller<D> {
         anchor: Option<&CandidateId>,
         (schedule, session): (&DialSchedule, &Session<D>),
         rule: &MemberQuota,
-        held: &[&MemberSnapshot],
+        matched: &[&MemberSnapshot],
         at: Instant,
     ) -> (CandidateSelection, Option<MemberId>) {
         let Some(anchor_id) = anchor else {
@@ -2324,14 +2423,17 @@ impl<D: Driver> Controller<D> {
             return (CandidateSelection::default(), None);
         };
         let anchor = self.by_id[anchor_id];
-        let mut mixed: Vec<_> = held
+        // A kept member can settle the anchor, but is never replaced.
+        let replaceable = |m: &&&MemberSnapshot| !m.kept && m.held.is_empty();
+        let mut mixed: Vec<_> = matched
             .iter()
+            .filter(replaceable)
             .filter(|m| m.candidate.as_ref() != Some(anchor_id))
             .map(|m| m.id)
             .collect();
         mixed.sort_unstable();
         if let Some(&first) = mixed.first() {
-            let settled = held.iter().any(|m| {
+            let settled = matched.iter().any(|m| {
                 m.candidate.as_ref() == Some(anchor_id)
                     && m.held.is_empty()
                     && m.stable.contains(m.expected)
@@ -2353,8 +2455,9 @@ impl<D: Driver> Controller<D> {
         if selection.dial.is_none() {
             return (selection, None);
         }
-        let drain = held
+        let drain = matched
             .iter()
+            .filter(replaceable)
             .filter(|m| m.candidate.as_ref() == Some(anchor_id))
             .map(|m| m.id)
             .min();
@@ -2386,6 +2489,11 @@ fn earliest(a: Option<Instant>, b: Option<Instant>) -> Option<Instant> {
     }
 }
 
+/// Whether the host holds a part of the member.
+fn is_held(member: &MemberSnapshot) -> bool {
+    !member.held.is_empty()
+}
+
 struct QuotaMatching<'a> {
     quotas: Vec<(&'a GroupTarget, &'a MemberQuota)>,
     members: Vec<Option<usize>>,
@@ -2412,43 +2520,65 @@ impl<'a> QuotaMatching<'a> {
                 std::iter::repeat_n(i, quota.count.min(members.len().saturating_add(1)))
             })
             .collect();
-        let mut order: Vec<_> = members
-            .iter()
-            .enumerate()
-            .filter_map(|(i, member)| {
-                let candidate = member
-                    .candidate
-                    .as_ref()
-                    .and_then(|id| controller.by_id.get(id))?;
-                (member.complete && !member.draining && !excluded.contains(&member.id))
-                    .then_some((*candidate, member.id, i))
-            })
-            .collect();
+        // Kept members first, then serving ones, then registration order.
+        let mut order: Vec<_> =
+            members
+                .iter()
+                .enumerate()
+                .filter_map(|(i, member)| {
+                    let candidate = member
+                        .candidate
+                        .as_ref()
+                        .and_then(|id| controller.by_id.get(id))?;
+                    (member.complete && !member.draining && !excluded.contains(&member.id))
+                        .then_some((!member.kept, is_held(member), *candidate, member.id, i))
+                })
+                .collect();
         order.sort_unstable();
-        let edges: Vec<Vec<usize>> = slots
-            .iter()
-            .map(|&quota| {
-                let rule = quotas[quota].1;
-                order
+        // A held member keeps its slot, so its promised directions count.
+        let fits = |member: &MemberSnapshot, quota: usize| {
+            let rule: &MemberQuota = quotas[quota].1;
+            member.expected.contains(rule.directions)
+                && rule
+                    .candidates
                     .iter()
-                    .filter_map(|&(_, _, index)| {
-                        let member = &members[index];
-                        (member.covered.contains(rule.directions)
-                            && rule
-                                .candidates
-                                .iter()
-                                .any(|path| Some(&path.id) == member.candidate.as_ref()))
-                        .then_some(index)
-                    })
+                    .any(|path| Some(&path.id) == member.candidate.as_ref())
+        };
+        // Choose the members first. An augmenting path never unmatches a
+        // member, so in this order the most members are matched, among them
+        // the most kept ones.
+        let choices: Vec<Vec<usize>> = order
+            .iter()
+            .map(|&(.., index)| {
+                (0..slots.len())
+                    .filter(|&slot| fits(&members[index], slots[slot]))
                     .collect()
             })
             .collect();
-        let mut assigned = vec![None; members.len()];
-        for slot in 0..edges.len() {
-            augment(slot, 0, &edges, &mut assigned);
+        let mut filled = vec![None; slots.len()];
+        for member in 0..choices.len() {
+            augment(member, 0, &choices, &mut filled);
         }
-        // Freeze slots in order. A preferred member can displace a later
-        // match only if the remaining graph can still attain the same count.
+        let mut assigned = vec![None; members.len()];
+        for (slot, member) in filled.into_iter().enumerate() {
+            if let Some(member) = member {
+                assigned[order[member].4] = Some(slot);
+            }
+        }
+        // Then place exactly these members: fix the slots in order, each with
+        // the first member that leaves a place for all the others.
+        order.retain(|&(.., index)| assigned[index].is_some());
+        order.sort_unstable_by_key(|&(_, _, candidate, id, _)| (candidate, id));
+        let edges: Vec<Vec<usize>> = slots
+            .iter()
+            .map(|&quota| {
+                order
+                    .iter()
+                    .map(|&(.., index)| index)
+                    .filter(|&index| fits(&members[index], quota))
+                    .collect()
+            })
+            .collect();
         for (slot, candidates) in edges.iter().enumerate() {
             for &candidate in candidates {
                 let previous = assigned[candidate];
@@ -2460,22 +2590,17 @@ impl<'a> QuotaMatching<'a> {
                 }
                 let current = assigned.iter().position(|&owner| owner == Some(slot));
                 assigned[candidate] = Some(slot);
-                if let Some(member) = current {
-                    assigned[member] = None;
-                }
-                let requires_repair = previous.is_some() && current.is_some();
-                let repaired = !requires_repair
-                    || (slot + 1..edges.len()).any(|later| {
-                        !assigned.contains(&Some(later))
-                            && augment(later, slot + 1, &edges, &mut assigned)
-                    });
+                let Some(member) = current else { break };
+                assigned[member] = None;
+                let repaired = (slot + 1..edges.len()).any(|later| {
+                    !assigned.contains(&Some(later))
+                        && augment(later, slot + 1, &edges, &mut assigned)
+                });
                 if repaired {
                     break;
                 }
                 assigned[candidate] = previous;
-                if let Some(member) = current {
-                    assigned[member] = Some(slot);
-                }
+                assigned[member] = Some(slot);
             }
         }
         let mut result = vec![None; slots.len()];
@@ -2525,6 +2650,9 @@ impl<'a> QuotaMatching<'a> {
     }
 }
 
+/// Matches `slot` along an augmenting path, or changes nothing. The two sides
+/// can also be the other way around: `edges` of the side that is matched one
+/// by one, `assigned` by the other.
 fn augment(
     slot: usize,
     first_unfixed: usize,
@@ -2708,6 +2836,18 @@ impl Plan {
         self.pool = Some(group.id.clone());
     }
 
+    /// Whether every member the plan drains is the controller's to drain, or
+    /// named by a replacement intent.
+    fn drains_managed(&self, target: &SessionTarget, members: &[MemberSnapshot]) -> bool {
+        self.drain.iter().all(|id| {
+            members
+                .iter()
+                .filter(|m| m.id == *id)
+                .all(|m| m.candidate.is_some() && !m.kept)
+                || target.replace.iter().any(|r| r.members.contains(id))
+        })
+    }
+
     /// A target dial that drains a member is a replacement.
     fn mark_replace(&mut self, drain: &[MemberId]) {
         if !drain.is_empty()
@@ -2886,6 +3026,10 @@ impl Plan {
                 if let Some(index) = member {
                     let rotation = slots.quotas[quota].0.rotation;
                     let member = &members[index];
+                    // Its bytes still count, for the time it is not kept.
+                    if member.kept {
+                        continue;
+                    }
                     let age = stats
                         .iter()
                         .filter(|s| member.pipes.contains(&s.pipe))
@@ -2951,15 +3095,57 @@ impl Plan {
         }
     }
 
+    /// The members to drain, in order: those that an intent names, those due
+    /// for rotation, and, unless a change of the host is unfinished, those
+    /// that fill no quota.
+    fn surplus<D: Driver>(
+        controller: &Controller<D>,
+        target: &SessionTarget,
+        slots: &QuotaMatching,
+        (members, host_change): (&[MemberSnapshot], bool),
+        (retiring, excluded): (&BTreeSet<MemberId>, &BTreeSet<MemberId>),
+    ) -> Vec<MemberId> {
+        let managed = |member: &MemberSnapshot| {
+            let candidate = member.candidate.as_ref();
+            candidate.is_some_and(|id| controller.by_id.contains_key(id))
+        };
+        let mut surplus: Vec<_> = members
+            .iter()
+            .enumerate()
+            .filter(|(index, member)| {
+                !slots.members.contains(&Some(*index))
+                    && !member.draining
+                    // Complete without coverage: held.
+                    && (member.covered != Directions::NONE
+                        || member.complete
+                        || retiring.contains(&member.id))
+                    && (excluded.contains(&member.id)
+                        || !host_change
+                            && !member.kept
+                            && !target.groups.is_empty()
+                            && managed(member))
+            })
+            // A held member takes no coverage with it.
+            .map(|(_, member)| (!retiring.contains(&member.id), !is_held(member), member.id))
+            .collect();
+        surplus.sort_unstable();
+        surplus.into_iter().map(|(.., id)| id).collect()
+    }
+
     fn new<D: Driver>(
         binding: &Binding<D>,
         session: &Session<D>,
         target: &SessionTarget,
-        members: &[MemberSnapshot],
-        stats: &[crate::PipeStats],
-        (capacity, at, need): (CapacitySnapshot<()>, Instant, Directions),
+        observed: &SessionObservation,
+        (at, need): (Instant, Directions),
         (launched, last_pool): (&BTreeSet<usize>, Option<&str>),
     ) -> Self {
+        let SessionObservation {
+            capacity,
+            ref members,
+            paths: ref stats,
+            host_change,
+        } = *observed;
         let controller = &binding.controller;
         let schedule = &binding.dial_after;
         schedule.resolve_degradation(session.id(), capacity, (members, stats), at);
@@ -2981,6 +3167,11 @@ impl Plan {
             (&mut excluded, &mut next),
             at,
         );
+        // Which members stay is the host's to say until its change ends: only
+        // the intents retire one meanwhile. The end wakes the planner.
+        if host_change {
+            excluded.clone_from(&retiring);
+        }
         let slots = QuotaMatching::match_target(controller, target, members, &excluded);
         let mut plan = Self {
             deficit: slots.deficits(),
@@ -3037,7 +3228,6 @@ impl Plan {
         if target.groups.is_empty() && target.replace.is_empty() {
             return plan;
         }
-        let matched: BTreeSet<_> = slots.members.iter().flatten().copied().collect();
         // Find deficits already present before excluding the intent's members.
         // If none of the intent's members filled a target slot, ordinary
         // reconciliation uses the outstanding target deficits to replace them.
@@ -3052,23 +3242,13 @@ impl Plan {
                 .zip(&slots.members)
                 .any(|(before, after)| before.is_some() && after.is_none())
         });
-        let mut drain: Vec<_> = members
-            .iter()
-            .enumerate()
-            .filter(|(index, member)| {
-                !matched.contains(index)
-                    && !member.draining
-                    && (member.covered != Directions::NONE || retiring.contains(&member.id))
-                    && (excluded.contains(&member.id)
-                        || !target.groups.is_empty()
-                            && member
-                                .candidate
-                                .as_ref()
-                                .is_some_and(|id| controller.by_id.contains_key(id)))
-            })
-            .map(|(_, member)| member.id)
-            .collect();
-        drain.sort_unstable_by_key(|id| (!retiring.contains(id), *id));
+        let mut drain = Self::surplus(
+            controller,
+            target,
+            &slots,
+            (members, host_change),
+            (&retiring, &excluded),
+        );
         let count = slots.quota_slots.len();
         let pivot = last_pool.map_or(0, |last| {
             slots
@@ -3150,12 +3330,12 @@ impl Plan {
             plan.blocked.get_or_insert(reason);
             return plan;
         }
-        if plan.dial.is_none() && drain.is_empty() {
+        if !host_change && plan.dial.is_none() && drain.is_empty() {
             for i in order {
                 if let Some(index) = slots.members[i] {
                     let (group, quota) = slots.quotas[slots.quota_slots[i]];
                     // Affinity absorbs per-member upgrades.
-                    if quota.affinity.is_some() {
+                    if quota.affinity.is_some() || members[index].kept {
                         continue;
                     }
                     if let Some(candidate) = plan.consider(controller.upgrade(
@@ -3176,18 +3356,18 @@ impl Plan {
                 }
             }
         }
-        if plan.dial.is_none() && drain.is_empty() {
+        if !host_change && plan.dial.is_none() && drain.is_empty() {
             for (quota, (group, rule)) in slots.quotas.iter().enumerate() {
                 if rule.affinity.is_none() {
                     continue;
                 }
-                let held = slots.quota_members(quota, members);
+                let matched = slots.quota_members(quota, members);
                 let anchor = binding.anchor(group, rule);
                 let (selection, retire) = controller.affine_replace(
                     anchor.as_ref(),
                     (schedule, session),
                     rule,
-                    &held,
+                    &matched,
                     at,
                 );
                 let moves = selection.moves;
@@ -3523,13 +3703,15 @@ impl<D: Driver> Binding<D> {
                     .iter()
                     .find(|p| Some(&p.id) == anchor.as_ref())
                 {
-                    let (selection, _) =
+                    let (selection, unavailable) =
                         controller.affinity_probe(schedule, session, path, rule.directions, at);
                     if selection.dial.is_none() {
                         view.blocked = selection
                             .suppressed
                             .first()
-                            .map(|s| ControllerBlock::from_admission(s.reason));
+                            .map(|s| s.reason)
+                            .or(unavailable)
+                            .map(ControllerBlock::from_admission);
                     }
                 }
                 let ahead = controller.return_target((schedule, session), rule, index, at);
@@ -3768,6 +3950,7 @@ impl<D: Driver> Binding<D> {
             capacity,
             members,
             paths,
+            ..
         } = observed;
         self.snapshot.send_replace(ControllerSnapshot {
             evidence: evidence::capture(
@@ -3804,6 +3987,8 @@ struct SessionObservation {
     capacity: CapacitySnapshot<()>,
     members: Vec<MemberSnapshot>,
     paths: Vec<crate::PipeStats>,
+    /// A capacity change of the host is unfinished.
+    host_change: bool,
 }
 
 struct BindingCount<'a>(&'a watch::Sender<usize>);
@@ -3855,6 +4040,7 @@ async fn reconcile<D: Driver>(binding: Arc<Binding<D>>) {
                 capacity: state.capacity(),
                 members: state.core.members(),
                 paths: state.control_paths(),
+                host_change: state.host_change_unfinished(),
             }
         };
         let capacity = observed.capacity;
@@ -3886,9 +4072,8 @@ async fn reconcile<D: Driver>(binding: Arc<Binding<D>>) {
             &binding,
             &session,
             &target,
-            &observed.members,
-            &observed.paths,
-            (capacity, at, need),
+            &observed,
+            (at, need),
             (&recovery.launched, last_pool.as_deref()),
         );
         let round_ended = recovery.round_ended(need, &plan);
@@ -3899,9 +4084,8 @@ async fn reconcile<D: Driver>(binding: Arc<Binding<D>>) {
                 &binding,
                 &session,
                 &target,
-                &observed.members,
-                &observed.paths,
-                (capacity, at, need),
+                &observed,
+                (at, need),
                 (&recovery.launched, last_pool.as_deref()),
             );
         }
@@ -4112,6 +4296,8 @@ fn drive_batch<D: Driver>(
                         *dial = next;
                         return BatchProgress::Advanced;
                     }
+                    // The change was withdrawn.
+                    Err(ControllerBlock::StaleTarget) => return BatchProgress::Done,
                     Err(block) => {
                         plan.blocked = Some(block);
                         false
@@ -4140,6 +4326,18 @@ fn drive_batch<D: Driver>(
         }
     }
     BatchProgress::Waiting
+}
+
+/// Whether an unfinished change of the host keeps the controller from
+/// beginning to drain these members: unless an intent of the target names
+/// them all.
+fn host_change_holds<D: Driver>(
+    state: &State<D>,
+    target: &SessionTarget,
+    drain: &[MemberId],
+) -> bool {
+    let named = |id| target.replace.iter().any(|r| r.members.contains(id));
+    state.host_change_unfinished() && !drain.iter().all(named)
 }
 
 /// How many of the drained members, in order, one replacement start with
@@ -4181,6 +4379,17 @@ fn apply_plan<D: Driver>(
     ) {
         return Err(block);
     }
+    // The host may have kept or unclaimed a member since the plan was made.
+    if !plan.drains_managed(target, &session.membership().capacity().members) {
+        return Err(ControllerBlock::StaleTarget);
+    }
+    // It may also have begun a change, up to the admission of this one.
+    let host_yields = |state: &State<D>| {
+        if host_change_holds(state, target, &plan.drain) {
+            return Err(ChangeError::Stale);
+        }
+        Ok(())
+    };
     let controller = &binding.controller;
     let owner = &binding.owner;
     owner
@@ -4192,7 +4401,11 @@ fn apply_plan<D: Driver>(
     request.min_epoch = plan.epoch;
     let Some((index, cause, need)) = plan.dial else {
         let change = session
-            .begin_target_change(request, Some((binding.generation, target.revision)))
+            .begin_target_change(
+                request,
+                Some((binding.generation, target.revision)),
+                host_yields,
+            )
             .map_err(|error| blocked(&error))?;
         return Ok(Some(Batch {
             change,
@@ -4263,7 +4476,11 @@ fn apply_plan<D: Driver>(
     let next = admission
         .as_mut()
         .expect("queued change")
-        .try_admit_with(mode, || {
+        .try_admit_with(mode, |state| {
+            if let Err(error) = host_yields(state) {
+                domain_block = Some(blocked(&error));
+                return Err(error);
+            }
             match controller.source.grant_attempt(
                 owner,
                 &candidate,
@@ -4307,7 +4524,7 @@ fn apply_plan<D: Driver>(
     let attempt = batch
         .start_member_with(
             slot,
-            candidate.opener(),
+            candidate.start_opener(),
             cause,
             (cause == AttemptCause::Recovery).then_some(plan.needed),
             Some(super::capacity_change::ManagedAttempt::new(
@@ -4378,7 +4595,7 @@ fn start_replacement<D: Driver>(
     let attempt = change
         .start_member_with(
             slot,
-            candidate.opener(),
+            candidate.start_opener(),
             AttemptCause::Target,
             None,
             Some(super::capacity_change::ManagedAttempt::new(
@@ -4547,6 +4764,11 @@ pub(super) struct ControllerFeedback {
 }
 
 impl<D: Driver> State<D> {
+    fn host_change_unfinished(&self) -> bool {
+        let control = self.control.as_ref();
+        control.is_some_and(|control| control.changes.host_unfinished())
+    }
+
     /// The binding's outage journal, after recording the current coverage.
     pub(super) fn outage_log(&self) -> Option<super::cache::OutageLog> {
         let log = self.control.as_ref()?.feedback.as_ref()?.outage.clone();
@@ -4623,13 +4845,16 @@ impl<D: Driver> State<D> {
         self.control.as_mut().expect("installed control").feedback = next;
     }
 
+    /// Starts the feedback of the confirmed members that have none yet,
+    /// whatever their health: one that is suspect now is observed too.
     pub(super) fn enroll_confirmed_members(&mut self, pipe: Option<PipeId>) {
         let Some(mut feedback) = self.control.as_mut().and_then(|pool| pool.feedback.take()) else {
             return;
         };
         let at = self.now();
         for member in self.core.members() {
-            if !member.complete
+            if member.draining
+                || !self.core.member_attached(member.id)
                 || pipe.is_some_and(|id| !member.pipes.contains(&id))
                 || feedback.members.contains_key(&member.id)
             {
@@ -4657,12 +4882,7 @@ impl<D: Driver> State<D> {
                 .iter()
                 .filter_map(|&id| self.core.pipe_info(id))
                 .collect();
-            let attached = metrics
-                .iter()
-                .filter_map(|s| s.health.attached_at)
-                .max()
-                .unwrap_or(at);
-            let observer = MemberFaults::new(source, attached, &metrics);
+            let observer = MemberFaults::new(source, at, &metrics);
             let capacity: Arc<dyn crate::proto::session::CapacityObserver> = observer.clone();
             for &pipe in &member.pipes {
                 self.pipe_end(pipe).watch_faults(&observer);
@@ -4685,6 +4905,21 @@ impl<D: Driver> State<D> {
         let feedback = self.control.as_ref()?.feedback.as_ref()?;
         let observer = feedback.members.get(&member)?;
         observer.capture_rtt(self.core.pipe_info(pipe)?.protocol_rtt?)
+    }
+
+    /// Ends the feedback of `member`, which leaves the controller, without a
+    /// fault.
+    fn end_member_feedback(&mut self, member: MemberId) {
+        self.observe_controller_feedback();
+        let at = self.now();
+        let Some(control) = &mut self.control else {
+            return;
+        };
+        control.origins.remove(&member);
+        let feedback = control.feedback.as_mut();
+        if let Some(observer) = feedback.and_then(|f| f.members.remove(&member)) {
+            observer.transfer(None, at);
+        }
     }
 
     pub(super) fn observe_controller_feedback(&mut self) -> Option<Instant> {
@@ -4754,8 +4989,11 @@ impl<D: Driver> Session<D> {
                 return;
             }
             let mut changed = false;
+            // A member unclaimed since the plan was made keeps its settings.
             for &pipe in pipes {
-                changed |= state.core.set_local_path_preference(pipe, send, receive);
+                if state.core.has_candidate(pipe) {
+                    changed |= state.core.set_local_path_preference(pipe, send, receive);
+                }
             }
             if changed {
                 D::wake_driver(state);
@@ -4881,7 +5119,7 @@ pub(super) mod owner_tests {
                 SessionController::new(ControllerOptions::new("epoch-fence-first", Vec::new()))
                     .unwrap();
             let old = first
-                .manage(&session, SessionTarget::default(), None)
+                .manage(&session, SessionTarget::default(), &[])
                 .unwrap();
             let generation = old.snapshot().generation;
             let cap = session.membership().capacity();
@@ -4906,7 +5144,7 @@ pub(super) mod owner_tests {
                         revision: 1,
                         ..Default::default()
                     },
-                    None,
+                    &[],
                 )
                 .unwrap();
             assert!(!session.command(|state| {
@@ -4939,9 +5177,7 @@ pub(super) mod owner_tests {
             opts.cache = Some(cache.clone());
             let ctl = SessionController::new(opts).unwrap();
             session.pipe(PipeId(0)).unwrap().abort().unwrap();
-            let old = ctl
-                .manage(&session, SessionTarget::default(), None)
-                .unwrap();
+            let old = ctl.manage(&session, SessionTarget::default(), &[]).unwrap();
             let permit = cache.begin("demand", &candidate, true, None).unwrap();
             let start = permit.start_handle();
             start.start().unwrap();
@@ -5003,16 +5239,16 @@ pub(super) mod owner_tests {
             session.pipe(PipeId(0)).unwrap().abort().unwrap();
             let first = controller("pins-first", "demand", 64);
             let old = first
-                .manage(&session, SessionTarget::default(), None)
+                .manage(&session, SessionTarget::default(), &[])
                 .unwrap();
             let pinned = cache.checked_pins();
             assert_eq!(pinned.len(), 1);
             assert_eq!(pinned[0].0, "demand");
 
             let full = controller("pins-full", "demand", 1);
-            let _occupant = full.manage(&other, SessionTarget::default(), None).unwrap();
+            let _occupant = full.manage(&other, SessionTarget::default(), &[]).unwrap();
             assert!(matches!(
-                full.take_over(&old, SessionTarget::default(), None),
+                full.take_over(&old, SessionTarget::default(), &[]),
                 Err(ControllerError::QueueFull)
             ));
             let generation = old.snapshot().generation;
@@ -5026,9 +5262,7 @@ pub(super) mod owner_tests {
             assert_eq!(cache.checked_pins(), pinned);
 
             let same = controller("pins-same", "demand", 64);
-            let next = same
-                .take_over(&old, SessionTarget::default(), None)
-                .unwrap();
+            let next = same.take_over(&old, SessionTarget::default(), &[]).unwrap();
             assert_eq!(cache.checked_pins(), pinned);
             assert!(matches!(
                 old.set_target(SessionTarget::default()),
@@ -5037,7 +5271,7 @@ pub(super) mod owner_tests {
 
             let moved = controller("pins-moved", "elsewhere", 64);
             let _last = moved
-                .take_over(&next, SessionTarget::default(), None)
+                .take_over(&next, SessionTarget::default(), &[])
                 .unwrap();
             let now = cache.checked_pins();
             assert_eq!(now.len(), 1);
@@ -5062,6 +5296,108 @@ pub(super) mod owner_tests {
         keys.iter()
             .map(|&(id, key)| (id.into(), key.to_owned()))
             .collect()
+    }
+
+    /// Against every assignment: the most members are matched, among them the
+    /// most kept ones, and each to a quota it fits.
+    #[test]
+    fn matching_takes_the_most_members_and_the_most_kept_ones() {
+        fn best(members: &[MemberSnapshot], quotas: &mut [MemberQuota]) -> (usize, usize) {
+            let Some((member, rest)) = members.split_first() else {
+                return (0, 0);
+            };
+            let mut found = best(rest, quotas);
+            for i in 0..quotas.len() {
+                if quotas[i].count != 0 && fits(member, &quotas[i]) {
+                    quotas[i].count -= 1;
+                    let (all, kept) = best(rest, quotas);
+                    found = found.max((all + 1, kept + usize::from(member.kept)));
+                    quotas[i].count += 1;
+                }
+            }
+            found
+        }
+        fn fits(member: &MemberSnapshot, quota: &MemberQuota) -> bool {
+            member.expected.contains(quota.directions)
+                && quota
+                    .candidates
+                    .iter()
+                    .any(|c| Some(&c.id) == member.candidate.as_ref())
+        }
+
+        let names = ["a", "b", "c", "d"];
+        let ctl = SessionController::<crate::driver::tokio::Tokio>::new(ControllerOptions::new(
+            "matching",
+            names
+                .map(|id| Candidate::claim_only(id, crate::CarrierKind::Streaming))
+                .into(),
+        ))
+        .unwrap();
+        let mut state = 0x9e37_79b9_u64;
+        let mut draw = |n: u64| {
+            state ^= state << 13;
+            state ^= state >> 7;
+            state ^= state << 17;
+            state % n
+        };
+        for case in 0..2000 {
+            let count = draw(7);
+            let members: Vec<_> = (0..count)
+                .map(|id| MemberSnapshot {
+                    id: MemberId(id + 1),
+                    candidate: Some(names[usize::try_from(draw(4)).unwrap()].into()),
+                    expected: [Directions::BOTH, Directions::SEND][usize::from(draw(4) == 0)],
+                    pipes: Vec::new(),
+                    covered: Directions::NONE,
+                    stable: Directions::NONE,
+                    complete: true,
+                    draining: false,
+                    held: vec![PipeId(id); usize::from(draw(4) == 0)],
+                    kept: draw(3) == 0,
+                })
+                .collect();
+            let mut quotas: Vec<_> = (0..=draw(3))
+                .map(|id| MemberQuota {
+                    id: id.to_string(),
+                    count: usize::try_from(draw(3)).unwrap(),
+                    directions: [Directions::BOTH, Directions::SEND][usize::from(draw(3) == 0)],
+                    candidates: names
+                        .iter()
+                        .filter(|_| draw(2) == 0)
+                        .map(|&id| TargetCandidate {
+                            id: id.into(),
+                            send: None,
+                            receive: None,
+                        })
+                        .collect(),
+                    affinity: None,
+                    primary_percent: 0,
+                })
+                .collect();
+            let target = SessionTarget {
+                groups: vec![GroupTarget {
+                    id: "g".into(),
+                    quotas: quotas.clone(),
+                    rotation: RotationPolicy::default(),
+                    max_replace_batch: None,
+                }],
+                ..SessionTarget::default()
+            };
+            let slots = QuotaMatching::match_target(&ctl.0, &target, &members, &BTreeSet::new());
+            let mut matched = BTreeSet::new();
+            for (&quota, index) in slots.quota_slots.iter().zip(&slots.members) {
+                if let Some(index) = *index {
+                    assert!(matched.insert(index), "case {case}");
+                    assert!(fits(&members[index], slots.quotas[quota].1), "case {case}");
+                }
+            }
+            let kept = matched.iter().filter(|&&i| members[i].kept).count();
+            let most = best(&members, &mut quotas);
+            assert_eq!((matched.len(), kept), most, "case {case}");
+            let every_kept: Vec<_> = members.iter().filter(|m| m.kept).cloned().collect();
+            let most_kept = best(&every_kept, &mut quotas).0;
+            assert_eq!(kept, most_kept, "case {case}");
+        }
     }
 
     /// A rejected rekey changes nothing; an accepted one swaps the table
@@ -5129,9 +5465,7 @@ pub(super) mod owner_tests {
         options.cache = Some(cache.clone());
         let ctl = SessionController::new(options).unwrap();
         session.pipe(PipeId(0)).unwrap().abort().unwrap();
-        let handle = ctl
-            .manage(&session, SessionTarget::default(), None)
-            .unwrap();
+        let handle = ctl.manage(&session, SessionTarget::default(), &[]).unwrap();
         let pinned = |cache: &CarrierCache| -> BTreeSet<String> {
             cache.checked_pins().into_iter().map(|key| key.0).collect()
         };
@@ -5189,6 +5523,8 @@ pub(super) mod owner_tests {
                     after: crate::DirectionHealth {
                         reason,
                         state: crate::PipeHealthState::Ended,
+                        can_carry: false,
+                        settled: false,
                         ..before
                     },
                     reason,
@@ -5210,7 +5546,11 @@ pub(super) mod owner_tests {
         options.cache = Some(cache.clone());
         let ctl = SessionController::new(options).unwrap();
         let handle = ctl
-            .manage(&session, SessionTarget::default(), Some(&"m".into()))
+            .manage(
+                &session,
+                SessionTarget::default(),
+                &[MemberClaim::new("m", [PipeId(0)])],
+            )
             .unwrap();
         ctl.rekey_candidates(new_keys(&[("m", "new")])).unwrap();
         fault_pipe_zero(&session);
@@ -5221,6 +5561,98 @@ pub(super) mod owner_tests {
         };
         assert_eq!((faults("old"), faults("new")), (1, 0));
         handle.release().unwrap();
+    }
+
+    fn feedback_is_stable(session: &crate::Session, pipe: PipeId) -> bool {
+        session.command(|state| {
+            let member = state.core.member_for_pipe(pipe).unwrap();
+            let feedback = state.control.as_ref().unwrap().feedback.as_ref().unwrap();
+            feedback.members[&member].is_stable()
+        })
+    }
+
+    /// Feedback starts from the state of the pipes at the binding: an
+    /// earlier binding's fault is neither counted again nor taken for the
+    /// state of a pipe that has recovered since.
+    #[tokio::test(start_paused = true)]
+    async fn a_new_binding_does_not_repeat_an_old_fault() {
+        let (session, _peer, _listener) = session().await;
+        let cache = CarrierCache::default();
+        let mut options = ControllerOptions::new("old-fault", vec![rekey_candidate("m", "key")]);
+        options.cache = Some(cache.clone());
+        let ctl = SessionController::new(options).unwrap();
+        let claims = [MemberClaim::new("m", [PipeId(0)])];
+        let manage = || ctl.manage(&session, SessionTarget::default(), &claims);
+        let first = manage().unwrap();
+        tokio::time::sleep(Duration::from_secs(60)).await;
+        assert!(feedback_is_stable(&session, PipeId(0)));
+        fault_pipe_zero(&session);
+        assert!(!feedback_is_stable(&session, PipeId(0)));
+        first.release().unwrap();
+        let second = manage().unwrap();
+        assert!(feedback_is_stable(&session, PipeId(0)));
+        let metrics = cache.retry_metrics("key", crate::CarrierKind::Streaming, "");
+        assert_eq!(metrics.faults, 1);
+        second.release().unwrap();
+    }
+
+    /// A held pipe serves nothing, so its member is not stable, whether the
+    /// hold came before or after the binding and in whichever direction the
+    /// pipe carries.
+    #[tokio::test(start_paused = true)]
+    async fn a_held_member_is_not_stable() {
+        let (session, _peer, listener) = session().await;
+        for (domain, directions, direction) in [
+            ("held-both", Directions::BOTH, crate::PipeDirection::Bidi),
+            (
+                "held-receive",
+                Directions::RECEIVE,
+                crate::PipeDirection::In,
+            ),
+        ] {
+            let mut options = crate::PipeOptions::new();
+            options.direction = direction;
+            let (near, far) = tokio::io::duplex(64 * 1024);
+            let peer = listener.clone();
+            tokio::spawn(async move {
+                let _ = peer
+                    .handle_pipe(crate::PipeIo::new(far), crate::PipeHint::default())
+                    .await;
+            });
+            let near = crate::PipeIo::new(near).with_carrier(crate::CarrierKind::Streaming);
+            let pipe = session.add_pipe(near, options).await.unwrap();
+            let candidate = crate::control::Candidate::new(
+                domain,
+                crate::CarrierKind::Streaming,
+                crate::CarrierOpener::single(|_| async { unreachable!("nothing is missing") }),
+            )
+            .with_layout(vec![crate::AttachmentSpec::new(
+                directions,
+                crate::PipeOptions::new(),
+            )]);
+            let ctl =
+                SessionController::new(ControllerOptions::new(domain, vec![candidate])).unwrap();
+            let hold = |held| {
+                let update = crate::PipeUpdate {
+                    hold: crate::Change::Set(held),
+                    ..Default::default()
+                };
+                pipe.update(&update).unwrap();
+            };
+            let claims = [MemberClaim::new(domain, [pipe.id()])];
+            let manage = || ctl.manage(&session, SessionTarget::default(), &claims);
+            let handle = manage().unwrap();
+            tokio::time::sleep(Duration::from_secs(60)).await;
+            assert!(feedback_is_stable(&session, pipe.id()), "{domain}");
+            hold(true);
+            assert!(!feedback_is_stable(&session, pipe.id()), "{domain}");
+            handle.release().unwrap();
+            let handle = manage().unwrap();
+            assert!(!feedback_is_stable(&session, pipe.id()), "{domain}");
+            hold(false);
+            assert!(feedback_is_stable(&session, pipe.id()), "{domain}");
+            handle.release().unwrap();
+        }
     }
 
     /// A controller whose candidate has another cache key takes the binding
@@ -5236,11 +5668,15 @@ pub(super) mod owner_tests {
         };
         let first = controller("rekey-takeover-first", "old");
         let old = first
-            .manage(&session, SessionTarget::default(), Some(&"m".into()))
+            .manage(
+                &session,
+                SessionTarget::default(),
+                &[MemberClaim::new("m", [PipeId(0)])],
+            )
             .unwrap();
         let second = controller("rekey-takeover-second", "new");
         let next = second
-            .take_over(&old, SessionTarget::default(), None)
+            .take_over(&old, SessionTarget::default(), &[])
             .unwrap();
         fault_pipe_zero(&session);
         let faults = |key: &str| {
@@ -5270,14 +5706,14 @@ pub(super) mod owner_tests {
                 )
                 .with_cache_key(key)
             };
-            let boot: CandidateId = "boot".into();
+            let boot = [MemberClaim::new("boot", [PipeId(0)])];
             let streaming = crate::CarrierKind::Streaming;
             let old = SessionController::new(ControllerOptions::new(
                 "untouched-current",
                 vec![candidate("key", streaming)],
             ))
             .unwrap()
-            .manage(&session, SessionTarget::default(), Some(&boot))
+            .manage(&session, SessionTarget::default(), &boot)
             .unwrap();
             let before = old.snapshot();
             let split = candidate("key", streaming).with_join_opener(
@@ -5287,19 +5723,15 @@ pub(super) mod owner_tests {
                 ],
                 crate::CarrierOpener::new(|_| std::future::pending::<crate::OpenedCarriers>()),
             );
-            let missing: CandidateId = "missing".into();
-            let rows: Vec<(&str, crate::control::Candidate, Option<&CandidateId>)> = vec![
-                (
-                    "kind",
-                    candidate("key", crate::CarrierKind::Quic),
-                    Some(&boot),
-                ),
-                ("layout", split, Some(&boot)),
-                ("clock", candidate("key", streaming), None),
-                ("unregistered", candidate("key", streaming), Some(&missing)),
-                ("closed", candidate("key", streaming), None),
+            let missing = [MemberClaim::new("missing", [PipeId(0)])];
+            let rows: Vec<(&str, crate::control::Candidate, &[MemberClaim])> = vec![
+                ("kind", candidate("key", crate::CarrierKind::Quic), &boot),
+                ("layout", split, &boot),
+                ("clock", candidate("key", streaming), &[]),
+                ("unregistered", candidate("key", streaming), &missing),
+                ("closed", candidate("key", streaming), &[]),
             ];
-            for (row, candidate, bootstrap) in rows {
+            for (row, candidate, claims) in rows {
                 let mut opts = ControllerOptions::new(row, vec![candidate]);
                 if row == "clock" {
                     opts.clock_domain = ClockDomain::new();
@@ -5314,12 +5746,13 @@ pub(super) mod owner_tests {
                     ..Default::default()
                 };
                 let err = ctl
-                    .take_over(&old, target, bootstrap)
+                    .take_over(&old, target, claims)
                     .err()
                     .unwrap_or_else(|| panic!("{row}: the takeover succeeded"));
                 let expected = match row {
                     "clock" => matches!(err, ControllerError::ClockDomainMismatch),
                     "closed" => matches!(err, ControllerError::Closed),
+                    "unregistered" => matches!(err, ControllerError::NoEligibleCandidate),
                     _ => matches!(err, ControllerError::Invalid(_)),
                 };
                 assert!(expected, "{row}: {err:?}");
@@ -5381,9 +5814,7 @@ pub(super) mod owner_tests {
             opts.cache = Some(cache.clone());
             let ctl = SessionController::new(opts).unwrap();
             session.pipe(PipeId(0)).unwrap().abort().unwrap();
-            let handle = ctl
-                .manage(&session, SessionTarget::default(), None)
-                .unwrap();
+            let handle = ctl.manage(&session, SessionTarget::default(), &[]).unwrap();
             // Cadence 1 s, 2 s, 4 s: four starts within 8 s.
             tokio::time::sleep(Duration::from_secs(8)).await;
             let calls = calls.load(std::sync::atomic::Ordering::Relaxed);
@@ -5699,9 +6130,7 @@ pub(super) mod owner_tests {
             opts.clock_domain = clock;
             let ctl = SessionController::new(opts).unwrap();
             session.pipe(PipeId(0)).unwrap().abort().unwrap();
-            let handle = ctl
-                .manage(&session, SessionTarget::default(), None)
-                .unwrap();
+            let handle = ctl.manage(&session, SessionTarget::default(), &[]).unwrap();
             while !SAMPLING.load(std::sync::atomic::Ordering::SeqCst) {
                 tokio::time::sleep(Duration::from_millis(1)).await;
             }
@@ -5791,7 +6220,7 @@ pub(super) mod owner_tests {
                 .begin_change(one_member(&session, &candidate))
                 .unwrap();
             let result = change
-                .start_member(0, candidate.opener())
+                .start_member(0, candidate.start_opener())
                 .unwrap()
                 .wait()
                 .await;
@@ -5892,7 +6321,7 @@ pub(super) mod owner_tests {
                 });
                 let change = session.membership().begin_change(req).unwrap();
                 let result = change
-                    .start_member(0, candidate.opener())
+                    .start_member(0, candidate.start_opener())
                     .unwrap()
                     .wait()
                     .await;
@@ -5931,7 +6360,7 @@ pub(super) mod owner_tests {
                     observations: Vec::new(),
                 }],
             };
-            let handle = ctl.manage(&session, target, None).unwrap();
+            let handle = ctl.manage(&session, target, &[]).unwrap();
             *lock(&control) = Some(handle.clone());
             let mut view = handle.subscribe();
             view.wait_for(|s| s.blocked == Some(ControllerBlock::Cooling))
@@ -5983,7 +6412,7 @@ pub(super) mod owner_tests {
                     });
                     let change = session.membership().begin_change(req).unwrap();
                     let result = change
-                        .start_member(0, candidate.opener())
+                        .start_member(0, candidate.start_opener())
                         .unwrap()
                         .wait()
                         .await;
@@ -6021,7 +6450,7 @@ pub(super) mod owner_tests {
                         observations: Vec::new(),
                     }],
                 };
-                let handle = ctl.manage(&session, target, None).unwrap();
+                let handle = ctl.manage(&session, target, &[]).unwrap();
                 let mut view = handle.subscribe();
                 let wanted = if expected == 0 {
                     ControllerBlock::NoJoinCapacity
@@ -6090,7 +6519,11 @@ pub(super) mod owner_tests {
                 replace: Vec::new(),
             };
             let handle = controller
-                .manage(&session, target, Some(&"current".into()))
+                .manage(
+                    &session,
+                    target,
+                    &[MemberClaim::new("current", [PipeId(0)])],
+                )
                 .unwrap();
             let mut view = handle.subscribe();
             view.wait_for(|v| v.blocked == Some(ControllerBlock::Capacity))
@@ -6139,7 +6572,7 @@ pub(super) mod owner_tests {
             );
             let batch = session.membership().begin_change(request).unwrap();
             let first = batch
-                .start_member(0, candidate.opener())
+                .start_member(0, candidate.start_opener())
                 .unwrap()
                 .wait()
                 .await;
@@ -6193,7 +6626,7 @@ pub(super) mod owner_tests {
             request.drain.push(old.id);
             let batch = session.membership().begin_change(request).unwrap();
             let added = batch
-                .start_member(0, candidate.opener())
+                .start_member(0, candidate.start_opener())
                 .unwrap()
                 .wait()
                 .await;
@@ -6292,7 +6725,7 @@ pub(super) mod owner_tests {
                     }],
                 }],
             };
-            let handle = controller.manage(&session, target, None).unwrap();
+            let handle = controller.manage(&session, target, &[]).unwrap();
             let mut view = handle.subscribe();
             {
                 let blocked = view
@@ -6407,7 +6840,11 @@ pub(super) mod owner_tests {
                 }],
             };
             let handle = controller
-                .manage(&session, target, Some(&"resident".into()))
+                .manage(
+                    &session,
+                    target,
+                    &[MemberClaim::new("resident", [PipeId(0)])],
+                )
                 .unwrap();
             let mut view = handle.subscribe();
             let confirmed = view
@@ -6545,7 +6982,7 @@ pub(super) mod owner_tests {
                     observations: Vec::new(),
                 }],
             };
-            let handle = ctl.manage(&session, target(1), None).unwrap();
+            let handle = ctl.manage(&session, target(1), &[]).unwrap();
             let mut view = handle.subscribe();
             view.wait_for(|s| s.blocked == Some(ControllerBlock::Stability))
                 .await
@@ -6598,7 +7035,11 @@ pub(super) mod owner_tests {
             options.cache = Some(cache.clone());
             let controller = SessionController::new(options).unwrap();
             let handle = controller
-                .manage(&session, SessionTarget::default(), Some(&"member".into()))
+                .manage(
+                    &session,
+                    SessionTarget::default(),
+                    &[MemberClaim::new("member", [PipeId(0)])],
+                )
                 .unwrap();
             session.command(|state| {
                 let pipe = PipeId(0);
@@ -6702,7 +7143,11 @@ pub(super) mod owner_tests {
                 replace: Vec::new(),
             };
             let handle = controller
-                .manage(&session, target(1, &["member"], 1), Some(&"member".into()))
+                .manage(
+                    &session,
+                    target(1, &["member"], 1),
+                    &[MemberClaim::new("member", [PipeId(0)])],
+                )
                 .unwrap();
             let mut view = handle.subscribe();
             view.wait_for(|s| s.affinity.first().is_some_and(|q| q.anchor.is_some()))
@@ -6784,7 +7229,7 @@ pub(super) mod owner_tests {
                 replace: Vec::new(),
             };
             let handle = controller
-                .manage(&session, target, Some(&"member".into()))
+                .manage(&session, target, &[MemberClaim::new("member", [PipeId(0)])])
                 .unwrap();
             let mut view = handle.subscribe();
             let snapshot = view
@@ -6880,7 +7325,7 @@ pub(super) mod owner_tests {
                 replace: Vec::new(),
             };
             let handle = controller
-                .manage(&session, target, Some(&"x".into()))
+                .manage(&session, target, &[MemberClaim::new("x", [PipeId(0)])])
                 .unwrap();
             let mut view = handle.subscribe();
             view.wait_for(|s| {
@@ -6937,7 +7382,7 @@ pub(super) mod owner_tests {
             ))
             .unwrap();
             let handle = controller
-                .manage(&session, SessionTarget::default(), None)
+                .manage(&session, SessionTarget::default(), &[])
                 .unwrap();
             let capacity = session.shared().lock().capacity();
             let mut view = handle.snapshot();

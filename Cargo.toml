@@ -252,6 +252,10 @@ name = "close_races"
 required-features = ["tokio"]
 
 [[test]]
+name = "controller_claims"
+required-features = ["tokio"]
+
+[[test]]
 name = "controller_group_rotation"
 required-features = ["tokio"]
 

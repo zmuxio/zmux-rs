@@ -631,6 +631,17 @@ impl DatagramPrefix {
         }
     }
 
+    /// Size of the prefix with the widest sequence. The payload sizes an
+    /// application takes as its MTU count it, so that they stay the same as
+    /// the sequence grows.
+    #[must_use]
+    pub(crate) const fn reserved_len(self) -> usize {
+        match self {
+            Self::Opaque => 0,
+            Self::Sequenced { flow, .. } => vlen(varint::MAX) + flow.encoded_len(),
+        }
+    }
+
     /// Writes the prefix before the application payload.
     pub fn encode(self, out: &mut [u8]) -> Result<usize, EncodeError> {
         match self {

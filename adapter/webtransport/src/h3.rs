@@ -10,6 +10,7 @@ use quinn::RecvStream;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use url::{Position, Url};
 use zmux::__private::varint;
+use zmux::adapter::redirect::{self, RedirectError};
 
 pub(super) const CONTROL: u64 = 0x00;
 pub(super) const QPACK_ENCODER: u64 = 0x02;
@@ -331,16 +332,29 @@ pub(super) async fn write_response(
     .await
 }
 
+/// The final response's status; a redirect is a [`RedirectError`].
 pub(super) async fn read_response(recv: &mut RecvStream) -> io::Result<StatusCode> {
     loop {
         let ty = required(read(recv).await?)?;
-        let (mut pseudo, _) = fields(recv, ty).await?;
+        let (mut pseudo, headers) = fields(recv, ty).await?;
         let status = pseudo
             .remove(b":status".as_slice())
             .ok_or_else(|| invalid("missing :status"))?;
         let status = StatusCode::from_bytes(&status).map_err(invalid)?;
         if !pseudo.is_empty() {
             return Err(invalid("unexpected response pseudo-header"));
+        }
+        if redirect::is_redirect(status.as_u16()) {
+            let location = headers
+                .get(http::header::LOCATION)
+                .and_then(|v| v.to_str().ok())
+                .unwrap_or_default();
+            return Err(RedirectError::new(
+                status.as_u16(),
+                location.to_owned(),
+                "not followed over this connection",
+            )
+            .into());
         }
         if !status.is_informational() {
             return Ok(status);

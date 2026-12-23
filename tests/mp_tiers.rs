@@ -803,13 +803,14 @@ fn quiet_sessions_probe_at_the_probe_interval() {
             n.links[&2].a_pings - before[1],
         ]
     };
-    // The 15 s default: about four probes a minute on each pipe, never the
-    // sixty of the busy rule on the less-preferred one.
-    let mut n = two_tiers(|_| {});
+    let every = |s| Some(zmux::Cap::Fixed(Duration::from_secs(s)));
+    // 15 s: about four probes a minute on each pipe, never the sixty of the
+    // busy rule on the less-preferred one.
+    let mut n = two_tiers(|c| c.scheduling.liveness.probe_interval = every(15));
     for pings in quiet_minute(&mut n) {
         assert!((3..=5).contains(&pings), "{pings} probes");
     }
-    let mut n = two_tiers(|c| c.scheduling.liveness.probe_interval = Some(Duration::from_secs(60)));
+    let mut n = two_tiers(|c| c.scheduling.liveness.probe_interval = every(60));
     for pings in quiet_minute(&mut n) {
         assert!((1..=2).contains(&pings), "{pings} probes");
     }
@@ -831,6 +832,7 @@ fn intermittent_traffic_does_not_bring_probes_forward() {
         c.scheduling.scheduler = Scheduler::Affinity;
         c.scheduling.redundancy = zmux::Redundancy::Off;
         c.scheduling.liveness.standby_probe = None;
+        c.scheduling.liveness.probe_interval = Some(zmux::Cap::Fixed(Duration::from_secs(15)));
         c.scheduling.liveness.probe_jitter = 0.25;
     });
     let message = |n: &mut Net| {
@@ -860,12 +862,13 @@ fn huge_timer_settings_never_overflow_the_clock() {
     let huge = Duration::MAX;
     let settings: [&dyn Fn(&mut Config); 4] = [
         &|c| {
-            c.scheduling.liveness.probe_interval = Some(huge);
+            c.scheduling.liveness.probe_interval = Some(zmux::Cap::Fixed(huge));
             c.scheduling.liveness.standby_probe = Some(huge);
         },
         &|c| {
-            c.scheduling.liveness.probe_interval =
-                Some(huge.checked_sub(Duration::from_secs(1)).unwrap());
+            c.scheduling.liveness.probe_interval = Some(zmux::Cap::Fixed(
+                huge.checked_sub(Duration::from_secs(1)).unwrap(),
+            ));
             c.scheduling.liveness.standby_probe =
                 Some(huge.checked_sub(Duration::from_secs(1)).unwrap());
             c.scheduling.liveness.probe_jitter = 0.99;

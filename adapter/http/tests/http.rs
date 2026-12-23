@@ -353,6 +353,7 @@ fn sessions_over_tls_and_a_failed_handshake_is_counted() {
                     conn,
                     "localhost",
                     Options::default(),
+                    &zmux::CarrierInfo::new(),
                 ))
                 .await
                 .unwrap()
@@ -363,9 +364,14 @@ fn sessions_over_tls_and_a_failed_handshake_is_counted() {
                     .await
                     .unwrap()
             } else {
-                let io = zmux_http::dial_http1_over(conn, "localhost", &Options::default())
-                    .await
-                    .unwrap();
+                let io = zmux_http::dial_http1_over(
+                    conn,
+                    "localhost",
+                    &Options::default(),
+                    &zmux::CarrierInfo::new(),
+                )
+                .await
+                .unwrap();
                 Session::start(io, zmux::Role::Client, Config::default())
                     .await
                     .unwrap()

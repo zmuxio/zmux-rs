@@ -89,17 +89,15 @@ async fn origin(config: Config) -> (std::net::SocketAddr, Listener) {
     (addr, listener)
 }
 
-fn connect(
-    addr: &str,
-) -> impl Fn() -> std::pin::Pin<Box<dyn Future<Output = std::io::Result<TcpStream>> + Send>>
-+ Send
-+ Sync
-+ Clone
-+ 'static {
+/// A connection under way and its metadata.
+type Connecting =
+    std::pin::Pin<Box<dyn Future<Output = std::io::Result<(TcpStream, zmux::CarrierInfo)>> + Send>>;
+
+fn connect(addr: &str) -> impl Fn() -> Connecting + Send + Sync + Clone + 'static {
     let addr = addr.to_owned();
     move || {
         let addr = addr.clone();
-        Box::pin(async move { TcpStream::connect(addr).await })
+        Box::pin(async move { Ok((TcpStream::connect(addr).await?, zmux::CarrierInfo::new())) })
     }
 }
 
@@ -303,5 +301,55 @@ fn an_early_websocket_upgrade_is_too_early_and_a_setup_failure() {
         })
         .await
         .unwrap();
+    });
+}
+
+/// Presents the fixture on an encrypted connection only.
+#[derive(Debug)]
+struct EncryptedOnly;
+
+impl zmux::CarrierCredential for EncryptedOnly {
+    fn prefix(&self, info: &zmux::CarrierInfo) -> std::io::Result<Vec<u8>> {
+        FixtureCredential.prefix(info)
+    }
+
+    fn header(&self, info: &zmux::CarrierInfo) -> std::io::Result<(String, String)> {
+        if !info.is_encrypted() {
+            return Err(std::io::ErrorKind::PermissionDenied.into());
+        }
+        FixtureCredential.header(info)
+    }
+}
+
+/// An exchange's credential is given the metadata of the connection its
+/// request goes out on; one it refuses fails the carrier with its error.
+#[test]
+fn an_exchange_credential_has_the_metadata_of_the_connection() {
+    support::run(2, 60, || async {
+        let (addr, _listener) = origin(Config::default()).await;
+        let options = exchange_options().with_credential(Arc::new(EncryptedOnly));
+        let dial = |info: zmux::CarrierInfo| {
+            let connect = move || {
+                let info = info.clone();
+                async move { Ok((TcpStream::connect(addr).await?, info)) }
+            };
+            zmux_http::dial_exchange_with(connect, &addr.to_string(), &options).unwrap()
+        };
+        let pipe = dial(zmux::CarrierInfo::new().with_encrypted());
+        let session = Session::start(pipe, zmux::Role::Client, config())
+            .await
+            .unwrap();
+        works(&session).await;
+        session.close(zmux::VarInt::ZERO, b"").await;
+
+        let mut refused = dial(zmux::CarrierInfo::new());
+        let error = tokio::time::timeout(
+            Duration::from_secs(10),
+            refused.read_handshake(&mut Vec::new()),
+        )
+        .await
+        .unwrap()
+        .unwrap_err();
+        assert_eq!(error.kind(), std::io::ErrorKind::PermissionDenied);
     });
 }

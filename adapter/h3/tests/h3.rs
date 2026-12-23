@@ -473,6 +473,44 @@ async fn closing_listener_ends_only_the_fallback_request_body() {
     h3.stop().await;
 }
 
+/// A redirect of a carrier request is not followed: the carrier fails with
+/// its status and location.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_redirect_is_reported_with_its_location() {
+    let opts = Options::default().with_fallback(Fallback::new(|mut req| async move {
+        let mut resp = http::Response::new(());
+        *resp.status_mut() = http::StatusCode::TEMPORARY_REDIRECT;
+        resp.headers_mut().insert(
+            http::header::LOCATION,
+            http::HeaderValue::from_static("https://other.example/x"),
+        );
+        req.send.send_response(resp).await.unwrap();
+        let _ = req.send.finish().await;
+        // The body is not stopped: the response is what ends the carrier.
+        while let Ok(Some(_)) = req.recv.recv_data().await {}
+    }));
+    let refuse = Admission::new(0, |_, _| AdmissionVerdict::fallback());
+    let h3 = H3::admitted(Config::default(), refuse, &opts);
+    let mut pipe = zmux_h3::dial(&h3.client, h3.addr, h3.uri.clone(), &opts)
+        .await
+        .unwrap();
+    let error = tokio::time::timeout(
+        Duration::from_secs(10),
+        pipe.read_handshake(&mut Vec::new()),
+    )
+    .await
+    .expect("failed in time")
+    .unwrap_err();
+    assert_eq!(error.kind(), std::io::ErrorKind::ConnectionRefused);
+    let redirect: &zmux::adapter::redirect::RedirectError = error
+        .get_ref()
+        .and_then(|e| e.downcast_ref())
+        .unwrap_or_else(|| panic!("not a redirect error: {error}"));
+    assert_eq!(redirect.status, 307);
+    assert_eq!(redirect.location, "https://other.example/x");
+    h3.stop().await;
+}
+
 /// A stalled request whose body stays open is not answered: it ends
 /// without a response once the stall is over.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -1250,6 +1288,77 @@ async fn admission_and_selection_see_the_server_name() {
             vec![expected; 1 + usize::from(admit)]
         );
         session.close(zmux::VarInt::ZERO, b"").await;
+        listener.close();
+        serving.await.unwrap();
+    }
+}
+
+/// `dial` and `candidate` verify the server for the URI's host, an IPv6
+/// address among them, or for the server name of the options, which leaves
+/// the request's authority as the URI has it.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn the_server_name_is_the_uri_host_unless_set() {
+    for (certificate, host, name) in [
+        ("localhost", "localhost", None),
+        ("::1", "[::1]", None),
+        ("inner.test", "front.example", Some("inner.test")),
+        ("::1", "front.example", Some("::1")),
+    ] {
+        let options = Options::default();
+        let (server, client, addr) = net::endpoints_for(&options, certificate, Vec::new());
+        let seen = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let mut limits = ListenerConfig::default();
+        let s = seen.clone();
+        limits.admission = Some(Admission::new(
+            0,
+            move |info: zmux::CarrierInfo, _: &[u8]| {
+                let request = info.request.as_deref().unwrap();
+                let head = request.downcast_ref::<http::request::Parts>().unwrap();
+                let host = head.uri.host().unwrap().to_owned();
+                s.lock().unwrap().push((info.server_name.clone(), host));
+                AdmissionVerdict::accept(0)
+            },
+        ));
+        let listener = Listener::new(Config::default(), limits).unwrap();
+        let serving = tokio::spawn(zmux_h3::serve(listener.clone(), server, options.clone()));
+        let uri: http::Uri = format!("https://{host}:{}/zmux", addr.port())
+            .parse()
+            .unwrap();
+        let mut dialing = options.clone();
+        if let Some(name) = name {
+            // Without it, the certificate is not the host's.
+            assert!(
+                zmux_h3::dial(&client, addr, uri.clone(), &options)
+                    .await
+                    .is_err()
+            );
+            dialing = dialing.with_server_name(name);
+        }
+        let dialed = zmux_h3::dial(&client, addr, uri.clone(), &dialing)
+            .await
+            .unwrap();
+        let opened = zmux_h3::candidate(client, addr, uri, &dialing)
+            .opener()
+            .unwrap()
+            .open(zmux::OpenRequest::bootstrap(
+                zmux::AttemptId(1),
+                std::time::Instant::now() + zmux::DEFAULT_HANDSHAKE_TIMEOUT,
+                None,
+            ))
+            .await
+            .carriers
+            .pop()
+            .unwrap();
+        for pipe in [dialed, opened] {
+            let session = Session::start(pipe, zmux::Role::Client, Config::default())
+                .await
+                .unwrap();
+            listener.accept().await.unwrap();
+            session.close(zmux::VarInt::ZERO, b"").await;
+        }
+        // An IP address is verified but never sent as a server name.
+        let sent = Some(certificate).filter(|c| *c != "::1").map(Arc::from);
+        assert_eq!(*seen.lock().unwrap(), vec![(sent, host.to_owned()); 2]);
         listener.close();
         serving.await.unwrap();
     }

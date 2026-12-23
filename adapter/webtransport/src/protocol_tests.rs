@@ -1,6 +1,6 @@
 use super::*;
 use crate::Options;
-use crate::tests::common::Wt;
+use crate::tests::common::{Wt, adopted_options};
 use std::time::Duration;
 
 #[path = "protocol_host_tests.rs"]
@@ -241,6 +241,41 @@ async fn legacy_connect_is_accepted_and_http_refusals_keep_the_status() {
     .unwrap();
 }
 
+/// A redirect of the session request is not followed: the error carries
+/// its status and location.
+#[tokio::test]
+async fn a_redirect_is_reported_with_its_location() {
+    tokio::time::timeout(Duration::from_secs(5), async {
+        let options = adopted_options(Options::default());
+        let wt = Wt::new(&options);
+        let (client, server) = connected(&wt).await;
+        let (dialed, _request) = tokio::join!(crate::dial_over(client, wt.url, &options), async {
+            let mut request = Request::accept(server).await.unwrap();
+            let fields = [
+                qpack::HeaderField::new(&b":status"[..], &b"307"[..]),
+                qpack::HeaderField::new(&b"location"[..], &b"https://other.example/x"[..]),
+            ];
+            let mut encoded = Vec::new();
+            qpack::encode_stateless(&mut encoded, fields).unwrap();
+            h3::write_frame(&mut request.connect.stream().0, h3::HEADERS, encoded)
+                .await
+                .unwrap();
+            request
+        });
+        let error = dialed.unwrap_err();
+        assert_eq!(error.kind(), io::ErrorKind::ConnectionRefused);
+        let redirect = error
+            .get_ref()
+            .unwrap()
+            .downcast_ref::<zmux::adapter::redirect::RedirectError>()
+            .unwrap();
+        assert_eq!(redirect.status, 307);
+        assert_eq!(redirect.location, "https://other.example/x");
+    })
+    .await
+    .unwrap();
+}
+
 #[tokio::test]
 async fn webtransport_requires_the_quic_datagram_parameter() {
     tokio::time::timeout(Duration::from_secs(5), async {
@@ -301,12 +336,16 @@ async fn connect_validates_origin_and_processes_informational_and_final_response
                 assert_eq!(outcome.unwrap().id(), 0);
             } else {
                 let error = outcome.unwrap_err();
-                let refusal = error
-                    .get_ref()
-                    .unwrap()
-                    .downcast_ref::<ConnectRejected>()
-                    .unwrap();
-                assert_eq!(refusal.status, response);
+                let refusal = error.get_ref().unwrap();
+                if response.is_redirection() {
+                    let redirect = refusal
+                        .downcast_ref::<zmux::adapter::redirect::RedirectError>()
+                        .unwrap();
+                    assert_eq!(redirect.status, response.as_u16());
+                } else {
+                    let refusal = refusal.downcast_ref::<ConnectRejected>().unwrap();
+                    assert_eq!(refusal.status, response);
+                }
             }
             drop(accepted);
         }

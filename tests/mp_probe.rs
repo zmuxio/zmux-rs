@@ -153,7 +153,7 @@ fn probe_settings_are_validated() {
         (ms(1000), true),
     ] {
         let mut c = config(&|_| {});
-        c.scheduling.liveness.probe_interval = k;
+        c.scheduling.liveness.probe_interval = k.map(zmux::Cap::Fixed);
         let r = SessionCore::new(c, Role::Client, None, Instant::now());
         assert_eq!(r.is_ok(), ok, "probe_interval {k:?}");
         let mut c = config(&|_| {});
@@ -221,7 +221,10 @@ fn probe_settings_are_validated() {
 fn probe_waits_lie_within_the_jittered_interval() {
     let k = Duration::from_secs(2);
     let slack = Duration::from_millis(3 * STEP);
-    let mut n = net(&|c| c.scheduling.liveness.probe_interval = Some(k), &|_| {});
+    let mut n = net(
+        &|c| c.scheduling.liveness.probe_interval = Some(zmux::Cap::Fixed(k)),
+        &|_| {},
+    );
     let g = gaps(&ping_times(&mut n, 0, 40_000));
     assert!(g.len() >= 15, "{g:?}");
     for d in &g {
@@ -229,7 +232,7 @@ fn probe_waits_lie_within_the_jittered_interval() {
     }
     let mut n = net(
         &|c| {
-            c.scheduling.liveness.probe_interval = Some(k);
+            c.scheduling.liveness.probe_interval = Some(zmux::Cap::Fixed(k));
             c.scheduling.liveness.probe_jitter = 0.5;
         },
         &|_| {},
@@ -275,7 +278,7 @@ fn pipe_options_override_the_session_settings() {
 fn probes_neither_keep_the_session_alive_nor_follow_keep_alive() {
     let mut n = net(
         &|c| {
-            c.scheduling.liveness.probe_interval = Some(Duration::from_secs(2));
+            c.scheduling.liveness.probe_interval = Some(zmux::Cap::Fixed(Duration::from_secs(2)));
             c.timeouts.max_idle_timeout = Some(Duration::from_secs(10));
         },
         &|c| c.timeouts.max_idle_timeout = Some(Duration::from_secs(10)),
@@ -292,7 +295,7 @@ fn probes_neither_keep_the_session_alive_nor_follow_keep_alive() {
     let keep_alive = |k: Option<Duration>| {
         let mut n = net(
             &|c| {
-                c.scheduling.liveness.probe_interval = k;
+                c.scheduling.liveness.probe_interval = k.map(zmux::Cap::Fixed);
                 c.scheduling.liveness.probe_jitter = 0.3;
                 c.timeouts.max_idle_timeout = Some(Duration::from_secs(60));
                 c.scheduling.liveness.keep_alive_period = Some(Duration::from_secs(3));
@@ -323,7 +326,7 @@ fn probes_neither_keep_the_session_alive_nor_follow_keep_alive() {
 fn jittered_probes_are_answered_on_their_pipe_pair() {
     let mut n = net(
         &|c| {
-            c.scheduling.liveness.probe_interval = Some(Duration::from_secs(1));
+            c.scheduling.liveness.probe_interval = Some(zmux::Cap::Fixed(Duration::from_secs(1)));
             c.scheduling.liveness.probe_jitter = 0.4;
         },
         &|_| {},
@@ -342,7 +345,7 @@ fn jittered_probes_are_answered_on_their_pipe_pair() {
 #[test]
 fn since_last_traffic_counts_traffic_frames_only() {
     let mut n = net(
-        &|c| c.scheduling.liveness.probe_interval = Some(Duration::from_secs(1)),
+        &|c| c.scheduling.liveness.probe_interval = Some(zmux::Cap::Fixed(Duration::from_secs(1))),
         &|_| {},
     );
     let since = |n: &Net, end: usize| {
@@ -404,7 +407,7 @@ impl Shaper for Delay {
 fn probes_are_shaped_and_a_delay_is_no_stall() {
     let mut n = net(
         &|c| {
-            c.scheduling.liveness.probe_interval = Some(Duration::from_secs(1));
+            c.scheduling.liveness.probe_interval = Some(zmux::Cap::Fixed(Duration::from_secs(1)));
             c.scheduling.liveness.suspect_floor = Duration::from_millis(100);
         },
         &|_| {},
@@ -442,7 +445,7 @@ fn the_bootstrap_pipe_draws_its_first_wait_from_the_whole_interval() {
     let first = |j: f64, seed: u64| {
         let mut n = net(
             &|c| {
-                c.scheduling.liveness.probe_interval = Some(k);
+                c.scheduling.liveness.probe_interval = Some(zmux::Cap::Fixed(k));
                 c.scheduling.liveness.probe_jitter = j;
                 c.test_hooks().probe_seed = Some(seed);
             },
@@ -476,7 +479,7 @@ fn probes_reach_the_carrier_within_the_interval_despite_shaping_holds() {
     let k = Duration::from_secs(10);
     let mut n = net(
         &|c| {
-            c.scheduling.liveness.probe_interval = Some(k);
+            c.scheduling.liveness.probe_interval = Some(zmux::Cap::Fixed(k));
         },
         &|_| {},
     );
@@ -522,7 +525,7 @@ fn probes_of_a_pipe_without_plans_keep_the_whole_interval() {
     let k = Duration::from_secs(10);
     let mut n = net(
         &|c| {
-            c.scheduling.liveness.probe_interval = Some(k);
+            c.scheduling.liveness.probe_interval = Some(zmux::Cap::Fixed(k));
             c.scheduling.liveness.probe_jitter = 0.0;
         },
         &|c| c.scheduling.liveness.probe_jitter = 0.0,
@@ -719,7 +722,7 @@ const PING_STORM_LIMIT: u64 = 10;
 fn a_shaping_delay_keeps_acknowledgements_in_time() {
     let mut n = net(
         &|c| {
-            c.scheduling.liveness.probe_interval = Some(Duration::from_secs(15));
+            c.scheduling.liveness.probe_interval = Some(zmux::Cap::Fixed(Duration::from_secs(15)));
         },
         &|_| {},
     );
@@ -756,7 +759,7 @@ fn a_shaping_delay_keeps_acknowledgements_in_time() {
 #[test]
 fn a_long_round_trip_is_learned_despite_suspicion() {
     let mut n = net(
-        &|c| c.scheduling.liveness.probe_interval = Some(Duration::from_secs(15)),
+        &|c| c.scheduling.liveness.probe_interval = Some(zmux::Cap::Fixed(Duration::from_secs(15))),
         &|_| {},
     );
     ping_times(&mut n, 0, 60_000);
@@ -776,4 +779,50 @@ fn a_long_round_trip_is_learned_despite_suspicion() {
         "smoothed RTT {srtt:?} on a 4 s path"
     );
     assert!(n.ends[A].error().is_none() && n.ends[B].error().is_none());
+}
+
+/// Two ends that agree on a long idle timeout leave an idle session alone
+/// for half of it; the default timeout at one end keeps
+/// the probes 15 s apart, as does a pipe without an outbound direction at
+/// the peer.
+#[test]
+fn automatic_probes_leave_a_long_idle_session_alone() {
+    let run = |peer: u64| {
+        let idle = |s| Some(Duration::from_secs(s));
+        let mut n = net(&|c| c.timeouts.max_idle_timeout = idle(480), &|c| {
+            c.timeouts.max_idle_timeout = idle(peer);
+        });
+        let one_way = n
+            .add_pipe_directed(false, true, &PipeOptions::default())
+            .unwrap();
+        // The exchanges of the join.
+        ping_times(&mut n, 0, 4_000);
+        let pings = |n: &Net, id| n.links[&id].a_pings;
+        let (both, out) = (pings(&n, 0), pings(&n, one_way));
+        let mut first = [None; 2];
+        // Probes are no activity: the session ends at its idle timeout.
+        for s in 1..peer - 5 {
+            n.advance(1000);
+            for _ in 0..4 {
+                n.step(usize::MAX);
+            }
+            for (first, more) in first
+                .iter_mut()
+                .zip([pings(&n, 0) > both, pings(&n, one_way) > out])
+            {
+                if more {
+                    first.get_or_insert(s);
+                }
+            }
+        }
+        let errors = [A, B].map(|end| n.ends[end].error().cloned());
+        assert!(matches!(errors, [None, None]), "{peer} s: {errors:?}");
+        first.map(Option::unwrap)
+    };
+    let [both, out] = run(480);
+    assert!((230..=241).contains(&both), "{both}");
+    assert!((10..=16).contains(&out), "{out}");
+    let [both, out] = run(30);
+    assert!((10..=16).contains(&both), "{both}");
+    assert!((10..=16).contains(&out), "{out}");
 }

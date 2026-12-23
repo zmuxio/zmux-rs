@@ -1,18 +1,10 @@
-//! The TLS connection beneath an HTTP connection, when this process
-//! terminates it: a [`TlsConnection`] given as the connection.
+//! The TLS connection beneath a client's request, which a redirect can
+//! replace.
 
-use std::any::Any;
 use std::sync::{Arc, Mutex, PoisonError};
 
 use zmux::PipeIo;
-use zmux_rustls::{TlsBinding, TlsConnection};
-
-/// The binding of `io` when it is a [`TlsConnection`].
-pub(crate) fn binding_of<IO: 'static>(io: &IO) -> Option<TlsBinding> {
-    (io as &dyn Any)
-        .downcast_ref::<TlsConnection>()
-        .map(TlsConnection::binding)
-}
+use zmux_rustls::TlsBinding;
 
 /// The binding of the connection a client's bidirectional request goes out
 /// on; a redirect followed over a new connection replaces it with that

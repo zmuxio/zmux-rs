@@ -254,7 +254,7 @@ fn a_held_pipe_is_probed_while_the_session_is_idle() {
     // Idle probes every 30 s; standby probing off: a held pipe is still
     // probed at the default standby_probe cadence.
     let mut n = two_pipes(|c| {
-        c.scheduling.liveness.probe_interval = Some(Duration::from_secs(30));
+        c.scheduling.liveness.probe_interval = Some(zmux::Cap::Fixed(Duration::from_secs(30)));
         c.scheduling.liveness.standby_probe = None;
     });
     n.hold(A, 2, true).unwrap();

@@ -964,8 +964,10 @@ fn a_cover_reserved_before_a_lengthless_datagram_reduces_later_padding_room() {
         })),
     );
 
-    let mut payload = [7; 60];
-    payload[59] = 0;
+    // Only the widest sequence fills the peer's limit up to the length field.
+    p.a.seed_datagram_sequence(1 << 30);
+    let mut payload = [7; 53];
+    payload[52] = 0;
     let payload = Bytes::copy_from_slice(&payload);
     p.a.try_send_datagram(
         payload.clone(),

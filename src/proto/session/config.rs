@@ -389,9 +389,13 @@ pub struct Liveness {
     pub standby_probe: Option<Duration>,
     /// How long an outbound pipe of a pipe pair stays without an
     /// ack-eliciting byte handed to its carrier before it gets a `PIPE_PING`
-    /// (default [`DEFAULT_PROBE_INTERVAL`], 15 s; `None` turns these idle
-    /// probes off; at least 1 s when on). A longer interval only delays the
-    /// detection of a pipe pair that dies while idle. Off turns off only
+    /// (`None` turns these idle probes off; a fixed value is at least 1 s).
+    /// The default, `Some(Cap::Auto)`, is half the effective idle timeout
+    /// ([`SessionInfo::idle_timeout`](crate::SessionInfo::idle_timeout)),
+    /// at least 1 s, and 15 s without one: 15 s with the default timeout,
+    /// and rarer once both ends agree on a longer one. A longer interval
+    /// only delays the detection of a pipe pair that dies while idle, and
+    /// an epoch change repeats at most 15 s apart. Off turns off only
     /// these probes: the `PIPE_PING` that goes with the answer to the peer's,
     /// the standby probes and the probes of attachments without an outbound
     /// direction at the peer stay, and a pipe pair with them off at both
@@ -400,7 +404,7 @@ pub struct Liveness {
     /// `max_added_delay` are built that much earlier (but not more often than
     /// every second). Pipes whose attachment has no outbound direction at
     /// the peer are always probed, at most every 15 s.
-    pub probe_interval: Option<Duration>,
+    pub probe_interval: Option<Cap<Duration>>,
     /// The probe jitter j (default [`DEFAULT_PROBE_JITTER`], 0.25; at least
     /// 0 and below 1): each wait for an idle probe is drawn once, when it
     /// starts, uniformly from \[k (1 - j), k\] for the probe interval k,
@@ -417,7 +421,7 @@ impl Default for Liveness {
             suspect_floor: DEFAULT_SUSPECT_FLOOR,
             dead_timeout: DeadTimeout::Auto,
             standby_probe: Some(DEFAULT_STANDBY_PROBE),
-            probe_interval: Some(DEFAULT_PROBE_INTERVAL),
+            probe_interval: Some(Cap::Auto),
             probe_jitter: DEFAULT_PROBE_JITTER,
         }
     }
@@ -446,7 +450,13 @@ impl Liveness {
                 self.keep_alive_period,
             ),
             ("scheduling.liveness.standby_probe", self.standby_probe),
-            ("scheduling.liveness.probe_interval", self.probe_interval),
+            (
+                "scheduling.liveness.probe_interval",
+                match self.probe_interval {
+                    Some(Cap::Fixed(d)) => Some(d),
+                    Some(Cap::Auto) | None => None,
+                },
+            ),
         ] {
             if let Some(d) = value
                 && d < Duration::from_secs(1)
@@ -623,9 +633,10 @@ pub const DEFAULT_MIN_BACKOFF: Duration = Duration::from_secs(1);
 /// dial delay.
 pub const DEFAULT_MAX_BACKOFF: Duration = Duration::from_secs(60);
 
-/// The default probe interval of idle pipe pairs
-/// ([`Liveness::probe_interval`]).
-pub const DEFAULT_PROBE_INTERVAL: Duration = Duration::from_secs(15);
+/// The longest probe interval of an attachment without an outbound
+/// direction at the peer, the automatic interval without an idle timeout
+/// and the longest automatic repeat of an epoch change.
+pub(super) const MAX_ONE_WAY_PROBE: Duration = Duration::from_secs(15);
 
 /// The default keep-alive period ([`Liveness::keep_alive_period`]).
 pub const DEFAULT_KEEP_ALIVE_PERIOD: Duration = Duration::from_secs(15);
@@ -659,7 +670,7 @@ pub const DEFAULT_MEMORY_BUDGET: u64 = 1 << 30;
 
 /// A bound or setting of the configuration that is computed unless a
 /// value is given: the window caps and the send buffer maximum (bytes),
-/// the replay window (pipe IDs), the dead timeout and the probation base
+/// the replay window (pipe IDs), the probe interval and the probation base
 /// (durations). [`Cap::Auto`] is the default.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
 pub enum Cap<T = u64> {
@@ -1451,11 +1462,6 @@ impl Config {
     /// The standby probe interval in effect; `None` when off.
     pub(crate) fn standby_probe(&self) -> Option<Duration> {
         self.scheduling.liveness.standby_probe
-    }
-
-    /// The probe interval of idle pipe pairs in effect.
-    pub(crate) fn probe_interval(&self) -> Option<Duration> {
-        self.scheduling.liveness.probe_interval
     }
 
     /// The per-stream datagram entry bound in effect: `None` without one.

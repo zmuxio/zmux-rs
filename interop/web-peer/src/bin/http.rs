@@ -83,7 +83,11 @@ async fn client(kind: &str, addr: &str, key: &[u8]) {
             let pipe = zmux_http::dial_http1_split_with(
                 move || {
                     let address = address.clone();
-                    async move { tls_conn(&address, b"http/1.1").await }
+                    async move {
+                        let conn = tls_conn(&address, b"http/1.1").await?;
+                        let info = conn.info();
+                        Ok((conn, info))
+                    }
                 },
                 addr,
                 &options.with_https(true),
@@ -112,23 +116,21 @@ async fn client(kind: &str, addr: &str, key: &[u8]) {
             Err(e) => Err(e),
         },
         "split2" => match tls_conn(addr, b"h2").await {
-            Ok(tls) => {
-                match Http2Connection::handshake(tls, addr, options.with_https(true)).await {
-                    Ok(h2) => async {
-                        Session::start(
-                            h2.open_split()
-                                .await
-                                .map_err(|e| zmux::ConnectError::Io(Arc::new(e)))?,
-                            zmux::Role::Client,
-                            config,
-                        )
-                        .await
-                    }
+            Ok(tls) => match h2_over(tls, addr, options.with_https(true)).await {
+                Ok(h2) => async {
+                    Session::start(
+                        h2.open_split()
+                            .await
+                            .map_err(|e| zmux::ConnectError::Io(Arc::new(e)))?,
+                        zmux::Role::Client,
+                        config,
+                    )
                     .await
-                    .map_err(std::io::Error::from),
-                    Err(e) => Err(e),
                 }
-            }
+                .await
+                .map_err(std::io::Error::from),
+                Err(e) => Err(e),
+            },
             Err(e) => Err(e),
         },
         other => panic!("unknown kind {other}"),
@@ -188,6 +190,16 @@ async fn tls_conn(addr: &str, alpn: &[u8]) -> std::io::Result<TlsConnection> {
     Ok(TlsConnection::new(tls))
 }
 
+/// HTTP/2 on `conn`, with its metadata.
+async fn h2_over(
+    conn: TlsConnection,
+    authority: &str,
+    options: Options,
+) -> std::io::Result<Http2Connection> {
+    let info = conn.info();
+    Http2Connection::handshake(conn, authority, options, &info).await
+}
+
 /// A WebSocket over an HTTP/2 extended `CONNECT` on a TLS connection of its own.
 async fn ws_h2(addr: &str) -> std::io::Result<zmux::PipeIo> {
     use hyper_util::rt::{TokioExecutor, TokioIo};
@@ -238,7 +250,7 @@ async fn mp_client(kind: &str, addr: &str) {
         None
     } else {
         Some(
-            Http2Connection::handshake(
+            h2_over(
                 tls_conn(addr, b"h2").await.expect("TLS handshake"),
                 addr,
                 https.clone(),
@@ -247,9 +259,13 @@ async fn mp_client(kind: &str, addr: &str) {
             .expect("HTTP/2"),
         )
     };
-    let dial = async || match &h2 {
-        Some(h2) => h2.open_pipe(&zmux::DialRequest::bidi()).await,
-        None => zmux_http::dial_http1_over(tls_conn(addr, b"http/1.1").await?, addr, &https).await,
+    let dial = async || {
+        if let Some(h2) = &h2 {
+            return h2.open_pipe(&zmux::DialRequest::bidi()).await;
+        }
+        let conn = tls_conn(addr, b"http/1.1").await?;
+        let info = conn.info();
+        zmux_http::dial_http1_over(conn, addr, &https, &info).await
     };
     let session = Session::start(dial().await.expect("dial"), zmux::Role::Client, config)
         .await

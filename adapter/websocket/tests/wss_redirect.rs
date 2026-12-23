@@ -240,6 +240,30 @@ async fn redirects_to_another_host_or_port_are_refused() {
     serving.abort();
 }
 
+/// Over a connection of the caller's a redirect is not followed: the error
+/// carries its status and location.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_redirect_over_an_established_connection_is_reported() {
+    let (backend, _listener, serving) = ws_server().await;
+    let (addr, count, front) = front(backend, &[("/old", "/zmux")]).await;
+    let tcp = TcpStream::connect(addr).await.unwrap();
+    let e = zmux_websocket::dial_over(
+        tcp,
+        format!("ws://{addr}/old"),
+        &zmux_websocket::Options::default(),
+        &zmux::CarrierInfo::new(),
+    )
+    .await
+    .unwrap_err();
+    assert_eq!(e.kind(), std::io::ErrorKind::ConnectionRefused);
+    let redirect = redirect_error(&e);
+    assert_eq!(redirect.status, 302);
+    assert_eq!(redirect.location, "/zmux");
+    assert_eq!(count.load(Ordering::SeqCst), 1);
+    front.abort();
+    serving.abort();
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn redirects_stop_at_the_bound() {
     let (backend, _listener, serving) = ws_server().await;
@@ -273,7 +297,7 @@ async fn a_candidate_starts_at_the_redirected_url() {
     let (backend, listener, serving) = ws_server().await;
     let (addr, count, front) = front(backend, &[("/old", "/zmux")]).await;
     let candidate = zmux_websocket::candidate(
-        move || TcpStream::connect(addr),
+        move || async move { Ok((TcpStream::connect(addr).await?, zmux::CarrierInfo::new())) },
         &format!("ws://{addr}/old"),
         &zmux_websocket::Options::default(),
     );
@@ -281,6 +305,7 @@ async fn a_candidate_starts_at_the_redirected_url() {
     for _ in 0..2 {
         let io = candidate
             .opener()
+            .unwrap()
             .open(zmux::OpenRequest::bootstrap(
                 zmux::AttemptId(1),
                 std::time::Instant::now() + zmux::DEFAULT_HANDSHAKE_TIMEOUT,
@@ -314,7 +339,7 @@ async fn a_carrier_mode_caches_the_redirected_url() {
     let mut sessions = Vec::new();
     for index in 0..2 {
         let candidate = zmux_websocket::candidate(
-            move || TcpStream::connect(addr),
+            move || async move { Ok((TcpStream::connect(addr).await?, zmux::CarrierInfo::new())) },
             &format!("ws://{addr}/old"),
             &zmux_websocket::Options::default(),
         )

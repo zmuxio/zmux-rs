@@ -132,7 +132,7 @@ fn tasks_and_threads_end_with_their_sessions() {
             )
             .unwrap();
             let handle = controller
-                .manage(&client, zmux::control::SessionTarget::default(), None)
+                .manage(&client, zmux::control::SessionTarget::default(), &[])
                 .unwrap();
             let mut snapshots = handle.subscribe();
             snapshots.changed().await.unwrap();

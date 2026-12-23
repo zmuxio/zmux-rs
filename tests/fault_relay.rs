@@ -15,8 +15,8 @@ use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, DuplexStream
 use tokio::sync::{Notify, watch};
 use tokio::time::{Instant, sleep_until};
 use zmux::control::{
-    Candidate, CarrierCache, CarrierCacheConfig, ControllerOptions, GroupTarget, MemberQuota,
-    RotationPolicy, SessionControl, SessionController, SessionTarget, TargetCandidate,
+    Candidate, CarrierCache, CarrierCacheConfig, ControllerOptions, GroupTarget, MemberClaim,
+    MemberQuota, RotationPolicy, SessionControl, SessionController, SessionTarget, TargetCandidate,
 };
 use zmux::{
     AttachmentSpec, Backoff, CarrierKind, CarrierOpener, Config, Directions, Listener,
@@ -207,7 +207,7 @@ impl Relay {
                     }],
                     replace: Vec::new(),
                 },
-                None,
+                &[],
             )
             .unwrap()
     }
@@ -289,7 +289,8 @@ const WATCHDOG: Duration = Duration::from_hours(1);
 async fn probes_keep_an_idle_relay_open() {
     tokio::time::timeout(WATCHDOG, async {
         let quiet = |config: &mut Config| {
-            config.scheduling.liveness.probe_interval = Some(Duration::from_hours(1));
+            config.scheduling.liveness.probe_interval =
+                Some(zmux::Cap::Fixed(Duration::from_hours(1)));
             config.scheduling.liveness.probe_jitter = 0.0;
         };
         let listener = Listener::new(config(quiet), ListenerConfig::default()).unwrap();
@@ -438,7 +439,7 @@ async fn a_confirmed_recovery_releases_the_alternates_protocol_reservation() {
             }],
             ..SessionTarget::default()
         };
-        let control = controller.manage(&session, target, None).unwrap();
+        let control = controller.manage(&session, target, &[]).unwrap();
         session.pipe(zmux::PipeId::new(0)).unwrap().abort().unwrap();
         alternate_started.notified().await;
         assert_eq!(session.membership().capacity().reserved_attachments, 2);
@@ -508,7 +509,7 @@ async fn directional_recovery_alternatives_share_the_batch_deadline() {
         ))
         .unwrap();
         let control = controller
-            .manage(&session, SessionTarget::default(), None)
+            .manage(&session, SessionTarget::default(), &[])
             .unwrap();
         session.pipe(zmux::PipeId::new(0)).unwrap().abort().unwrap();
 
@@ -618,7 +619,7 @@ async fn a_blocked_due_start_is_counted_once_across_controller_wakeups() {
             .insert("scheduled".into(), (at + Duration::from_secs(1)).into_std());
         let controller = SessionController::new(options).unwrap();
         let control = controller
-            .manage(&session, SessionTarget::default(), None)
+            .manage(&session, SessionTarget::default(), &[])
             .unwrap();
         session.pipe(zmux::PipeId::new(0)).unwrap().abort().unwrap();
 
@@ -743,7 +744,7 @@ async fn queued_sessions_rotate_before_the_next_ready_pool() {
                     groups: vec![group("p", 2), group("q", 1)],
                     ..SessionTarget::default()
                 },
-                None,
+                &[],
             )
             .unwrap();
         stalled(&a).await;
@@ -755,7 +756,7 @@ async fn queued_sessions_rotate_before_the_next_ready_pool() {
                     groups: vec![group("r", 1)],
                     ..SessionTarget::default()
                 },
-                None,
+                &[],
             )
             .unwrap();
         stalled(&b).await;
@@ -800,7 +801,7 @@ async fn a_single_recovery_candidate_retries_at_the_sampled_cadence() {
         options.cache = Some(CarrierCache::new(cache).unwrap());
         let controller = SessionController::new(options).unwrap();
         let control = controller
-            .manage(&session, SessionTarget::default(), None)
+            .manage(&session, SessionTarget::default(), &[])
             .unwrap();
         session.pipe(zmux::PipeId::new(0)).unwrap().abort().unwrap();
 
@@ -855,7 +856,7 @@ async fn suspended_recovery_deadline(
     options.limits.attempt_timeout = attempt_timeout;
     let controller = SessionController::new(options).unwrap();
     let control = controller
-        .manage(&session, SessionTarget::default(), None)
+        .manage(&session, SessionTarget::default(), &[])
         .unwrap();
     let suspended = Instant::now();
     session.pipe(zmux::PipeId::new(0)).unwrap().abort().unwrap();
@@ -896,7 +897,7 @@ async fn a_managed_ack_stall_preserves_coverage_and_waits_for_actual_opener_fail
     static CADENCE_SAMPLES: AtomicUsize = AtomicUsize::new(0);
     tokio::time::timeout(Duration::from_secs(20), async {
         let config = config(|cfg| {
-            cfg.scheduling.liveness.probe_interval = Some(Duration::from_secs(1));
+            cfg.scheduling.liveness.probe_interval = Some(zmux::Cap::Fixed(Duration::from_secs(1)));
             cfg.scheduling.liveness.probe_jitter = 0.0;
             cfg.test_hooks().probe_seed = Some(1);
         });
@@ -973,7 +974,7 @@ async fn a_managed_ack_stall_preserves_coverage_and_waits_for_actual_opener_fail
                     }],
                     ..SessionTarget::default()
                 },
-                None,
+                &[],
             )
             .unwrap();
         let q = joined_pipe(&session, None).await;
@@ -1053,7 +1054,7 @@ async fn controller_empty_target_keeps_redundant_coverage() {
                     }],
                     ..Default::default()
                 },
-                None,
+                &[],
             )
             .unwrap();
         let mut view = control.subscribe();
@@ -1138,27 +1139,35 @@ async fn controller_bootstrap_attribution_checks_layout_not_key() {
         );
         let ctl = opts("bootstrap-split-rejected", vec![split]);
         assert!(matches!(
-            ctl.manage(&session, SessionTarget::default(), Some(&"first".into())),
+            ctl.manage(
+                &session,
+                SessionTarget::default(),
+                &[MemberClaim::new("first", [zmux::PipeId::new(0)])]
+            ),
             Err(zmux::control::ControllerError::Invalid(_))
         ));
         let ctl = opts("bootstrap-original", vec![candidate("original")]);
         let old = ctl
-            .manage(&session, SessionTarget::default(), Some(&"first".into()))
+            .manage(
+                &session,
+                SessionTarget::default(),
+                &[MemberClaim::new("first", [zmux::PipeId::new(0)])],
+            )
             .unwrap();
         let middle = opts("bootstrap-unknown", Vec::new());
         let old = middle
-            .take_over(&old, SessionTarget::default(), None)
+            .take_over(&old, SessionTarget::default(), &[])
             .unwrap();
         // A new key only steers future decisions: the bootstrap member keeps
         // the key it was bound with, so a takeover under another key is valid.
         let changed = opts("bootstrap-changed", vec![candidate("different")]);
         let old = changed
-            .take_over(&old, SessionTarget::default(), None)
+            .take_over(&old, SessionTarget::default(), &[])
             .unwrap();
         let matching = opts("bootstrap-matching", vec![candidate("original")]);
         assert!(
             matching
-                .take_over(&old, SessionTarget::default(), None)
+                .take_over(&old, SessionTarget::default(), &[])
                 .is_ok()
         );
     })
@@ -1182,9 +1191,7 @@ async fn controller_panicking_opener_finishes_without_waiting_for_deadline() {
         let mut options = ControllerOptions::new("opener-panic", vec![candidate]);
         options.cache = Some(cache.clone());
         let ctl = SessionController::new(options).unwrap();
-        let control = ctl
-            .manage(&session, SessionTarget::default(), None)
-            .unwrap();
+        let control = ctl.manage(&session, SessionTarget::default(), &[]).unwrap();
         session.pipe(zmux::PipeId::new(0)).unwrap().abort().unwrap();
         let mut view = control.subscribe();
         let view = view.wait_for(|s| s.last_attempt.is_some()).await.unwrap();
@@ -1247,9 +1254,7 @@ async fn controller_takeover_settles_before_a_reentrant_sampler_returns() {
         let mut opts = ControllerOptions::new("sampler-predecessor", vec![candidate.clone()]);
         opts.cache = Some(cache.clone());
         let old = SessionController::new(opts).unwrap();
-        let binding = old
-            .manage(&session, SessionTarget::default(), None)
-            .unwrap();
+        let binding = old.manage(&session, SessionTarget::default(), &[]).unwrap();
         session.pipe(zmux::PipeId::new(0)).unwrap().abort().unwrap();
         entered.await.unwrap();
 
@@ -1261,7 +1266,7 @@ async fn controller_takeover_settles_before_a_reentrant_sampler_returns() {
         );
         let next = SessionController::new(opts).unwrap();
         let successor = next
-            .take_over(&binding, SessionTarget::default(), None)
+            .take_over(&binding, SessionTarget::default(), &[])
             .unwrap();
         assert_eq!(session.membership().capacity().reserved_attachments, 0);
 
@@ -1341,9 +1346,7 @@ async fn controller_panicking_sampler_finishes_the_attempt_as_hook_failed() {
         let mut opts = ControllerOptions::new("sampler-panics", vec![candidate]);
         opts.cache = Some(cache.clone());
         let ctl = SessionController::new(opts).unwrap();
-        let ctl = ctl
-            .manage(&session, SessionTarget::default(), None)
-            .unwrap();
+        let ctl = ctl.manage(&session, SessionTarget::default(), &[]).unwrap();
         session.pipe(zmux::PipeId::new(0)).unwrap().abort().unwrap();
         let mut view = ctl.subscribe();
         let view = view.wait_for(|s| s.last_attempt.is_some()).await.unwrap();

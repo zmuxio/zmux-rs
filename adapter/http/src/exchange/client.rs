@@ -2,7 +2,7 @@
 //! state and its requests; the two halves zmux holds share only their
 //! buffers with it.
 
-use crate::client::{BoxIo, request_head};
+use crate::client::{Redial, redial, request_head, tcp};
 
 use std::collections::{BTreeMap, HashMap, VecDeque};
 use std::future::Future;
@@ -22,8 +22,8 @@ use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
 use tokio::sync::{Notify, watch};
 use tokio::task::{AbortHandle, JoinSet};
 use tokio::time::Instant;
-use zmux::PipeIo;
 use zmux::adapter::redirect::{self, RedirectError};
+use zmux::{CarrierCredential, CarrierInfo, PipeIo};
 
 use super::ExchangeOptions;
 use super::wire::{self, BUSY, CarrierId, FIN, GONE, Key, Kind, Outgoing, REQ_FIN, RESPONSE_HEAD};
@@ -45,9 +45,9 @@ pub fn dial_exchange(addr: &str, options: &ExchangeOptions) -> io::Result<PipeIo
 }
 
 /// An exchange carrier whose requests go over HTTP/1.1 connections that
-/// `connect` makes (TCP, TLS whose ALPN chose `http/1.1`, ...), with
-/// `authority` as their `Host` header ([`dial_exchange_split`] with one
-/// endpoint for both directions).
+/// `connect` makes, each with its metadata, with `authority` as their
+/// `Host` header ([`dial_exchange_split`] with one
+/// [`ExchangeEndpoint::new`] for both directions).
 ///
 /// ```no_run
 /// # async fn example(tls: tokio_rustls::TlsConnector,
@@ -58,7 +58,10 @@ pub fn dial_exchange(addr: &str, options: &ExchangeOptions) -> io::Result<PipeIo
 ///         let (tls, name) = (tls.clone(), name.clone());
 ///         async move {
 ///             let tcp = tokio::net::TcpStream::connect("example.com:443").await?;
-///             tls.connect(name, tcp).await
+///             let conn = tls.connect(name, tcp).await?;
+///             let conn = zmux_rustls::TlsConnection::client(conn, "example.com");
+///             let info = conn.info();
+///             Ok((conn, info))
 ///         }
 ///     },
 ///     "example.com",
@@ -80,7 +83,7 @@ pub fn dial_exchange_with<C, F, IO>(
 ) -> io::Result<PipeIo>
 where
     C: Fn() -> F + Send + Sync + 'static,
-    F: Future<Output = io::Result<IO>> + Send + 'static,
+    F: Future<Output = io::Result<(IO, CarrierInfo)>> + Send + 'static,
     IO: AsyncRead + AsyncWrite + Send + Unpin + 'static,
 {
     let e = ExchangeEndpoint::new(connect, authority);
@@ -91,7 +94,7 @@ where
 /// header. Cheap to clone.
 #[derive(Clone)]
 pub struct ExchangeEndpoint {
-    connect: Arc<Connect>,
+    connect: Redial,
     authority: String,
 }
 
@@ -105,18 +108,18 @@ impl std::fmt::Debug for ExchangeEndpoint {
 
 impl ExchangeEndpoint {
     /// Connections that `connect` makes (TCP, TLS whose ALPN chose
-    /// `http/1.1`, ...), with `authority` as their `Host` header.
+    /// `http/1.1`, ...), each with its metadata, with `authority` as their
+    /// `Host` header. [`ExchangeOptions::credential`] is given the metadata
+    /// of the connection its header goes out on, as with
+    /// [`crate::dial_http1_carrier_over`].
     pub fn new<C, F, IO>(connect: C, authority: &str) -> Self
     where
         C: Fn() -> F + Send + Sync + 'static,
-        F: Future<Output = io::Result<IO>> + Send + 'static,
+        F: Future<Output = io::Result<(IO, CarrierInfo)>> + Send + 'static,
         IO: AsyncRead + AsyncWrite + Send + Unpin + 'static,
     {
         Self {
-            connect: Arc::new(Box::new(move || {
-                let f = connect();
-                Box::pin(async move { f.await.map(|io| Box::new(io) as BoxIo) })
-            })),
+            connect: redial(Arc::new(connect)),
             authority: authority.to_owned(),
         }
     }
@@ -125,18 +128,8 @@ impl ExchangeEndpoint {
     /// header).
     #[must_use]
     pub fn tcp(addr: &str) -> Self {
-        let target = addr.to_owned();
-        Self::new(
-            move || {
-                let target = target.clone();
-                async move {
-                    let tcp = zmux::__private::connect_tcp(target).await?;
-                    let _ = tcp.set_nodelay(true);
-                    Ok(tcp)
-                }
-            },
-            addr,
-        )
+        let target: Arc<str> = addr.into();
+        Self::new(move || tcp(target.clone()), addr)
     }
 }
 
@@ -180,10 +173,17 @@ pub fn dial_exchange_split(
     let o = options;
     let (alive, _) = watch::channel(());
     let alive = Arc::new(alive);
+    let credential = o.credential.clone().map(|credential| {
+        Arc::new(Creation {
+            credential,
+            created: AtomicBool::new(false),
+        })
+    });
     let http = |e: ExchangeEndpoint, most: usize| {
         Arc::new(Http {
             connect: e.connect,
             authority: e.authority,
+            credential: credential.clone(),
             idle: Mutex::new(Vec::new()),
             most_idle: most.max(1),
             alive: alive.clone(),
@@ -193,25 +193,7 @@ pub fn dial_exchange_split(
     let down_http = http(down, o.down_requests);
     let mut token = [0u8; 8];
     zmux::__private::seal::fill_random(&mut token).map_err(io::Error::other)?;
-    let credential = o
-        .credential
-        .as_ref()
-        .map(|c| {
-            let info = zmux::CarrierInfo::new().with_stage(zmux::AdmissionStage::Head);
-            let (name, value) = c.header(&info)?;
-            Ok::<_, io::Error>(CreationHeader {
-                name: name
-                    .parse()
-                    .map_err(|e| io::Error::new(io::ErrorKind::InvalidInput, e))?,
-                value: value
-                    .parse()
-                    .map_err(|e| io::Error::new(io::ErrorKind::InvalidInput, e))?,
-                created: AtomicBool::new(false),
-            })
-        })
-        .transpose()?;
     let ctx = Arc::new(Ctx {
-        credential,
         key: Key::new(psk, &cid),
         cid,
         instance: hex(&token),
@@ -282,6 +264,8 @@ struct HalfState {
     aborted: bool,
     /// The carrier failed.
     failed: bool,
+    /// Why, when it is known: the error of the next read.
+    error: Option<io::Error>,
 }
 
 impl HalfState {
@@ -312,10 +296,9 @@ impl AsyncRead for Reader {
         let mut st = self.0.lock();
         if st.down.is_empty() {
             if st.failed {
-                return Poll::Ready(Err(io::Error::new(
-                    io::ErrorKind::ConnectionReset,
-                    "exchange carrier failed",
-                )));
+                return Poll::Ready(Err(st.error.take().unwrap_or_else(|| {
+                    io::Error::new(io::ErrorKind::ConnectionReset, "exchange carrier failed")
+                })));
             }
             if st.down_eof {
                 return Poll::Ready(Ok(()));
@@ -411,15 +394,71 @@ impl Drop for Writer {
 
 // ---- HTTP ------------------------------------------------------------------------------
 
-type Connect =
-    Box<dyn Fn() -> Pin<Box<dyn Future<Output = io::Result<BoxIo>> + Send>> + Send + Sync>;
+/// The credential of the requests that create the carrier. UP and DOWN race
+/// to: either may present it until a verified response proves the carrier
+/// exists.
+struct Creation {
+    credential: Arc<dyn CarrierCredential>,
+    created: AtomicBool,
+}
+
+type HeaderField = (header::HeaderName, header::HeaderValue);
+
+impl Creation {
+    /// The credential's header field on a connection with metadata `info`.
+    fn header(&self, info: &CarrierInfo) -> io::Result<HeaderField> {
+        let invalid = |e: http::Error| io::Error::new(io::ErrorKind::InvalidInput, e);
+        let info = info.clone().with_stage(zmux::AdmissionStage::Head);
+        let (name, value) = self.credential.header(&info)?;
+        Ok((
+            name.parse()
+                .map_err(|e: header::InvalidHeaderName| invalid(e.into()))?,
+            value
+                .parse()
+                .map_err(|e: header::InvalidHeaderValue| invalid(e.into()))?,
+        ))
+    }
+}
+
+/// A connection ready for a request, with the credential's header field for
+/// it when it was made before the carrier was known to exist.
+struct Connection {
+    sender: http1::SendRequest<PipeBody>,
+    credential: Option<HeaderField>,
+}
+
+/// Why a request has no response.
+enum SendError {
+    /// The attempt failed: the request is repeated.
+    Attempt,
+    /// The carrier fails: a redirect it must not follow, a credential that
+    /// cannot be presented, or a response over the local limit.
+    Carrier(io::Error),
+}
+
+impl From<RedirectError> for SendError {
+    fn from(e: RedirectError) -> Self {
+        Self::Carrier(e.into())
+    }
+}
+
+impl From<io::Error> for SendError {
+    fn from(e: io::Error) -> Self {
+        if e.kind() == io::ErrorKind::InvalidData {
+            Self::Carrier(e)
+        } else {
+            Self::Attempt
+        }
+    }
+}
 
 /// The carrier's HTTP/1.1 connections: made on demand, kept open while
 /// idle for the next requests.
 struct Http {
-    connect: Arc<Connect>,
+    connect: Redial,
     authority: String,
-    idle: Mutex<Vec<http1::SendRequest<PipeBody>>>,
+    credential: Option<Arc<Creation>>,
+    idle: Mutex<Vec<Connection>>,
     most_idle: usize,
     /// Dropped with the carrier: its connections close.
     alive: Arc<watch::Sender<()>>,
@@ -438,14 +477,13 @@ impl Http {
         limit: usize,
         https: bool,
         max: usize,
-        credential: Option<&CreationHeader>,
-    ) -> io::Result<Bytes> {
+    ) -> Result<Bytes, SendError> {
         let scheme = if https { "https" } else { "http" };
         let mut url = format!("{scheme}://{}{target}", self.authority);
         let mut path = target.to_owned();
         let mut hops = 0;
         loop {
-            let mut sender = self.sender().await?;
+            let mut conn = self.connection().await?;
             let mut req = request_head(
                 Method::POST,
                 http::Version::HTTP_11,
@@ -455,13 +493,19 @@ impl Http {
             )
             .header(header::CACHE_CONTROL, "no-store")
             .header(header::CONTENT_TYPE, "application/octet-stream");
-            if let Some(h) = credential.filter(|h| !h.created.load(Ordering::Relaxed)) {
-                req = req.header(&h.name, &h.value);
+            if self.creating().is_some()
+                && let Some((name, value)) = &conn.credential
+            {
+                req = req.header(name, value);
             }
             let req = req
                 .body(PipeBody::fixed(body.clone()))
                 .map_err(|e| io::Error::new(io::ErrorKind::InvalidInput, e))?;
-            let resp = sender.send_request(req).await.map_err(io::Error::other)?;
+            let resp = conn
+                .sender
+                .send_request(req)
+                .await
+                .map_err(io::Error::other)?;
             let status = resp.status().as_u16();
             if redirect::is_redirect(status) {
                 let location = resp
@@ -488,41 +532,52 @@ impl Http {
                 continue;
             }
             if resp.status() != StatusCode::OK {
-                return Err(io::Error::other(format!(
-                    "the server answered {}",
-                    resp.status()
-                )));
+                return Err(
+                    io::Error::other(format!("the server answered {}", resp.status())).into(),
+                );
             }
             let body = collect(resp.into_body(), limit).await?.map_err(|_| {
                 io::Error::new(io::ErrorKind::InvalidData, "response over the limit")
             })?;
-            if !sender.is_closed() {
+            if !conn.sender.is_closed() {
                 let mut idle = self.idle.lock().unwrap_or_else(PoisonError::into_inner);
                 if idle.len() < self.most_idle {
-                    idle.push(sender);
+                    idle.push(conn);
                 }
             }
             return Ok(body);
         }
     }
 
+    /// The credential while the carrier is not known to exist.
+    fn creating(&self) -> Option<&Creation> {
+        self.credential
+            .as_deref()
+            .filter(|c| !c.created.load(Ordering::Relaxed))
+    }
+
     /// An idle connection that is ready, or a new one.
-    async fn sender(&self) -> io::Result<http1::SendRequest<PipeBody>> {
+    async fn connection(&self) -> Result<Connection, SendError> {
         loop {
-            let s = self
+            let conn = self
                 .idle
                 .lock()
                 .unwrap_or_else(PoisonError::into_inner)
                 .pop();
-            let Some(mut s) = s else {
+            let Some(mut conn) = conn else {
                 break;
             };
-            if !s.is_closed() && s.ready().await.is_ok() {
-                return Ok(s);
+            if !conn.sender.is_closed() && conn.sender.ready().await.is_ok() {
+                return Ok(conn);
             }
         }
-        let io = (self.connect)().await?;
-        let (sender, conn) = http1::handshake::<_, PipeBody>(TokioIo::new(io))
+        let made = (self.connect)().await?;
+        let credential = self
+            .creating()
+            .map(|c| c.header(&made.info))
+            .transpose()
+            .map_err(SendError::Carrier)?;
+        let (sender, conn) = http1::handshake::<_, PipeBody>(TokioIo::new(made.io))
             .await
             .map_err(io::Error::other)?;
         let mut alive = self.alive.subscribe();
@@ -532,23 +587,14 @@ impl Http {
                 _ = alive.changed() => {}
             }
         });
-        Ok(sender)
+        Ok(Connection { sender, credential })
     }
 }
 
 // ---- the driver ------------------------------------------------------------------------
 
-/// UP and DOWN race to create the carrier. Either may present its single
-/// credential until a verified response proves the carrier already exists.
-struct CreationHeader {
-    name: header::HeaderName,
-    value: header::HeaderValue,
-    created: AtomicBool,
-}
-
 /// What every request of the carrier uses.
 struct Ctx {
-    credential: Option<CreationHeader>,
     cid: CarrierId,
     /// The carrier's `{instance}` token.
     instance: String,
@@ -565,6 +611,8 @@ enum Outcome {
     NoResult,
     /// A verified response that fails the carrier.
     Invalid,
+    /// The carrier fails with this error.
+    Failed(io::Error),
 }
 
 /// One attempt of a request, after `delay`.
@@ -607,28 +655,13 @@ async fn attempt(
     };
     let sent = tokio::time::timeout(
         bound,
-        http.send(
-            &target,
-            body,
-            limit,
-            o.https,
-            o.max_redirects,
-            ctx.credential.as_ref(),
-        ),
+        http.send(&target, body, limit, o.https, o.max_redirects),
     )
     .await;
     let body = match sent {
         Ok(Ok(body)) => body,
-        // Over the local limit: a configuration error, never retried.
-        Ok(Err(e)) if e.kind() == io::ErrorKind::InvalidData => return Outcome::Invalid,
-        // A redirect the carrier must not follow fails it.
-        Ok(Err(e))
-            if e.get_ref()
-                .is_some_and(<dyn std::error::Error + Send + Sync>::is::<RedirectError>) =>
-        {
-            return Outcome::Invalid;
-        }
-        _ => return Outcome::NoResult,
+        Ok(Err(SendError::Carrier(e))) => return Outcome::Failed(e),
+        Ok(Err(SendError::Attempt)) | Err(_) => return Outcome::NoResult,
     };
     let Some(resp) = wire::decode_body(o.encoding, body).and_then(wire::Response::parse) else {
         return Outcome::NoResult;
@@ -640,9 +673,9 @@ async fn attempt(
         return Outcome::Invalid;
     }
     if resp.flags & (BUSY | GONE) == 0
-        && let Some(h) = &ctx.credential
+        && let Some(c) = &http.credential
     {
-        h.created.store(true, Ordering::Relaxed);
+        c.created.store(true, Ordering::Relaxed);
     }
     Outcome::Answer(resp.flags, resp.data)
 }
@@ -879,6 +912,10 @@ impl Driver {
     fn result(&mut self, kind: Kind, seq: u64, outcome: Outcome) -> Option<End> {
         let (flags, data) = match outcome {
             Outcome::Invalid => return Some(End::Failed { close: true }),
+            Outcome::Failed(e) => {
+                self.halves.lock().error = Some(e);
+                return Some(End::Failed { close: true });
+            }
             Outcome::NoResult => return self.repeat(kind, seq, false),
             Outcome::Answer(flags, data) => (flags, data),
         };

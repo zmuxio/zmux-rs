@@ -2401,7 +2401,7 @@ impl SessionCore {
     // ---- datagrams ---------------------------------------------------------------
 
     /// The largest session datagram payload the peer accepts, accounting for
-    /// the next sequence's encoded width and the session Flow when applicable.
+    /// the widest sequence and the session Flow when applicable.
     pub fn max_datagram_payload(&self) -> Option<usize> {
         self.datagram_payload_limit(self.max_datagram_frame()?, None)
     }
@@ -2414,7 +2414,7 @@ impl SessionCore {
     }
 
     fn datagram_payload_limit(&self, frame: usize, flow: Option<(u64, u64)>) -> Option<usize> {
-        frame.checked_sub(1 + self.next_datagram_prefix(flow)?.encoded_len())
+        frame.checked_sub(1 + self.next_datagram_prefix(flow)?.reserved_len())
     }
 
     /// The largest DATAGRAM frame this endpoint may send: the peer's

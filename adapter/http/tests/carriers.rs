@@ -238,7 +238,7 @@ fn a_split_carrier_joins() {
                                 async move {
                                     let tcp = TcpStream::connect(a).await?;
                                     tcp.set_nodelay(true)?;
-                                    Ok(tcp)
+                                    Ok((tcp, zmux::CarrierInfo::new()))
                                 }
                             },
                             &addr,
@@ -256,7 +256,7 @@ fn a_split_carrier_joins() {
                     });
                     let change = client.membership().begin_change(request).unwrap();
                     let result = change
-                        .start_member(0, candidate.opener())
+                        .start_member(0, candidate.opener().unwrap())
                         .unwrap()
                         .wait()
                         .await;

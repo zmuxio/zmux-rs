@@ -1447,6 +1447,8 @@ impl<D: Driver> State<D> {
                     held,
                     held_by,
                 } => {
+                    let at = self.now();
+                    self.pipe_end(pipe).report_hold(pipe, held, at);
                     // A wait for the hold to settle ends with its release.
                     self.waiters.wake_list(List::Pipes, &mut self.wakes);
                     self.app_event(AppEvent::PipeHold {
@@ -2719,6 +2721,7 @@ impl<D: Driver> Session<D> {
             id: st.session_id(),
             clock_domain: core.config().runtime.clock_domain.clone(),
             rtt: core.rtt(),
+            idle_timeout: core.idle_timeout(),
             goaway: st.goaway,
             is_established: core.was_established(),
             suspended: core.state() == CoreState::Suspended,
@@ -2806,19 +2809,13 @@ impl<D: Driver> Session<D> {
         &self.conn.0
     }
 
-    pub(super) fn assign_bootstrap(&self, candidate: crate::CandidateId, attempts: u64) {
+    /// Numbers the session's attempts after those that established it.
+    pub(super) fn seed_attempts(&self, attempts: u64) {
         self.command(|st| {
             st.control
                 .get_or_insert_default()
                 .changes
                 .seed_attempts(attempts);
-            st.core.assign_member(
-                PipeId(0),
-                crate::MemberId(1),
-                Some(candidate),
-                crate::Directions::BOTH,
-                1,
-            );
         });
     }
 

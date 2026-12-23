@@ -388,6 +388,8 @@ impl Runner {
         if let Some(m) = cfg.max_pipes {
             config.multipath.steady_attachments = m;
         }
+        // Idle pairs are probed every 15 s, whatever the idle timeout.
+        config.scheduling.liveness.probe_interval = Some(zmux::Cap::Fixed(Duration::from_secs(15)));
         // The test-mode sender : the ETA choice,
         // no probation, no redundant copies, standby pipes probed at 15 s.
         match cfg.sender.as_deref() {

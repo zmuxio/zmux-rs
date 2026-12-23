@@ -180,12 +180,11 @@ pub use config::{
     DEFAULT_DATAGRAM_STREAM_QUEUE, DEFAULT_HANDSHAKE_TIMEOUT, DEFAULT_JOIN_TIMEOUT,
     DEFAULT_KEEP_ALIVE_PERIOD, DEFAULT_LATENCY_BUDGET, DEFAULT_MAX_BACKOFF,
     DEFAULT_MAX_IDLE_TIMEOUT, DEFAULT_MEMORY_BUDGET, DEFAULT_MIN_BACKOFF, DEFAULT_OVERFLOW_DELAY,
-    DEFAULT_PROBE_INTERVAL, DEFAULT_PROBE_JITTER, DEFAULT_STANDBY_PROBE, DEFAULT_SUSPECT_FLOOR,
-    DatagramConfig, DeadTimeout, EarlyData, HooksConfig, Inherit, JoinSecret, Liveness, LogFn,
-    LogLevel, Logger, MAX_STREAM_CREDIT, MultipathConfig, PipeAuth, Redial, RedialAttempt,
-    RedialCause, RedialOutcome, RedialResult, Redundancy, RuntimeConfig, STREAM_WINDOW_FLOOR,
-    SchedulingConfig, SecurityConfig, ShapingConfig, TimeoutsConfig, UniCredit, WindowIncrease,
-    WindowsConfig,
+    DEFAULT_PROBE_JITTER, DEFAULT_STANDBY_PROBE, DEFAULT_SUSPECT_FLOOR, DatagramConfig,
+    DeadTimeout, EarlyData, HooksConfig, Inherit, JoinSecret, Liveness, LogFn, LogLevel, Logger,
+    MAX_STREAM_CREDIT, MultipathConfig, PipeAuth, Redial, RedialAttempt, RedialCause,
+    RedialOutcome, RedialResult, Redundancy, RuntimeConfig, STREAM_WINDOW_FLOOR, SchedulingConfig,
+    SecurityConfig, ShapingConfig, TimeoutsConfig, UniCredit, WindowIncrease, WindowsConfig,
 };
 pub(crate) use config::{Period, STAGED_UNI_STREAMS};
 pub(crate) use datagram::PacketRepresentation;
@@ -3658,9 +3657,10 @@ impl SessionCore {
         }
     }
 
-    /// The effective idle timeout, once established.
-    fn idle_timeout(&self) -> Option<Duration> {
-        let peer = self.peer_tp.as_ref()?.max_idle_timeout;
+    /// The effective idle timeout: the smaller of the two ends', this end's
+    /// own before the peer's is known; `None` when neither end has one.
+    pub fn idle_timeout(&self) -> Option<Duration> {
+        let peer = self.peer_tp.as_ref().and_then(|tp| tp.max_idle_timeout);
         [self.local_tp().max_idle_timeout, peer]
             .into_iter()
             .flatten()

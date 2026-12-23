@@ -1172,6 +1172,194 @@ async fn a_detached_websocket_is_served_after_the_fallback() {
     serving.await.unwrap();
 }
 
+/// Opens the bootstrap carrier of `candidate`.
+async fn open(candidate: &zmux::control::Candidate) -> std::io::Result<zmux::PipeIo> {
+    let mut opened = candidate
+        .opener()
+        .unwrap()
+        .open(zmux::OpenRequest::bootstrap(
+            zmux::AttemptId(1),
+            std::time::Instant::now() + zmux::DEFAULT_HANDSHAKE_TIMEOUT,
+            None,
+        ))
+        .await;
+    match opened.carriers.pop() {
+        Some(io) => Ok(io),
+        None => Err(std::io::Error::other(format!("{opened:?}"))),
+    }
+}
+
+/// Duplicates of sockets a test keeps open.
+type Held = std::sync::Arc<std::sync::Mutex<Vec<std::net::TcpStream>>>;
+
+async fn tls_connect(
+    connector: tokio_rustls::TlsConnector,
+    addr: std::net::SocketAddr,
+    held: Option<Held>,
+) -> std::io::Result<tokio_rustls::client::TlsStream<TcpStream>> {
+    let mut tcp = TcpStream::connect(addr).await?;
+    if let Some(held) = held {
+        let socket = tcp.into_std()?;
+        held.lock().unwrap().push(socket.try_clone()?);
+        tcp = TcpStream::from_std(socket)?;
+    }
+    let name = rustls::pki_types::ServerName::try_from("localhost").unwrap();
+    connector.connect(name, tcp).await
+}
+
+/// A candidate over TLS to `addr`: over a `TlsConnection` with its metadata
+/// when `shared`, else over the tokio-rustls stream declared encrypted.
+fn tls_candidate(
+    connector: tokio_rustls::TlsConnector,
+    addr: std::net::SocketAddr,
+    shared: bool,
+    held: Option<Held>,
+    url: &str,
+    options: &zmux_websocket::Options,
+) -> zmux::control::Candidate {
+    if shared {
+        let connect = move || {
+            let tls = tls_connect(connector.clone(), addr, held.clone());
+            async move {
+                let conn = zmux_rustls::TlsConnection::client(tls.await?, "localhost");
+                let info = conn.info();
+                Ok((conn, info))
+            }
+        };
+        zmux_websocket::candidate(connect, url, options)
+    } else {
+        let connect = move || {
+            let tls = tls_connect(connector.clone(), addr, held.clone());
+            async move { Ok((tls.await?, zmux::CarrierInfo::new().with_encrypted())) }
+        };
+        zmux_websocket::candidate(connect, url, options)
+    }
+}
+
+/// A candidate's credential is given the metadata `connect` declares for
+/// each connection: a bearer ticket is presented on a stream declared
+/// encrypted, a bound one with that connection's exporter, and neither on a
+/// connection declared plain. Over a `TlsConnection` the carrier has its
+/// exporter.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_candidate_declares_each_connection() {
+    use std::sync::Arc;
+    for binding in [zmux::PrefixBinding::Encrypted, zmux::PrefixBinding::Bound] {
+        let bound = binding == zmux::PrefixBinding::Bound;
+        let (acceptor, connector) = tls_pair();
+        let (auth, verifier) = ticket::fixture(binding);
+        let mut limits = ListenerConfig::default();
+        limits.admission = Some(zmux::Admission::prefix_auth(
+            verifier,
+            zmux::PrefixRejection::Fallback,
+        ));
+        let listener = Listener::new(Config::default(), limits).unwrap();
+        let tcp = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = tcp.local_addr().unwrap();
+        let options = zmux_websocket::Options::default();
+        let serving = tokio::spawn(zmux_websocket::serve_tls(
+            listener.clone(),
+            tcp,
+            acceptor,
+            options.clone(),
+        ));
+        let options = options.with_credential(Arc::new(auth));
+        let url = format!("wss://localhost:{}/zmux", addr.port());
+        let undeclared = zmux_websocket::candidate(
+            {
+                let connector = connector.clone();
+                move || {
+                    let tls = tls_connect(connector.clone(), addr, None);
+                    async move { Ok((tls.await?, zmux::CarrierInfo::new())) }
+                }
+            },
+            &url,
+            &options,
+        );
+        assert!(open(&undeclared).await.is_err());
+        let candidate = tls_candidate(connector, addr, bound, None, &url, &options);
+        // Twice: each connection has its own binding.
+        for _ in 0..2 {
+            let io = open(&candidate).await.unwrap();
+            assert_eq!(io.terminated_tls().is_some(), bound);
+            assert_eq!(io.bound_exporter().is_some(), bound);
+            let client = Session::start(io, zmux::Role::Client, Config::default())
+                .await
+                .unwrap();
+            let server = listener.accept().await.unwrap();
+            assert_eq!(
+                server.security().bound_prefix_principal(),
+                bound.then_some(ticket::ID)
+            );
+            round_trip(&client, &server).await;
+            client.close(zmux::VarInt::ZERO, b"").await;
+        }
+        listener.close();
+        serving.await.unwrap();
+    }
+}
+
+/// A pipe that zmux fails over TLS is aborted at the TCP socket beneath the
+/// stream that `connect` gave: its shutdown reaches the peer though another
+/// handle keeps the socket open.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_failed_pipe_over_tls_shuts_its_socket_down() {
+    for shared in [false, true] {
+        let (acceptor, connector) = tls_pair();
+        let mut config = Config::default();
+        config.multipath.pipe_auth = zmux::PipeAuth {
+            psk: Some(zmux::JoinSecret::new(vec![7u8; 32])),
+            end_to_end: true,
+            ..Default::default()
+        };
+        config.multipath.steady_attachments = 8;
+        let listener = Listener::new(config.clone(), ListenerConfig::default()).unwrap();
+        let tcp = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let backend = tcp.local_addr().unwrap();
+        let options = zmux_websocket::Options::default();
+        let serving = tokio::spawn(zmux_websocket::serve_tls(
+            listener.clone(),
+            tcp,
+            acceptor,
+            options.clone(),
+        ));
+        // Ends once the client's direction ended; the server's end is not
+        // passed on.
+        let front = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = front.local_addr().unwrap();
+        let relay = tokio::spawn(async move {
+            let (client, _) = front.accept().await.unwrap();
+            let server = TcpStream::connect(backend).await.unwrap();
+            let (mut client_read, mut client_write) = client.into_split();
+            let (mut server_read, mut server_write) = server.into_split();
+            let down = tokio::spawn(async move {
+                let _ = tokio::io::copy(&mut server_read, &mut client_write).await;
+                std::future::pending::<()>().await;
+                drop(client_write);
+            });
+            let _ = tokio::io::copy(&mut client_read, &mut server_write).await;
+            down.abort();
+        });
+        let url = format!("wss://localhost:{}/zmux", addr.port());
+        let held = Held::default();
+        let candidate = tls_candidate(connector, addr, shared, Some(held.clone()), &url, &options);
+        let io = open(&candidate).await.unwrap();
+        let client = Session::start(io, zmux::Role::Client, config)
+            .await
+            .unwrap();
+        let server = listener.accept().await.unwrap();
+        round_trip(&client, &server).await;
+        client.pipe(zmux::PipeId::new(0)).unwrap().abort().unwrap();
+        tokio::time::timeout(Duration::from_secs(10), relay)
+            .await
+            .expect("shut down")
+            .unwrap();
+        drop(held);
+        listener.close();
+        serving.abort();
+    }
+}
+
 /// A request refused before its upgrade over TLS reaches the fallback as a
 /// carrier with the capabilities of an accepted one: the terminated TLS
 /// and, the connection bound, its exporter.

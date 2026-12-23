@@ -203,12 +203,22 @@ impl PipeOutcome {
         }
     }
 
+    /// Reports the pipe's later transitions to `observer`, which starts with
+    /// the pipe's state now.
     pub(super) fn watch_faults(&self, observer: &Arc<super::choice::MemberFaults>) {
         let mut journal = self.fault.lock().unwrap_or_else(PoisonError::into_inner);
-        let journal = journal.get_or_insert_default();
-        journal.observer = Some(Arc::downgrade(observer));
-        if let Some(fault) = journal.latest.as_deref() {
-            observer.observe(fault);
+        journal.get_or_insert_default().observer = Some(Arc::downgrade(observer));
+    }
+
+    /// Reports that the pipe is held or no longer held.
+    pub(super) fn report_hold(&self, pipe: crate::PipeId, held: bool, at: std::time::Instant) {
+        let journal = self.fault.lock().unwrap_or_else(PoisonError::into_inner);
+        if let Some(observer) = journal
+            .as_ref()
+            .and_then(|j| j.observer.as_ref())
+            .and_then(std::sync::Weak::upgrade)
+        {
+            observer.observe_hold(pipe, held, at);
         }
     }
 

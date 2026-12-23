@@ -174,7 +174,7 @@ async fn replacement_is_a_replace_attempt() {
                         observations: Vec::new(),
                     }],
                 ),
-                None,
+                &[],
             )
             .unwrap();
         assert_eq!(
@@ -271,7 +271,7 @@ async fn half_drop_stale_retirement_replans_before_settle() {
                     observations: Vec::new(),
                 }],
             ),
-            None,
+            &[],
         )
         .unwrap();
     let mut snapshots = control.subscribe();

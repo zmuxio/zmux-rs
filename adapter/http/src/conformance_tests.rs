@@ -34,9 +34,14 @@ async fn http2_request_pipes_keep_the_carrier_contract() {
             .serve_connection(TokioIo::new(b), service)
             .await;
     });
-    let client = Http2Connection::handshake(a, "localhost", Options::default())
-        .await
-        .unwrap();
+    let client = Http2Connection::handshake(
+        a,
+        "localhost",
+        Options::default(),
+        &zmux::CarrierInfo::new(),
+    )
+    .await
+    .unwrap();
     let served = Arc::new(Mutex::new(served));
     zmux::__private::test_hooks::carrier_conformance("http2", || {
         let (client, served) = (client.clone(), served.clone());

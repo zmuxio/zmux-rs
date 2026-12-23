@@ -181,22 +181,22 @@ pub use proto::session::{
     DEFAULT_DATAGRAM_STREAM_BYTES, DEFAULT_DATAGRAM_STREAM_QUEUE, DEFAULT_HANDSHAKE_TIMEOUT,
     DEFAULT_JOIN_TIMEOUT, DEFAULT_KEEP_ALIVE_PERIOD, DEFAULT_LATENCY_BUDGET, DEFAULT_MAX_BACKOFF,
     DEFAULT_MAX_IDLE_TIMEOUT, DEFAULT_MEMORY_BUDGET, DEFAULT_MIN_BACKOFF, DEFAULT_OVERFLOW_DELAY,
-    DEFAULT_PROBE_INTERVAL, DEFAULT_PROBE_JITTER, DEFAULT_STANDBY_PROBE, DEFAULT_SUSPECT_FLOOR,
-    DatagramArrivals, DatagramCarrier, DatagramConfig, DatagramCopyPolicy, DatagramDeadline,
-    DatagramDispatchStats, DatagramDrop, DatagramDrops, DatagramError, DatagramEvidenceSource,
-    DatagramFeedback, DatagramLossSample, DatagramLossSourceExpired, DatagramPath,
-    DatagramReplicaDegradation, DatagramSendOptions, DatagramStats, DeadTimeout, DeliveryLoad,
-    DirectionEvidence, DirectionExclusion, DirectionHealth, DirectionState, DrainOutcome,
-    EarlyData, EarlyDataState, EpochPolicy, GoAway, HalfTotals, HoldSource, HooksConfig,
-    InboundState, Inherit, JoinMissing, JoinSecret, LaneStats, Liveness, LogLevel, Logger,
-    MAX_JOIN_TIMEOUT, MAX_STREAM_CREDIT, Multipath, MultipathConfig, OpenError, OutboundState,
-    PipeAccounting, PipeAuth, PipeError, PipeFailure, PipeHalf, PipeHealth, PipeHealthChange,
-    PipeHealthReason, PipeHealthState, PipeId, PipeLiveness, PipeOptions, PipeProofKind, PipeStats,
-    PipeUpdate, Preamble, PrioritySource, QualityBand, Redial, RedialAttempt, RedialCause,
-    RedialOutcome, RedialResult, Redundancy, RttSource, RuntimeConfig, STREAM_WINDOW_FLOOR,
-    SchedulingConfig, SecurityConfig, SessionError, SessionEvent, SessionId, SessionStats,
-    ShapingConfig, StabilityPolicy, State as SessionState, StreamError, StreamStats, Support,
-    TimeoutsConfig, TraceRecord, Tracer, UniCredit, WindowIncrease, WindowsConfig,
+    DEFAULT_PROBE_JITTER, DEFAULT_STANDBY_PROBE, DEFAULT_SUSPECT_FLOOR, DatagramArrivals,
+    DatagramCarrier, DatagramConfig, DatagramCopyPolicy, DatagramDeadline, DatagramDispatchStats,
+    DatagramDrop, DatagramDrops, DatagramError, DatagramEvidenceSource, DatagramFeedback,
+    DatagramLossSample, DatagramLossSourceExpired, DatagramPath, DatagramReplicaDegradation,
+    DatagramSendOptions, DatagramStats, DeadTimeout, DeliveryLoad, DirectionEvidence,
+    DirectionExclusion, DirectionHealth, DirectionState, DrainOutcome, EarlyData, EarlyDataState,
+    EpochPolicy, GoAway, HalfTotals, HoldSource, HooksConfig, InboundState, Inherit, JoinMissing,
+    JoinSecret, LaneStats, Liveness, LogLevel, Logger, MAX_JOIN_TIMEOUT, MAX_STREAM_CREDIT,
+    Multipath, MultipathConfig, OpenError, OutboundState, PipeAccounting, PipeAuth, PipeError,
+    PipeFailure, PipeHalf, PipeHealth, PipeHealthChange, PipeHealthReason, PipeHealthState, PipeId,
+    PipeLiveness, PipeOptions, PipeProofKind, PipeStats, PipeUpdate, Preamble, PrioritySource,
+    QualityBand, Redial, RedialAttempt, RedialCause, RedialOutcome, RedialResult, Redundancy,
+    RttSource, RuntimeConfig, STREAM_WINDOW_FLOOR, SchedulingConfig, SecurityConfig, SessionError,
+    SessionEvent, SessionId, SessionStats, ShapingConfig, StabilityPolicy, State as SessionState,
+    StreamError, StreamStats, Support, TimeoutsConfig, TraceRecord, Tracer, UniCredit,
+    WindowIncrease, WindowsConfig,
 };
 pub use proto::session::{
     AllowRecordMode, AuthorizeJoin, CandidateId, CapacityLimits, CapacitySnapshot, ClockDomain,
@@ -500,6 +500,10 @@ pub struct SessionInfo {
     pub clock_domain: ClockDomain,
     /// Latest round-trip estimate.
     pub rtt: Option<std::time::Duration>,
+    /// The effective idle timeout: the smaller of the two ends'
+    /// `max_idle_timeout`, this end's own before the peer's is known;
+    /// `None` when neither end has one.
+    pub idle_timeout: Option<std::time::Duration>,
     /// GOAWAY watermarks received from the peer.
     pub goaway: Option<GoAway>,
     /// Session is established.
@@ -564,10 +568,10 @@ pub mod control {
     pub use driver::controller::{
         AffinityCause, AffinitySwitches, CandidateAvoidance, CandidateEligibility,
         CandidateQualification, ChoicePolicy, ControllerBlock, ControllerError, ControllerLimits,
-        ControllerSnapshot, EligibilityUpdate, GroupTarget, MemberQuota, QualityMeasurement,
-        QualityReference, QuotaAffinity, QuotaAffinityView, QuotaDeficit, QuotaRoles,
-        ReplaceIntent, ReplacementOutcome, ReplacementReason, ReplacementState, ReturnHold,
-        RotationPolicy, SessionTarget, TargetCandidate,
+        ControllerSnapshot, EligibilityUpdate, GroupTarget, MemberClaim, MemberQuota,
+        QualityMeasurement, QualityReference, QuotaAffinity, QuotaAffinityView, QuotaDeficit,
+        QuotaRoles, ReplaceIntent, ReplacementOutcome, ReplacementReason, ReplacementState,
+        ReturnHold, RotationPolicy, SessionTarget, TargetCandidate,
     };
     #[cfg(all(any(feature = "tokio", feature = "blocking"), not(loom)))]
     pub use driver::retry::CooldownReason;

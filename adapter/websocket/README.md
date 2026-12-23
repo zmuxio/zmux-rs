@@ -22,7 +22,8 @@ accepted).
 - `pipe(ws, protocol)`: any established WebSocket stream;
 - `candidate(connect, url, options)` and `candidate_tls(url, tls, options)`:
   `zmux::control::Candidate`s for carrier modes, over a connection of the
-  application's or over TLS by rustls.
+  application's or over TLS by rustls. `connect` yields each connection
+  with its `zmux::CarrierInfo`, as `dial_over` takes them.
 
 A request head ends with an empty line after CRLF or bare LF line endings,
 as HTTP/1.1 parsers accept.
@@ -40,12 +41,17 @@ accepted goes to the listener's fallback, its first message replayed
 (`Takeover::into_pipe`), and is closed once the fallback completed.
 
 A Close frame is the graceful end of a pipe; a connection that ends
-without one is a failure. Over plain TCP a failed pipe is aborted without a
+without one is a failure. Over plain TCP and TLS by rustls a failed pipe is aborted without a
 Close frame. For `wss://`, `dial_tls` takes the
 application's `tokio_rustls::TlsConnector`; `dial_over` upgrades an
 established stream with the host's `CarrierInfo`. Mark an encrypted stream
 with `with_encrypted` for a bearer ticket, or supply the connection's TLS 1.3
-exporter with `with_prefix_binding` for a bound ticket. With the `wss`
+exporter with `with_prefix_binding` for a bound ticket. It follows no
+redirect: its error carries a `RedirectError` with the status and location.
+Over a `zmux_rustls::TlsConnection`, whose `info()` is that metadata, the
+carrier also has the connection's exporter. A failed pipe is aborted at the
+TCP socket beneath a `TcpStream`, a tokio-rustls stream or a
+`TlsConnection`. With the `wss`
 feature (off by default), `dial` also takes `wss://` URLs, trusting the Mozilla roots of
 `webpki-roots` with rustls's ring provider; `tls_connector` makes a connector
 of other roots.

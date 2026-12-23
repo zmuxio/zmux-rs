@@ -36,7 +36,8 @@ pub struct Candidate<D: Driver> {
     pub(super) standby: bool,
     variant: Option<Arc<str>>,
     target: Option<Arc<HttpTarget>>,
-    opener: CarrierOpenerFor<D::Carrier>,
+    /// `None`: claim-only.
+    opener: Option<CarrierOpenerFor<D::Carrier>>,
     /// Registration identity within this controller.
     pub id: crate::CandidateId,
     cache_key: Arc<str>,
@@ -121,6 +122,20 @@ impl<D: Driver> Candidate<D> {
         kind: CarrierKind,
         opener: CarrierOpenerFor<D::Carrier>,
     ) -> Self {
+        let mut candidate = Self::claim_only(id, kind);
+        candidate.opener = Some(opener);
+        candidate.can_start = true;
+        candidate
+    }
+
+    /// Registers a candidate without an opener, for connections that only
+    /// the host or the peer can open. Its members come from claims alone
+    /// ([`MemberClaim`](super::controller::MemberClaim)): it is listed in
+    /// quotas and ranked like any other, but nothing is ever started for it.
+    /// Its layout is one bidirectional attachment unless
+    /// [`with_layout`](Self::with_layout) gives another.
+    #[must_use]
+    pub fn claim_only(id: impl Into<crate::CandidateId>, kind: CarrierKind) -> Self {
         let id = id.into();
         Self {
             kind,
@@ -128,10 +143,10 @@ impl<D: Driver> Candidate<D> {
             standby: false,
             variant: None,
             target: None,
-            opener,
+            opener: None,
             cache_key: id.0.clone(),
             id,
-            can_start: true,
+            can_start: false,
             layout: vec![AttachmentSpec::new(
                 crate::Directions::BOTH,
                 PipeOptions::default(),
@@ -179,14 +194,16 @@ impl<D: Driver> Candidate<D> {
         opener: CarrierOpenerFor<D::Carrier>,
     ) -> Self {
         self.layout = layout;
-        let bootstrap = self.opener;
-        self.opener = CarrierOpenerFor::new(move |req| {
-            let open = if req.stage == OpenStage::Bootstrap {
-                bootstrap.clone()
-            } else {
-                opener.clone()
-            };
-            async move { open.open(req).await }
+        self.opener = Some(match self.opener {
+            Some(bootstrap) => CarrierOpenerFor::new(move |req| {
+                let open = if req.stage == OpenStage::Bootstrap {
+                    bootstrap.clone()
+                } else {
+                    opener.clone()
+                };
+                async move { open.open(req).await }
+            }),
+            None => opener,
         });
         self
     }
@@ -198,20 +215,33 @@ impl<D: Driver> Candidate<D> {
         self
     }
 
-    /// The registered opener, including carrier kind and variant attribution.
+    /// The registered opener, including carrier kind and variant attribution;
+    /// `None` for a claim-only candidate.
     #[must_use]
-    pub fn opener(&self) -> CarrierOpenerFor<D::Carrier> {
-        let candidate = self.clone();
-        CarrierOpenerFor::new(move |request| {
-            let candidate = candidate.clone();
+    pub fn opener(&self) -> Option<CarrierOpenerFor<D::Carrier>> {
+        let dial = self.opener.clone()?;
+        let (kind, variant) = (self.kind, self.variant.clone());
+        Some(CarrierOpenerFor::new(move |request| {
+            let (dial, variant) = (dial.clone(), variant.clone());
             async move {
-                let mut opened = candidate.opener.open(request).await;
+                let mut opened = dial.open(request).await;
                 for carrier in &mut opened.carriers {
-                    D::candidate_metadata(carrier, candidate.kind, candidate.variant.as_ref());
+                    D::candidate_metadata(carrier, kind, variant.as_ref());
                 }
                 opened
             }
-        })
+        }))
+    }
+
+    /// The opener of a candidate chosen for a start.
+    pub(super) fn start_opener(&self) -> CarrierOpenerFor<D::Carrier> {
+        self.opener()
+            .expect("no claim-only candidate is chosen for a start")
+    }
+
+    /// Whether the controller can start the candidate at all.
+    pub(super) fn can_dial(&self) -> bool {
+        self.opener.is_some()
     }
 
     /// Sets candidate priority within a selection round. Smaller tiers go first.
@@ -237,9 +267,9 @@ impl<D: Driver> Candidate<D> {
         F: Fn(D::Carrier) -> Fut + Send + Sync + 'static,
         Fut: Future<Output = io::Result<D::Carrier>> + Send + 'static,
     {
-        let (inner, wrap) = (self.opener, Arc::new(wrap));
-        Self {
-            opener: CarrierOpenerFor::new(move |request| {
+        let wrap = Arc::new(wrap);
+        let wrapped = |inner: CarrierOpenerFor<D::Carrier>| {
+            CarrierOpenerFor::new(move |request| {
                 let (inner, wrap) = (inner.clone(), wrap.clone());
                 async move {
                     let mut opened = inner.open(request).await;
@@ -258,7 +288,10 @@ impl<D: Driver> Candidate<D> {
                     }
                     opened
                 }
-            }),
+            })
+        };
+        Self {
+            opener: self.opener.map(wrapped),
             ..self
         }
     }
@@ -475,7 +508,7 @@ async fn prepare_bootstrap<D: Driver>(
 ) -> Result<PreparedCarrier<D>, TrialResult> {
     // The domain remains busy through the physical return and its cache bookkeeping.
     let execution = grant.opener.take();
-    let (opener, cleanup) = grant.reserve_opener::<D>(candidate.opener());
+    let (opener, cleanup) = grant.reserve_opener::<D>(candidate.start_opener());
     let host_clock = clock.clone();
     let host_admission = admission.clone();
     let (send, task) = tokio::sync::oneshot::channel();
@@ -778,6 +811,18 @@ struct MemberDirection {
     half: crate::PipeHalf,
     recovered: bool,
     settled: bool,
+    /// A held pipe serves no direction, whatever its health.
+    held: bool,
+}
+
+impl MemberDirection {
+    fn serves(&self) -> bool {
+        self.recovered && !self.held
+    }
+
+    fn stable(&self) -> bool {
+        self.settled && self.serves()
+    }
 }
 
 impl crate::proto::session::CapacityObserver for MemberFaults {
@@ -816,11 +861,12 @@ impl MemberFaults {
                         half,
                         recovered: direction.recovered(),
                         settled: direction.settled,
+                        held: info.held,
                     });
                 }
             }
         }
-        let service_since = needed.iter().all(|part| part.recovered).then_some(joined);
+        let service_since = needed.iter().all(MemberDirection::serves).then_some(joined);
         let mut faults = MemberFaultState {
             source: Some(source),
             needed,
@@ -874,34 +920,12 @@ impl MemberFaults {
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         self.advance(&mut state, change.at);
-        let was_stable = state.stable();
-        if let Some(part) = state
-            .needed
-            .iter_mut()
-            .find(|part| part.pipe == change.pipe && part.half == change.half)
-        {
-            part.recovered = change.after.recovered();
-            part.settled = change.after.settled;
-        }
-        let recovered = !state.needed.is_empty() && state.needed.iter().all(|part| part.recovered);
-        if recovered {
-            state.service_since.get_or_insert(change.at);
-        } else {
-            state.service_since = None;
-        }
-        state.sync_health();
-        let settled = recovered && state.needed.iter().all(|part| part.settled);
-        // The member became stable in all its directions: a pipe gain, which
-        // makes the earlier drops final or ends an outage.
-        if settled
-            && !was_stable
-            && let Some(source) = &state.source
-        {
-            source.regained();
-        }
-        if !settled {
-            state.close_exposure(change.at);
-        }
+        let recovered = state.update(change.at, |part| {
+            if part.pipe == change.pipe && part.half == change.half {
+                part.recovered = change.after.recovered();
+                part.settled = change.after.settled;
+            }
+        });
         if change.at >= self.joined && change.reason.is_fault() && !change.before.reason.is_fault()
         {
             if state.faulted {
@@ -923,6 +947,28 @@ impl MemberFaults {
                 },
             );
         } else if state.faulted && recovered {
+            state.faulted = false;
+        }
+    }
+
+    #[cfg(all(test, feature = "tokio"))]
+    pub(super) fn is_stable(&self) -> bool {
+        self.state.lock().unwrap().stable()
+    }
+
+    /// A hold ends the member's service without a fault, and its release
+    /// resumes it.
+    pub(crate) fn observe_hold(&self, pipe: PipeId, held: bool, at: Instant) {
+        let mut state = self
+            .state
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        self.advance(&mut state, at);
+        if state.update(at, |part| {
+            if part.pipe == pipe {
+                part.held = held;
+            }
+        }) {
             state.faulted = false;
         }
     }
@@ -967,9 +1013,7 @@ impl MemberFaults {
 
     fn advance(&self, state: &mut MemberFaultState, now: Instant) -> Option<Instant> {
         let boundary = self.window_end?;
-        let settled = !state.faulted
-            && !state.needed.is_empty()
-            && state.needed.iter().all(|part| part.settled);
+        let settled = !state.faulted && state.stable();
         let mut next = None;
         if !state.window_closed && now >= boundary {
             state.window_closed = true;
@@ -1039,11 +1083,29 @@ impl MemberFaultState {
     }
 
     fn stable(&self) -> bool {
-        !self.needed.is_empty()
-            && self
-                .needed
-                .iter()
-                .all(|part| part.recovered && part.settled)
+        !self.needed.is_empty() && self.needed.iter().all(MemberDirection::stable)
+    }
+
+    /// Changes the directions at `at` and follows the member's service and
+    /// stability; whether it serves in all its directions now.
+    fn update(&mut self, at: Instant, change: impl FnMut(&mut MemberDirection)) -> bool {
+        let was_stable = self.stable();
+        self.needed.iter_mut().for_each(change);
+        let serves = !self.needed.is_empty() && self.needed.iter().all(MemberDirection::serves);
+        if serves {
+            self.service_since.get_or_insert(at);
+        } else {
+            self.service_since = None;
+        }
+        self.sync_health();
+        if !self.stable() {
+            self.close_exposure(at);
+        } else if !was_stable && let Some(source) = &self.source {
+            // The member became stable in all its directions: a pipe gain,
+            // which makes the earlier drops final or ends an outage.
+            source.regained();
+        }
+        serves
     }
 
     fn observation(&self, outcome: CacheOutcome, observation: CarrierObservation) {
@@ -1585,6 +1647,7 @@ fn feedback_transfer_keeps_original_window_and_closes_exposure() {
                 half: crate::PipeHalf::Outbound,
                 recovered: true,
                 settled: true,
+                held: false,
             }],
             window_closed: false,
             faulted: false,

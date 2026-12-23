@@ -85,13 +85,29 @@ impl std::error::Error for ConnectRejected {}
 pub struct Client {
     endpoint: quinn::Endpoint,
     config: quinn::ClientConfig,
+    server_name: Option<Arc<str>>,
 }
 
 impl Client {
     /// Uses the given endpoint and HTTP/3 QUIC client configuration.
     #[must_use]
     pub fn new(endpoint: quinn::Endpoint, config: quinn::ClientConfig) -> Self {
-        Self { endpoint, config }
+        Self {
+            endpoint,
+            config,
+            server_name: None,
+        }
+    }
+
+    /// Dials with the TLS server name `name`, sent to the server and checked
+    /// against its certificate (by default the host of the request's URL).
+    /// The URL gives the address and the request's authority either way.
+    /// It holds for every connection of the client: [`Client::connect`],
+    /// [`dial`](crate::dial) and [`candidate`](crate::candidate).
+    #[must_use]
+    pub fn with_server_name(mut self, name: impl Into<Arc<str>>) -> Self {
+        self.server_name = Some(name.into());
+        self
     }
 
     /// Dials and establishes an owned WebTransport session.
@@ -125,7 +141,11 @@ impl Client {
         };
         let conn = self
             .endpoint
-            .connect_with(self.config.clone(), addr, &name)
+            .connect_with(
+                self.config.clone(),
+                addr,
+                self.server_name.as_deref().unwrap_or(&name),
+            )
             .map_err(io::Error::other)?
             .await
             .map_err(io::Error::other)?;
@@ -794,7 +814,8 @@ impl Session {
     /// # Errors
     ///
     /// Returns an error when SETTINGS, the connection, or CONNECT fails.
-    /// An HTTP refusal includes a downcastable `ConnectRejected`.
+    /// An HTTP refusal includes a downcastable `ConnectRejected`, and a
+    /// redirect, which is not followed, a `zmux::adapter::redirect::RedirectError`.
     pub async fn connect(conn: Connection, request: impl Into<ConnectRequest>) -> io::Result<Self> {
         let request = request.into();
         let setup = Setup::new(conn, true).await?;

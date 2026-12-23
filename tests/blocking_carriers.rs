@@ -28,6 +28,8 @@ use zmux::{
 
 #[path = "common/clock.rs"]
 mod clock;
+#[path = "common/patient.rs"]
+mod patient;
 
 const PSK: [u8; 32] = *b"blocking-carriers-0123456789abcd";
 
@@ -299,7 +301,7 @@ fn connect_and_accept_release_a_failed_carrier_once() {
 
 /// A blocking listener with `serve` on a loopback port, accepted sessions kept.
 fn listening(config: Config) -> (Listener, std::net::SocketAddr) {
-    let l = Listener::new(config, ListenerConfig::default(), None).unwrap();
+    let l = Listener::new(config, patient::patient(), None).unwrap();
     let tcp = TcpListener::bind("127.0.0.1:0").unwrap();
     let addr = tcp.local_addr().unwrap();
     let ll = l.clone();
@@ -927,7 +929,7 @@ fn replace_pipes_replaces_every_pipe() {
         let manual = || {
             let mut c = multipath();
             c.security.epoch_policy = zmux::EpochPolicy::MANUAL;
-            c.scheduling.liveness.probe_interval = Some(Duration::from_secs(1));
+            c.scheduling.liveness.probe_interval = Some(zmux::Cap::Fixed(Duration::from_secs(1)));
             c.scheduling.liveness.probe_jitter = 0.0;
             c.multipath.stability.hold_for = Duration::from_millis(20);
             c
@@ -1092,7 +1094,7 @@ fn gated(s: TcpStream, gate: &Arc<Gate>) -> PipeIo {
 fn dropped_streams_are_released_after_pipe_0_went() {
     watchdog(30, "dropped streams", || {
         let gate = Arc::new(Gate::default());
-        let l = Listener::new(multipath(), ListenerConfig::default(), None).unwrap();
+        let l = Listener::new(multipath(), patient::patient(), None).unwrap();
         let tcp = TcpListener::bind("127.0.0.1:0").unwrap();
         let addr = tcp.local_addr().unwrap();
         {
@@ -1350,7 +1352,7 @@ fn replacement_carrier_receives_setup_interrupts() {
 #[test]
 fn listener_close_before_accept_uses_application_zero() {
     watchdog(5, "closing a queued session", || {
-        let listener = Listener::new(Config::default(), ListenerConfig::default(), None).unwrap();
+        let listener = Listener::new(Config::default(), patient::patient(), None).unwrap();
         let (a, b) = tcp_pair();
         let client = thread::spawn(move || {
             Session::start(PipeIo::from_tcp(a), zmux::Role::Client, Config::default()).unwrap()
@@ -1386,7 +1388,7 @@ fn close_during_bootstrap_transport_handoff() {
         }
     }
     watchdog(5, "closing while the session writes its bootstrap", || {
-        let listener = Listener::new(Config::default(), ListenerConfig::default(), None).unwrap();
+        let listener = Listener::new(Config::default(), patient::patient(), None).unwrap();
         let (a, b) = tcp_pair();
         let client = thread::spawn(move || {
             Session::start(PipeIo::from_tcp(a), zmux::Role::Client, Config::default())
@@ -1470,7 +1472,7 @@ fn close_before_classification_reaches_the_client() {
         PipeIo::from_halves(reader, writer).with_closer(closer)
     }
     watchdog(5, "closing before the carrier is classified", || {
-        let listener = Listener::new(Config::default(), ListenerConfig::default(), None).unwrap();
+        let listener = Listener::new(Config::default(), patient::patient(), None).unwrap();
         let (a, b) = tcp_pair();
         let a = SharedSocket(Arc::new(a));
         let b = SharedSocket(Arc::new(b));
@@ -1530,7 +1532,7 @@ fn close_after_classification_reaches_the_client() {
         }
     }
     watchdog(5, "closing after the carrier is classified", || {
-        let listener = Listener::new(Config::default(), ListenerConfig::default(), None).unwrap();
+        let listener = Listener::new(Config::default(), patient::patient(), None).unwrap();
         let (a, b) = tcp_pair();
         let client = thread::spawn(move || {
             Session::start(PipeIo::from_tcp(a), zmux::Role::Client, Config::default())
@@ -1567,7 +1569,7 @@ fn close_after_classification_reaches_the_client() {
 #[test]
 fn shutdown_codes_distinguish_queued_and_accepted_sessions() {
     watchdog(8, "closing queued and accepted sessions", || {
-        let listener = Listener::new(Config::default(), ListenerConfig::default(), None).unwrap();
+        let listener = Listener::new(Config::default(), patient::patient(), None).unwrap();
         let mut clients = Vec::new();
         let mut accepted = Vec::new();
         for i in 0..2 {

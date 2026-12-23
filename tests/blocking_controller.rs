@@ -6,8 +6,10 @@ use std::sync::Mutex;
 use std::time::Duration;
 use zmux::blocking::control::{Candidate, ControllerOptions, SessionController};
 use zmux::blocking::{Listener, PipeIo};
-use zmux::control::{ControllerError, GroupTarget, MemberQuota, SessionTarget, TargetCandidate};
-use zmux::{CarrierKind, ClockDomain, Config, Directions, MonotonicClock, PipeAuth};
+use zmux::control::{
+    ControllerError, GroupTarget, MemberClaim, MemberQuota, SessionTarget, TargetCandidate,
+};
+use zmux::{CarrierKind, ClockDomain, Config, Directions, MonotonicClock, PipeAuth, PipeId};
 
 #[path = "common/clock.rs"]
 mod clock;
@@ -81,7 +83,9 @@ fn native_controller_opens_transfers_and_releases() {
     let old = old.unwrap();
     let peer = listener.accept().unwrap();
     handler.join().unwrap().unwrap();
-    let successor = next.take_over(&old, target.clone(), None).unwrap();
+    let first_pipe = MemberClaim::new("primary", [PipeId::new(0)]);
+    let claims = std::slice::from_ref(&first_pipe);
+    let successor = next.take_over(&old, target.clone(), claims).unwrap();
     assert_eq!(
         successor.snapshot().predecessor,
         Some(old.snapshot().generation)
@@ -91,9 +95,21 @@ fn native_controller_opens_transfers_and_releases() {
     clock.advance(Duration::from_millis(1));
     successor.release().unwrap();
     successor.done_blocking().unwrap();
-    let managed = next.manage(&session, target, None).unwrap();
+    let managed = next.manage(&session, target, &[]).unwrap();
     assert!(managed.snapshot().generation > successor.snapshot().generation);
+    managed.claim(&first_pipe).unwrap();
+    managed.claim(&first_pipe.clone().with_keep(true)).unwrap();
+    let member = session.membership().capacity().members.pop().unwrap();
+    assert!(member.kept);
+    managed.unclaim(member.id).unwrap();
+    let member = session.membership().capacity().members.pop().unwrap();
+    assert!(member.candidate.is_none() && !member.kept);
+    managed.claim(&first_pipe).unwrap();
     managed.release().unwrap();
+    assert!(matches!(
+        managed.claim(&first_pipe),
+        Err(ControllerError::StaleBinding)
+    ));
     first.close();
     next.close();
     first.done_blocking().unwrap();

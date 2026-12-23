@@ -23,7 +23,7 @@ use zmux_http_head::InputCheck;
 use crate::Options;
 use crate::body::{self, BodyReader, PipeBody};
 use crate::input;
-use crate::tls::{BindingSlot, binding_of};
+use crate::tls::BindingSlot;
 use zmux_rustls::TlsBinding;
 
 pub(crate) fn hyper_err(e: hyper::Error) -> io::Error {
@@ -172,29 +172,39 @@ pub(crate) fn path_of(url: &str) -> &str {
     rest.find(['/', '?']).map_or("/", |i| &rest[i..])
 }
 
-/// A connection of a redial.
+/// A byte stream of any type.
 pub(crate) trait IoStream: AsyncRead + AsyncWrite + Send + Unpin {}
 impl<T: AsyncRead + AsyncWrite + Send + Unpin> IoStream for T {}
 pub(super) type BoxIo = Box<dyn IoStream>;
 type BoxFuture<T> = Pin<Box<dyn Future<Output = T> + Send>>;
 
-/// Makes a new connection to the carriers' endpoint, for a request
-/// repeated at a redirect's URL: the connection and its TLS binding.
-pub(crate) type Redial =
-    Arc<dyn Fn() -> BoxFuture<io::Result<(BoxIo, Option<TlsBinding>)>> + Send + Sync>;
+/// A new connection of the caller's `connect`, its metadata as given with
+/// it and its TLS binding.
+pub(crate) struct Connected {
+    pub(crate) io: BoxIo,
+    pub(crate) info: CarrierInfo,
+    binding: Option<TlsBinding>,
+}
 
-fn redial<C, F, IO>(connect: Arc<C>) -> Redial
+/// Makes a new connection to the carriers' endpoint, whatever its type: for
+/// a request repeated at a redirect's URL, and for exchange requests.
+pub(crate) type Redial = Arc<dyn Fn() -> BoxFuture<io::Result<Connected>> + Send + Sync>;
+
+pub(crate) fn redial<C, F, IO>(connect: Arc<C>) -> Redial
 where
     C: Fn() -> F + Send + Sync + 'static,
-    F: Future<Output = io::Result<IO>> + Send + 'static,
+    F: Future<Output = io::Result<(IO, CarrierInfo)>> + Send + 'static,
     IO: AsyncRead + AsyncWrite + Send + Unpin + 'static,
 {
     Arc::new(move || {
         let f = connect();
         Box::pin(async move {
-            let io = f.await?;
-            let binding = binding_of(&io);
-            Ok((Box::new(io) as BoxIo, binding))
+            let (io, info) = f.await?;
+            Ok(Connected {
+                binding: TlsBinding::of(&io),
+                io: Box::new(io),
+                info,
+            })
         })
     })
 }
@@ -248,11 +258,7 @@ impl Follow {
             if !redirect::is_redirect(status) {
                 return Ok((resp, url));
             }
-            let location = resp
-                .headers()
-                .get(http::header::LOCATION)
-                .and_then(|v| v.to_str().ok())
-                .map(str::to_owned);
+            let location = location(&resp);
             // The redirect's body is not the carrier's.
             drop(resp);
             let refuse =
@@ -393,10 +399,23 @@ impl ResponseReader {
     }
 }
 
-/// `resp` if its status is 200.
+/// The `Location` of a redirect, as text.
+fn location(resp: &Response<Incoming>) -> Option<String> {
+    resp.headers()
+        .get(http::header::LOCATION)
+        .and_then(|v| v.to_str().ok())
+        .map(str::to_owned)
+}
+
+/// `resp` if its status is 200; a redirect, which [`Follow`] did not
+/// take, is a [`RedirectError`].
 fn answered(resp: Response<Incoming>) -> io::Result<Response<Incoming>> {
+    let status = resp.status().as_u16();
     if resp.status() == StatusCode::OK {
         Ok(resp)
+    } else if redirect::is_redirect(status) {
+        let location = location(&resp).unwrap_or_default();
+        Err(RedirectError::new(status, location, "not followed over this connection").into())
     } else {
         Err(io::Error::new(
             io::ErrorKind::ConnectionRefused,
@@ -424,7 +443,12 @@ impl AsyncRead for ResponseReader {
                             let (head, body) = resp.into_parts();
                             ReaderState::Body(BodyReader::new(body, &head.extensions))
                         }
-                        Ok(Err(e)) => ReaderState::Failed(e.kind(), e.to_string()),
+                        Ok(Err(e)) => {
+                            // The first read has the error itself, a
+                            // `RedirectError` among them.
+                            self.state = ReaderState::Failed(e.kind(), e.to_string());
+                            return Poll::Ready(Err(e));
+                        }
                         Err(_) => ReaderState::Failed(
                             io::ErrorKind::ConnectionAborted,
                             "the exchange ended without a response".into(),
@@ -473,27 +497,27 @@ fn split_heads() -> io::Result<(Head, Head)> {
 ///
 /// The TCP connect's error, and those of [`dial_http1_carrier_over`].
 pub async fn dial_http1(addr: &str, options: &Options) -> io::Result<PipeIo> {
-    let addr: Arc<str> = addr.into();
-    let a = addr.clone();
-    let connect = redial(Arc::new(move || tcp_owned(a.clone())));
-    let head = Head::of(&DialRequest::bidi());
-    send_http1(tcp(&addr).await?, &addr, options, head, Some(connect), None).await
+    let a: Arc<str> = addr.into();
+    Http1Dial::new(move || tcp(a.clone()), addr, options)
+        .open(Head::of(&DialRequest::bidi()), options, None)
+        .await
 }
 
-async fn tcp_owned(addr: Arc<str>) -> io::Result<TcpStream> {
-    tcp(&addr).await
-}
-
-async fn tcp(addr: &str) -> io::Result<TcpStream> {
-    let tcp = zmux::__private::connect_tcp(addr).await?;
+/// A TCP connection to `addr` (`host:port`), with its metadata.
+pub(crate) async fn tcp(addr: Arc<str>) -> io::Result<(TcpStream, CarrierInfo)> {
+    let tcp = zmux::__private::connect_tcp(&*addr).await?;
     let _ = tcp.set_nodelay(true);
-    Ok(tcp)
+    let mut info = CarrierInfo::new();
+    if let Ok(peer) = tcp.peer_addr() {
+        info = info.with_source(peer).with_peer(peer);
+    }
+    Ok((tcp, info))
 }
 
 /// A bidirectional carrier over an established connection, any byte
 /// stream such as a TLS stream whose ALPN chose `http/1.1`: one HTTP/1.1
 /// request with `authority` as its `Host` header ([`dial_http1_carrier_over`]
-/// with [`DialRequest::bidi`]).
+/// with [`DialRequest::bidi`]), `info` the connection's metadata as there.
 ///
 /// ```no_run
 /// # async fn example(tls: tokio_rustls::TlsConnector) -> std::io::Result<()> {
@@ -503,7 +527,8 @@ async fn tcp(addr: &str) -> io::Result<TcpStream> {
 /// // `client` keeps the server name in the carrier's metadata.
 /// let conn = zmux_rustls::TlsConnection::client(tls.connect(name, tcp).await?, "example.com");
 /// let options = zmux_http::Options::default().with_https(true);
-/// let pipe = zmux_http::dial_http1_over(conn, "example.com", &options).await?;
+/// let info = conn.info();
+/// let pipe = zmux_http::dial_http1_over(conn, "example.com", &options, &info).await?;
 /// # drop(pipe);
 /// # Ok(())
 /// # }
@@ -512,11 +537,16 @@ async fn tcp(addr: &str) -> io::Result<TcpStream> {
 /// # Errors
 ///
 /// As [`dial_http1_carrier_over`].
-pub async fn dial_http1_over<IO>(io: IO, authority: &str, options: &Options) -> io::Result<PipeIo>
+pub async fn dial_http1_over<IO>(
+    io: IO,
+    authority: &str,
+    options: &Options,
+    info: &CarrierInfo,
+) -> io::Result<PipeIo>
 where
     IO: AsyncRead + AsyncWrite + Send + Unpin + 'static,
 {
-    dial_http1_carrier_over(io, authority, options, &DialRequest::bidi()).await
+    dial_http1_carrier_over(io, authority, options, &DialRequest::bidi(), info).await
 }
 
 /// A carrier of `request`'s direction over an established HTTP/1.1
@@ -527,8 +557,15 @@ where
 /// once the request is under way, before the response: the server answers
 /// once the carrier is accepted, and the carrier's reads wait for the
 /// response, which must arrive within [`Options::timeout`] (a read error
-/// otherwise, and for a status other than 200). The connection's HTTP
+/// otherwise, and for a status other than 200, with a [`RedirectError`]
+/// for a redirect, which is not followed). The connection's HTTP
 /// handshake is bounded by the same limit.
+///
+/// `info` is the connection's metadata, which [`Options::credential`] is
+/// given: [`zmux_rustls::TlsConnection::info`],
+/// [`CarrierInfo::with_encrypted`] over another TLS stack (for bearer
+/// tickets), or [`CarrierInfo::with_prefix_binding`] with the exporter of
+/// its completed TLS 1.3 handshake (for bound tickets).
 ///
 /// # Errors
 ///
@@ -541,12 +578,13 @@ pub async fn dial_http1_carrier_over<IO>(
     authority: &str,
     options: &Options,
     request: &DialRequest,
+    info: &CarrierInfo,
 ) -> io::Result<PipeIo>
 where
     IO: AsyncRead + AsyncWrite + Send + Unpin + 'static,
 {
     send_http1(
-        io,
+        (io, info),
         authority,
         &options.for_request(request),
         Head::of(request),
@@ -557,7 +595,7 @@ where
 }
 
 async fn send_http1<IO>(
-    io: IO,
+    (io, info): (IO, &CarrierInfo),
     authority: &str,
     options: &Options,
     head: Head,
@@ -570,8 +608,9 @@ where
     // A bidirectional request to an https origin declares the TLS
     // connection it goes out on.
     let slot = (options.https && head.direction == PipeDirection::Bidi)
-        .then(|| BindingSlot::new(binding_of(&io)));
-    let (resp, body) = http1_request(io, authority, options, &options.path, &head, None).await?;
+        .then(|| BindingSlot::new(TlsBinding::of(&io)));
+    let (resp, body) =
+        http1_request((io, info), authority, options, &options.path, &head, None).await?;
     let follow = redial.map(|redial| {
         let abort = body.as_ref().map(|(_, a)| a.clone());
         let (a, o, h) = (Arc::<str>::from(authority), options.clone(), head.clone());
@@ -586,11 +625,12 @@ where
                 slot.clone(),
             );
             Box::pin(async move {
-                let (io, binding) = redial().await?;
+                let conn = redial().await?;
                 if let Some(slot) = &slot {
-                    slot.set(binding);
+                    slot.set(conn.binding);
                 }
-                let (resp, _) = http1_request(io, &a, &o, &path, &h, abort.as_ref()).await?;
+                let on = (conn.io, &conn.info);
+                let (resp, _) = http1_request(on, &a, &o, &path, &h, abort.as_ref()).await?;
                 Ok(resp)
             })
         });
@@ -603,10 +643,10 @@ where
     })
 }
 
-/// One carrier request on a new HTTP/1.1 connection over `io`, the
-/// connection closed once it is done.
+/// One carrier request on a new HTTP/1.1 connection over `io`, a byte
+/// stream with metadata `info`, closed once the request is done.
 async fn http1_request<IO>(
-    io: IO,
+    (io, info): (IO, &CarrierInfo),
     authority: &str,
     options: &Options,
     path: &str,
@@ -616,8 +656,6 @@ async fn http1_request<IO>(
 where
     IO: AsyncRead + AsyncWrite + Send + Unpin + 'static,
 {
-    // The TLS connection's metadata, when the request goes out on one.
-    let info = binding_of(&io).map_or_else(CarrierInfo::new, |b| b.info());
     let (mut sender, conn) = within(options.timeout, async {
         http1::handshake::<_, PipeBody>(TokioIo::new(zmux_rustls::Input(io)))
             .await
@@ -627,20 +665,21 @@ where
     let (driver, check) = input::connection(conn);
     tokio::spawn(driver);
     let (req, body) =
-        options.carrier_request(authority, path, Version::HTTP_11, head, repeat, &info)?;
+        options.carrier_request(authority, path, Version::HTTP_11, head, repeat, info)?;
     let resp = sender.send_request(req);
     // One request per connection: it closes once this one is done.
     drop(sender);
     Ok((checked_response(resp, Some(check)), body))
 }
 
-/// A split bootstrap over two HTTP/1.1 connections that `connect` makes
-/// (one pipe from two one-way carriers): an uplink `POST` and a downlink `GET` with one
+/// A split bootstrap over two HTTP/1.1 connections that `connect` makes, each
+/// with its metadata as [`dial_http1_carrier_over`] takes them (one pipe from
+/// two one-way carriers): an uplink `POST` and a downlink `GET` with one
 /// fresh pairing token in `Zmux-Pipe-Pair`, combined into pipe pair 0
-/// ([`PipeIo::split_bootstrap`]). The pairing token is a bearer secret
-/// until the session is established: the connections must be confidential
-/// to the server or to an intermediary the deployment entrusts with the
-/// carriers' contents (TLS).
+/// ([`PipeIo::split_bootstrap`]). The pairing token is a bearer secret until
+/// the session is established: the connections must be confidential to the
+/// server or to an intermediary the deployment entrusts with the carriers'
+/// contents (TLS).
 ///
 /// # Errors
 ///
@@ -654,7 +693,7 @@ pub async fn dial_http1_split_with<C, F, IO>(
 ) -> io::Result<PipeIo>
 where
     C: Fn() -> F + Send + Sync + 'static,
-    F: Future<Output = io::Result<IO>> + Send + 'static,
+    F: Future<Output = io::Result<(IO, CarrierInfo)>> + Send + 'static,
     IO: AsyncRead + AsyncWrite + Send + Unpin + 'static,
 {
     split_http1(Arc::new(connect), authority, options, None).await
@@ -695,7 +734,7 @@ struct Http1Dial<C> {
 impl<C, F, IO> Http1Dial<C>
 where
     C: Fn() -> F + Send + Sync + 'static,
-    F: Future<Output = io::Result<IO>> + Send + 'static,
+    F: Future<Output = io::Result<(IO, CarrierInfo)>> + Send + 'static,
     IO: AsyncRead + AsyncWrite + Send + Unpin + 'static,
 {
     fn new(connect: C, authority: &str, options: &Options) -> Arc<Self> {
@@ -736,11 +775,19 @@ async fn open_http1<C, F, IO>(
 ) -> io::Result<PipeIo>
 where
     C: Fn() -> F + Send + Sync + 'static,
-    F: Future<Output = io::Result<IO>> + Send + 'static,
+    F: Future<Output = io::Result<(IO, CarrierInfo)>> + Send + 'static,
     IO: AsyncRead + AsyncWrite + Send + Unpin + 'static,
 {
-    let io = connect().await?;
-    send_http1(io, authority, options, head, Some(again.clone()), target).await
+    let (io, info) = connect().await?;
+    send_http1(
+        (io, &info),
+        authority,
+        options,
+        head,
+        Some(again.clone()),
+        target,
+    )
+    .await
 }
 
 async fn split_http1<C, F, IO>(
@@ -751,7 +798,7 @@ async fn split_http1<C, F, IO>(
 ) -> io::Result<PipeIo>
 where
     C: Fn() -> F + Send + Sync + 'static,
-    F: Future<Output = io::Result<IO>> + Send + 'static,
+    F: Future<Output = io::Result<(IO, CarrierInfo)>> + Send + 'static,
     IO: AsyncRead + AsyncWrite + Send + Unpin + 'static,
 {
     let again = redial(connect.clone());
@@ -767,17 +814,17 @@ where
 /// The TCP connects' errors, and those of [`dial_http1_split_with`].
 pub async fn dial_http1_split(addr: &str, options: &Options) -> io::Result<PipeIo> {
     let a: Arc<str> = addr.into();
-    dial_http1_split_with(move || tcp_owned(a.clone()), addr, options).await
+    dial_http1_split_with(move || tcp(a.clone()), addr, options).await
 }
 
 /// A [`Dial`] for the session's helpers (pools, rejoins, joins of
 /// split carriers): every carrier on a new HTTP/1.1 connection
-/// that `connect` makes, in the direction each [`DialRequest`] asks for
-/// ([`dial_http1_carrier_over`]).
+/// that `connect` makes, with that connection's metadata, in the direction
+/// each [`DialRequest`] asks for ([`dial_http1_carrier_over`]).
 pub fn http1_dial<C, F, IO>(connect: C, authority: &str, options: &Options) -> Dial
 where
     C: Fn() -> F + Send + Sync + 'static,
-    F: Future<Output = io::Result<IO>> + Send + 'static,
+    F: Future<Output = io::Result<(IO, CarrierInfo)>> + Send + 'static,
     IO: AsyncRead + AsyncWrite + Send + Unpin + 'static,
 {
     let dial = Http1Dial::new(connect, authority, options);
@@ -811,6 +858,7 @@ struct H2Inner {
     sender: http2::SendRequest<PipeBody>,
     authority: String,
     options: Options,
+    info: CarrierInfo,
     /// The TLS connection beneath, for bidirectional requests to an https
     /// origin.
     binding: Option<TlsBinding>,
@@ -832,12 +880,14 @@ impl Http2Connection {
     ///
     /// The TCP connect's error, and those of [`Http2Connection::handshake`].
     pub async fn dial(addr: &str, options: Options) -> io::Result<Self> {
-        Self::handshake(tcp(addr).await?, addr, options).await
+        let (io, info) = tcp(addr.into()).await?;
+        Self::handshake(io, addr, options, &info).await
     }
 
     /// HTTP/2 on an established connection, any byte stream such as a TLS
     /// stream whose ALPN chose `h2`, with `authority` as the
-    /// `:authority` of its requests.
+    /// `:authority` of its requests and `info` as its metadata, given to
+    /// the credential of every request (see [`dial_http1_carrier_over`]).
     ///
     /// ```no_run
     /// # async fn example(tls: tokio_rustls::TlsConnector) -> Result<(), Box<dyn std::error::Error>> {
@@ -846,7 +896,8 @@ impl Http2Connection {
     /// // `client` keeps the server name in the carrier's metadata.
     /// let conn = zmux_rustls::TlsConnection::client(tls.connect(name, tcp).await?, "example.com");
     /// let options = zmux_http::Options::default().with_https(true);
-    /// let h2 = zmux_http::Http2Connection::handshake(conn, "example.com", options).await?;
+    /// let info = conn.info();
+    /// let h2 = zmux_http::Http2Connection::handshake(conn, "example.com", options, &info).await?;
     /// let pipe = h2.open_pipe(&zmux::DialRequest::bidi()).await?;
     /// let session = zmux::Session::start(pipe, zmux::Role::Client, zmux::Config::default()).await?;
     /// # drop(session);
@@ -858,11 +909,16 @@ impl Http2Connection {
     ///
     /// `TimedOut` when the HTTP/2 handshake exceeds [`Options::timeout`],
     /// `Other` when it fails.
-    pub async fn handshake<IO>(io: IO, authority: &str, options: Options) -> io::Result<Self>
+    pub async fn handshake<IO>(
+        io: IO,
+        authority: &str,
+        options: Options,
+        info: &CarrierInfo,
+    ) -> io::Result<Self>
     where
         IO: AsyncRead + AsyncWrite + Send + Unpin + 'static,
     {
-        let binding = binding_of(&io).filter(|_| options.https);
+        let binding = TlsBinding::of(&io).filter(|_| options.https);
         let exec = input::Executor::default();
         let (sender, conn) = within(options.timeout, async {
             http2::handshake::<_, _, PipeBody>(exec.clone(), TokioIo::new(zmux_rustls::Input(io)))
@@ -877,6 +933,7 @@ impl Http2Connection {
                 sender,
                 authority: authority.to_owned(),
                 options,
+                info: info.clone(),
                 binding,
             }),
         })
@@ -1037,12 +1094,14 @@ impl H2Inner {
     ) -> io::Result<(ResponseFuture, Option<BodyFeed>)> {
         let mut sender = self.sender.clone();
         sender.ready().await.map_err(hyper_err)?;
-        let info = self
-            .binding
-            .as_ref()
-            .map_or_else(CarrierInfo::new, TlsBinding::info);
-        let (req, body) =
-            options.carrier_request(&self.authority, path, Version::HTTP_2, head, repeat, &info)?;
+        let (req, body) = options.carrier_request(
+            &self.authority,
+            path,
+            Version::HTTP_2,
+            head,
+            repeat,
+            &self.info,
+        )?;
         Ok((
             checked_response(sender.send_request(req), self.input.clone()),
             body,
@@ -1140,13 +1199,33 @@ where
 }
 
 /// A [`Candidate`] of [`CarrierKind::Streaming`]: a bidirectional
-/// `POST` over a new HTTP/1.1 connection that `connect` makes
-/// ([`dial_http1_over`]). It passes intermediaries that forward both bodies
-/// at once.
+/// `POST` over a new HTTP/1.1 connection that `connect` makes, with that
+/// connection's metadata, as [`dial_http1_over`] takes them: the credential
+/// is given the metadata of the connection it goes out on, a redirect's new
+/// one among them. It passes intermediaries that forward both bodies at once.
+///
+/// ```no_run
+/// # fn example(tls: tokio_rustls::TlsConnector,
+/// #     name: tokio_rustls::rustls::pki_types::ServerName<'static>) {
+/// let connect = move || {
+///     let (tls, name) = (tls.clone(), name.clone());
+///     async move {
+///         let tcp = tokio::net::TcpStream::connect("192.0.2.1:443").await?;
+///         let conn = tls.connect(name, tcp).await?;
+///         let conn = zmux_rustls::TlsConnection::client(conn, "example.com");
+///         let info = conn.info();
+///         Ok((conn, info))
+///     }
+/// };
+/// let options = zmux_http::Options::default().with_https(true);
+/// let candidate = zmux_http::candidate(connect, "example.com", &options);
+/// # drop(candidate);
+/// # }
+/// ```
 pub fn candidate<C, F, IO>(connect: C, authority: &str, options: &Options) -> Candidate
 where
     C: Fn() -> F + Send + Sync + 'static,
-    F: Future<Output = io::Result<IO>> + Send + 'static,
+    F: Future<Output = io::Result<(IO, CarrierInfo)>> + Send + 'static,
     IO: AsyncRead + AsyncWrite + Send + Unpin + 'static,
 {
     let dial = Http1Dial::new(connect, authority, options);
@@ -1162,7 +1241,8 @@ where
 }
 
 /// A [`Candidate`] of [`CarrierKind::Split`]: a split bootstrap over
-/// HTTP/1.1 connections that `connect` makes ([`dial_http1_split_with`]);
+/// HTTP/1.1 connections that `connect` makes, each with its metadata
+/// ([`dial_http1_split_with`]);
 /// as a further pipe of a session it joins across a paired `POST` and `GET`
 /// ([`candidate_split`]). Its
 /// carriers must be confidential to the server or to a trusted
@@ -1170,7 +1250,7 @@ where
 pub fn candidate_split<C, F, IO>(connect: C, authority: &str, options: &Options) -> Candidate
 where
     C: Fn() -> F + Send + Sync + 'static,
-    F: Future<Output = io::Result<IO>> + Send + 'static,
+    F: Future<Output = io::Result<(IO, CarrierInfo)>> + Send + 'static,
     IO: AsyncRead + AsyncWrite + Send + Unpin + 'static,
 {
     let dial = Http1Dial::new(connect, authority, options);
@@ -1195,8 +1275,8 @@ where
 }
 
 /// A [`Candidate`] of [`CarrierKind::Exchange`]: an exchange carrier
-/// whose requests go over HTTP/1.1 connections that `connect` makes
-/// ([`crate::dial_exchange_with`]). It passes intermediaries that buffer
+/// whose requests go over HTTP/1.1 connections that `connect` makes, each
+/// with its metadata ([`crate::dial_exchange_with`]). It passes intermediaries that buffer
 /// whole bodies; it authenticates with the exchange's PSK, and
 /// [`Options::credential`] is not presented on it.
 pub fn candidate_exchange<C, F, IO>(
@@ -1206,7 +1286,7 @@ pub fn candidate_exchange<C, F, IO>(
 ) -> Candidate
 where
     C: Fn() -> F + Send + Sync + 'static,
-    F: Future<Output = io::Result<IO>> + Send + 'static,
+    F: Future<Output = io::Result<(IO, CarrierInfo)>> + Send + 'static,
     IO: AsyncRead + AsyncWrite + Send + Unpin + 'static,
 {
     let endpoint = crate::ExchangeEndpoint::new(connect, authority);

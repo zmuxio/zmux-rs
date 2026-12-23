@@ -23,7 +23,6 @@ use zmux::{CarrierInfo, Listener, PipeHint, PipeIo};
 
 use crate::body::{self, BodyReader, PipeBody, ReplayBody};
 use crate::classify::{RequestClass, classify};
-use crate::tls::binding_of;
 use crate::{Options, PairField};
 use zmux_rustls::TlsBinding;
 
@@ -599,7 +598,7 @@ pub(crate) async fn serve_connection_with<IO, H, HF>(
     // The connection's identity for the requests of HTTP/2.
     let tag = Arc::new(ConnTag);
     let conn = CarrierConnId::new(&tag);
-    let binding = binding_of(&io);
+    let binding = TlsBinding::of(&io);
     let Ok(transport) = zmux_rustls::TcpReset::observe(&io) else {
         return;
     };

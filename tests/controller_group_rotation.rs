@@ -7,12 +7,12 @@ use std::time::Duration;
 
 use zmux::control::{
     CacheOutcome, Candidate, CarrierCache, CarrierObservation, ChoicePolicy, ControllerOptions,
-    GroupTarget, MemberQuota, QuotaAffinity, ReplaceIntent, SessionController, SessionTarget,
-    TargetCandidate,
+    GroupTarget, MemberClaim, MemberQuota, QuotaAffinity, ReplaceIntent, SessionController,
+    SessionTarget, TargetCandidate,
 };
 use zmux::{
     AttachmentSpec, CarrierKind, CarrierOpener, Config, Directions, Listener, ListenerConfig,
-    PipeAuth, PipeHint, PipeIo, PipeOptions, Session,
+    PipeAuth, PipeHint, PipeId, PipeIo, PipeOptions, Session,
 };
 
 type Calls = Arc<Mutex<Vec<(&'static str, tokio::time::Instant)>>>;
@@ -156,7 +156,7 @@ async fn a_gated_group_passes_to_the_next_short_group() {
                     groups: vec![group("ga", "a", 1), group("gb", "b", 2)],
                     replace: Vec::new(),
                 },
-                None,
+                &[],
             )
             .unwrap();
         let seen = called(&calls, 3).await;
@@ -224,7 +224,7 @@ async fn group_without_join_room(affinity: Option<QuotaAffinity>) {
                         observations: Vec::new(),
                     }],
                 },
-                None,
+                &[],
             )
             .unwrap();
         let seen = called(&calls, 1).await;
@@ -300,7 +300,11 @@ async fn upgrade_without_join_room(affinity: Option<QuotaAffinity>) {
             }
         };
         let control = controller
-            .manage(&client, target(1, false), Some(&"a".into()))
+            .manage(
+                &client,
+                target(1, false),
+                &[MemberClaim::new("a", [PipeId::new(0)])],
+            )
             .unwrap();
         control
             .subscribe()

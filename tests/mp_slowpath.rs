@@ -105,7 +105,7 @@ fn config() -> Config {
     // Within the 6 s measurement the joined pipe must finish probation and
     // prove current delivery, even while it has no application data to send.
     c.multipath.stability.hold_for = Duration::ZERO;
-    c.scheduling.liveness.probe_interval = Some(Duration::from_secs(1));
+    c.scheduling.liveness.probe_interval = Some(zmux::Cap::Fixed(Duration::from_secs(1)));
     c.scheduling.liveness.probe_jitter = 0.0;
     c.multipath.pipe_auth = PipeAuth {
         psk: Some(zmux::JoinSecret::new(*b"slow-path-test-psk-0123456789abc")),

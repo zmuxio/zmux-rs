@@ -123,7 +123,7 @@ use zmux::adapter::ChunkWrite;
 use zmux::adapter::Prefixed;
 use zmux::adapter::{Admit, Entry, MemoryCharge};
 use zmux::{CarrierCredential, CarrierInfo, Listener, PipeHint, PipeIo};
-use zmux_rustls::{Input, TlsBinding, TlsConnection};
+use zmux_rustls::{Input, TlsConnection, Underlay};
 
 pub(crate) const PROTOCOL_HEADER: &str = "Sec-WebSocket-Protocol";
 
@@ -222,14 +222,16 @@ impl From<io::Error> for Hop {
 }
 
 impl From<Hop> for io::Error {
-    /// A redirect where none is followed: a refusal.
+    /// A redirect where none is followed.
     fn from(h: Hop) -> Self {
         match h {
             Hop::Failed(e) => e,
-            Hop::Redirect(status, _) => io::Error::new(
-                io::ErrorKind::ConnectionRefused,
-                format!("the server answered {status}"),
-            ),
+            Hop::Redirect(status, location) => RedirectError::new(
+                status,
+                location.unwrap_or_default(),
+                "not followed over this connection",
+            )
+            .into(),
         }
     }
 }
@@ -346,9 +348,7 @@ async fn dial_once(
     if !secure {
         let tcp = zmux::__private::connect_tcp((host.as_str(), port)).await?;
         let _ = tcp.set_nodelay(true);
-        let socket = tcp_dup(&tcp);
-        let request = offer(request, options, &CarrierInfo::new())?;
-        return Ok(with_socket(upgrade_over(tcp, request).await?, socket));
+        return upgrade_over(tcp, request, options, &CarrierInfo::new()).await;
     }
     #[cfg(feature = "wss")]
     let tls = tls.unwrap_or_else(|| default_tls_connector());
@@ -363,18 +363,13 @@ async fn dial_once(
         .map_err(|e| io::Error::new(io::ErrorKind::InvalidInput, e))?;
     let tcp = zmux::__private::connect_tcp((host.as_str(), port)).await?;
     let _ = tcp.set_nodelay(true);
-    let socket = tcp_dup(&tcp);
     let peer = tcp.peer_addr().ok();
     let conn = TlsConnection::client(tls.connect(name, tcp).await?, &host);
-    let request = {
-        let mut info = conn.info();
-        if let Some(p) = peer {
-            info = info.with_source(p).with_peer(p);
-        }
-        offer(request, options, &info)?
-    };
-    let binding = conn.binding();
-    Ok(binding.apply(with_socket(upgrade_over(conn, request).await?, socket)))
+    let mut info = conn.info();
+    if let Some(p) = peer {
+        info = info.with_source(p).with_peer(p);
+    }
+    upgrade_over(conn, request, options, &info).await
 }
 
 /// A carrier over a new WebSocket on `io`, an established byte stream such
@@ -383,17 +378,22 @@ async fn dial_once(
 /// credential's header field as in [`dial`]. Supply the outer connection's
 /// metadata in `info`: [`CarrierInfo::with_encrypted`] for bearer tickets,
 /// or [`CarrierInfo::with_prefix_binding`] with the completed TLS 1.3
-/// connection's exporter for bound tickets. A redirect is a refusal.
-/// Give the carrier the TCP socket underneath
-/// ([`PipeIo::with_tcp_socket`]) so that a failed pipe is aborted without a
-/// Close frame, as [`dial_tls`] does.
+/// connection's exporter for bound tickets. A redirect is not followed:
+/// the error carries it as a [`RedirectError`].
+///
+/// Over a `TcpStream`, a tokio-rustls stream over one or a
+/// [`TlsConnection`], a pipe that zmux fails is aborted without a Close
+/// frame; over a [`TlsConnection`] of TLS 1.3 the carrier also has the
+/// connection's exporter and is declared secure, as with [`dial_tls`]. Give
+/// a carrier over another stream these itself ([`PipeIo::with_tcp_socket`],
+/// [`PipeIo::with_exporter`]).
 ///
 /// ```no_run
 /// # async fn example(tls: tokio_rustls::TlsConnector,
 /// #     name: tokio_rustls::rustls::pki_types::ServerName<'static>) -> std::io::Result<()> {
 /// let tcp = tokio::net::TcpStream::connect("example.com:443").await?;
-/// let conn = tls.connect(name, tcp).await?;
-/// let info = zmux::CarrierInfo::new().with_encrypted();
+/// let conn = zmux_rustls::TlsConnection::client(tls.connect(name, tcp).await?, "example.com");
+/// let info = conn.info();
 /// let pipe = zmux_websocket::dial_over(conn, "wss://example.com/zmux", &Default::default(), &info).await?;
 /// # drop(pipe);
 /// # Ok(())
@@ -403,8 +403,8 @@ async fn dial_once(
 /// # Errors
 ///
 /// `InvalidInput` for a credential header that cannot be sent,
-/// `ConnectionRefused` when the server answers without upgrading or
-/// redirects, `Other` for an invalid request or a failed handshake.
+/// `ConnectionRefused` when the server answers without upgrading (with a
+/// [`RedirectError`] when it redirects), `Other` for an invalid request or a failed handshake.
 pub async fn dial_over<S>(
     io: S,
     request: impl IntoClientRequest + Unpin,
@@ -414,15 +414,26 @@ pub async fn dial_over<S>(
 where
     S: AsyncRead + AsyncWrite + Unpin + Send + 'static,
 {
-    let request = offer(request, options, info)?;
-    bounded(options, async { Ok(upgrade_over(io, request).await?) }).await
+    let request = request.into_client_request().map_err(io::Error::other)?;
+    bounded(options, async {
+        Ok(upgrade_over(io, request, options, info).await?)
+    })
+    .await
 }
 
-/// The client handshake of `request` on `io`.
-async fn upgrade_over<S>(io: S, request: ClientRequest) -> Result<PipeIo, Hop>
+/// The client handshake of `request` on `io`, a connection with metadata
+/// `info`: the one path of every client carrier.
+async fn upgrade_over<S>(
+    io: S,
+    request: ClientRequest,
+    options: &Options,
+    info: &CarrierInfo,
+) -> Result<PipeIo, Hop>
 where
     S: AsyncRead + AsyncWrite + Unpin + Send + 'static,
 {
+    let request = offer(request, options, info)?;
+    let underlay = Underlay::of(&io);
     let (ws, response) =
         tokio_tungstenite::client_async_with_config(request, Input(io), Some(ws_config()))
             .await
@@ -446,7 +457,7 @@ where
                 }
                 e => Hop::Failed(io::Error::other(e)),
             })?;
-    Ok(pipe(ws, negotiated(&response)))
+    Ok(underlay.apply(pipe(ws, negotiated(&response))))
 }
 
 /// A carrier over a new WebSocket over TLS to a `wss://` `request`: TCP to
@@ -520,11 +531,10 @@ fn default_tls_connector() -> &'static tokio_rustls::TlsConnector {
 /// the header field of [`Options::with_credential`] for a carrier with metadata
 /// `info`.
 fn offer(
-    request: impl IntoClientRequest + Unpin,
+    mut request: ClientRequest,
     options: &Options,
     info: &CarrierInfo,
 ) -> io::Result<ClientRequest> {
-    let mut request = request.into_client_request().map_err(io::Error::other)?;
     let offer = options.offer();
     if !offer.is_empty() && !request.headers().contains_key(PROTOCOL_HEADER) {
         let offer = offer.join(", ");
@@ -549,17 +559,6 @@ fn negotiated(response: &ClientResponse) -> Option<String> {
         .get(PROTOCOL_HEADER)
         .and_then(|v| v.to_str().ok())
         .map(str::to_owned)
-}
-
-/// The carrier with the TCP socket underneath, for aborts.
-fn with_socket(io: PipeIo, socket: Option<SocketDup>) -> PipeIo {
-    #[cfg(any(unix, windows))]
-    if let Some(s) = socket {
-        return io.with_tcp_socket(&s);
-    }
-    #[cfg(not(any(unix, windows)))]
-    let _ = socket;
-    io
 }
 
 /// What became of an upgrade request ([`accept`]).
@@ -939,7 +938,6 @@ pub async fn serve(listener: Listener, tcp: TcpListener, options: Options) {
         options,
         |conn| std::future::ready(Ok(conn)),
         |_| CarrierInfo::new(),
-        |_| None,
     )
     .await;
 }
@@ -969,21 +967,18 @@ pub async fn serve_tls(
             async move { accepted.await.map(TlsConnection::new) }
         },
         TlsConnection::info,
-        |c| Some(c.binding()),
     )
     .await;
 }
 
 /// [`serve`] with `setup` (a TLS handshake) between the PROXY protocol
-/// header and the upgrade, `info` the metadata of a set-up connection and
-/// `binding` what its carriers declare.
+/// header and the upgrade, `info` the metadata of a set-up connection.
 async fn serve_over<C, S, SF>(
     listener: Listener,
     tcp: TcpListener,
     options: Options,
     setup: S,
     info: fn(&C) -> CarrierInfo,
-    binding: fn(&C) -> Option<TlsBinding>,
 ) where
     C: AsyncRead + AsyncWrite + Unpin + Send + 'static,
     S: Fn(TcpStream) -> SF + Send + Sync + 'static,
@@ -998,38 +993,30 @@ async fn serve_over<C, S, SF>(
             async move {
                 let (options, trusted, setup) = &*shared;
                 let _ = conn.set_nodelay(true);
-                let socket = tcp_dup(&conn);
                 let source = zmux::adapter::proxied_source(&mut conn, peer, trusted)
                     .await
                     .map_err(drop)?;
                 let entry = guard.enter(peer, Some(source)).ok_or(())?;
                 // A failed handshake or upgrade counts with the entry.
                 let conn = setup(conn).await.map_err(drop)?;
-                let binding = binding(&conn);
+                let underlay = Underlay::of(&conn);
                 let (upgraded, outcome) = accept_routed(conn, entry, info, &listener, options)
                     .await
                     .map_err(drop)?;
-                Ok::<_, ()>((upgraded, socket, source, binding, outcome))
+                Ok::<_, ()>((upgraded, underlay, source, outcome))
             }
         }
     };
     let served = move |l: Listener,
-                       (upgraded, socket, source, binding, outcome): (
+                       (upgraded, underlay, source, outcome): (
         _,
+        Underlay,
         _,
-        _,
-        Option<TlsBinding>,
         Option<zmux::__private::RequestFallback>,
     )| async move {
         match upgraded {
             Upgrade::Upgraded(carrier) => {
-                let carrier = carrier.map_pipe(|io| {
-                    let io = with_socket(io, socket);
-                    match &binding {
-                        Some(b) => b.apply(io),
-                        None => io,
-                    }
-                });
+                let carrier = carrier.map_pipe(|io| underlay.apply(io));
                 if let Some((io, hint)) = carrier.admit().await {
                     let _ = l.handle_pipe(io, hint).await;
                 }
@@ -1042,11 +1029,7 @@ async fn serve_over<C, S, SF>(
                     // Made a pipe with the capabilities of the other
                     // paths: the TCP socket and the TLS binding.
                     let io = zmux::adapter::AdmitIo::stream(conn, move |c| {
-                        let io = with_socket(PipeIo::new(c), socket);
-                        match &binding {
-                            Some(b) => b.apply(io),
-                            None => io,
-                        }
+                        underlay.apply(PipeIo::new(c))
                     });
                     adapter.take_over_request(info, io, prefix, outcome).await;
                 } else {
@@ -1282,28 +1265,6 @@ const WS_MAX_WRITE: usize = WS_MESSAGE + 14;
 // Space for buffer growth and the frame being decoded, assembled or written.
 const WS_WORKSPACE: u64 = (2 * WS_READ_BUFFER + 4 * WS_MESSAGE + 2 * WS_MAX_WRITE) as u64;
 
-/// A duplicate of the TCP socket, for the carrier's queries and abort.
-fn tcp_dup(tcp: &TcpStream) -> Option<SocketDup> {
-    #[cfg(unix)]
-    return std::os::fd::AsFd::as_fd(tcp).try_clone_to_owned().ok();
-    #[cfg(windows)]
-    return std::os::windows::io::AsSocket::as_socket(tcp)
-        .try_clone_to_owned()
-        .ok();
-    #[cfg(not(any(unix, windows)))]
-    {
-        let _ = tcp;
-        None
-    }
-}
-
-#[cfg(unix)]
-type SocketDup = std::os::fd::OwnedFd;
-#[cfg(windows)]
-type SocketDup = std::os::windows::io::OwnedSocket;
-#[cfg(not(any(unix, windows)))]
-type SocketDup = ();
-
 /// The receiving half: one binary message per read.
 struct Reader<S> {
     input: Option<zmux_http_head::InputCheck>,
@@ -1447,14 +1408,35 @@ impl<S: AsyncRead + AsyncWrite + Unpin + Send> ChunkWrite for Writer<S> {
 
 /// A [`zmux::control::Candidate`] of [`zmux::CarrierKind::WebSocket`] for carrier
 /// modes: a WebSocket to `url` (`ws://` or `wss://`, its target the
-/// endpoint's) over a connection that `connect` makes, plain TCP or TLS
-/// ([`dial_over`]). A redirect is followed when it keeps the scheme, host
-/// and port (the connection is `connect`'s), and later carriers start at
-/// the URL it led to; one that fails starts at `url` again.
+/// endpoint's) over a connection that `connect` makes, plain TCP or TLS,
+/// with that connection's metadata, as [`dial_over`] takes them: the
+/// credential is given the metadata of the connection it goes out on. A
+/// redirect is followed when it keeps the scheme, host and port (the
+/// connection is `connect`'s), and later carriers start at the URL it led
+/// to; one that fails starts at `url` again.
+///
+/// ```no_run
+/// # fn example(tls: tokio_rustls::TlsConnector,
+/// #     name: tokio_rustls::rustls::pki_types::ServerName<'static>) {
+/// let connect = move || {
+///     let (tls, name) = (tls.clone(), name.clone());
+///     async move {
+///         let tcp = tokio::net::TcpStream::connect("192.0.2.1:443").await?;
+///         let conn = tls.connect(name, tcp).await?;
+///         let conn = zmux_rustls::TlsConnection::client(conn, "example.com");
+///         let info = conn.info();
+///         Ok((conn, info))
+///     }
+/// };
+/// let candidate =
+///     zmux_websocket::candidate(connect, "wss://example.com/zmux", &Default::default());
+/// # drop(candidate);
+/// # }
+/// ```
 pub fn candidate<C, F, S>(connect: C, url: &str, options: &Options) -> zmux::control::Candidate
 where
     C: Fn() -> F + Send + Sync + 'static,
-    F: Future<Output = io::Result<S>> + Send + 'static,
+    F: Future<Output = io::Result<(S, CarrierInfo)>> + Send + 'static,
     S: AsyncRead + AsyncWrite + Unpin + Send + 'static,
 {
     let connect = Arc::new(connect);
@@ -1490,8 +1472,8 @@ where
                                 .into(),
                             ));
                         }
-                        let request = offer(r, &options, &CarrierInfo::new())?;
-                        upgrade_over(connect().await?, request).await
+                        let (io, info) = connect().await?;
+                        upgrade_over(io, r, &options, &info).await
                     }
                 })
                 .await;

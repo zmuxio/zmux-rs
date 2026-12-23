@@ -42,6 +42,8 @@ pub enum RetryAdmission {
     Coverage,
     /// Authorization or topology excludes this candidate.
     Unauthorized,
+    /// The candidate has no opener: its members come from claims alone.
+    ClaimOnly,
     /// The active replacement intent avoids this candidate.
     CandidateAvoided,
     /// Opener or Join capacity is exhausted.
@@ -63,6 +65,7 @@ impl fmt::Display for RetryAdmission {
             Self::DialAfter => "the host requires a later start",
             Self::Coverage => "the candidate no longer supplies needed coverage",
             Self::Unauthorized => "the candidate is excluded by authorization or topology",
+            Self::ClaimOnly => "the candidate has no opener",
             Self::CandidateAvoided => "the replacement intent avoids the candidate",
             Self::Capacity => "opener or Join capacity is exhausted",
             Self::Deadline => "the operation deadline elapsed",
@@ -804,6 +807,24 @@ impl Changes {
 
     pub(super) fn seed_attempts(&mut self, attempts: u64) {
         self.attempts = self.attempts.max(attempts);
+    }
+
+    /// Whether an unfinished change added `member`, which it may still roll
+    /// back, or drains it when it commits. `withdrawn` leaves out the drains
+    /// of the controller, for a caller that withdraws them.
+    pub(super) fn holds(&self, member: MemberId, withdrawn: bool) -> bool {
+        let batches = self.batches.values().map(|b| (b.revision, &b.request));
+        let waiting = self.waiting.values().map(|q| (q.revision, &q.request));
+        let drains = |(revision, request): (Option<_>, &ChangeRequest)| {
+            !(withdrawn && revision.is_some()) && request.drain.contains(&member)
+        };
+        let mut work = self.batches.values().flat_map(|batch| batch.work.values());
+        work.any(|work| work.id == Some(member)) || batches.chain(waiting).any(drains)
+    }
+
+    /// Whether a change the host began has neither committed nor rolled back.
+    pub(super) fn host_unfinished(&self) -> bool {
+        self.batches.values().any(|batch| batch.revision.is_none())
     }
 
     pub(super) fn reserved(&self) -> usize {
@@ -1593,7 +1614,7 @@ impl<D: Driver> Session<D> {
             total,
             Some(deadline),
             Admission::Immediate,
-            || Ok(()),
+            |_| Ok(()),
         )
         .map(|(change, _)| change.expect("new change"))
     }
@@ -1631,6 +1652,7 @@ impl<D: Driver> Session<D> {
         &self,
         request: ChangeRequest,
         revision: Option<(u64, u64)>,
+        grant: impl FnOnce(&State<D>) -> Result<(), ChangeError>,
     ) -> Result<CapacityChangeFor<D>, ChangeError> {
         let total = layout_size(&request)?;
         let start = self.command(|state| state.now());
@@ -1642,7 +1664,7 @@ impl<D: Driver> Session<D> {
             total,
             Some(deadline),
             Admission::Immediate,
-            || Ok(()),
+            grant,
         )
         .map(|(change, _)| change.expect("new change"))
     }
@@ -1704,7 +1726,7 @@ impl<D: Driver> Session<D> {
         total: usize,
         deadline: Option<Instant>,
         admission: Admission,
-        grant: impl FnOnce() -> Result<(), ChangeError>,
+        grant: impl FnOnce(&State<D>) -> Result<(), ChangeError>,
     ) -> Result<(Option<CapacityChangeFor<D>>, usize), ChangeError> {
         let ticket = admission.ticket();
         let (new_batch, slot) = self.command(|state| {
@@ -1791,7 +1813,7 @@ impl<D: Driver> Session<D> {
                     return Err(ChangeError::Capacity);
                 }
             }
-            grant()?;
+            grant(state)?;
             let changes = &mut state.control.get_or_insert_default().changes;
             if let Some(ticket) = ticket {
                 changes.dequeue(ticket);
@@ -1907,14 +1929,14 @@ impl<D: Driver> ChangeAdmissionFor<D> {
     ///
     /// Returns capacity if the request still has to wait, or its terminal refusal.
     pub fn try_admit(&mut self) -> Result<CapacityChangeFor<D>, ChangeError> {
-        self.try_admit_with(RecoveryAdmission::Ordinary, || Ok(()))
+        self.try_admit_with(RecoveryAdmission::Ordinary, |_| Ok(()))
             .map(|(change, _)| change.expect("new change"))
     }
 
     pub(super) fn try_admit_with(
         &mut self,
         recovery: RecoveryAdmission,
-        grant: impl FnOnce() -> Result<(), ChangeError>,
+        grant: impl FnOnce(&State<D>) -> Result<(), ChangeError>,
     ) -> Result<(Option<CapacityChangeFor<D>>, usize), ChangeError> {
         let session = self.session.upgrade().ok_or(ChangeError::Cancelled)?;
         if self.id == 0 {
@@ -2460,34 +2482,48 @@ pub(super) fn invalidate_batches<D: Driver>(
     target_only: bool,
     at: Instant,
 ) {
-    if let Some(control) = &mut state.control {
-        let stamp = control.changes.controller;
-        control.changes.waiting.retain(|_, queued| {
-            if target_only {
-                queued.revision.is_none() || queued.revision == stamp
-            } else {
-                queued.request.policy_revision == revision
-            }
-        });
-        if control.changes.waiting.is_empty() {
-            control.changes.waiting = BTreeMap::new();
+    let stamp = state.control.as_ref().and_then(|c| c.changes.controller);
+    withdraw_changes(state, at, |owner, request| {
+        if target_only {
+            owner.is_some() && owner != stamp
+        } else {
+            request.policy_revision != revision
         }
-        let obsolete: Vec<_> = control
-            .changes
-            .batches
-            .iter()
-            .filter_map(|(&id, batch)| {
-                let obsolete = if target_only {
-                    batch.revision.is_some() && batch.revision != control.changes.controller
-                } else {
-                    batch.request.policy_revision != revision
-                };
-                obsolete.then_some(id)
-            })
-            .collect();
-        for id in obsolete {
-            rollback_batch(state, id, AttemptReason::Cancelled, at);
-        }
+    });
+}
+
+/// Withdraws the controller's unfinished changes that drain `member`.
+pub(super) fn withdraw_drains<D: Driver>(state: &mut State<D>, member: MemberId, at: Instant) {
+    withdraw_changes(state, at, |owner, request| {
+        owner.is_some() && request.drain.contains(&member)
+    });
+}
+
+/// Withdraws the unfinished changes that `obsolete` selects by their
+/// controller revision (`None` for one of the host) and request.
+fn withdraw_changes<D: Driver>(
+    state: &mut State<D>,
+    at: Instant,
+    obsolete: impl Fn(Option<(u64, u64)>, &ChangeRequest) -> bool,
+) {
+    let Some(control) = &mut state.control else {
+        return;
+    };
+    let changes = &mut control.changes;
+    changes
+        .waiting
+        .retain(|_, queued| !obsolete(queued.revision, &queued.request));
+    if changes.waiting.is_empty() {
+        changes.waiting = BTreeMap::new();
+    }
+    let batches: Vec<_> = changes
+        .batches
+        .iter()
+        .filter(|(_, batch)| obsolete(batch.revision, &batch.request))
+        .map(|(&id, _)| id)
+        .collect();
+    for id in batches {
+        rollback_batch(state, id, AttemptReason::Cancelled, at);
     }
 }
 
@@ -2974,7 +3010,7 @@ async fn a_stale_confirmation_cannot_settle_after_handoff() {
         ))
         .unwrap();
         let old = ctl
-            .manage(&session, crate::control::SessionTarget::default(), None)
+            .manage(&session, crate::control::SessionTarget::default(), &[])
             .unwrap();
         let generation = old.snapshot().generation;
         let local_carriers = session.membership().capacity().local_carriers;
@@ -2988,7 +3024,7 @@ async fn a_stale_confirmation_cannot_settle_after_handoff() {
             )],
         });
         let change = session
-            .begin_target_change(request, Some((generation, 0)))
+            .begin_target_change(request, Some((generation, 0)), |_| Ok(()))
             .unwrap();
         let attempt = change
             .start_member(
@@ -3003,7 +3039,7 @@ async fn a_stale_confirmation_cannot_settle_after_handoff() {
         )
         .unwrap();
         let _next = successor
-            .take_over(&old, crate::control::SessionTarget::default(), None)
+            .take_over(&old, crate::control::SessionTarget::default(), &[])
             .unwrap();
         session.command(|state| {
             let submission = Submission {
@@ -3170,7 +3206,7 @@ async fn attach(session: &Session, second: PipeIo) -> Result<(), Box<dyn std::er
     ///
     /// Returns why admission failed and the session can be observed again.
     pub fn begin_change(self, request: ChangeRequest) -> Result<CapacityChangeFor<D>, ChangeError> {
-        self.0.begin_target_change(request, None)
+        self.0.begin_target_change(request, None, |_| Ok(()))
     }
     /// Queues a change for capacity admission. Dropping the receipt withdraws its place.
     ///

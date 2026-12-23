@@ -27,12 +27,12 @@ use crate::proto::seal::{Group, GroupInitiator, RecordMode, Secret, derive_epoch
 use crate::proto::session::Period;
 #[cfg(feature = "test-hooks")]
 use crate::proto::session::PipeId;
+use crate::proto::session::config::MAX_ONE_WAY_PROBE;
 use crate::proto::session::join::EpochKeys;
 use crate::proto::session::output::Records;
 use crate::proto::session::pipes::{Attachment, SentFrame};
 
-use crate::proto::session::DEFAULT_PROBE_INTERVAL;
-use crate::proto::session::{CoreEvent, SessionCore, State};
+use crate::proto::session::{Cap, CoreEvent, SessionCore, State};
 
 const TYPE: u64 = 0x024e_93eb;
 
@@ -512,21 +512,26 @@ impl SessionCore {
         l
     }
 
+    /// The session's probe interval, by which a frame repeats. An epoch
+    /// change is not idle: the automatic interval counts at most as 15 s.
     fn session_probe_interval(&self) -> Duration {
-        self.config
-            .probe_interval()
-            .unwrap_or(DEFAULT_PROBE_INTERVAL)
+        match self.config.scheduling.liveness.probe_interval {
+            Some(Cap::Fixed(k)) => k,
+            _ => self
+                .probe_interval()
+                .map_or(MAX_ONE_WAY_PROBE, |k| k.min(MAX_ONE_WAY_PROBE)),
+        }
     }
 
     /// The probe interval of pipe `id`, by which a frame repeats.
-    fn pipe_probe_interval(&self, id: u64) -> Duration {
+    pub(in crate::proto::session) fn pipe_probe_interval(&self, id: u64) -> Duration {
         let own = self
             .out_ref(id)
             .and_then(|o| o.probe_settings().0)
             .map(Period::duration);
         match own {
-            // Idle probes off: a frame still repeats at the default interval.
-            Some(d) => d.unwrap_or(DEFAULT_PROBE_INTERVAL),
+            // Idle probes off: a frame still repeats.
+            Some(d) => d.unwrap_or(MAX_ONE_WAY_PROBE),
             None => self.session_probe_interval(),
         }
     }

@@ -230,9 +230,10 @@ async fn preamble_and_priority_reach_the_peer() {
 async fn datagrams_both_ways() {
     let (client, server) = pair_with(datagram_config(), datagram_config()).await;
     // The datagram size limit: the peer's 65535-byte limits less the
-    // frame type, Sequence and Flow 0, beyond this endpoint's 16 KiB records.
-    assert_eq!(client.max_datagram_payload(), Some(65532));
-    for len in [65532, 1500, 9000, 16380, 65532] {
+    // frame type, the longest Sequence and Flow 0, beyond this endpoint's
+    // 16 KiB records.
+    assert_eq!(client.max_datagram_payload(), Some(65525));
+    for len in [65525, 1500, 9000, 16380, 65525] {
         let packet = Bytes::from(vec![len as u8; len]);
         client
             .try_send_datagram(packet.clone(), zmux::DatagramSendOptions::default())
@@ -265,7 +266,7 @@ async fn datagrams_both_ways() {
     // The peer accepting the stream confirms its Flow identifier.
     let (_ssend, srecv) = server.accept_bi().await.unwrap();
     assert!(send.id().is_some());
-    assert_eq!(send.max_datagram_payload(5), Some(65531));
+    assert_eq!(send.max_datagram_payload(5), Some(65524));
     send.try_send_datagram(
         5,
         Bytes::from_static(b"on-stream"),

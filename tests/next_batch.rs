@@ -1126,11 +1126,14 @@ fn native_path_can_carry_exactly_one_empty_payload() {
     config.enable_datagrams = true;
     let mut pair = CorePair::attached(config.clone(), config);
     let route = channel::Prefix::Carrier(64);
-    let prefix = DatagramPrefix::Sequenced {
-        sequence: 0,
-        flow: Flow::Session,
+    // The path counts the widest sequence, the first packet carries the
+    // shortest.
+    let len = |sequence| {
+        let flow = Flow::Session;
+        let prefix = DatagramPrefix::Sequenced { sequence, flow };
+        channel::datagram_len(route.id(), prefix.encoded_len())
     };
-    let boundary = channel::datagram_len(route.id(), prefix.encoded_len());
+    let boundary = len(zmux::VarInt::MAX.into_inner());
     for core in [&mut pair.a, &mut pair.b] {
         core.set_pipe_channel(P0, route, boundary - 1, boundary - 1);
     }
@@ -1155,7 +1158,7 @@ fn native_path_can_carry_exactly_one_empty_payload() {
     let mut native = Vec::new();
     assert!(pair.a.poll_channel(P0, &mut native, pair.now));
     let [packet] = <[_; 1]>::try_from(native).unwrap();
-    assert_eq!(packet.bytes.len(), boundary);
+    assert_eq!(packet.bytes.len(), len(0));
     pair.b
         .receive_channel_datagram(P0, &packet.bytes[route.outer_bytes()..], pair.now);
     pair.a

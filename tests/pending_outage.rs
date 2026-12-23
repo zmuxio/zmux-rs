@@ -9,13 +9,13 @@ use std::time::Duration;
 
 use tokio::time::Instant;
 use zmux::control::{
-    Candidate, ControllerBlock, ControllerOptions, GroupTarget, MemberQuota, ReplaceIntent,
-    SessionControl, SessionController, SessionTarget, TargetCandidate,
+    Candidate, ControllerBlock, ControllerOptions, GroupTarget, MemberClaim, MemberQuota,
+    ReplaceIntent, SessionControl, SessionController, SessionTarget, TargetCandidate,
 };
 use zmux::{
     AttachmentSpec, AttemptCause, AttemptId, CarrierKind, CarrierOpener, Config, Directions,
-    Listener, ListenerConfig, OpenRequest, PipeAuth, PipeHint, PipeIo, PipeOptions, Session,
-    SessionEvent,
+    Listener, ListenerConfig, OpenRequest, PipeAuth, PipeHint, PipeId, PipeIo, PipeOptions,
+    Session, SessionEvent,
 };
 
 fn config(hold: Duration) -> Config {
@@ -259,7 +259,11 @@ async fn confirmed_batch_outage(growth: bool) {
             )
         };
         let control = controller
-            .manage(&session, target, Some(&"base".into()))
+            .manage(
+                &session,
+                target,
+                &[MemberClaim::new("base", [PipeId::new(0)])],
+            )
             .unwrap();
         let mut events = Events::default();
         let start = if growth {

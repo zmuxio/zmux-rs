@@ -31,7 +31,8 @@ to the server's Quinn configuration before using ticket admission.
 The client's `dial` presents an encrypted bearer ticket. For a bound ticket,
 `dial_over` makes the session on the application's QUIC connection and
 uses its exporter. `candidate(client, url, &options)` is a `zmux::control::Candidate` for
-carrier modes.
+carrier modes. The TLS server name is the URL's host;
+`Client::with_server_name` sets another for every connection of the client.
 
 For an established QUIC connection or WebTransport session, pass the host
 transport's configured receive window with `LaneWindows::with_established_receive_window`.

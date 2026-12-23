@@ -977,6 +977,76 @@ async fn selection_sees_the_server_name() {
     }
 }
 
+/// Every connection of a client verifies the server for the URL's host, or
+/// for the client's server name, which leaves the request's authority as
+/// the URL has it.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn the_server_name_is_the_url_host_unless_set() {
+    use zmux::{Admission, AdmissionVerdict, CarrierInfo};
+    for (certificate, host, name) in [
+        ("localhost", "localhost", None),
+        ("inner.test", "localhost", Some("inner.test")),
+        ("::1", "127.0.0.1", Some("::1")),
+    ] {
+        let options = common::adopted_options(Options::default());
+        let mut wt = Wt::named(&options, certificate, vec![wt::ALPN.as_bytes().to_vec()]);
+        let seen = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let s = seen.clone();
+        let admission = Admission::new(0, move |info: CarrierInfo, _: &[u8]| {
+            let request = info.request.as_deref().unwrap();
+            let request = request
+                .downcast_ref::<zmux_webtransport::ConnectRequest>()
+                .unwrap();
+            let host = request.url.host_str().unwrap().to_owned();
+            s.lock().unwrap().push((info.server_name.clone(), host));
+            AdmissionVerdict::accept(0)
+        });
+        let listener = Listener::new(Config::default(), admitted(Some(admission))).unwrap();
+        let serving = tokio::spawn(zmux_webtransport::serve(
+            listener.clone(),
+            wt.server.take().unwrap(),
+            options.clone(),
+        ));
+        let url: Url = format!("https://{host}:{}/zmux", wt.url.port().unwrap())
+            .parse()
+            .unwrap();
+        let mut client = wt.client.clone();
+        if let Some(name) = name {
+            // Without it, the certificate is not the host's.
+            assert!(client.connect(url.clone()).await.is_err());
+            client = client.with_server_name(name);
+        }
+        drop(client.connect(url.clone()).await.unwrap());
+        let dialed = zmux_webtransport::dial(&client, url.clone(), &options)
+            .await
+            .unwrap();
+        let opened = zmux_webtransport::candidate(client, url, &options)
+            .opener()
+            .unwrap()
+            .open(zmux::OpenRequest::bootstrap(
+                zmux::AttemptId(1),
+                std::time::Instant::now() + zmux::DEFAULT_HANDSHAKE_TIMEOUT,
+                None,
+            ))
+            .await
+            .carriers
+            .pop()
+            .unwrap();
+        for pipe in [dialed, opened] {
+            let session = Session::start(pipe, zmux::Role::Client, Config::default())
+                .await
+                .unwrap();
+            listener.accept().await.unwrap();
+            session.close(zmux::VarInt::ZERO, b"").await;
+        }
+        // An IP address is verified but never sent as a server name.
+        let sent = Some(certificate).filter(|c| *c != "::1").map(Arc::from);
+        assert_eq!(*seen.lock().unwrap(), vec![(sent, host.to_owned()); 3]);
+        listener.close();
+        serving.await.unwrap();
+    }
+}
+
 /// A session the listener has no memory for is refused at a limit, accepted
 /// by [`zmux_webtransport::serve`] or by the host, with an admission or
 /// without.

@@ -117,7 +117,7 @@ use zmux::{CarrierCredential, CarrierInfo, Listener, PipeIo};
 
 mod connection;
 
-pub use connection::{Input, TcpReset, TlsBinding, TlsConnection, is_bound};
+pub use connection::{Input, TcpReset, TlsBinding, TlsConnection, Underlay, is_bound};
 
 /// A pipe carrier from an established TLS stream over any transport: the
 /// exporter (TLS 1.3, handshake complete), partial reads and the ALPN

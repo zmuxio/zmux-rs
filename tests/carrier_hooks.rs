@@ -708,7 +708,7 @@ async fn managed_dial_after_publishes_next_time_and_follows_binding_updates() {
         }],
         replace: Vec::new(),
     };
-    let control = controller.manage(&client, target, None).unwrap();
+    let control = controller.manage(&client, target, &[]).unwrap();
     let mut states = control.subscribe();
     let first = watchdog(
         2,

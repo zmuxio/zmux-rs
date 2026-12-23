@@ -72,7 +72,8 @@ pub(super) const fn failover_blocker(reason: RetryAdmission) -> Option<super::Co
         RetryAdmission::Cooling
         | RetryAdmission::PeerRetry
         | RetryAdmission::RefusalBackoff
-        | RetryAdmission::Unauthorized => Some(ControllerBlock::from_admission(reason)),
+        | RetryAdmission::Unauthorized
+        | RetryAdmission::ClaimOnly => Some(ControllerBlock::from_admission(reason)),
         _ => None,
     }
 }

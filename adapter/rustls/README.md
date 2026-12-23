@@ -22,7 +22,9 @@ TLS over TCP and adds the socket's capabilities. The carrier has:
 `zmux_rustls::TlsConnection` holds a TLS connection that another layer owns
 (an HTTP/1.1 or HTTP/2 connection, a WebSocket); its `TlsBinding` declares the
 carriers on it the same way, every carrier of one connection with that
-connection's exporter.
+connection's exporter. `TlsBinding::of` recognises such a connection in a
+generic byte stream, and `zmux_rustls::Underlay` reads what a carrier takes from
+a connection, its TCP socket and binding, before the layer above consumes it.
 
 The adapter chooses no crypto provider, protocol version, buffer size or ALPN
 identifier: the application's rustls configuration does

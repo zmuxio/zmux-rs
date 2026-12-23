@@ -66,6 +66,9 @@ pub struct MemberSnapshot {
     /// Its held attachments: kept and probed, but
     /// covering no direction.
     pub held: Vec<super::PipeId>,
+    /// Only the host retires it: the controller counts it, but does not
+    /// drain it ([`MemberClaim::keep`](crate::control::MemberClaim::keep)).
+    pub kept: bool,
 }
 
 #[derive(Debug, Clone)]
@@ -74,6 +77,7 @@ pub(super) struct MemberBinding {
     pub(super) candidate: Option<CandidateId>,
     pub(super) expected: Directions,
     pub(super) attachments: usize,
+    pub(super) kept: bool,
 }
 
 /// Local directions of service, which can be combined.
@@ -108,7 +112,7 @@ impl Directions {
         Self(self.0 & !other.0)
     }
 
-    pub(super) const fn from_halves(send: bool, receive: bool) -> Self {
+    pub(crate) const fn from_halves(send: bool, receive: bool) -> Self {
         Self((send as u8) | (receive as u8) << 1)
     }
 }
@@ -361,8 +365,10 @@ impl SessionCore {
                     complete: true,
                     draining: false,
                     held: Vec::new(),
+                    kept: false,
                 };
                 if let Some(binding) = binding {
+                    member.kept = binding.kept;
                     member.candidate.clone_from(&binding.candidate);
                     member.expected = binding.expected;
                 }
@@ -392,6 +398,53 @@ impl SessionCore {
                 member
             })
             .collect()
+    }
+
+    /// Whether every promised attachment of member `id` is confirmed by the
+    /// peer, whatever its health.
+    #[cfg(all(any(feature = "tokio", feature = "blocking"), not(loom)))]
+    pub(crate) fn member_attached(&self, id: MemberId) -> bool {
+        let bindings = self.member_bindings(id);
+        let attached = |pipe| self.pipe_health(pipe).is_some_and(|h| h.peer_attached);
+        bindings
+            .first()
+            .is_some_and(|(_, binding)| binding.attachments == bindings.len())
+            && bindings.iter().all(|&(pipe, _)| attached(pipe))
+    }
+
+    /// Whether the member of `pipe` has a candidate.
+    #[cfg(all(any(feature = "tokio", feature = "blocking"), not(loom)))]
+    pub(crate) fn has_candidate(&self, pipe: super::PipeId) -> bool {
+        let binding = self.att(pipe.0).and_then(|a| a.member());
+        binding.is_some_and(|binding| binding.candidate.is_some())
+    }
+
+    /// Sets whether only the host retires member `id`, one with a candidate.
+    #[cfg(all(any(feature = "tokio", feature = "blocking"), not(loom)))]
+    pub(crate) fn keep_member(&mut self, id: MemberId, kept: bool) {
+        for (pipe, binding) in self.member_bindings(id) {
+            if let Some(attachment) = self.att_mut(pipe.0) {
+                attachment.bind_member(MemberBinding { kept, ..binding });
+            }
+        }
+    }
+
+    #[cfg(all(any(feature = "tokio", feature = "blocking"), not(loom)))]
+    fn member_bindings(&self, id: MemberId) -> Vec<(super::PipeId, MemberBinding)> {
+        self.atts
+            .iter()
+            .filter_map(|a| Some((super::PipeId(a.id()), a.member()?.clone())))
+            .filter(|(_, binding)| binding.id == id)
+            .collect()
+    }
+
+    /// Takes the candidate from member `id`, with its topology exclusion.
+    /// The member, its pipes and their settings stay.
+    #[cfg(all(any(feature = "tokio", feature = "blocking"), not(loom)))]
+    pub(crate) fn unclaim_member(&mut self, id: MemberId) {
+        for (pipe, binding) in self.member_bindings(id) {
+            self.assign_member(pipe, id, None, binding.expected, binding.attachments);
+        }
     }
 
     /// Projects capacity under the protocol owner. Driver resource counts

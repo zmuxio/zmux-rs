@@ -85,6 +85,15 @@ bytes already authenticated and assembled across their requests.
   response lasts as long as the carrier. Once a connection has opened an
   extended CONNECT tunnel, the idle timeout no longer closes it: it ends
   when the tunnel or the peer closes it, or when the TCP connection goes.
+- The client entry points that take a connection (`dial_http1_over`,
+  `dial_http1_carrier_over`, `Http2Connection::handshake`) take its
+  `zmux::CarrierInfo` too, and a `connect` closure returns
+  `(connection, CarrierInfo)`, as in `zmux-websocket`. The credential of
+  each request, one repeated for a redirect or a half of a split among
+  them, is given the metadata of the connection it goes out on: `info()` of
+  a `zmux_rustls::TlsConnection`, or over another TLS stack
+  `CarrierInfo::with_encrypted` for a bearer ticket and
+  `with_prefix_binding` with the TLS 1.3 exporter for a bound one.
 - On TLS this process terminates, given as a `zmux_rustls::TlsConnection`
   (to `serve_with`'s setup, `Http2Connection::handshake` or
   `dial_http1_over`), a bidirectional carrier over TLS 1.3 is declared
@@ -124,9 +133,9 @@ bytes already authenticated and assembled across their requests.
   hops, a `POST` for 307 and 308 only. It is repeated with the credential
   presented anew and the uplink written so far, up to 64 KiB, on a new
   connection (HTTP/1.1) or a further request of the connection (HTTP/2);
-  the candidate's next carriers start at the URL it led to. A refused
-  redirect fails the carrier with a `zmux::adapter::redirect::RedirectError`. A
-  carrier over one connection the caller gave follows none.
+  the candidate's next carriers start at the URL it led to. A carrier over
+  one connection the caller gave follows none. A redirect not followed fails
+  the carrier with a `zmux::adapter::redirect::RedirectError`.
 
 TLS is the caller's concern: the adapter speaks HTTP over the connections
 it is given.
@@ -189,7 +198,7 @@ let session = zmux::Session::start(pipe, zmux::Role::Client, Config::default()).
 ```
 
 - `dial_exchange_with` makes the connections with a closure of the
-  caller's (TLS); `dial_exchange_split` sends UP and DOWN requests to
+  caller's (TLS), which returns each with its `CarrierInfo`; `dial_exchange_split` sends UP and DOWN requests to
   different endpoints and paths (`ExchangeOptions::down_path`), which must
   reach the same server process. `ExchangeServer::handle` answers one
   request inside an HTTP server of the application's own, or gives it
@@ -197,7 +206,7 @@ let session = zmux::Session::start(pipe, zmux::Role::Client, Config::default()).
 - Every exchange request follows redirects as the other carriers do
   (`ExchangeOptions::https`, `ExchangeOptions::max_redirects`), with its
   body unchanged; the next request starts at the configured path again. A
-  refused redirect fails the carrier.
+  refused redirect fails the carrier with a `RedirectError`.
 - Every exchange request takes a place under the listener's limits of
   pending carriers (`max_pending_per_source` and `max_pending`) when it
   arrives; one that finds none is answered `503` without a body, its body

@@ -1613,3 +1613,45 @@ fn draining_bulk_does_not_count_as_a_new_small_exchange() {
     pump(&mut a, &mut b, later);
     assert_eq!(a.exchange_at, Some(later));
 }
+
+/// The automatic probe interval follows the effective idle timeout. An
+/// epoch change repeats at most 15 s apart under it; fixed and disabled
+/// probes ignore the timeout.
+#[test]
+fn automatic_probes_follow_the_idle_timeout() {
+    use crate::proto::session::Cap;
+
+    let secs = |s| Some(Duration::from_secs(s));
+    let mut c = config();
+    c.scheduling.liveness = crate::Liveness::default();
+    for (own, peer, idle, want) in [
+        (secs(30), secs(30), secs(30), 15),
+        (secs(480), secs(480), secs(480), 240),
+        (secs(480), secs(30), secs(30), 15),
+        (secs(480), None, secs(480), 240),
+        (None, secs(60), secs(60), 30),
+        (None, None, None, 15),
+        (secs(1), secs(1), secs(1), 1),
+    ] {
+        c.timeouts.max_idle_timeout = own;
+        let (mut a, _, _) = pair_with_config(c.clone(), Framing::ByteStream, Instant::now());
+        a.peer_tp.as_mut().unwrap().max_idle_timeout = peer;
+        assert_eq!(a.idle_timeout(), idle);
+        assert_eq!(a.probe_interval(), secs(want), "{own:?} {peer:?}");
+        assert_eq!(a.pipe_probe_interval(0), Duration::from_secs(want.min(15)));
+        for (set, probe, epoch) in [
+            (Some(Cap::Fixed(Duration::from_secs(60))), secs(60), 60),
+            (None, None, 15),
+        ] {
+            let mut live = a.config().scheduling.liveness;
+            live.probe_interval = set;
+            a.set_liveness(&live).unwrap();
+            assert_eq!(a.probe_interval(), probe);
+            assert_eq!(a.pipe_probe_interval(0), Duration::from_secs(epoch));
+        }
+    }
+    // Before the peer's parameters are known, the own timeout counts.
+    c.timeouts.max_idle_timeout = secs(480);
+    let a = SessionCore::new(c, Role::Client, None, Instant::now()).unwrap();
+    assert_eq!(a.idle_timeout(), secs(480));
+}

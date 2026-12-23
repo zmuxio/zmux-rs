@@ -664,8 +664,8 @@ fn held_datagrams_expire_in_arrival_order() {
 }
 
 /// `datagram_path` is what fits one channel datagram: a datagram of
-/// it goes on the channel, one byte more in a record; a smaller channel
-/// lowers it and `DatagramPathChanged` reports it.
+/// it goes on the channel, one the channel cannot hold in a record; a smaller
+/// channel lowers it and `DatagramPathChanged` reports it.
 #[test]
 fn the_path_datagram_size_fits_one_channel_datagram() {
     use zmux::__private::session::CoreEvent;
@@ -676,8 +676,8 @@ fn the_path_datagram_size_fits_one_channel_datagram() {
             .native_payload
             .expect("native datagrams");
     assert_eq!(p.a.datagram_path().path_payload, Some(max));
-    // One byte each for Pipe Stream ID, type, Sequence and Flow.
-    assert_eq!(path, MAX - 4);
+    // Pipe Stream ID, type and Flow take one byte each, the widest Sequence 8.
+    assert_eq!(path, MAX - 11);
     assert!(path < max);
     p.a.try_send_datagram(
         Bytes::from(vec![1u8; path]),
@@ -689,7 +689,7 @@ fn the_path_datagram_size_fits_one_channel_datagram() {
     let now = p.now;
     assert_eq!(move_channel(&mut p.a, &mut p.b, now), 1, "on the channel");
     p.a.try_send_datagram(
-        Bytes::from(vec![2u8; path + 1]),
+        Bytes::from(vec![2u8; path + 8]),
         zmux::DatagramSendOptions::default(),
         true,
         p.now,
@@ -716,6 +716,32 @@ fn the_path_datagram_size_fits_one_channel_datagram() {
     // A session without a channel: the records' bound.
     let q = pair(None, None);
     assert_eq!(q.a.datagram_path().path_payload, q.a.max_datagram_payload());
+}
+
+/// The sizes an application takes as its MTU do not move as the sequence
+/// grows, and a datagram of that size goes out at every width.
+#[test]
+fn the_datagram_maximum_stays_as_the_sequence_grows() {
+    let mut p = pair(Some(MAX), Some(MAX));
+    let path = p.a.datagram_path();
+    let max = p.a.max_datagram_payload();
+    let size = path.native_payload.expect("native datagrams");
+    let now = p.now;
+    for next in [63, 64, (1 << 14) - 1, 1 << 14, (1 << 30) - 1, 1 << 30] {
+        p.a.seed_datagram_sequence(next);
+        for _ in 0..2 {
+            assert_eq!(p.a.datagram_path(), path, "sequence {next}");
+            assert_eq!(p.a.max_datagram_payload(), max, "sequence {next}");
+            p.a.try_send_datagram(
+                Bytes::from(vec![1u8; size]),
+                zmux::DatagramSendOptions::default(),
+                true,
+                now,
+            )
+            .unwrap();
+            assert_eq!(move_channel(&mut p.a, &mut p.b, now), 1, "sequence {next}");
+        }
+    }
 }
 
 #[test]

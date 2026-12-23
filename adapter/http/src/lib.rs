@@ -158,10 +158,9 @@ pub struct Options {
     /// ([`zmux::ListenerConfig::admission`], none by default): its prefix
     /// ([`CarrierCredential::prefix`]) is written first on each request body that
     /// carries a pipe or a lane, and a downlink `GET`, which has no body,
-    /// carries its header form ([`CarrierCredential::header`]). On a
-    /// [`zmux_rustls::TlsConnection`] the credential is given the
-    /// connection's metadata and exporter (`TlsBinding::info`); on another
-    /// byte stream it is given none, so a bound one fails each request.
+    /// carries its header form ([`CarrierCredential::header`]). It is given
+    /// the metadata of the connection each request goes out on, as the
+    /// caller gave them with the connection ([`dial_http1_carrier_over`]).
     pub credential: Option<Arc<dyn CarrierCredential>>,
     /// Client: the connections carry TLS, so the carriers' URL is
     /// `https://` (default `false`, `http://`): the scheme redirects are
@@ -177,8 +176,8 @@ pub struct Options {
     /// makes (an HTTP/2 connection's further request), with the credential
     /// presented anew and every uplink byte written before the response,
     /// up to 64 KiB; past that a later redirect is refused. A carrier over
-    /// one connection the caller gave (`*_over`) follows none. A refused
-    /// redirect fails the carrier with a [`zmux::adapter::redirect::RedirectError`].
+    /// one connection the caller gave (`*_over`) follows none. A redirect
+    /// not followed fails the carrier with a [`zmux::adapter::redirect::RedirectError`].
     pub max_redirects: usize,
     /// The request field that pairs the two halves of a split bootstrap
     /// (default [`zmux::adapter::PAIR_HEADER`]): the client sends its token in it,

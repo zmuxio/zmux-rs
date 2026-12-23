@@ -138,6 +138,16 @@ async fn tls_conn(
     TlsConnection::new(connector.connect(name, tcp).await.unwrap())
 }
 
+async fn h2_over(conn: TlsConnection, options: Options) -> std::io::Result<Http2Connection> {
+    let info = conn.info();
+    Http2Connection::handshake(conn, "localhost", options, &info).await
+}
+
+async fn http1_over(conn: TlsConnection, options: &Options) -> std::io::Result<PipeIo> {
+    let info = conn.info();
+    zmux_http::dial_http1_over(conn, "localhost", options, &info).await
+}
+
 async fn joined_bound(session: &Session, io: PipeIo) -> Result<(), String> {
     let pipe = session
         .test_begin_join(io, &PipeOptions::new().with_record_mode(RecordMode::Bound))
@@ -168,9 +178,8 @@ fn bound_over_tls() {
         let https = Options::default().with_https(true);
 
         // HTTP/2.
-        let h2 = Http2Connection::handshake(
+        let h2 = h2_over(
             tls_conn(&connector, TcpStream::connect(addr).await.unwrap(), b"h2").await,
-            "localhost",
             https.clone(),
         )
         .await
@@ -204,14 +213,13 @@ fn bound_over_tls() {
         drop(split);
 
         // HTTP/1.1, each carrier on a connection of its own.
-        let io = zmux_http::dial_http1_over(
+        let io = http1_over(
             tls_conn(
                 &connector,
                 TcpStream::connect(addr).await.unwrap(),
                 b"http/1.1",
             )
             .await,
-            "localhost",
             &https,
         )
         .await
@@ -220,14 +228,13 @@ fn bound_over_tls() {
         joined_bound(&cs, io).await.unwrap();
 
         // An http origin over the same TLS: not declared.
-        let io = zmux_http::dial_http1_over(
+        let io = http1_over(
             tls_conn(
                 &connector,
                 TcpStream::connect(addr).await.unwrap(),
                 b"http/1.1",
             )
             .await,
-            "localhost",
             &Options::default(),
         )
         .await
@@ -319,9 +326,8 @@ fn bound_websocket_over_h2() {
             .with_websocket(zmux_websocket::Options::default());
         let (addr, serving) = tls_server(endpoint, acceptor).await;
         let https = Options::default().with_https(true);
-        let h2 = Http2Connection::handshake(
+        let h2 = h2_over(
             tls_conn(&connector, TcpStream::connect(addr).await.unwrap(), b"h2").await,
-            "localhost",
             https,
         )
         .await
@@ -387,9 +393,8 @@ fn a_bound_prefix_token_passes_over_tls() {
         let https = Options::default()
             .with_https(true)
             .with_credential(Arc::new(auth));
-        let h2 = Http2Connection::handshake(
+        let h2 = h2_over(
             tls_conn(&connector, TcpStream::connect(addr).await.unwrap(), b"h2").await,
-            "localhost",
             https.clone(),
         )
         .await
@@ -405,14 +410,13 @@ fn a_bound_prefix_token_passes_over_tls() {
             .await
             .unwrap()
             .unwrap();
-        let io = zmux_http::dial_http1_over(
+        let io = http1_over(
             tls_conn(
                 &connector,
                 TcpStream::connect(addr).await.unwrap(),
                 b"http/1.1",
             )
             .await,
-            "localhost",
             &https,
         )
         .await
@@ -422,6 +426,120 @@ fn a_bound_prefix_token_passes_over_tls() {
             .unwrap();
         assert_eq!(listener.stats().admission.accepted, 2);
         drop((cs, cs1, ss));
+        listener.close();
+        serving.await.unwrap();
+    });
+}
+
+/// A connection of another TLS stack: nothing recognises its type.
+struct OtherTls(TlsConnection);
+
+impl tokio::io::AsyncRead for OtherTls {
+    fn poll_read(
+        mut self: std::pin::Pin<&mut Self>,
+        cx: &mut std::task::Context<'_>,
+        buf: &mut tokio::io::ReadBuf<'_>,
+    ) -> std::task::Poll<std::io::Result<()>> {
+        std::pin::Pin::new(&mut self.0).poll_read(cx, buf)
+    }
+}
+
+impl tokio::io::AsyncWrite for OtherTls {
+    fn poll_write(
+        mut self: std::pin::Pin<&mut Self>,
+        cx: &mut std::task::Context<'_>,
+        buf: &[u8],
+    ) -> std::task::Poll<std::io::Result<usize>> {
+        std::pin::Pin::new(&mut self.0).poll_write(cx, buf)
+    }
+
+    fn poll_flush(
+        mut self: std::pin::Pin<&mut Self>,
+        cx: &mut std::task::Context<'_>,
+    ) -> std::task::Poll<std::io::Result<()>> {
+        std::pin::Pin::new(&mut self.0).poll_flush(cx)
+    }
+
+    fn poll_shutdown(
+        mut self: std::pin::Pin<&mut Self>,
+        cx: &mut std::task::Context<'_>,
+    ) -> std::task::Poll<std::io::Result<()>> {
+        std::pin::Pin::new(&mut self.0).poll_shutdown(cx)
+    }
+}
+
+/// Over another TLS stack a bearer ticket goes out on the caller's word
+/// that the connection is encrypted, on a streaming, a split and an HTTP/2
+/// carrier, and on none without it.
+#[test]
+fn a_bearer_ticket_passes_over_another_tls_stack() {
+    support::run(2, 90, || async {
+        let (connector, acceptor) = tls();
+        let (auth, verifier) = ticket::fixture(zmux::PrefixBinding::Encrypted);
+        let mut limits = ListenerConfig::default();
+        limits.admission = Some(zmux::Admission::prefix_auth(
+            verifier,
+            zmux::PrefixRejection::Fallback,
+        ));
+        let listener = Listener::new(Config::default(), limits).unwrap();
+        let endpoint = zmux_http::Endpoint::new(listener.clone(), Options::default()).unwrap();
+        let (addr, serving) = tls_server(endpoint, acceptor).await;
+        let options = Options::default()
+            .with_https(true)
+            .with_credential(Arc::new(auth));
+        let conn = async |alpn: &[u8]| {
+            OtherTls(tls_conn(&connector, TcpStream::connect(addr).await.unwrap(), alpn).await)
+        };
+        let split = async |info: zmux::CarrierInfo| {
+            let connector = connector.clone();
+            let connect = move || {
+                let (connector, info) = (connector.clone(), info.clone());
+                async move {
+                    let tcp = TcpStream::connect(addr).await?;
+                    Ok((OtherTls(tls_conn(&connector, tcp, b"http/1.1").await), info))
+                }
+            };
+            zmux_http::dial_http1_split_with(connect, "localhost", &options).await
+        };
+        let streaming = async |info: &zmux::CarrierInfo| {
+            zmux_http::dial_http1_over(conn(b"http/1.1").await, "localhost", &options, info).await
+        };
+        let h2 = async |info: &zmux::CarrierInfo| {
+            Http2Connection::handshake(conn(b"h2").await, "localhost", options.clone(), info)
+                .await
+                .unwrap()
+                .open_pipe(&zmux::DialRequest::bidi())
+                .await
+        };
+
+        let cleartext = zmux::CarrierInfo::new();
+        for refused in [
+            streaming(&cleartext).await,
+            split(cleartext.clone()).await,
+            h2(&cleartext).await,
+        ] {
+            assert_eq!(
+                refused.unwrap_err().kind(),
+                std::io::ErrorKind::InvalidInput
+            );
+        }
+        let encrypted = zmux::CarrierInfo::new().with_encrypted();
+        for pipe in [
+            streaming(&encrypted).await,
+            split(encrypted.clone()).await,
+            h2(&encrypted).await,
+        ] {
+            let pipe = pipe.unwrap();
+            assert!(pipe.bound_exporter().is_none());
+            let session = Session::start(pipe, zmux::Role::Client, Config::default())
+                .await
+                .unwrap();
+            tokio::time::timeout(Duration::from_secs(10), listener.accept())
+                .await
+                .unwrap()
+                .unwrap();
+            session.close(zmux::VarInt::ZERO, b"").await;
+        }
         listener.close();
         serving.await.unwrap();
     });
@@ -482,9 +600,7 @@ async fn timer_response(alpn: &'static [u8], first: bool) {
     });
     let options = Options::default().with_https(true);
     let (mut pipe, opening, reply): (_, &[u8], &[u8]) = if alpn == b"h2" {
-        let h2 = Http2Connection::handshake(client, "localhost", options)
-            .await
-            .unwrap();
+        let h2 = h2_over(client, options).await.unwrap();
         let pipe = h2.open_pipe(&zmux::DialRequest::bidi()).await.unwrap();
         let mut preface = [0; 24];
         peer.read_exact(&mut preface).await.unwrap();
@@ -504,9 +620,7 @@ async fn timer_response(alpn: &'static [u8], first: bool) {
             b"\0\0\x05\0\0\0\0\0\x01reply",
         )
     } else {
-        let pipe = zmux_http::dial_http1_over(client, "localhost", &options)
-            .await
-            .unwrap();
+        let pipe = http1_over(client, &options).await.unwrap();
         let mut head = Vec::new();
         while !head.ends_with(b"\r\n\r\n") {
             head.push(peer.read_u8().await.unwrap());

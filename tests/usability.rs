@@ -181,7 +181,7 @@ async fn a_suspension_without_a_redial_source_is_reported() {
             let controller = zmux::control::SessionController::new(options).unwrap();
             Some(
                 controller
-                    .manage(&c, zmux::control::SessionTarget::default(), None)
+                    .manage(&c, zmux::control::SessionTarget::default(), &[])
                     .unwrap(),
             )
         } else {

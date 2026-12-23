@@ -13,7 +13,7 @@ use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream};
 use tokio::sync::watch;
 use zmux::control::{Candidate, CarrierCache, ControllerOptions, SessionController, SessionTarget};
-use zmux::{Config, Listener, ListenerConfig, Session};
+use zmux::{CarrierInfo, Config, Listener, ListenerConfig, Session};
 use zmux_http::Options;
 
 /// The origin: carriers on `/zmux`.
@@ -93,13 +93,12 @@ async fn front(
     (addr, count, task)
 }
 
-fn connect(
-    addr: std::net::SocketAddr,
-) -> impl Fn() -> std::pin::Pin<Box<dyn Future<Output = std::io::Result<TcpStream>> + Send>>
-+ Send
-+ Sync
-+ 'static {
-    move || Box::pin(TcpStream::connect(addr))
+/// A connection under way and its metadata.
+type Connecting =
+    std::pin::Pin<Box<dyn Future<Output = std::io::Result<(TcpStream, CarrierInfo)>> + Send>>;
+
+fn connect(addr: std::net::SocketAddr) -> impl Fn() -> Connecting + Send + Sync + 'static {
+    move || Box::pin(async move { Ok((TcpStream::connect(addr).await?, CarrierInfo::new())) })
 }
 
 async fn echo(client: &Session, server: &Session) {
@@ -208,6 +207,127 @@ fn redirects_to_another_host_or_past_the_bound_are_refused() {
         );
         let e = refused(addr, "/loop", Options::default().with_max_redirects(0)).await;
         assert!(e.contains("ConnectionRefused"), "{e}");
+        assert_eq!(count.load(Ordering::SeqCst), 1);
+        front.abort();
+        serving.abort();
+    });
+}
+
+/// Records the server name of the metadata it is given.
+#[derive(Debug, Default)]
+struct Recorder(std::sync::Mutex<Vec<String>>);
+
+impl Recorder {
+    fn record(&self, info: &CarrierInfo) {
+        let name = info.server_name.as_deref().unwrap_or_default().to_owned();
+        self.0.lock().unwrap().push(name);
+    }
+
+    fn sorted(&self) -> Vec<String> {
+        let mut names = std::mem::take(&mut *self.0.lock().unwrap());
+        names.sort();
+        names
+    }
+}
+
+impl zmux::CarrierCredential for Recorder {
+    fn prefix(&self, info: &CarrierInfo) -> std::io::Result<Vec<u8>> {
+        self.record(info);
+        Ok(Vec::new())
+    }
+
+    fn header(&self, info: &CarrierInfo) -> std::io::Result<(String, String)> {
+        self.record(info);
+        Ok(("x-test".into(), "carrier".into()))
+    }
+}
+
+/// Every request, one repeated at a redirect's URL and each half of a
+/// split among them, gives its credential the metadata of the connection
+/// it goes out on.
+#[test]
+fn a_repeated_request_has_the_metadata_of_its_connection() {
+    support::run(2, 90, || async {
+        let (backend, listener, serving) = origin().await;
+        let (addr, _, front) = front(backend, &[("/old", "/zmux")]).await;
+        let seen = Arc::new(Recorder::default());
+        let options = Options::default()
+            .with_path("/old")
+            .with_credential(seen.clone());
+        for split in [false, true] {
+            let made = AtomicUsize::new(0);
+            let connect = move || {
+                let n = made.fetch_add(1, Ordering::SeqCst);
+                async move {
+                    let info = CarrierInfo::new().with_server_name(Some(&n.to_string()));
+                    Ok((TcpStream::connect(addr).await?, info))
+                }
+            };
+            let authority = addr.to_string();
+            let candidate = if split {
+                zmux_http::candidate_split(connect, &authority, &options)
+            } else {
+                zmux_http::candidate(connect, &authority, &options)
+            };
+            let pipe = candidate
+                .opener()
+                .unwrap()
+                .open(zmux::OpenRequest::bootstrap(
+                    zmux::AttemptId(1),
+                    std::time::Instant::now() + zmux::DEFAULT_HANDSHAKE_TIMEOUT,
+                    None,
+                ))
+                .await
+                .carriers
+                .pop()
+                .unwrap();
+            let (cs, ss) = within(async {
+                tokio::join!(
+                    Session::start(pipe, zmux::Role::Client, Config::default()),
+                    listener.accept()
+                )
+            })
+            .await;
+            let cs = cs.unwrap();
+            echo(&cs, &ss.unwrap()).await;
+            let requests: &[&str] = if split {
+                &["0", "1", "2", "3"]
+            } else {
+                &["0", "1"]
+            };
+            assert_eq!(seen.sorted(), requests, "split: {split}");
+            cs.close(zmux::VarInt::ZERO, b"").await;
+        }
+        front.abort();
+        serving.abort();
+    });
+}
+
+/// Over a connection of the caller's a redirect is not followed: the
+/// carrier fails with its status and location.
+#[test]
+fn a_redirect_over_an_established_connection_is_reported() {
+    support::run(2, 90, || async {
+        let (backend, _listener, serving) = origin().await;
+        let (addr, count, front) = front(backend, &[("/old", "/zmux")]).await;
+        let tcp = TcpStream::connect(addr).await.unwrap();
+        let options = Options::default().with_path("/old");
+        let mut io =
+            zmux_http::dial_http1_over(tcp, &addr.to_string(), &options, &CarrierInfo::new())
+                .await
+                .unwrap();
+        // The front redirects once it has read a byte of the body.
+        io.write_handshake(b"x").await.unwrap();
+        let e = within(io.read_handshake(&mut Vec::new()))
+            .await
+            .unwrap_err();
+        assert_eq!(e.kind(), std::io::ErrorKind::ConnectionRefused);
+        let redirect: &zmux::adapter::redirect::RedirectError = e
+            .get_ref()
+            .and_then(|e| e.downcast_ref())
+            .unwrap_or_else(|| panic!("not a redirect error: {e}"));
+        assert_eq!(redirect.status, 307);
+        assert_eq!(redirect.location, "/zmux");
         assert_eq!(count.load(Ordering::SeqCst), 1);
         front.abort();
         serving.abort();
@@ -424,5 +544,31 @@ fn exchange_requests_follow_redirects_per_request() {
             assert!(n >= hops, "{path}: {n}");
             server.abort();
         }
+    });
+}
+
+/// A refused redirect of an exchange request is the error of its reads.
+#[test]
+fn a_refused_exchange_redirect_is_reported() {
+    support::run(2, 60, || async {
+        let listener = Listener::new(Config::default(), ListenerConfig::default()).unwrap();
+        let (addr, _listener, _, server) = redirecting(
+            listener,
+            Options::default(),
+            &[("/host/", 308, "http://localhost:1/zmux/exchange")],
+            None,
+        )
+        .await;
+        let options = exchange_options().with_path("/host/exchange");
+        let mut io = zmux_http::dial_exchange(&addr.to_string(), &options).unwrap();
+        let e = within(io.read_handshake(&mut Vec::new()))
+            .await
+            .unwrap_err();
+        let redirect: &zmux::adapter::redirect::RedirectError = e
+            .get_ref()
+            .and_then(|e| e.downcast_ref())
+            .unwrap_or_else(|| panic!("not a redirect error: {e}"));
+        assert_eq!(redirect.location, "http://localhost:1/zmux/exchange");
+        server.abort();
     });
 }

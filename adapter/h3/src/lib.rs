@@ -101,6 +101,7 @@ use quinn::{Connection, Endpoint, VarInt};
 use tokio::io::{AsyncRead, ReadBuf};
 use zmux::ApplicationErrorCode;
 use zmux::CarrierConnId;
+use zmux::adapter::redirect::{self, RedirectError};
 use zmux::adapter::{Admit, Entry};
 use zmux::adapter::{ChunkBuf, ChunkWrite, MemoryCharge};
 use zmux::{CarrierCredential, Listener, PipeHint, PipeIo};
@@ -139,6 +140,11 @@ pub struct Options {
     /// server with an admission ([`zmux::ListenerConfig::admission`]; none
     /// by default).
     pub credential: Option<Arc<dyn CarrierCredential>>,
+    /// Client: the TLS server name of the connections [`dial`] and
+    /// [`candidate`] make, sent to the server and checked against its
+    /// certificate (none by default: the host of the request's URI). The
+    /// request names the URI's authority either way.
+    pub server_name: Option<Arc<str>>,
     /// Client: the bound on a dial, from the QUIC connect to the request
     /// sent ([`dial`], the settings exchange of [`Carrier::new`]), and on a
     /// request's response head (default [`zmux::adapter::DIAL_TIMEOUT`],
@@ -152,6 +158,7 @@ impl Default for Options {
             windows: LaneWindows::default(),
             fallback: None,
             credential: None,
+            server_name: None,
             timeout: zmux::adapter::DIAL_TIMEOUT,
         }
     }
@@ -189,6 +196,13 @@ impl Options {
     #[must_use]
     pub fn with_credential(mut self, credential: Arc<dyn CarrierCredential>) -> Self {
         self.credential = Some(credential);
+        self
+    }
+
+    /// Dials with the TLS server name `name` ([`Options::server_name`]).
+    #[must_use]
+    pub fn with_server_name(mut self, name: impl Into<Arc<str>>) -> Self {
+        self.server_name = Some(name.into());
         self
     }
 
@@ -628,14 +642,16 @@ impl Carrier {
     not(any(feature = "rustls-ring", feature = "rustls-aws-lc-rs")),
     doc = " client configuration, with the ALPN identifier `h3`: `client_config`)"
 )]
-/// to `addr`, verified for the host of `uri`: a request to `uri`. For
+/// to `addr`, verified for [`Options::server_name`], by default the host of
+/// `uri`: a request to `uri`. For
 /// [`zmux::control::SessionController`] and [`zmux::Membership::begin_change`]; to open more pipes
 /// on one connection, make a [`Carrier`] instead.
 ///
 /// # Errors
 ///
-/// `InvalidInput` when the endpoint refuses the connection's parameters,
-/// the QUIC handshake's failure, and the errors of [`Carrier::new`] and
+/// `InvalidInput` when the endpoint refuses the connection's parameters (a
+/// server name that is not valid among them), the QUIC handshake's
+/// failure, and the errors of [`Carrier::new`] and
 /// [`Carrier::open_pipe`].
 pub async fn dial(
     endpoint: &Endpoint,
@@ -646,6 +662,15 @@ pub async fn dial(
     dial_request(endpoint, addr, uri, options, zmux::DialRequest::bidi()).await
 }
 
+/// The TLS server name of `uri`'s host: an IPv6 address without the
+/// brackets it has in a URI.
+fn tls_name(uri: &http::Uri) -> &str {
+    let host = uri.host().unwrap_or("localhost");
+    host.strip_prefix('[')
+        .and_then(|h| h.strip_suffix(']'))
+        .unwrap_or(host)
+}
+
 async fn dial_request(
     endpoint: &Endpoint,
     addr: SocketAddr,
@@ -653,9 +678,12 @@ async fn dial_request(
     options: &Options,
     request: zmux::DialRequest,
 ) -> io::Result<PipeIo> {
-    let host = uri.host().unwrap_or("localhost").to_owned();
+    let name = options
+        .server_name
+        .as_deref()
+        .unwrap_or_else(|| tls_name(&uri));
     let connecting = endpoint
-        .connect(addr, &host)
+        .connect(addr, name)
         .map_err(|e| io::Error::new(io::ErrorKind::InvalidInput, e))?;
     // Boxed: the handshake, settings exchange and request together are a
     // large future, made once per dial.
@@ -1653,6 +1681,19 @@ impl BodyReader {
             // Client dial I/O, before any listener or session owns this stream.
             let r = match tokio::time::timeout(limit, recv.recv_response()).await {
                 Ok(Ok(resp)) if resp.status().is_success() => Ok(()),
+                Ok(Ok(resp)) if redirect::is_redirect(resp.status().as_u16()) => {
+                    let location = resp
+                        .headers()
+                        .get(http::header::LOCATION)
+                        .and_then(|v| v.to_str().ok())
+                        .unwrap_or_default();
+                    Err(RedirectError::new(
+                        resp.status().as_u16(),
+                        location.to_owned(),
+                        "not followed over this connection",
+                    )
+                    .into())
+                }
                 Ok(Ok(resp)) => Err(io::Error::new(
                     io::ErrorKind::ConnectionRefused,
                     format!("HTTP/3 status {}", resp.status()),

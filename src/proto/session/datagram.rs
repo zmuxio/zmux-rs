@@ -100,19 +100,11 @@ impl SessionCore {
         self.dgram().stats
     }
 
-    pub(super) fn next_sequence_len(&self) -> Option<usize> {
-        let next = self.dgram().next_sequence;
-        if self.features.same_family {
-            (next <= varint::MAX).then(|| varint::len(next))
-        } else {
-            Some(0)
-        }
-    }
-
     pub(super) fn check_datagram_sequence(&self) -> Result<(), super::DatagramError> {
-        self.next_sequence_len()
-            .ok_or(super::DatagramError::SequenceExhausted)
-            .map(|_| ())
+        if self.features.same_family && self.dgram().next_sequence > varint::MAX {
+            return Err(super::DatagramError::SequenceExhausted);
+        }
+        Ok(())
     }
 
     pub(super) fn count_datagram_drop(&mut self, reason: DatagramDrop, count: u64) {
@@ -154,13 +146,10 @@ impl SessionCore {
             self.note_datagram_dispatch((route.pipe(), route.channel()), sequence);
             self.replica_bytes(packet.data.len() as u64, false);
             self.queue_datagram_replicas(route, packet, sequence);
-            let width = varint::len(sequence);
             self.dgram_mut().next_sequence += 1;
             let next = self.dgram().next_sequence;
             if next > varint::MAX {
                 self.discard_unsendable_datagrams(DatagramDrop::SequenceExhausted);
-            }
-            if next > varint::MAX || varint::len(next) != width {
                 self.note_datagram_path();
             }
         }
@@ -1237,7 +1226,7 @@ impl SessionCore {
         let Some(prefix) = self.next_datagram_prefix(flow) else {
             return DatagramPath::default();
         };
-        let frame_header = 1 + prefix.encoded_len();
+        let frame_header = 1 + prefix.reserved_len();
         let gate = self.path_gate();
         let mut path = DatagramPath {
             max_payload: self

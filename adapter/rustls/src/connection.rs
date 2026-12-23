@@ -99,6 +99,61 @@ fn feed_tcp<Data: SideData>(
     }
 }
 
+/// `f` of the TCP connection that `io` is or has directly beneath its TLS.
+fn with_tcp<R>(io: &dyn Any, f: impl FnOnce(&tokio::net::TcpStream) -> R) -> Option<R> {
+    use tokio::net::TcpStream;
+    if let Some(tls) = io.downcast_ref::<TlsConnection>() {
+        return lock(&tls.stream).tcp().map(f);
+    }
+    io.downcast_ref::<TcpStream>()
+        .or_else(|| {
+            io.downcast_ref::<TlsStream<TcpStream>>()
+                .map(|s| s.get_ref().0)
+        })
+        .or_else(|| {
+            io.downcast_ref::<tokio_rustls::server::TlsStream<TcpStream>>()
+                .map(|s| s.get_ref().0)
+        })
+        .or_else(|| {
+            io.downcast_ref::<tokio_rustls::client::TlsStream<TcpStream>>()
+                .map(|s| s.get_ref().0)
+        })
+        .map(f)
+}
+
+/// What a carrier takes from the connection beneath it, read before a layer
+/// above (a WebSocket) consumes that connection: the TCP socket of a
+/// `TcpStream`, or of a tokio-rustls stream or [`TlsConnection`] over one,
+/// and the [`TlsBinding`] of a [`TlsConnection`]. Any other connection
+/// gives neither.
+#[derive(Debug)]
+pub struct Underlay {
+    socket: Option<crate::Socket>,
+    binding: Option<TlsBinding>,
+}
+
+impl Underlay {
+    /// What `io` gives its carrier.
+    #[must_use]
+    pub fn of(io: &dyn Any) -> Self {
+        Self {
+            socket: with_tcp(io, crate::tcp_socket).flatten(),
+            binding: TlsBinding::of(io),
+        }
+    }
+
+    /// `io` as a carrier on the connection: with its TCP socket
+    /// ([`PipeIo::with_tcp_socket`]) and its binding ([`TlsBinding::apply`]).
+    #[must_use]
+    pub fn apply(&self, io: PipeIo) -> PipeIo {
+        let io = crate::with_socket(io, self.socket.as_ref());
+        match &self.binding {
+            Some(binding) => binding.apply(io),
+            None => io,
+        }
+    }
+}
+
 /// Observes failure of a shared TCP connection even while an upper
 /// protocol applies read backpressure. A normal peer half-close is valid.
 #[derive(Debug)]
@@ -112,28 +167,7 @@ impl TcpReset {
     ///
     /// Returns the socket or reactor error if registering the observer fails.
     pub fn observe(io: &dyn Any) -> io::Result<Option<Self>> {
-        use tokio::net::TcpStream;
-        let tcp = io
-            .downcast_ref::<TcpStream>()
-            .or_else(|| {
-                io.downcast_ref::<TlsStream<TcpStream>>()
-                    .map(|s| s.get_ref().0)
-            })
-            .or_else(|| {
-                io.downcast_ref::<tokio_rustls::server::TlsStream<TcpStream>>()
-                    .map(|s| s.get_ref().0)
-            })
-            .or_else(|| {
-                io.downcast_ref::<tokio_rustls::client::TlsStream<TcpStream>>()
-                    .map(|s| s.get_ref().0)
-            });
-        if let Some(tcp) = tcp {
-            return Self::register(tcp).map(Some);
-        }
-        if let Some(tls) = io.downcast_ref::<TlsConnection>() {
-            return lock(&tls.stream).tcp().map(Self::register).transpose();
-        }
-        Ok(None)
+        with_tcp(io, Self::register).transpose()
     }
 
     fn register(tcp: &tokio::net::TcpStream) -> io::Result<Self> {
@@ -319,6 +353,14 @@ impl std::fmt::Debug for TlsBinding {
 }
 
 impl TlsBinding {
+    /// The binding of `io` when it is a [`TlsConnection`]; `None` for any
+    /// other connection.
+    #[must_use]
+    pub fn of(io: &dyn Any) -> Option<Self> {
+        io.downcast_ref::<TlsConnection>()
+            .map(TlsConnection::binding)
+    }
+
     /// Whether the connection meets the Bound contract now ([`is_bound`]):
     /// false while it is still handshaking (early data) and once it is gone.
     #[must_use]

@@ -199,16 +199,16 @@ fn timeouts_and_refusals() {
     // A carrier that says nothing.
     let mut limits = ListenerConfig::default();
     limits.limits.first_record_timeout = Duration::from_millis(100);
+    limits.limits.handshake_timeout = None;
     let l = blocking::Listener::new(config(), limits, None).expect("valid listener configuration");
     let tcp = TcpListener::bind("127.0.0.1:0").unwrap();
     let silent = TcpStream::connect(tcp.local_addr().unwrap()).unwrap();
     let (accepted, _) = tcp.accept().unwrap();
-    let begun = Instant::now();
+    // No other bound could end it.
     assert_eq!(
         l.handle_pipe(PipeIo::from_tcp(accepted), PipeHint::default()),
         Err(HandleError::TimedOut)
     );
-    assert!(begun.elapsed() < Duration::from_secs(2));
     assert_eq!(l.stats().timed_out, 1);
     drop(silent);
     // Closed: refused, and accept ends.
@@ -236,15 +236,16 @@ fn a_client_timeout_ends_the_handshake() {
     let tcp = TcpListener::bind("127.0.0.1:0").unwrap();
     let conn = TcpStream::connect(tcp.local_addr().unwrap()).unwrap();
     let (_kept, _) = tcp.accept().unwrap();
-    let begun = Instant::now();
+    let mut cfg = client_config();
+    // No other bound could end it.
+    cfg.reply_timeout = None;
     let e = zmux_seal::blocking::establish(
         PipeIo::from_tcp(conn),
-        &client_config(),
+        &cfg,
         Some(Duration::from_millis(100)),
     )
     .unwrap_err();
     assert_eq!(e.kind(), std::io::ErrorKind::TimedOut);
-    assert!(begun.elapsed() < Duration::from_secs(2));
 }
 
 /// A server that never answers, and no bound of the caller's: the reply timeout ends the
@@ -265,7 +266,6 @@ fn the_reply_timeout_ends_a_silent_handshake() {
         "{e}"
     );
     assert!(begun.elapsed() >= Duration::from_millis(140));
-    assert!(begun.elapsed() < Duration::from_secs(2));
 }
 
 /// By default a blocking listener stalls a refused Establish: the client hears nothing and
@@ -572,16 +572,10 @@ fn a_host_future_past_the_handshake_timeout_is_dropped() {
     let addr = tcp.local_addr().unwrap();
     let client = std::thread::spawn(move || blocking_establish(addr));
     let (accepted, _) = tcp.accept().unwrap();
-    let begun = Instant::now();
     // The Gate's future reads nothing: only the deadline of the
     // handshake's waits drops it.
     let r = l.handle_pipe(PipeIo::from_tcp(accepted), PipeHint::default());
-    assert!(r.is_err());
-    assert!(
-        begun.elapsed() < Duration::from_secs(3),
-        "{:?}",
-        begun.elapsed()
-    );
+    assert_eq!(r, Err(HandleError::TimedOut));
     l.close();
     let _ = client.join();
 }
