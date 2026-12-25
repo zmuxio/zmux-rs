@@ -1194,9 +1194,22 @@ struct InputGate {
     socket: Option<TcpSocket>,
     queued: AtomicUsize,
     reconcile: AtomicBool,
+    /// Wire bytes read since the last [`State::input_applied`].
+    taken: AtomicUsize,
     /// Test hook run between a read and the lock.
     #[cfg(test)]
     after_read: std::sync::Mutex<Option<Arc<dyn Fn() + Send + Sync>>>,
+}
+
+/// How far a reader came with its input.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum InputStep {
+    /// The decoder took bytes and needs more for a record.
+    Partial,
+    /// The core has what was read.
+    Applied,
+    /// The reader reads no more, or runs host code before it does.
+    Released,
 }
 
 /// A reader's registered [`InputGate`]: unregistered, its hold released,
@@ -1228,7 +1241,7 @@ impl std::ops::Deref for GateGuard {
 impl Drop for GateGuard {
     fn drop(&mut self) {
         let mut st = self.shared.lock();
-        st.input_applied(&self.gate, None);
+        st.input_applied(&self.gate, InputStep::Released);
         st.io.inputs.retain(|g| !Arc::ptr_eq(g, &self.gate));
     }
 }
@@ -1273,33 +1286,36 @@ impl Io {
 }
 
 impl State<Blocking> {
-    /// A partial record may need several wire reads. Reconcile the first
-    /// against the socket, then spend only the remaining wire budget.
-    fn input_applied(&mut self, gate: &InputGate, read: Option<usize>) {
-        if read.is_none() {
+    /// The hold lasts until the reader applied what it had read and what
+    /// its socket held at the snapshot: a record may need several reads,
+    /// and one queue holds several records. Reconcile the first read against
+    /// the socket, then spend only the remaining wire budget.
+    fn input_applied(&mut self, gate: &InputGate, step: InputStep) {
+        let taken = gate.taken.swap(0, Ordering::Relaxed);
+        if step != InputStep::Partial {
             gate.reading.store(false, Ordering::Relaxed);
             gate.arrived.store(false, Ordering::Relaxed);
         }
-        if gate.held.load(Ordering::Relaxed) {
-            if let Some(n) = read {
-                let queued = gate.queued.load(Ordering::Relaxed);
-                let left = if gate.reconcile.load(Ordering::Relaxed) {
-                    gate.reconcile.store(false, Ordering::Relaxed);
-                    queued.min(gate.socket.as_ref().map_or(0, TcpSocket::queued))
-                } else {
-                    queued.saturating_sub(n)
-                };
-                if left != 0 {
-                    gate.queued.store(left, Ordering::Relaxed);
-                    return;
-                }
+        if !gate.held.load(Ordering::Relaxed) {
+            return;
+        }
+        if step != InputStep::Released {
+            let queued = gate.queued.load(Ordering::Relaxed);
+            let left = if gate.reconcile.swap(false, Ordering::Relaxed) {
+                queued.min(gate.socket.as_ref().map_or(0, TcpSocket::queued))
+            } else {
+                queued.saturating_sub(taken)
+            };
+            if left != 0 {
+                gate.queued.store(left, Ordering::Relaxed);
+                return;
             }
-            gate.held.store(false, Ordering::Relaxed);
-            self.io.input_holds -= 1;
-            if self.io.input_holds == 0 {
-                self.wake_timer();
-                self.release_verdicts();
-            }
+        }
+        gate.held.store(false, Ordering::Relaxed);
+        self.io.input_holds -= 1;
+        if self.io.input_holds == 0 {
+            self.wake_timer();
+            self.release_verdicts();
         }
     }
 }
@@ -2017,7 +2033,7 @@ fn join_thread(shared: &Arc<Shared<Blocking>>, id: PipeId, mut pipe: PipeIo, clo
         pipe = pipe.seal_records(sealer, opener);
     }
     if let Err(err) = pipe.keep_directions(inbound, outbound) {
-        dial.failed(err.kind());
+        dial.failed(err);
         return done(shared);
     }
     let gone = {
@@ -2041,11 +2057,9 @@ fn join_thread(shared: &Arc<Shared<Blocking>>, id: PipeId, mut pipe: PipeIo, clo
         }
         return;
     }
-    let spawned = spawn_pipe(shared, id.0, pipe);
-    if spawned.is_err() {
-        dial.failed(io::ErrorKind::BrokenPipe);
-    } else {
-        dial.attached();
+    match spawn_pipe(shared, id.0, pipe) {
+        Ok(()) => dial.attached(),
+        Err(e) => dial.failed(e),
     }
     // The join's hold on the closer ends only once the pipe's threads hold
     // it: the session's end, whenever it comes, finds the closer.
@@ -2341,7 +2355,6 @@ impl SealedRead {
         gate: Option<&GateGuard>,
     ) -> io::Result<Option<crate::proto::ReceivedRecord>> {
         use crate::proto::seal::SealedRead as R;
-        let mut previous = None;
         if let Some(record) = self.remainder.take() {
             return Ok(Some(record));
         }
@@ -2359,15 +2372,18 @@ impl SealedRead {
                     }
                 }
                 R::More => {
-                    if let (Some(gate), Some(n)) = (gate, previous)
+                    if let Some(gate) = gate
+                        && gate.taken.load(Ordering::Relaxed) != 0
                         && gate.held.load(Ordering::SeqCst)
                     {
-                        gate.shared.lock().input_applied(gate, Some(n));
+                        gate.shared.lock().input_applied(gate, InputStep::Partial);
                     }
                     match self.lower.read(self.records.space()) {
                         Ok(0) => self.records.eof(),
                         Ok(n) => {
-                            previous = Some(n);
+                            if let Some(gate) = gate {
+                                gate.taken.fetch_add(n, Ordering::Relaxed);
+                            }
                             self.records.filled(n).map_err(super::sealed_failure)?;
                         }
                         Err(e) if super::is_empty_message(&e) => {
@@ -2888,7 +2904,11 @@ fn reader_thread(
                 Err(e) => (Err(e), None),
             }
         } else {
-            (input.read(&mut reader), None)
+            let result = input.read(&mut reader);
+            if let Ok(n) = result {
+                gate.taken.store(n, Ordering::Relaxed);
+            }
+            (result, None)
         };
         // Pipe 0's exporter, with its first bytes: without the lock (it is
         // the host's code), for the core to have before the peer's
@@ -2932,11 +2952,17 @@ fn reader_thread(
             }
             (None, Err(e)) if e.kind() == io::ErrorKind::Interrupted => false,
             (None, Err(e)) => {
-                st.core.pipe_ended(id, PipeEnd::Error(e.kind()), now);
+                st.core.pipe_ended(id, PipeEnd::Error(e.into()), now);
                 true
             }
         };
-        st.input_applied(gate, None);
+        // The host's datagram limiter runs before the next read.
+        let step = if done || shared.due_limiter(&st).is_some() {
+            InputStep::Released
+        } else {
+            InputStep::Applied
+        };
+        st.input_applied(gate, step);
         st.after_command();
         if done {
             st.thread_done(id);
@@ -3019,7 +3045,7 @@ fn writer_thread(
                 // The write call is in progress.
                 call = (now, out.left());
                 progress.started(now, call.1);
-                let _ = progress.report(&mut st.core, id, false, now);
+                let _ = progress.report(&mut st.core, id, now);
             }
             st.after_command();
             if took {
@@ -3083,9 +3109,9 @@ fn writer_thread(
             out.clear();
         }
         out.tell(&mut st.core, id, now);
-        let _ = progress.report(&mut st.core, id, false, now);
-        if let Err(e) = &result {
-            st.core.write_failed(id, e.kind(), clock_now());
+        let _ = progress.report(&mut st.core, id, now);
+        if let Err(e) = result {
+            st.core.write_failed(id, e, clock_now());
             st.after_command();
             break;
         }
@@ -3362,7 +3388,7 @@ impl Session {
             (role, transport),
             locator,
             listener_budget,
-            None,
+            handle::Promise::None,
             now,
         )?;
         Self::run(pending, core, transport, register)
@@ -4018,7 +4044,7 @@ mod tests {
             (Role::Client, Some(Role::Client)),
             None,
             None,
-            None,
+            super::handle::Promise::None,
             domain.now(),
         )
         .unwrap();
@@ -4146,6 +4172,72 @@ mod tests {
     #[test]
     fn timer_hold_ends_with_a_reader_that_panics() {
         held_reply(PausedInput::Panic);
+    }
+
+    /// The timer waits for everything the socket held at the jump, however
+    /// many reads and records that takes, and for nothing that came later.
+    #[test]
+    fn timer_waits_for_the_input_queued_at_its_verdict() {
+        use super::{GateGuard, InputStep, TcpSocket};
+        use std::io::{Read, Write};
+        use std::net::{TcpListener, TcpStream};
+        use std::sync::Arc;
+        use std::sync::atomic::Ordering;
+
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let connected = TcpStream::connect(listener.local_addr().unwrap()).unwrap();
+        let accepted = listener.accept().unwrap().0;
+        let server = std::thread::spawn(move || {
+            super::Session::start(
+                PipeIo::from_tcp(accepted),
+                crate::Role::Server,
+                crate::Config::default(),
+            )
+            .unwrap()
+        });
+        let client = super::Session::start(
+            PipeIo::from_tcp(connected),
+            crate::Role::Client,
+            crate::Config::default(),
+        )
+        .unwrap();
+        let server = server.join().unwrap();
+        let mut peer = TcpStream::connect(listener.local_addr().unwrap()).unwrap();
+        let socket = Arc::new(listener.accept().unwrap().0);
+        let gate = GateGuard::register(
+            client.shared().clone(),
+            Some(TcpSocket::shared(socket.clone())),
+        );
+        let arrive = |peer: &mut TcpStream, n: usize, queued: usize| {
+            peer.write_all(&vec![0; n]).unwrap();
+            while socket.peek(&mut [0; 64]).unwrap() < queued {
+                std::thread::yield_now();
+            }
+        };
+        let read = |n: usize| {
+            gate.reading.store(true, Ordering::Release);
+            (&*socket).read_exact(&mut vec![0; n]).unwrap();
+            gate.taken.store(n, Ordering::Relaxed);
+            gate.arrived.store(true, Ordering::Release);
+        };
+        arrive(&mut peer, 24, 24);
+        read(16);
+        let mut st = client.shared().lock();
+        assert!(st.io.hold_for_input(true));
+        let held = || gate.held.load(Ordering::Relaxed);
+        st.input_applied(&gate, InputStep::Applied);
+        assert!(held(), "8 bytes of the snapshot are in the socket");
+        arrive(&mut peer, 40, 48);
+        read(4);
+        st.input_applied(&gate, InputStep::Partial);
+        assert!(held(), "4 bytes of the snapshot are left");
+        read(4);
+        st.input_applied(&gate, InputStep::Applied);
+        assert!(!held(), "later input does not renew the wait");
+        drop(st);
+        drop(gate);
+        client.close(crate::VarInt::ZERO, b"");
+        server.close(crate::VarInt::ZERO, b"");
     }
 
     #[test]

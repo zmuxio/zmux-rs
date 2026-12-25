@@ -38,6 +38,14 @@ fn listener(profiles: Vec<u64>) -> Listener {
 }
 
 fn listener_with_gate(profiles: Vec<u64>, refusal: Option<zmux::RefusalError>) -> Listener {
+    listener_with(profiles, refusal, ListenerConfig::default())
+}
+
+fn listener_with(
+    profiles: Vec<u64>,
+    refusal: Option<zmux::RefusalError>,
+    mut lc: ListenerConfig,
+) -> Listener {
     let server = ServerConfig::new(
         Arc::new(TestGate {
             commits: Arc::default(),
@@ -51,7 +59,6 @@ fn listener_with_gate(profiles: Vec<u64>, refusal: Option<zmux::RefusalError>) -
         },
     )
     .expect("valid server configuration");
-    let mut lc = ListenerConfig::default();
     lc.inbound_transform = Some(server.transform());
     Listener::new(config(), lc).expect("valid listener configuration")
 }
@@ -106,11 +113,19 @@ async fn profiles_with_a_key_carry_the_parameters_in_message_2() {
 
 /// A listener for Profiles 1 and 3 whose message 2 carries `len` bytes of application data.
 fn listener_with_app_data(len: usize) -> Listener {
+    app_data_listener(len, None, ListenerConfig::default())
+}
+
+fn app_data_listener(
+    len: usize,
+    refusal: Option<zmux::RefusalError>,
+    mut lc: ListenerConfig,
+) -> Listener {
     let server = ServerConfig::new(
         Arc::new(TestGate {
             commits: Arc::default(),
             psk: keys().psk.to_vec(),
-            refusal: None,
+            refusal,
         }),
         StaticKey::from_scalar(NODE),
         ServerOptions {
@@ -123,7 +138,6 @@ fn listener_with_app_data(len: usize) -> Listener {
         },
     )
     .expect("valid server configuration");
-    let mut lc = ListenerConfig::default();
     lc.inbound_transform = Some(server.transform());
     Listener::new(config(), lc).expect("valid listener configuration")
 }
@@ -266,6 +280,140 @@ async fn commit_refusal_closes_the_session_presented_in_message_2() {
             Err(zmux::HandleError::HostRefused(Box::new(refusal)))
         );
     }
+}
+
+/// Without room for the parameters in message 2, the host's own code and reason still
+/// reach the client; any other refusal ends the carrier without a byte.
+#[tokio::test(start_paused = true)]
+async fn commit_refusal_needs_no_parameters_in_message_2() {
+    let code = zmux::VarInt::from_u32(7);
+    for (refusal, told) in [
+        (zmux::RefusalError::application(code, "policy"), true),
+        (zmux::RefusalError::refused("over quota"), false),
+        (zmux::RefusalError::failed("the store is gone"), false),
+    ] {
+        for profile in [1, 4] {
+            let budget = zmux::MemoryBudget::new(Some(64 << 10));
+            let mut limits = ListenerConfig::default();
+            limits.memory_budget = Some(budget.clone());
+            let l = listener_with(vec![profile], Some(refusal.clone()), limits);
+            let (p, relay, handled) = relayed_handler(&l);
+            let (p, _) = bounded(establish(p, &client(profile))).await.unwrap();
+            assert_eq!(relay.units.load(Ordering::SeqCst), 1);
+            relay.release();
+            let session = Box::pin(zmux::Session::start(p, zmux::Role::Client, config()));
+            let error = match bounded(session).await {
+                Ok(c) => bounded(c.closing()).await,
+                Err(zmux::ConnectError::SessionLost(e)) => e,
+                Err(e) => panic!("{e:?}"),
+            };
+            match error {
+                zmux::SessionError::ApplicationClosed {
+                    code: got,
+                    reason,
+                    remote: true,
+                } => assert_eq!((told, got, &reason[..]), (true, code, &b"policy"[..])),
+                error => assert!(!told, "{error:?}"),
+            }
+            assert_eq!(relay.post_reply.load(Ordering::SeqCst) != 0, told);
+            let refused = zmux::HandleError::HostRefused(Box::new(refusal.clone()));
+            assert_eq!(bounded(handled).await.unwrap(), Err(refused));
+            assert_eq!(budget.used(), 0);
+        }
+    }
+}
+
+/// Parameters planned for message 2 that do not fit there give their memory back before
+/// the commit refuses the client.
+#[tokio::test(start_paused = true)]
+async fn commit_refusal_after_an_unsent_offer_leaves_nothing() {
+    let code = zmux::VarInt::from_u32(7);
+    let len = largest_app_data(1).await;
+    for (refusal, told) in [
+        (zmux::RefusalError::application(code, "policy"), true),
+        (zmux::RefusalError::refused("over quota"), false),
+    ] {
+        let budget = zmux::MemoryBudget::default();
+        let planned = Arc::new(Mutex::new(0));
+        let mut limits = ListenerConfig::default();
+        limits.memory_budget = Some(budget.clone());
+        let asked = planned.clone();
+        limits.offer_config = Some(zmux::OfferConfigFn::new(move |_| {
+            *asked.lock().unwrap() += 1;
+            Ok(None)
+        }));
+        let l = app_data_listener(len, Some(refusal), limits);
+        let (p, relay, handled) = relayed_handler(&l);
+        let (p, _) = bounded(establish(p, &unbounded_client(1))).await.unwrap();
+        assert_eq!(*planned.lock().unwrap(), 1);
+        assert_eq!(budget.used(), 0);
+        relay.release();
+        let session = Box::pin(zmux::Session::start(p, zmux::Role::Client, config()));
+        let error = match bounded(session).await {
+            Ok(c) => bounded(c.closing()).await,
+            Err(zmux::ConnectError::SessionLost(e)) => e,
+            Err(e) => panic!("{e:?}"),
+        };
+        let application = matches!(
+            error,
+            zmux::SessionError::ApplicationClosed { code: got, remote: true, .. } if got == code
+        );
+        assert_eq!(application, told, "{error:?}");
+        assert!(bounded(handled).await.unwrap().is_err());
+        assert_eq!(budget.used(), 0);
+    }
+}
+
+/// Clients that stop before message 3 hold offers: the next client still authenticates
+/// and gets its session.
+#[tokio::test(start_paused = true)]
+async fn unfinished_handshakes_leave_room() {
+    const STOPPED: usize = 200;
+    let budget = zmux::MemoryBudget::new(Some(32 << 20));
+    let mut limits = ListenerConfig::default();
+    limits.memory_budget = Some(budget.clone());
+    limits.limits.max_pending_per_source = STOPPED + 2;
+    let l = listener_with(vec![1], None, limits);
+    let mut stopped = Vec::new();
+    for _ in 0..STOPPED {
+        let (p, relay, handled) = relayed_handler(&l);
+        let (p, _) = bounded(establish(p, &client(1))).await.unwrap();
+        stopped.push((p, relay, handled));
+    }
+    let held = budget.used();
+    // The five offers fill the half they may take; beside them each of their
+    // carriers holds some 232 bytes.
+    let beside = 5 << 8;
+    assert!(held > 0 && held <= (16 << 20) + beside, "hold {held}");
+    assert!(!budget.pressure());
+
+    let (p, relay, handled) = relayed_handler(&l);
+    let (p, _) = bounded(establish(p, &client(1))).await.unwrap();
+    relay.release();
+    let c = bounded(Box::pin(zmux::Session::start(
+        p,
+        zmux::Role::Client,
+        config(),
+    )))
+    .await
+    .unwrap();
+    let s = bounded(l.accept()).await.unwrap();
+    bounded(handled).await.unwrap().unwrap();
+    assert!(budget.used() > held);
+    c.close(zmux::VarInt::ZERO, b"").await;
+    bounded(s.closed()).await;
+    drop((c, s));
+    for (p, relay, handled) in stopped {
+        drop((p, relay));
+        assert!(bounded(handled).await.unwrap().is_err());
+    }
+    for _ in 0..1000 {
+        if budget.used() == 0 {
+            return;
+        }
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+    panic!("{:?}", budget.snapshot());
 }
 
 /// Profiles 4 and 5: message 2 does not know carrier first bytes; the parameters follow

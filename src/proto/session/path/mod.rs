@@ -10,6 +10,7 @@
 //! multipath module's own entry points.
 
 pub(super) mod ack;
+pub(super) mod binding;
 pub(super) mod epoch;
 pub(super) mod hold;
 pub(super) mod join;
@@ -437,7 +438,10 @@ impl SessionCore {
         // Look for ready stream data before checking for copies and
         // blocked-prefix repairs. Both wait for the pacing and shape gates.
         !held && self.data_for_pipe(id)
-            || (!o.limiter_held() && (self.copies_queued(id, 0) || self.opp_due(id, now)))
+            || (!o.limiter_held()
+                && (self.copies_queued(id, 0)
+                    || !held && o.open() && self.next_leaving(id).is_some()
+                    || self.opp_due(id, now)))
     }
 
     /// Whether a scheduled stream has data for lane `lane` of pipe `id`,
@@ -530,12 +534,13 @@ impl SessionCore {
             paced: out.carries_paced(),
         };
         let domain = self.mp.as_ref().and_then(|_| self.write_domain()).cloned();
+        let alone = self.atts.len() == 1;
         let Some(o) = self.atts.get_mut(id).and_then(Attachment::out_mut) else {
             return;
         };
         let base = o.sent();
         if let Some(mp) = self.mp.as_deref_mut() {
-            let (m, repair) = mp.batch_and_repairs();
+            let (m, bindings, repairs) = mp.batch_parts();
             if total != 0
                 && let Some(ledger) = domain.as_ref()
             {
@@ -544,15 +549,13 @@ impl SessionCore {
             m.new_data = false;
             m.txlog_new = false;
             let ends = out.records();
+            let mut shortest = None::<u64>;
             for (idx, f) in m.txlog.drain(..) {
                 let end = ends.get(idx as usize).map_or(total, |record| record.end);
                 o.retain_frame(lane, base + end, f);
                 if let pipes::SentFrame::Stream { key, off, len, .. } = f
                     && let Some(send) = self.streams.send_mut(key)
                 {
-                    if off == 0 && len > 0 && send.mp().logged_to == 0 {
-                        repair.note_opening(key);
-                    }
                     send.mp_mut().carry(
                         stream::Carry {
                             off,
@@ -562,7 +565,14 @@ impl SessionCore {
                         },
                         domain.as_ref(),
                     );
+                    bindings.sent(key, &mut self.streams);
+                    shortest = Some(shortest.map_or(len, |least| least.min(len)));
                 }
+            }
+            if let Some(len) = shortest {
+                let wait = confirmation.map(|c| c.after(len)).filter(|_| !alone);
+                bindings.due(wait.and_then(|wait| now.checked_add(wait)));
+                repairs.look_by(wait.map(|wait| now + wait.min(opp::LEAST_MARGIN)));
             }
             for idx in m.txactivity.drain(..) {
                 let end = ends.get(idx as usize).map_or(total, |record| record.end);
@@ -793,12 +803,6 @@ impl SessionCore {
             return;
         }
         let u = send.priority.urgency();
-        if let Some(mp) = self.mp.as_deref_mut()
-            && let Some(b) = send.mp().bound
-        {
-            // Re-evaluated with the next batch.
-            mp.affinity_mut().queued(b.epoch);
-        }
         self.streams.enqueue(key, u);
     }
 
@@ -897,7 +901,7 @@ impl SessionCore {
         }
         if let Some(mp) = self.mp.as_deref_mut() {
             mp.picks_mut().forget(key);
-            mp.blocked_mut().forget(key);
+            mp.repairs_mut().forget(key);
         }
         if let Some(recv) = &mut s.recv {
             self.streams
@@ -1219,7 +1223,7 @@ impl SessionCore {
         n += self
             .write_domain()
             .map_or(0, |ledger| ledger.state_heap_bytes());
-        n += self.memory_writers.capacity() * size_of::<(StreamKey, u64)>();
+        n += self.memory_writers.capacity() * size_of::<(StreamKey, u64, Funds)>();
         n += self
             .lane_open_timers
             .as_ref()
@@ -1266,7 +1270,7 @@ impl SessionCore {
         if self.mp.is_none() {
             self.push_event(CoreEvent::PipeSendEnded {
                 pipe: PipeId(pipe),
-                failure: Some(cause),
+                failure: Some(cause.clone()),
             });
         }
         self.set_pacing_deadline(pipe, None);

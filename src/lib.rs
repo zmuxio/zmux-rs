@@ -70,7 +70,7 @@
 //! survives losing all of them, resuming on the next pipe that joins in
 //! time. [`SessionEvent`]s
 //! ([`Session::next_event`](Session#method.next_event)) report pipes joining, failing
-//! ([`PipeFailure`]) and changing quality; `session.observation().pipe_stats()` and
+//! ([`PipeFailure`], with the carrier's own error as its source) and changing quality; `session.observation().pipe_stats()` and
 //! [`Listener::stats`] give the counters.
 //!
 //! # Relays and nesting
@@ -176,8 +176,8 @@ pub use proto::session::PacketError;
 pub use proto::session::shaping;
 pub use proto::session::{
     AccountingPolicy, AckDelivery, CandidateOutcome, CandidateResult, Cap, CapacityFloor,
-    CarrierConnId, CarrierCounts, CarrierFailureEvent, CarrierKind, CarrierLoss, CarrierLossUnit,
-    CarrierSample, CarrierSource, Change, Config, DEFAULT_DATAGRAM_SEND_BYTES,
+    CarrierConnId, CarrierCounts, CarrierError, CarrierFailureEvent, CarrierKind, CarrierLoss,
+    CarrierLossUnit, CarrierSample, CarrierSource, Change, Config, DEFAULT_DATAGRAM_SEND_BYTES,
     DEFAULT_DATAGRAM_STREAM_BYTES, DEFAULT_DATAGRAM_STREAM_QUEUE, DEFAULT_HANDSHAKE_TIMEOUT,
     DEFAULT_JOIN_TIMEOUT, DEFAULT_KEEP_ALIVE_PERIOD, DEFAULT_LATENCY_BUDGET, DEFAULT_MAX_BACKOFF,
     DEFAULT_MAX_IDLE_TIMEOUT, DEFAULT_MEMORY_BUDGET, DEFAULT_MIN_BACKOFF, DEFAULT_OVERFLOW_DELAY,

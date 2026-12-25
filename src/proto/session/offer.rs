@@ -12,6 +12,7 @@ use super::shaping::{Budget, Factory, ShapingBudget};
 use super::{Config, InvalidConfig, PipeId, SessionCore, TransmitBuf, transmit};
 #[cfg(all(test, feature = "tokio"))]
 use crate::proto::TransportErrorCode;
+use crate::proto::memory::OfferShare;
 use crate::proto::params::TransportParameters;
 
 /// Transport parameters written on a carrier that is not classified yet.
@@ -31,6 +32,9 @@ pub(crate) struct Offer {
     carriage: Carriage,
     /// The session's reservation for the record, until its transfer.
     reserved: Option<Payment>,
+    /// What the writer was granted, while the carrier can become anything.
+    /// It ends after the writer, which returns the grant.
+    share: OfferShare,
 }
 
 /// What carries the record.
@@ -49,7 +53,7 @@ impl Offer {
         config: &Arc<Config>,
         carried: bool,
         now: Instant,
-        bootstrap: impl FnOnce(Arc<Config>) -> Result<SessionCore, E>,
+        bootstrap: impl FnOnce(Arc<Config>, &mut OfferShare) -> Result<SessionCore, E>,
     ) -> Result<Self, E> {
         let mut candidate = config.clone();
         if carried && config.shaping.shaper.is_some() {
@@ -62,7 +66,8 @@ impl Offer {
                 .is_some()
                 .then(|| ShapingBudget::new(Budget::lightweight));
         }
-        let mut writer = bootstrap(candidate)?;
+        let mut share = OfferShare::default();
+        let mut writer = bootstrap(candidate, &mut share)?;
         let mut record = TransmitBuf::default();
         let mut delay = Duration::ZERO;
         if writer.wants_write(PipeId(0)) {
@@ -104,7 +109,13 @@ impl Offer {
             record,
             carriage,
             reserved: None,
+            share,
         })
+    }
+
+    /// The carrier starts the offered session: its grant is a session's.
+    pub(crate) fn identified(&mut self) {
+        self.share = OfferShare::default();
     }
 
     /// How long the plan of the record holds it back, from now.
@@ -337,7 +348,7 @@ mod tests {
     /// The parameters of `config`, `inside` a handshake message, written at `now`.
     fn carried(config: &Config, inside: bool, now: Instant) -> Offer {
         let config = Arc::new(config.clone());
-        let mut offer = Offer::plan(&config, inside, now, |c| core(c, now)).unwrap();
+        let mut offer = Offer::plan(&config, inside, now, |c, _| core(c, now)).unwrap();
         offer.dispatched(now);
         offer
     }

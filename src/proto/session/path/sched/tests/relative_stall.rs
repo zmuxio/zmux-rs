@@ -38,7 +38,7 @@ impl Replay {
             .get("idle_timeout_us")
             .map_or(Duration::from_secs(30), us);
         let pipes = setup["pipes"].as_array().unwrap();
-        let mut cfg = config(Scheduler::SessionAffinity);
+        let mut cfg = config(Scheduler::Affinity);
         cfg.scheduling.liveness.probe_interval = None;
         cfg.scheduling.liveness.standby_probe = None;
         cfg.scheduling.liveness.keep_alive_period = None;
@@ -261,105 +261,38 @@ impl Replay {
         self.core.tick(to);
     }
 
-    fn ack(&mut self, id: PipeId, record: &str, through_probe: bool) {
-        let (pipe, mut pos) = self.positions[record];
+    fn ack(&mut self, id: PipeId, record: &str) {
+        let (pipe, pos) = self.positions[record];
         assert_eq!(pipe, id);
-        if through_probe {
-            pos = self.core.out_ref(id.get()).unwrap().sent();
-        }
         self.core.rx = id.get();
         self.core
             .process_ack(id.get(), 0, pos, Duration::ZERO, None, self.now);
     }
 
-    fn input(&mut self, step: &Value) {
-        let args = &step["args"];
-        let action = step["action"].as_str().unwrap();
-        if action == "open_stream_with_prefix" {
-            let id = self.id(&args["source"]);
-            let preamble = crate::Preamble::new().with_info(bytes::Bytes::from_static(b"open"));
-            let key = self.core.open_with(Dir::Bidi, &preamble).unwrap();
-            self.core.set_redundant(key, Some(false)).unwrap();
-            let len = args["prefix_bytes"].as_u64().unwrap();
-            let app = usize::try_from(len).unwrap() - self.core.preamble_len(key);
-            assert_eq!(self.core.write(key, &vec![42; app]).unwrap(), app);
-            for backup in self.ids.values().copied().filter(|&pipe| pipe != id) {
-                self.core
-                    .update_pipe(
-                        backup,
-                        &crate::PipeUpdate {
-                            send_standby: crate::Change::Set(true),
-                            ..Default::default()
-                        },
-                    )
-                    .unwrap();
-            }
-            let queue = us(&args["queue_delay_us"]);
-            let rate = self.core.out_ref(id.get()).unwrap().est().rate;
-            self.core.set_pipe_unsent(
-                id,
-                u64::try_from(queue.as_micros()).unwrap() * rate / 1_000_000,
-                self.now,
-            );
-            assert!(self.handoff(id));
-            for backup in self.ids.values().copied().filter(|&pipe| pipe != id) {
-                self.core
-                    .update_pipe(
-                        backup,
-                        &crate::PipeUpdate {
-                            send_standby: crate::Change::Clear,
-                            ..Default::default()
-                        },
-                    )
-                    .unwrap();
-            }
-            self.core.set_pipe_unsent(id, 0, self.now);
-            self.prefix = Some(key);
-            self.positions.insert(
-                "s".into(),
-                (id, self.core.out_ref(id.get()).unwrap().sent()),
-            );
-            assert_eq!(self.core.streams.send(key).unwrap().offset, len);
-            return;
+    fn others_standby(&mut self, source: PipeId, send_standby: crate::Change<bool>) {
+        let update = crate::PipeUpdate {
+            send_standby,
+            ..Default::default()
+        };
+        for &backup in self.ids.values().filter(|&&pipe| pipe != source) {
+            self.core.update_pipe(backup, &update).unwrap();
         }
-        let id = self.id(&step["target"]);
-        match action {
-            "path_estimator_inputs" => self.estimates(id, args),
-            "handoff_ack_eliciting" => {
-                self.core.out_mut(id.get()).unwrap().want_ping(self.now);
-                assert!(self.handoff(id));
-                self.positions.insert(
-                    args["record"].as_str().unwrap().into(),
-                    (id, self.core.out_ref(id.get()).unwrap().sent()),
-                );
-            }
-            "ack_record" | "ack_record_and_recovery_probe" => {
-                self.ack(
-                    id,
-                    args["record"].as_str().unwrap(),
-                    action == "ack_record_and_recovery_probe",
-                );
-            }
-            "ack_prefix_copy" => {
-                assert_eq!(args["stream"], "s");
-                self.ack(id, "copy", false);
-            }
-            "unexpected_eof" => self.core.pipe_ended(id, PipeEnd::Eof, self.now),
-            "set_writer_ready" => {
-                self.core.pipe_write(
-                    id,
-                    PipeWrite::returned(
-                        self.now,
-                        self.now,
-                        0,
-                        0,
-                        !args["ready"].as_bool().unwrap(),
-                    ),
-                    self.now,
-                );
-            }
-            _ => panic!("unhandled input {action}"),
-        }
+    }
+
+    /// Hands `len` bytes that open a stream to `source` alone.
+    fn open_prefix(&mut self, source: PipeId, len: u64) {
+        let preamble = crate::Preamble::new().with_info(bytes::Bytes::from_static(b"open"));
+        let key = self.core.open_with(Dir::Bidi, &preamble).unwrap();
+        self.core.set_redundant(key, Some(false)).unwrap();
+        let app = usize::try_from(len).unwrap() - self.core.preamble_len(key);
+        assert_eq!(self.core.write(key, &vec![42; app]).unwrap(), app);
+        self.others_standby(source, crate::Change::Set(true));
+        assert!(self.handoff(source));
+        self.others_standby(source, crate::Change::Clear);
+        self.prefix = Some(key);
+        let sent = self.core.out_ref(source.get()).unwrap().sent();
+        self.positions.insert("s".into(), (source, sent));
+        assert_eq!(self.core.streams.send(key).unwrap().offset, len);
     }
 }
 
@@ -382,20 +315,19 @@ fn three_paths() -> Value {
 }
 
 fn open_prefix(replay: &mut Replay) {
-    replay.input(&json!({
-        "action":"open_stream_with_prefix",
-        "args":{"source":"p", "prefix_bytes":16, "queue_delay_us":0}
-    }));
+    replay.open_prefix(replay.ids["p"], 16);
 }
 
 fn probe(replay: &mut Replay, pipe: &str, record: &str) {
-    replay.input(&json!({
-        "target":pipe, "action":"handoff_ack_eliciting", "args":{"record":record}
-    }));
+    let id = replay.ids[pipe];
+    replay.core.out_mut(id.get()).unwrap().want_ping(replay.now);
+    assert!(replay.handoff(id));
+    let sent = replay.core.out_ref(id.get()).unwrap().sent();
+    replay.positions.insert(record.into(), (id, sent));
 }
 
 #[test]
-fn relative_stall_and_repair_rank_different_paths_with_queued_bytes() {
+fn relative_stall_and_repair_rank_different_paths() {
     let mut replay = Replay::new(&three_paths());
     let p = replay.ids["p"];
     let q = replay.ids["q"];
@@ -404,22 +336,156 @@ fn relative_stall_and_repair_rank_different_paths_with_queued_bytes() {
     probe(&mut replay, "q", "q1");
     probe(&mut replay, "r", "r1");
     replay.advance(replay.start + MS * 80);
-    replay.ack(q, "q1", false);
-    replay.ack(r, "r1", false);
-    let rate = replay.core.out_ref(q.get()).unwrap().est().rate;
-    replay.core.set_pipe_unsent(q, rate * 15 / 1000, replay.now);
-    probe(&mut replay, "q", "q2");
-    replay.core.set_pipe_unsent(q, 0, replay.now);
+    replay.ack(q, "q1");
+    replay.ack(r, "r1");
     let out = replay.core.out_ref(p.get()).unwrap();
     assert_eq!(
         replay.core.suspect_deadline(p.get(), out, true, replay.now),
-        Some((replay.start + MS * 405, PipeHealthReason::AckStall))
+        Some((replay.start + MS * 360, PipeHealthReason::AckStall))
     );
     replay.quiesce();
     replay.advance(replay.start + MS * 110);
     replay.quiesce();
     assert_eq!(replay.events[0]["pipe"], "r");
     assert_eq!(replay.events[0]["mode"], "opportunistic");
+}
+
+/// The lowest data of a stream goes out again when it is late, also past the
+/// first frame and while credit leaves room; only a pipe that credit waits
+/// for pays for it.
+#[test]
+fn late_data_is_repaired_whether_or_not_credit_stops_the_stream() {
+    for stopped in [false, true] {
+        let mut replay = Replay::new(&slow_prefix_setup());
+        let (p, q) = (replay.ids["p"], replay.ids["q"]);
+        open_prefix(&mut replay);
+        replay.ack(p, "s");
+        let key = replay.prefix.unwrap();
+        let send = replay.core.streams.send_mut(key).unwrap();
+        assert_eq!((send.first_unacked(0), send.offset), (16, 16));
+        if stopped {
+            send.max_data = 32;
+        }
+        replay.core.write(key, &[42; 16]).unwrap();
+        replay.others_standby(p, crate::Change::Set(true));
+        assert!(replay.handoff(p));
+        replay.others_standby(p, crate::Change::Clear);
+        if stopped {
+            replay.core.write(key, &[42; 16]).unwrap();
+        }
+        probe(&mut replay, "q", "q1");
+        replay.advance(replay.start + MS * 80);
+        replay.ack(q, "q1");
+        replay.quiesce();
+        assert_eq!(replay.events, Vec::<Value>::new());
+        assert_eq!(
+            replay.core.opp_deadline(),
+            Some(replay.start + MS * 120),
+            "stopped {stopped}"
+        );
+        replay.advance(replay.start + MS * 120);
+        replay.quiesce();
+        let counters = &replay.core.mp().counters;
+        assert_eq!(counters.bytes_opportunistic, 16);
+        assert_eq!(counters.penalties, u64::from(stopped));
+    }
+}
+
+/// Between looks a batch examines no stream in flight, also when their data
+/// is late and has no pipe to go on.
+#[test]
+fn batches_do_not_examine_the_streams_in_flight() {
+    const STREAMS: u64 = 100;
+    let mut replay = Replay::new(&slow_prefix_setup());
+    let (p, q) = (replay.ids["p"], replay.ids["q"]);
+    for _ in 0..STREAMS {
+        open_prefix(&mut replay);
+    }
+    let batches = |replay: &mut Replay| {
+        replay.others_standby(p, crate::Change::Set(true));
+        replay.quiesce();
+        replay.core.poll_timeout();
+        let before = replay.core.mp().repairs().examined();
+        for _ in 0..50 {
+            replay.core.write(replay.prefix.unwrap(), &[42]).unwrap();
+            assert!(replay.core.wants_write(p) && replay.handoff(p));
+            replay.core.poll_timeout();
+        }
+        let examined = replay.core.mp().repairs().examined() - before;
+        replay.others_standby(p, crate::Change::Clear);
+        examined
+    };
+    replay.advance(replay.start + MS * 10);
+    assert_eq!(batches(&mut replay), 0, "nothing is late");
+    replay.advance(replay.start + MS * 60);
+    replay.quiesce();
+    assert_eq!(batches(&mut replay), 0, "no pipe takes the late data");
+
+    probe(&mut replay, "q", "q1");
+    replay.advance(replay.start + MS * 80);
+    replay.ack(q, "q1");
+    replay.quiesce();
+    let before = replay.core.mp().repairs().examined();
+    replay.advance(replay.start + MS * 120);
+    replay.core.handle_timeout(replay.now);
+    while replay.core.wants_write(q) {
+        assert!(replay.handoff(q));
+    }
+    let examined = replay.core.mp().repairs().examined() - before;
+    assert_eq!(replay.core.mp().counters.bytes_opportunistic, 16 * STREAMS);
+    assert!(examined <= 5 * STREAMS, "examined {examined}");
+}
+
+/// However fast the reference is, the pipe's bytes take the time they are
+/// known to.
+#[test]
+fn relative_stall_leaves_the_bytes_the_time_they_take() {
+    let mut replay = Replay::new(&slow_prefix_setup());
+    let (p, q) = (replay.ids["p"], replay.ids["q"]);
+    open_prefix(&mut replay);
+    probe(&mut replay, "q", "q1");
+    replay.advance(replay.start + MS * 80);
+    replay.ack(q, "q1");
+    for (takes, due) in [(100, 360), (300, 600)] {
+        let out = replay.core.out_mut(p.get()).unwrap();
+        out.show_pace(out.next_ack_bytes(), MS * takes);
+        let out = replay.core.out_ref(p.get()).unwrap();
+        assert_eq!(
+            replay.core.suspect_deadline(p.get(), out, true, replay.now),
+            Some((replay.start + MS * due, PipeHealthReason::AckStall))
+        );
+    }
+}
+
+/// Only a pipe with a lower cost, or the same and a lower ID, shortens the
+/// deadline.
+#[test]
+fn relative_stall_needs_a_cheaper_reference() {
+    let pipe = |id, ms: u64| json!({"id":id, "srtt_us":ms * 1000, "rttvar_us":3_750, "eta_us":0});
+    for reference in [20, 40, 80] {
+        let mut replay = Replay::new(&json!({
+            "peer_max_ack_delay_us": 25_000,
+            "pipes": [pipe("p", 40), pipe("q", reference)],
+        }));
+        let (p, q) = (replay.ids["p"], replay.ids["q"]);
+        replay.open_prefix(p, 16 << 10);
+        probe(&mut replay, "q", "q1");
+        replay.advance(replay.start + MS * 10);
+        replay.ack(q, "q1");
+        let out = replay.core.out_ref(p.get()).unwrap();
+        let absolute = replay.core.absolute_stall_limit(out);
+        assert!(absolute > MS * 250);
+        let limit = if reference < 40 || reference == 40 && q < p {
+            MS * 250
+        } else {
+            absolute
+        };
+        assert_eq!(
+            replay.core.suspect_deadline(p.get(), out, true, replay.now),
+            Some((replay.start + limit, PipeHealthReason::AckStall)),
+            "reference {reference} ms"
+        );
+    }
 }
 
 #[test]
@@ -429,7 +495,7 @@ fn relative_stall_drops_a_reference_with_a_same_cut_write_stall() {
     open_prefix(&mut replay);
     probe(&mut replay, "q", "q1");
     replay.advance(replay.start + MS * 80);
-    replay.ack(q, "q1", false);
+    replay.ack(q, "q1");
     replay.quiesce();
     replay.advance(replay.start + MS * 110);
     replay
@@ -440,7 +506,7 @@ fn relative_stall_drops_a_reference_with_a_same_cut_write_stall() {
     replay.advance(replay.start + MS * 200);
     probe(&mut replay, "q", "q2");
     replay.advance(replay.start + MS * 280);
-    replay.ack(q, "q2", false);
+    replay.ack(q, "q2");
     replay.quiesce();
     replay.advance(replay.start + MS * 360);
     replay.quiesce();
@@ -459,7 +525,7 @@ fn relative_stall_repair_is_reused_until_its_own_destination_fails() {
     open_prefix(&mut replay);
     probe(&mut replay, "q", "q1");
     replay.advance(replay.start + MS * 80);
-    replay.ack(q, "q1", false);
+    replay.ack(q, "q1");
     replay.quiesce();
     replay.advance(replay.start + MS * 120);
     replay.quiesce();
@@ -521,7 +587,7 @@ fn relative_stall_prefix_waits_for_copy_budget_and_keeps_its_cap() {
     open_prefix(&mut replay);
     probe(&mut replay, "q", "q1");
     replay.advance(replay.start + MS * 80);
-    replay.ack(q, "q1", false);
+    replay.ack(q, "q1");
     replay.quiesce();
     assert_eq!(replay.core.opp_deadline(), Some(replay.start + MS * 120));
     replay.advance(replay.start + MS * 120);
@@ -582,19 +648,13 @@ fn relative_stall_repair_uses_the_frozen_source_confirmation_deadline() {
     replay.advance(replay.start + MS * 40);
     replay.estimates(p, &slow);
     replay.advance(replay.start + MS * 80);
-    replay.ack(q, "q1", false);
+    replay.ack(q, "q1");
     replay.quiesce();
     assert_eq!(replay.core.opp_deadline(), Some(replay.start + MS * 90));
     replay.advance(replay.start + MS * 90);
     replay.quiesce();
     assert_eq!(replay.events[0]["mode"], "opportunistic");
     assert_eq!(replay.events[0]["at_us"], 90_000);
-}
-
-// Loaded with include! so rustfmt does not require the development-only file.
-#[cfg(zmux_dev_contracts)]
-mod vectors {
-    include!("relative_stall_vectors.rs");
 }
 
 // Hand the recovery probe to the writer but let each test control when
@@ -605,12 +665,12 @@ fn recovery_probe() -> (Replay, PipeId, u64) {
     open_prefix(&mut replay);
     probe(&mut replay, "q", "q1");
     replay.advance(replay.start + MS * 80);
-    replay.ack(q, "q1", false);
+    replay.ack(q, "q1");
     replay.quiesce();
     replay.advance(replay.start + MS * 200);
     probe(&mut replay, "q", "q2");
     replay.advance(replay.start + MS * 280);
-    replay.ack(q, "q2", false);
+    replay.ack(q, "q2");
     replay.quiesce();
     replay.advance(replay.start + MS * 360);
     let now = replay.now;
@@ -641,7 +701,7 @@ impl Replay {
     fn writer_ready(&mut self, p: PipeId, ready: bool) {
         self.core.pipe_write(
             p,
-            PipeWrite::returned(self.now, self.now, 0, 0, !ready),
+            PipeWrite::returned(self.now, self.now, 0, !ready),
             self.now,
         );
     }
@@ -665,7 +725,7 @@ fn recovery_probe_ack_before_write_completion() {
     replay.expect_outbound(p, OutboundState::Suspect);
     replay
         .core
-        .pipe_write(p, PipeWrite::returned(now, now, bytes, 0, false), now);
+        .pipe_write(p, PipeWrite::returned(now, now, bytes, false), now);
     replay.core.pipe_written(p, bytes, now);
     replay.expect_outbound(p, OutboundState::Active);
 }
@@ -679,7 +739,7 @@ fn recovery_probe_ack_before_writer_release() {
     replay.ack_probe_on_backup();
     let out = replay.core.out_ref(p.get()).unwrap();
     assert!(out.write_idle());
-    assert_eq!(out.write_stall_from(|| None), None);
+    assert_eq!(out.write_stall(|| None), None);
     assert!(!replay.core.pipe_health(p).unwrap().send.can_carry);
     replay.expect_outbound(p, OutboundState::Suspect);
     replay.writer_ready(p, true);

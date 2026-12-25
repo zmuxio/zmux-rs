@@ -11,6 +11,7 @@ use std::task::{Context, Poll, Waker};
 use bytes::{Buf, BufMut, Bytes};
 use http_body::{Body, Frame};
 use tokio::io::{AsyncRead, ReadBuf};
+use zmux::CarrierError;
 use zmux::adapter::{ChunkBuf, ChunkWrite};
 
 /// How a fed body ends.
@@ -28,7 +29,7 @@ struct Slot {
     chunks: ChunkBuf,
     end: Option<End>,
     /// Why writes fail after an abort with a cause ([`Abort::fail`]).
-    failure: Option<io::ErrorKind>,
+    failure: Option<CarrierError>,
     /// The body was dropped (its exchange is gone).
     gone: bool,
     /// A split request waiting for its shared setup.
@@ -108,11 +109,11 @@ impl Abort {
     }
 
     /// Fails the body as [`Abort::run`] does; the writer's writes then fail
-    /// with `kind` (a refused request is a refused carrier).
-    pub(crate) fn fail(self, kind: io::ErrorKind) {
+    /// with `error` (a refused request is a refused carrier).
+    pub(crate) fn fail(self, error: CarrierError) {
         {
             let mut s = self.0.lock();
-            s.failure.get_or_insert(kind);
+            s.failure.get_or_insert(error);
             s.replay = None;
         }
         self.0.end(End::Abort);
@@ -211,8 +212,10 @@ impl ChunkWrite for BodyWriter {
                 return Poll::Pending;
             }
             if s.gone || s.end.is_some() {
-                let kind = s.failure.unwrap_or(io::ErrorKind::BrokenPipe);
-                return Poll::Ready(Err(kind.into()));
+                return Poll::Ready(Err(match &s.failure {
+                    Some(error) => error.clone().into(),
+                    None => io::ErrorKind::BrokenPipe.into(),
+                }));
             }
             if !s.chunks.is_empty() {
                 s.writer = Some(cx.waker().clone());

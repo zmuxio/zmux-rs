@@ -473,19 +473,119 @@ async fn closing_listener_ends_only_the_fallback_request_body() {
     h3.stop().await;
 }
 
+async fn redirect(send: &mut zmux_h3::ServerSend) {
+    let mut resp = http::Response::new(());
+    *resp.status_mut() = http::StatusCode::TEMPORARY_REDIRECT;
+    resp.headers_mut().insert(
+        http::header::LOCATION,
+        http::HeaderValue::from_static("https://other.example/x"),
+    );
+    send.send_response(resp).await.unwrap();
+    let _ = send.finish().await;
+}
+
+/// The redirect among the sources of `e`.
+fn redirected<'a>(
+    e: &'a (dyn std::error::Error + 'static),
+) -> &'a zmux::adapter::redirect::RedirectError {
+    std::iter::successors(Some(e), |&e| e.source())
+        .find_map(|e| e.downcast_ref())
+        .unwrap_or_else(|| panic!("no redirect error: {e:?}"))
+}
+
+/// A session over a redirected request ends with the redirect as the cause,
+/// whether or not the server also stops the request body.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_session_keeps_the_redirect_that_ended_it() {
+    for stop in [false, true] {
+        let opts = Options::default().with_fallback(Fallback::new(move |mut req| async move {
+            if stop {
+                req.recv.stop_sending(h3::error::Code::H3_NO_ERROR);
+            }
+            redirect(&mut req.send).await;
+            while let Ok(Some(_)) = req.recv.recv_data().await {}
+        }));
+        let refuse = Admission::new(0, |_, _| AdmissionVerdict::fallback());
+        let h3 = H3::admitted(Config::default(), refuse, &opts);
+        let pipe = zmux_h3::dial(&h3.client, h3.addr, h3.uri.clone(), &opts)
+            .await
+            .unwrap();
+        let error = tokio::time::timeout(
+            Duration::from_secs(10),
+            Session::start(pipe, zmux::Role::Client, Config::default()),
+        )
+        .await
+        .expect("failed in time")
+        .unwrap_err();
+        assert_eq!(redirected(&error).location, "https://other.example/x");
+        h3.stop().await;
+    }
+}
+
+/// A write that fails because the server stopped the request body waits for
+/// the response, and fails with its refusal.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_stopped_request_body_fails_with_the_redirect() {
+    let release = Arc::new(tokio::sync::Notify::new());
+    let released = release.clone();
+    let opts = Options::default().with_fallback(Fallback::new(move |mut req| {
+        let released = released.clone();
+        async move {
+            req.recv.stop_sending(h3::error::Code::H3_NO_ERROR);
+            released.notified().await;
+            redirect(&mut req.send).await;
+        }
+    }));
+    let refuse = Admission::new(0, |_, _| AdmissionVerdict::fallback());
+    let h3 = H3::admitted(Config::default(), refuse, &opts);
+    let conn = h3
+        .client
+        .connect(h3.addr, &h3.addr.ip().to_string())
+        .unwrap()
+        .await
+        .unwrap();
+    let windows = zmux_h3::LaneWindows::default();
+    let carrier = Carrier::new(
+        conn.clone(),
+        h3.uri.clone(),
+        &Options::default()
+            .with_windows(windows.with_established_receive_window(windows.receive_window())),
+    )
+    .await
+    .unwrap();
+    let mut pipe = carrier.open_pipe(&zmux::DialRequest::bidi()).await.unwrap();
+    tokio::time::timeout(Duration::from_secs(10), async {
+        while conn.stats().frame_rx.stop_sending == 0 {
+            tokio::task::yield_now().await;
+        }
+        let mut write = Box::pin(async {
+            loop {
+                if let Err(e) = pipe.write_handshake(b"late").await {
+                    break e;
+                }
+            }
+        });
+        // Nothing decided yet: the write does not fail on its own.
+        let polled =
+            std::future::poll_fn(|cx| std::task::Poll::Ready(write.as_mut().poll(cx).is_ready()))
+                .await;
+        assert!(!polled);
+        release.notify_one();
+        let error = write.await;
+        assert_eq!(redirected(&error).status, 307);
+    })
+    .await
+    .expect("failed in time");
+    drop(pipe);
+    h3.stop().await;
+}
+
 /// A redirect of a carrier request is not followed: the carrier fails with
 /// its status and location.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_redirect_is_reported_with_its_location() {
     let opts = Options::default().with_fallback(Fallback::new(|mut req| async move {
-        let mut resp = http::Response::new(());
-        *resp.status_mut() = http::StatusCode::TEMPORARY_REDIRECT;
-        resp.headers_mut().insert(
-            http::header::LOCATION,
-            http::HeaderValue::from_static("https://other.example/x"),
-        );
-        req.send.send_response(resp).await.unwrap();
-        let _ = req.send.finish().await;
+        redirect(&mut req.send).await;
         // The body is not stopped: the response is what ends the carrier.
         while let Ok(Some(_)) = req.recv.recv_data().await {}
     }));
@@ -502,10 +602,7 @@ async fn a_redirect_is_reported_with_its_location() {
     .expect("failed in time")
     .unwrap_err();
     assert_eq!(error.kind(), std::io::ErrorKind::ConnectionRefused);
-    let redirect: &zmux::adapter::redirect::RedirectError = error
-        .get_ref()
-        .and_then(|e| e.downcast_ref())
-        .unwrap_or_else(|| panic!("not a redirect error: {error}"));
+    let redirect = redirected(&error);
     assert_eq!(redirect.status, 307);
     assert_eq!(redirect.location, "https://other.example/x");
     h3.stop().await;

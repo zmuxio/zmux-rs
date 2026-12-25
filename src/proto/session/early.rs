@@ -273,6 +273,10 @@ impl SessionCore {
             }
         }
         self.streams.sync_unsent(rewound, 0);
+        // The peer may give the streams less credit than was assumed.
+        if let Some(domain) = self.write_domain() {
+            domain.take_over(true);
+        }
         let flow = self.streams.send_flow_mut();
         flow.used = 0;
         flow.blocked_reported = None;

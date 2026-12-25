@@ -104,7 +104,7 @@ use zmux::CarrierConnId;
 use zmux::adapter::redirect::{self, RedirectError};
 use zmux::adapter::{Admit, Entry};
 use zmux::adapter::{ChunkBuf, ChunkWrite, MemoryCharge};
-use zmux::{CarrierCredential, Listener, PipeHint, PipeIo};
+use zmux::{CarrierCredential, CarrierError, Listener, PipeHint, PipeIo};
 pub use zmux_quinn::LaneWindows;
 
 mod bounded;
@@ -1461,6 +1461,8 @@ enum Sending {
     Busy(Op),
     /// Lost to a panicking write.
     Gone,
+    /// A write failed.
+    Failed(CarrierError),
 }
 
 /// A body as the sending half of a carrier: each write takes the buffers
@@ -1483,6 +1485,9 @@ struct BodyWriter {
     _keep: Option<Keep>,
     /// A lane's response, held unread while the lane lives.
     response: Option<ClientRecv>,
+    /// The response head of a client's pipe: when the request is refused,
+    /// a write that fails has the refusal as its error.
+    head: Option<Arc<Head>>,
 }
 
 impl BodyWriter {
@@ -1495,6 +1500,7 @@ impl BodyWriter {
             ended_gracefully: Arc::default(),
             _keep: keep,
             response: None,
+            head: None,
         }
     }
 
@@ -1508,6 +1514,7 @@ impl BodyWriter {
             ended_gracefully: Arc::default(),
             _keep: keep,
             response: None,
+            head: None,
         }
     }
 
@@ -1536,21 +1543,27 @@ impl BodyWriter {
         }
     }
 
-    /// Drives the write in flight to its end.
+    /// Drives the write in flight to its end. A write that failed waits
+    /// for the response head: a server may stop the request body before
+    /// its refusal arrives.
     fn poll_op(&mut self, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
-        let op = match &mut self.sending {
-            Sending::Busy(op) => op,
-            Sending::Gone => return Poll::Ready(Err(io::ErrorKind::BrokenPipe.into())),
-            _ => return Poll::Ready(Ok(())),
-        };
-        let result = ready!(op.as_mut().poll(cx));
-        self.sending = Sending::Gone;
-        match result {
-            Ok(half) => {
-                self.sending = Sending::Idle(half);
-                Poll::Ready(Ok(()))
+        if let Sending::Busy(op) = &mut self.sending {
+            let result = ready!(op.as_mut().poll(cx));
+            self.sending = match result {
+                Ok(half) => Sending::Idle(half),
+                Err(error) => Sending::Failed(error.into()),
+            };
+        }
+        match &self.sending {
+            Sending::Gone => Poll::Ready(Err(io::ErrorKind::BrokenPipe.into())),
+            Sending::Failed(error) => {
+                let refused = match &self.head {
+                    Some(head) => ready!(head.poll(HeadWaiter::Writer, cx)),
+                    None => None,
+                };
+                Poll::Ready(Err(refused.unwrap_or_else(|| error.clone()).into()))
             }
-            Err(error) => Poll::Ready(Err(error)),
+            _ => Poll::Ready(Ok(())),
         }
     }
 
@@ -1640,7 +1653,8 @@ impl ChunkWrite for BodyWriter {
 /// What a carrier's half keeps alive while it lives.
 type Keep = Arc<dyn std::any::Any + Send + Sync>;
 
-fn paired(mut r: BodyReader, w: BodyWriter) -> (BodyReader, BodyWriter) {
+fn paired(mut r: BodyReader, mut w: BodyWriter) -> (BodyReader, BodyWriter) {
+    w.head.clone_from(&r.head);
     r.peer_may_finish = w.ended_gracefully.clone();
     (r, w)
 }
@@ -1653,12 +1667,97 @@ enum RecvHalf {
 
 type Response = Pin<Box<dyn Future<Output = (ClientRecv, io::Result<()>)> + Send>>;
 
+/// The wait for the response head of a client's pipe, which its reader and
+/// a writer whose write failed both drive.
+struct Head {
+    state: Mutex<HeadState>,
+    waiting: Arc<HeadWakers>,
+}
+
+struct HeadState {
+    /// Until the head arrived, or the reader was dropped.
+    response: Option<Response>,
+    /// The body, until the reader takes it.
+    recv: Option<ClientRecv>,
+    /// Why there is no response to read.
+    refused: Option<CarrierError>,
+}
+
+#[derive(Clone, Copy)]
+enum HeadWaiter {
+    Reader,
+    Writer,
+}
+
+/// The tasks that wait for the head, all woken by it.
+#[derive(Default)]
+struct HeadWakers(Mutex<[Option<std::task::Waker>; 2]>);
+
+impl std::task::Wake for HeadWakers {
+    fn wake(self: Arc<Self>) {
+        let wakers = std::mem::take(&mut *self.0.lock().unwrap_or_else(PoisonError::into_inner));
+        for w in wakers.into_iter().flatten() {
+            w.wake();
+        }
+    }
+}
+
+impl Head {
+    fn new(response: Response) -> Self {
+        Self {
+            state: Mutex::new(HeadState {
+                response: Some(response),
+                recv: None,
+                refused: None,
+            }),
+            waiting: Arc::default(),
+        }
+    }
+
+    fn lock(&self) -> std::sync::MutexGuard<'_, HeadState> {
+        self.state.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    /// Waits for the head: why the request was refused, if it was.
+    fn poll(&self, waiter: HeadWaiter, cx: &mut Context<'_>) -> Poll<Option<CarrierError>> {
+        let mut state = self.lock();
+        if let Some(response) = &mut state.response {
+            self.waiting
+                .0
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)[waiter as usize] =
+                Some(cx.waker().clone());
+            let waker = self.waiting.clone().into();
+            let (recv, r) = ready!(response.as_mut().poll(&mut Context::from_waker(&waker)));
+            state.response = None;
+            state.recv = Some(recv);
+            state.refused = r.err().map(CarrierError::from);
+            let refused = state.refused.clone();
+            drop(state);
+            waker.wake();
+            return Poll::Ready(refused);
+        }
+        Poll::Ready(state.refused.clone())
+    }
+
+    /// The reader leaves: gives back the wait it did not see the end of.
+    fn leave(&self) -> Option<Response> {
+        let (response, recv) = {
+            let mut state = self.lock();
+            (state.response.take(), state.recv.take())
+        };
+        drop(recv);
+        std::task::Wake::wake(self.waiting.clone());
+        response
+    }
+}
+
 /// A body as the receiving half of a carrier. Dropping it cancels the
 /// transport read, including a pending read held inside the HTTP decoder.
 struct BodyReader {
     half: Option<RecvHalf>,
     /// The client's wait for the response head.
-    response: Option<Response>,
+    head: Option<Arc<Head>>,
     held: Bytes,
     ended: bool,
     /// The pipe's request or response body this endpoint sends ended
@@ -1708,7 +1807,7 @@ impl BodyReader {
         });
         Self {
             half: None,
-            response: Some(response),
+            head: Some(Arc::new(Head::new(response))),
             held: Bytes::new(),
             ended: false,
             peer_may_finish: Arc::default(),
@@ -1721,7 +1820,7 @@ impl BodyReader {
     fn server(recv: ServerRecv, keep: Option<Keep>) -> Self {
         Self {
             half: Some(RecvHalf::Server(recv)),
-            response: None,
+            head: None,
             held: Bytes::new(),
             ended: false,
             peer_may_finish: Arc::default(),
@@ -1751,13 +1850,14 @@ impl Drop for BodyReader {
             *a.recv.lock().unwrap_or_else(PoisonError::into_inner) = Some(r);
             return;
         }
+        let response = self.head.take().and_then(|head| head.leave());
         if self.ended {
             return;
         }
         if self.peer_may_finish.load(Ordering::Acquire)
             && let Some(left) = self.left.take()
         {
-            let _ = left.send((self.response.take(), self.half.take()));
+            let _ = left.send((response, self.half.take()));
         }
         // The HTTP decoder may return buffered data while its transport
         // read is still pending. Its outer Poll cannot tell us whether an
@@ -1798,11 +1898,13 @@ impl AsyncRead for BodyReader {
         buf: &mut ReadBuf<'_>,
     ) -> Poll<io::Result<()>> {
         let this = &mut *self;
-        if let Some(response) = this.response.as_mut() {
-            let (recv, r) = ready!(response.as_mut().poll(cx));
-            this.response = None;
-            this.half = Some(RecvHalf::Client(recv));
-            r?;
+        if let Some(head) = &this.head {
+            let refused = ready!(head.poll(HeadWaiter::Reader, cx));
+            this.half = head.lock().recv.take().map(RecvHalf::Client);
+            this.head = None;
+            if let Some(error) = refused {
+                return Poll::Ready(Err(error.into()));
+            }
         }
         while this.held.is_empty() {
             if this.ended {

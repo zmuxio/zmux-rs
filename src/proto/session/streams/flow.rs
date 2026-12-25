@@ -10,6 +10,7 @@ use std::time::{Duration, Instant};
 use super::super::stream::{RecvState, StreamKey};
 use super::super::tuner::LazyTuner;
 use super::Streams;
+use crate::proto::memory::Funds;
 
 use super::super::tuner::regular_delta;
 
@@ -865,9 +866,14 @@ impl Streams {
 
     /// Writes `data` to a stream's sending part, copied into its buffer.
     #[inline]
-    pub(in super::super) fn write_slice(&mut self, key: StreamKey, data: &[u8]) -> Option<usize> {
+    pub(in super::super) fn write_slice(
+        &mut self,
+        key: StreamKey,
+        data: &[u8],
+        source: Funds,
+    ) -> Option<usize> {
         let send = self.slab.get_mut(key)?.send.as_mut()?;
-        let n = send.buf.push_slice(data, &mut self.chunks);
+        let n = send.buf.push_slice(data, &mut self.chunks, source);
         send.written += n as u64;
         self.sync_unsent(n as u64, 0);
         Some(n)
@@ -879,9 +885,10 @@ impl Streams {
         &mut self,
         key: StreamKey,
         data: &mut super::super::Chunk,
+        source: Funds,
     ) -> Option<bool> {
         let n = data.len() as u64;
-        let accepted = self.stage_bytes(key, data)?;
+        let accepted = self.stage_bytes(key, data, source)?;
         if accepted {
             self.sync_unsent(n, 0);
         }
@@ -894,10 +901,11 @@ impl Streams {
         &mut self,
         key: StreamKey,
         data: &mut super::super::Chunk,
+        source: Funds,
     ) -> Option<bool> {
         let n = data.len() as u64;
         let send = self.slab.get_mut(key)?.send.as_mut()?;
-        if !send.buf.push_bytes(data, &self.chunks) {
+        if !send.buf.push_bytes(data, &self.chunks, source) {
             return Some(false);
         }
         send.written += n;

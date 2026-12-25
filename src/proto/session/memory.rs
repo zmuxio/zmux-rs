@@ -4,7 +4,9 @@ use std::sync::Arc;
 
 use super::{PipeError, SessionCore, recv_store::ReceiveStore};
 use crate::ConnectError;
-use crate::proto::memory::{Ledger, ReceiveWindow, Reservation};
+#[cfg(all(any(feature = "tokio", feature = "blocking"), not(loom)))]
+use crate::proto::memory::{Funds, OwnUse};
+use crate::proto::memory::{Ledger, OfferShare, ReceiveWindow, Reservation};
 use crate::proto::receive::MAX_CLASS;
 
 /// Smallest initial `MAX_DATA` accepted when admission reduces the requested value.
@@ -36,14 +38,16 @@ pub(super) const CONTROL: u64 = (size_of::<SessionCore>()
     + super::streams::RETIREMENT
     + 4 * size_of::<super::CoreEvent>()) as u64;
 
-// One framed record each way, one compaction destination and one
-// loan. The two latter owners can receive the largest allocator root.
+// One framed record each way, one compaction destination, one loan and
+// the storage that keeps writes going on a full budget. The compaction and
+// loan owners can receive the largest allocator root.
 const RECEIVE_FIXED: u64 = CONTROL
     + 2 * MAX_CLASS as u64
     + INBOUND_WORK
     + RECORD_WORK
     + ReceiveStore::BASE_COST
-    + 4 * size_of::<(u64, usize, usize)>() as u64;
+    + 4 * size_of::<(u64, usize, usize)>() as u64
+    + super::stream::SEND_SPACE;
 
 pub(super) fn batches([bidi, uni]: [u64; 2], stream_window: u64) -> [u64; 2] {
     let step = stream_window / 4;
@@ -319,6 +323,7 @@ impl Drop for ReceiveCredit {
     fn drop(&mut self) {
         #[cfg(all(feature = "test-hooks", feature = "tokio", not(loom)))]
         super::probes::forget(self.grant.domain());
+        self.grant.domain().set_own_size(0);
         self.grant
             .domain()
             .update_floor(self.fixed + self.directions.grant.bytes(), 0, |g| {
@@ -358,7 +363,7 @@ impl ReceiveCredit {
     }
 
     pub(super) fn admit(
-        ledger: &Arc<Ledger>,
+        (ledger, offer): (&Arc<Ledger>, Option<&mut OfferShare>),
         wanted: u64,
         transport: u64,
         send: u64,
@@ -370,7 +375,7 @@ impl ReceiveCredit {
         let minimum = wanted.min(MIN_INITIAL);
         let fixed = bootstrap_fixed(0, transport).ok_or(ConnectError::MemoryBudget)?;
         let (mut grant, mut window, [bidi, uni]) = ledger
-            .reserve_receive(|room| {
+            .reserve_receive(offer, |room| {
                 let available = room.checked_sub(fixed)?;
                 let slots = available.checked_sub(Store::cost(minimum))? / unit;
                 let counts = fit_batch(batch, slots)?;
@@ -385,6 +390,7 @@ impl ReceiveCredit {
             g.unspent_progress_workspace += RECEIVE_FIXED - CONTROL - Store::BASE_COST;
             g.carrier_committed += transport;
         });
+        ledger.set_own_size(super::stream::SEND_SPACE);
         // Window growth is optional; opening a bidirectional stream is not.
         // Growth leaves one local direction funded, and a released one
         // returns to that reserve.
@@ -600,6 +606,8 @@ impl SessionCore {
         }
     }
 
+    /// Whether no release of other work can make room for `additional`
+    /// bytes under the current limit.
     pub(crate) fn impossible_grant(&self, additional: u64) -> bool {
         let Some(credit) = &self.receive_credit else {
             return false;
@@ -607,7 +615,16 @@ impl SessionCore {
         self.impossible_at_limit(additional, credit.grant.domain().snapshot().limit)
     }
 
-    pub(super) fn impossible_at_limit(&self, additional: u64, limit: Option<u64>) -> bool {
+    /// [`Self::impossible_grant`] for stream data: what fits in the
+    /// session's own send space stays possible under any limit.
+    pub(super) fn impossible_write(&self, need: u64, limit: Option<u64>) -> bool {
+        self.impossible_at_limit(need, limit)
+            && self
+                .write_domain()
+                .is_none_or(|domain| need > domain.own_size())
+    }
+
+    fn impossible_at_limit(&self, additional: u64, limit: Option<u64>) -> bool {
         let (Some(credit), Some(limit)) = (&self.receive_credit, limit) else {
             return false;
         };
@@ -678,7 +695,7 @@ impl SessionCore {
             self.push_event(super::CoreEvent::StreamsAvailable(super::Dir::Bidi));
         }
         let mut writers = std::mem::take(&mut self.memory_writers);
-        for (key, _) in writers.drain(..) {
+        for (key, ..) in writers.drain(..) {
             self.notify_writable(key);
         }
         self.memory_writers = writers;
@@ -948,10 +965,16 @@ impl SessionCore {
             if self.streams.handles_blocked_at().is_some() {
                 need = 0;
             }
-            for &(_, cost) in &self.memory_writers {
+            // The writers draw the send space themselves once woken.
+            let mut own = OwnUse::None;
+            for &(_, cost, source) in &self.memory_writers {
                 need = need.min(cost);
+                if source == Funds::Own {
+                    own = OwnUse::Watch;
+                }
             }
-            let retry = credit.grant.domain().watch(epoch, need, slot, waker, false);
+            let domain = credit.grant.domain();
+            let retry = domain.watch(epoch, need, slot, waker, false, own);
             self.receive_credit.as_mut().unwrap().control_wait =
                 Arc::downgrade(slot.as_ref().unwrap());
             return retry;
@@ -1055,6 +1078,64 @@ impl SessionCore {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::proto::memory::Funds;
+
+    /// A client that sends early data under credit it only assumes, for at
+    /// most one stream, with the limit of its budget below use.
+    fn early() -> (SessionCore, std::time::Instant) {
+        use super::super::{Config, EarlyData, Role};
+        let mut config = Config {
+            memory_budget: Some(crate::MemoryBudget::new(None)),
+            ..Config::default()
+        };
+        config.security.early_data = EarlyData::default().with_carrier_early_data(true);
+        let now = std::time::Instant::now();
+        let mut core = SessionCore::new(config, Role::Client, Some(Role::Client), now).unwrap();
+        let remembered = crate::proto::params::TransportParameters {
+            initial_max_data: Some(1 << 20),
+            initial_max_streams_uni: Some(1),
+            initial_max_stream_data_uni: Some(1 << 16),
+            ..Default::default()
+        };
+        assert!(core.assume_remembered(&remembered));
+        (core, now)
+    }
+
+    #[test]
+    fn a_rejection_of_early_data_returns_the_send_space() {
+        let (mut core, now) = early();
+        let key = core.open(super::super::Dir::Uni).unwrap();
+        let ledger = core.write_domain().unwrap().clone();
+        ledger.set_limit(Some(0));
+        let before = ledger.snapshot().used;
+        assert_eq!(core.write(key, &[1; 1000]).unwrap(), 1000);
+        let drawn = ledger.own_drawn();
+        assert!(drawn != 0 && ledger.snapshot().used == before);
+        core.carrier_early_data_settled(false, now);
+        assert_eq!(ledger.own_drawn(), 0);
+        assert_eq!(ledger.snapshot().used, before + drawn);
+        // Nor does the stream get any before it has credit again.
+        assert_eq!(core.write(key, &vec![1; 64 << 10]).unwrap(), 24);
+        assert_eq!(core.write(key, &[1]).unwrap(), 0);
+        assert_eq!(ledger.own_drawn(), 0);
+    }
+
+    #[test]
+    fn streams_the_peer_does_not_admit_leave_the_send_space() {
+        use super::super::{CoreEvent, Dir};
+        let (mut core, _) = early();
+        let first = core.open(Dir::Uni).unwrap();
+        let second = core.open(Dir::Uni).unwrap();
+        let ledger = core.write_domain().unwrap().clone();
+        ledger.set_limit(Some(0));
+        assert_eq!(core.write(second, &[1]).unwrap(), 0);
+        assert_eq!(ledger.own_drawn(), 0);
+        while core.poll_event().is_some() {}
+        core.reset(first, crate::VarInt::ZERO).unwrap();
+        let woken = |event| matches!(event, CoreEvent::StreamWritable(key) if key == second);
+        assert!(std::iter::from_fn(|| core.poll_event()).any(woken));
+        assert_eq!(core.write(second, &[1]).unwrap(), 1);
+    }
 
     #[test]
     fn local_send_slot_is_funded_before_open_and_returned_on_retirement() {
@@ -1068,9 +1149,9 @@ mod tests {
         .unwrap();
         let ledger = core.write_domain().unwrap().clone();
         let initial = ledger.snapshot().used;
-        assert!(ledger.set_limit(Some(initial)));
+        ledger.set_limit(Some(initial));
         assert!(!core.reserve_local_slot(Dir::Uni));
-        assert!(ledger.set_limit(Some(initial + SEND_SLOT)));
+        ledger.set_limit(Some(initial + SEND_SLOT));
         assert!(core.reserve_local_slot(Dir::Uni));
         assert_eq!(ledger.snapshot().used, initial + SEND_SLOT);
         core.release_local_slot(Dir::Uni);
@@ -1135,7 +1216,7 @@ mod tests {
         assert!(pinned > live);
         let funded = initial + pinned * SEND_SLOT;
         assert_eq!(ledger.snapshot().used, funded);
-        assert!(ledger.set_limit(Some(funded)));
+        ledger.set_limit(Some(funded));
         let reused = core.open(Dir::Uni).unwrap();
         assert_eq!(ledger.snapshot().used, funded);
         retire(&mut core, reused);
@@ -1163,7 +1244,7 @@ mod tests {
                 assert!(budget.0.same_budget(&ledger));
             }
             let entry = ledger.snapshot().used;
-            assert!(ledger.set_limit(Some(entry)));
+            ledger.set_limit(Some(entry));
             for (d, batches) in [(BIDI, 4), (UNI, 3)] {
                 assert_eq!(core.streams.remote_dir(d).target, batches * ADMISSION_BATCH);
                 let batch = ADMISSION_BATCH * (1 + d as u64);
@@ -1174,7 +1255,7 @@ mod tests {
                 assert_eq!(core.streams.remote_dir(d).initial, batch);
             }
             let cost = ReceiveStore::DIRECTION_COST;
-            assert!(ledger.set_limit(Some(entry + cost)));
+            ledger.set_limit(Some(entry + cost));
             assert!(core.peer_stream_growth_ready(UNI));
             core.grow_peer_stream_credit(UNI);
             assert_eq!(
@@ -1203,12 +1284,13 @@ mod tests {
             entry,
             bootstrap_fixed(128 + 16, 0).unwrap() + Store::cost(window)
         );
-        assert!(budget.set_limit(Some(entry - 1)).is_err());
-        budget.set_limit(Some(entry)).unwrap();
+        budget.set_limit(Some(entry - 1));
+        assert!(!core.peer_stream_growth_ready(UNI));
+        budget.set_limit(Some(entry));
         assert_eq!(core.accept(Dir::Uni).unwrap(), None);
         assert_eq!(core.streams.remote_dir(UNI).initial, STAGED_UNI_STREAMS.0);
         let limit = entry + ReceiveStore::DIRECTION_COST;
-        budget.set_limit(Some(limit)).unwrap();
+        budget.set_limit(Some(limit));
         assert!(core.peer_stream_growth_ready(UNI));
         core.grow_peer_stream_credit(UNI);
         assert_eq!(
@@ -1313,9 +1395,13 @@ mod tests {
         let wanted = config.windows.initial_connection_receive_window;
         let ledger = Ledger::new(Some(DEFAULT_MEMORY_BUDGET));
         let mut full = Vec::new();
-        while let Ok((credit, admitted)) =
-            ReceiveCredit::admit(&ledger, wanted, transport, SEND_SLOT, peer_directions)
-        {
+        while let Ok((credit, admitted)) = ReceiveCredit::admit(
+            (&ledger, None),
+            wanted,
+            transport,
+            SEND_SLOT,
+            peer_directions,
+        ) {
             if admitted < wanted {
                 break;
             }
@@ -1349,7 +1435,7 @@ mod tests {
         let limit = bootstrap_fixed(71, 0).unwrap() + Store::cost(MIN_INITIAL);
         let ledger = Ledger::new(Some(limit));
         let (credit, window) = ReceiveCredit::admit(
-            &ledger,
+            (&ledger, None),
             1_048_576,
             0,
             SEND_SLOT,
@@ -1382,9 +1468,10 @@ mod tests {
             .unwrap();
             let key = core.open(Dir::Uni).unwrap();
             let domain = core.write_domain().unwrap().clone();
+            domain.set_own_size(0);
             let mut hold = domain.reserve(65536).unwrap();
             let used = budget.used();
-            budget.set_limit(Some(used)).unwrap();
+            budget.set_limit(Some(used));
             let view = crate::Chunk::from(vec![1; size]);
             let attempt = |core: &mut SessionCore| {
                 if size == 0 {
@@ -1394,7 +1481,7 @@ mod tests {
                 }
             };
             assert_eq!(attempt(&mut core), 0);
-            let (_, need) = core.take_write_dependency(key).unwrap();
+            let (_, need, _) = core.take_write_dependency(key).unwrap();
             assert!(need > 1);
             assert!(hold.resize(hold.bytes() - need + 1));
             assert_eq!(attempt(&mut core), 0);
@@ -1431,15 +1518,16 @@ mod tests {
         let mut core =
             SessionCore::new(config, Role::Client, None, std::time::Instant::now()).unwrap();
         let key = core.open(Dir::Uni).unwrap();
+        let source = Funds::Shared;
         let minimum = core
             .streams
             .send(key)
             .unwrap()
             .buf
-            .plan(1, core.write_domain().unwrap(), None, false)
+            .plan(1, core.write_domain().unwrap(), None, false, source)
             .need;
         let entry = budget.used();
-        budget.set_limit(Some(entry + minimum - 1)).unwrap();
+        budget.set_limit(Some(entry + minimum - 1));
         assert!(core.impossible_grant(minimum));
         let source = Ledger::new(None);
         let mut original = crate::Chunk::from(vec![7; 4096]);
@@ -1478,11 +1566,15 @@ mod tests {
                 now,
                 Some(ledger.clone()),
                 0,
+                None,
             )
             .unwrap()
         };
         let mut first = open(Role::Client);
         let mut second = open(Role::Server);
+        for core in [&first, &second] {
+            core.write_domain().unwrap().set_own_size(0);
+        }
         let key = first.open(Dir::Uni).unwrap();
         let waiting = second.open(Dir::Uni).unwrap();
         let mut data = crate::Chunk::from(vec![1; PAYLOAD]);
@@ -1528,6 +1620,7 @@ mod tests {
             std::time::Instant::now(),
             Some(ledger.clone()),
             0,
+            None,
         )
         .unwrap();
         let available = |core: &mut SessionCore| {
@@ -1569,9 +1662,10 @@ mod tests {
         let before = budget.used();
         core.open(Dir::Bidi).unwrap();
         assert_eq!(budget.used(), before + Store::DIRECTION_COST);
-        assert!(budget.set_limit(Some(before)).is_err());
-        budget.set_limit(Some(budget.used())).unwrap();
-        assert!(core.open(Dir::Bidi).is_err());
+        for limit in [before, budget.used()] {
+            budget.set_limit(Some(limit));
+            assert!(core.open(Dir::Bidi).is_err());
+        }
     }
 
     #[test]
@@ -1598,6 +1692,7 @@ mod tests {
             std::time::Instant::now(),
             Some(ledger.clone()),
             0,
+            None,
         )
         .unwrap();
 
@@ -1636,6 +1731,7 @@ mod tests {
             std::time::Instant::now(),
             Some(ledger.clone()),
             0,
+            None,
         )
         .unwrap();
         let wire = core.local_parameters();
@@ -1698,6 +1794,7 @@ mod tests {
             std::time::Instant::now(),
             Some(ledger.clone()),
             0,
+            None,
         )
         .unwrap();
         assert_eq!(
@@ -1745,6 +1842,7 @@ mod tests {
             std::time::Instant::now(),
             Some(ledger.clone()),
             0,
+            None,
         )
         .unwrap();
         for i in 0..ADMISSION_BATCH.div_ceil(2) {
@@ -1799,6 +1897,7 @@ mod tests {
             now,
             Some(ledger.clone()),
             0,
+            None,
         )
         .unwrap();
         let advertised = 2 * MIN_INITIAL;
@@ -1811,18 +1910,18 @@ mod tests {
         core.grow_session_window(2 * advertised);
         let (stale, _) = core.take_window_increase().unwrap();
 
-        assert!(ledger.set_limit(Some(ledger.snapshot().used)));
+        ledger.set_limit(Some(ledger.snapshot().used));
         core.tick(now);
         core.answer_window_increase(stale, true);
         assert_eq!(core.streams.recv_flow().window, MIN_INITIAL);
         assert_eq!(core.streams.recv_flow().limit_sent, advertised);
-        assert!(!ledger.set_limit(Some(entry)));
+        ledger.set_limit(Some(entry));
+        assert!(ledger.snapshot().used > entry);
 
         core.streams.count_received(MIN_INITIAL);
         core.credit_received(MIN_INITIAL, MIN_INITIAL, 0);
         core.credit_consumed(MIN_INITIAL);
         assert_eq!(core.streams.recv_flow().limit_sent, advertised);
-        assert!(ledger.set_limit(Some(entry)));
         assert_eq!(ledger.snapshot().used, entry);
     }
 
@@ -1830,7 +1929,8 @@ mod tests {
     fn join_reservation_outlives_protocol_cancellation() {
         const CAP: u64 = RECEIVE_FIXED + Store::cost(MIN_INITIAL) + 2 * JOIN_WORK;
         let ledger = Ledger::new(Some(CAP));
-        let (credit, _) = ReceiveCredit::admit(&ledger, MIN_INITIAL, 0, SEND_SLOT, [0; 2]).unwrap();
+        let (credit, _) =
+            ReceiveCredit::admit((&ledger, None), MIN_INITIAL, 0, SEND_SLOT, [0; 2]).unwrap();
 
         let first = credit.join_work().unwrap();
         let writing = first.clone();
@@ -1856,12 +1956,12 @@ mod tests {
         const CUTOFF: u64 = RECEIVE_FIXED + Store::cost(MIN_INITIAL);
         let ledger = Ledger::new(Some(CUTOFF + 64));
         let carrier = ledger.reserve(65).unwrap();
-        assert!(ReceiveCredit::admit(&ledger, 1 << 20, 0, SEND_SLOT, [0; 2]).is_err());
+        assert!(ReceiveCredit::admit((&ledger, None), 1 << 20, 0, SEND_SLOT, [0; 2]).is_err());
         assert_eq!(ledger.snapshot().used, 65);
         drop(carrier);
         let carrier = ledger.reserve(64).unwrap();
         let (mut credit, advertised) =
-            ReceiveCredit::admit(&ledger, 1 << 20, 0, SEND_SLOT, [0; 2]).unwrap();
+            ReceiveCredit::admit((&ledger, None), 1 << 20, 0, SEND_SLOT, [0; 2]).unwrap();
         assert_eq!(advertised, 16 * 1024);
         assert_eq!(ledger.snapshot().used, CUTOFF + 64);
         assert_eq!(credit.reserve(advertised + 1, Store::cost), advertised);
@@ -1874,7 +1974,7 @@ mod tests {
     fn window_growth_leaves_the_next_local_stream_funded() {
         let ledger = Ledger::new(Some(64 << 20));
         let (mut credit, advertised) =
-            ReceiveCredit::admit(&ledger, 1 << 20, 0, SEND_SLOT, [4; 2]).unwrap();
+            ReceiveCredit::admit((&ledger, None), 1 << 20, 0, SEND_SLOT, [4; 2]).unwrap();
         let plan = WindowPlan {
             window: advertised,
             extra: 0,
@@ -1920,17 +2020,18 @@ fn z19_root_feasibility() {
         )
         .unwrap();
         let key = core.open(Dir::Bidi).unwrap();
+        core.write_domain().unwrap().set_own_size(0);
         let entry = budget.used();
         let hold = budget.0.reserve((24 << 20) - entry).unwrap();
         assert_eq!(core.write_room(key), Ok(0));
         drop(hold);
-        budget.set_limit(Some(entry)).unwrap();
+        budget.set_limit(Some(entry));
         assert!(matches!(
             core.poll_write_room(key),
             Err(StreamError::MemoryBudget { permanent: true })
         ));
         assert_eq!(core.memory_writers, []);
-        budget.set_limit(Some(24 << 20)).unwrap();
+        budget.set_limit(Some(24 << 20));
         let extra = budget
             .0
             .reserve(8_763_536u64.saturating_sub(entry))
@@ -2009,7 +2110,7 @@ mod turnover {
             let limit = budget.used() - Store::cost(core.streams.recv_flow().window)
                 + Store::cost(WINDOW + RECORD)
                 + 1;
-            budget.set_limit(Some(limit)).unwrap();
+            budget.set_limit(Some(limit));
             let origin = core.now;
             if !fixed {
                 core.grow_session_window(WINDOW);
@@ -2084,7 +2185,7 @@ mod turnover {
             - Store::cost(INITIAL)
             + turn
             + 1;
-        budget.set_limit(Some(limit)).unwrap();
+        budget.set_limit(Some(limit));
         small.grow_session_window(WINDOW);
         assert_eq!(small.streams.recv_flow().window, WINDOW);
         assert_eq!(limit - budget.used(), Store::DIRECTION_COST + turn + 1);
@@ -2101,7 +2202,7 @@ mod turnover {
         let new_limit = budget.used() + Store::DIRECTION_COST + Store::cost(WINDOW + 1 + 16382)
             - Store::cost(WINDOW)
             + 1;
-        budget.set_limit(Some(new_limit)).unwrap();
+        budget.set_limit(Some(new_limit));
         small.grow_session_window(WINDOW + 1);
         assert_eq!(small.streams.recv_flow().window, WINDOW + 1);
         large.reclaim_receive_space(true);
@@ -2156,22 +2257,22 @@ mod turnover {
         let entry = budget.used();
         let limit =
             entry + Store::DIRECTION_COST + Store::cost(WINDOW + RECORD) - Store::cost(INITIAL) + 1;
-        budget.set_limit(Some(limit)).unwrap();
+        budget.set_limit(Some(limit));
         core.grow_session_window(WINDOW + 1);
         assert!(core.take_window_increase().is_none());
         core.grow_session_window(WINDOW);
-        budget.set_limit(Some(limit - 1)).unwrap();
+        budget.set_limit(Some(limit - 1));
         assert!(core.take_window_increase().is_none());
-        budget.set_limit(Some(limit)).unwrap();
+        budget.set_limit(Some(limit));
         core.grow_session_window(WINDOW);
         let (generation, delta) = core.take_window_increase().unwrap();
         assert_eq!(delta, WINDOW - INITIAL);
-        budget.set_limit(Some(limit - 1)).unwrap();
+        budget.set_limit(Some(limit - 1));
         core.answer_window_increase(generation, true);
         assert_eq!(core.window_growth(), 0);
         assert!(core.take_window_increase().is_none());
         assert_eq!(budget.used(), entry);
-        budget.set_limit(Some(limit)).unwrap();
+        budget.set_limit(Some(limit));
         core.grow_session_window(WINDOW);
         let (generation, _) = core.take_window_increase().unwrap();
         core.answer_window_increase(generation, true);

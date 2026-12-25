@@ -226,12 +226,11 @@ async fn two_fast_paths_carry_the_offered_rate() {
     );
 }
 
-/// With windows of 16 MiB no credit runs out: the direction is held by its binding,
-/// which waits on the slow pipe, so opportunistic reinjection starts, and its penalty
-/// of the slow pipe re-sends once what the moved direction left there. The copies
-/// stay within what the slow pipe carried and the opportunistic copies.
+/// With windows of 16 MiB no credit runs out: the direction moves to the fast pipe
+/// and sends there once what it left on the slow one, so the copies stay within what
+/// the slow pipe carried.
 #[tokio::test(start_paused = true)]
-async fn a_penalty_resends_what_a_moved_direction_left_on_the_slow_pipe() {
+async fn a_moved_direction_sends_again_what_it_left_on_the_slow_pipe() {
     let mut c = config();
     c.windows.initial_stream_receive_window = 16 << 20;
     c.windows.initial_connection_receive_window = 16 << 20;
@@ -240,14 +239,10 @@ async fn a_penalty_resends_what_a_moved_direction_left_on_the_slow_pipe() {
         got >= 8 << 20,
         "echoed {got} bytes in 6 s with 16 MiB windows"
     );
+    assert!(stats.bytes_reinjected > 0, "{stats:?}");
     assert!(
-        stats.penalties > 0 && stats.bytes_reinjected > 0,
-        "{stats:?}"
-    );
-    assert!(
-        stats.bytes_reinjected <= slow_sent + stats.bytes_opportunistic,
-        "re-sent {} bytes, the slow pipe sent {slow_sent} and {} were copied",
-        stats.bytes_reinjected,
-        stats.bytes_opportunistic
+        stats.bytes_reinjected <= slow_sent,
+        "re-sent {} bytes, the slow pipe sent {slow_sent}",
+        stats.bytes_reinjected
     );
 }

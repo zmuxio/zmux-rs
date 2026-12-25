@@ -674,6 +674,41 @@ fn message_2_carries_the_parameters_on_threads() {
     t.join().unwrap();
 }
 
+/// The host's own code and reason need no parameters in message 2.
+#[test]
+fn an_application_refusal_of_the_commit_needs_no_offer_on_threads() {
+    use zmux::{ConnectError, RefusalError, SessionError};
+    let code = zmux::VarInt::from_u32(42);
+    for (refusal, told) in [
+        (RefusalError::application(code, "full"), true),
+        (RefusalError::refused("over quota"), false),
+    ] {
+        let budget = zmux::MemoryBudget::new(Some(64 << 10));
+        let mut limits = ListenerConfig::default();
+        limits.memory_budget = Some(budget.clone());
+        let gate = TestGate(keys().psk.to_vec(), Some(refusal));
+        let (l, addr, t) = serving(Some(server_with_gate(gate).blocking_transform()), limits);
+        let (p, _) = blocking_establish(addr).unwrap();
+        let error = match blocking::Session::start(p, zmux::Role::Client, config()) {
+            Ok(c) => c.closed().unwrap(),
+            Err(blocking::WaitError::Failed(ConnectError::SessionLost(e))) => e,
+            Err(e) => panic!("{e:?}"),
+        };
+        match error {
+            SessionError::ApplicationClosed {
+                code: got,
+                reason,
+                remote: true,
+            } => assert_eq!((told, got, &reason[..]), (true, code, &b"full"[..])),
+            error => assert!(!told, "{error:?}"),
+        }
+        assert_eq!(l.stats().rejected, 1);
+        l.close();
+        t.join().unwrap();
+        assert_eq!(budget.used(), 0);
+    }
+}
+
 /// A commit that does not take its client tells it why, behind the parameters of
 /// message 2.
 #[test]

@@ -20,6 +20,7 @@ use crate::proto::record::Framing;
 use crate::proto::seal::{
     Opener, SealedRead as SealedRecordRead, SealedReader, SealedWriter, Sealer,
 };
+use crate::proto::session::CarrierError;
 
 /// The length prefix of a byte-stream Sealed record carrying `sealed`.
 #[cfg(test)]
@@ -225,7 +226,7 @@ pub(crate) struct SealedWrite {
     records: SealedWriter,
     memory_wait: Option<Arc<crate::proto::memory::BudgetWait>>,
     /// The error that failed the direction after its write was reported.
-    error: Option<io::ErrorKind>,
+    error: Option<CarrierError>,
 }
 
 impl SealedWrite {
@@ -313,8 +314,8 @@ impl SealedWrite {
 
     /// Drain committed ciphertext. A failure fails the direction.
     fn poll_pending(&mut self, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
-        if let Some(e) = self.error {
-            return Poll::Ready(Err(e.into()));
+        if let Some(e) = &self.error {
+            return Poll::Ready(Err(e.clone().into()));
         }
         while !self.records.pending().is_empty() {
             let unit = self.records.pending();
@@ -329,20 +330,19 @@ impl SealedWrite {
                 Writer::Stream(w) => Pin::new(w).poll_write(cx, unit),
             };
             let r = match ready!(wrote) {
-                Ok(n) => self.records.wrote(n).map_err(failure),
+                // A carrier that claims more than it was given took nothing.
+                Ok(n) => self
+                    .records
+                    .wrote(n)
+                    .map_err(|_| CarrierError::from(io::ErrorKind::WriteZero)),
                 Err(e) => {
                     self.records.failed();
-                    Err(e)
+                    Err(e.into())
                 }
             };
             if let Err(e) = r {
-                let e = if e.kind() == io::ErrorKind::InvalidData {
-                    io::Error::from(io::ErrorKind::WriteZero)
-                } else {
-                    e
-                };
-                self.error = Some(e.kind());
-                return Poll::Ready(Err(e));
+                self.error = Some(e.clone());
+                return Poll::Ready(Err(e.into()));
             }
         }
         Poll::Ready(Ok(()))

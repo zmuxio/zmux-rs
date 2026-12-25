@@ -19,6 +19,7 @@
 //! `r_q` the exact maximum of its window, the gain cycle a phase and its
 //! start, the pacing a token bucket refilled with the time that elapsed.
 
+use std::cell::LazyCell;
 use std::time::{Duration, Instant};
 
 use super::estimator::{AckSample, Estimator, RttSample};
@@ -272,6 +273,9 @@ pub(crate) struct Limiter {
     /// The token bucket: bytes that may leave now, at the last refill
     /// (`None` at the start: a full quantum).
     tokens: Option<f64>,
+    /// Paced data went out: only from then on can a wake-up be late, for
+    /// which a second quantum accrues.
+    started: bool,
     refilled: Instant,
     /// The bytes in flight at the last event: from the acknowledged
     /// position to the end of the last ack-eliciting byte (RFC 9002 Section 2).
@@ -300,6 +304,7 @@ impl Limiter {
             round_max: 0,
             bound_set: None,
             tokens: None,
+            started: false,
             refilled: now,
             in_flight: 0,
             held: false,
@@ -329,6 +334,12 @@ impl Limiter {
     pub(crate) fn cruise(&mut self, base: Duration, now: Instant) {
         self.mode = Mode::Cruise(Cycle::start(now));
         self.base = Some(base);
+    }
+
+    /// Measuring the base (tests).
+    #[cfg(test)]
+    pub(crate) fn probing(&self) -> bool {
+        matches!(self.mode, Mode::Probe(_))
     }
 
     /// `RTT_base_p`, the window of the held bytes' minimum.
@@ -401,14 +412,15 @@ impl Limiter {
     }
 
     /// The bucket at `now`: it fills with the time that elapsed at the
-    /// pacing rate, up to two quanta.
+    /// pacing rate, up to two quanta, or one before the first data.
     fn tokens(&self, now: Instant, est: &Estimator, p: &Params) -> f64 {
         let (_, quantum) = self.pace(now, est, p);
         let Some(tokens) = self.tokens else {
             return quantum;
         };
         let credit = f64_of(est.rate.max(1)) * self.gain_time(self.refilled, now, est, p);
-        (tokens + credit).min(BUCKET_QUANTA * quantum)
+        let most = if self.started { BUCKET_QUANTA } else { 1.0 };
+        (tokens + credit).min(most * quantum)
     }
 
     fn refill(&mut self, now: Instant, est: &Estimator, p: &Params) -> &mut f64 {
@@ -522,13 +534,16 @@ impl Limiter {
         est: &Estimator,
         p: &Params,
     ) {
+        let paced = LazyCell::new(paced);
+        let started = self.started || *paced > 0;
         let balance = self.refill(now, est, p);
         let left = *balance - f64_of(bytes);
         *balance = if left >= 1.0 || bytes == 0 {
             left
         } else {
-            (*balance - f64_of(paced())).min(1.0)
+            (*balance - f64_of(*paced)).min(1.0)
         };
+        self.started = started;
     }
 
     /// `S_p`: the standing queue.
@@ -586,7 +601,7 @@ impl Limiter {
         if ev.sample.round_end {
             self.round_ended(est, p, a_time);
         }
-        if let Some(lo) = est.rate_lo
+        if let Some(lo) = est.rate_lo()
             && (est.peak <= lo
                 || self
                     .bound_set
@@ -755,12 +770,21 @@ impl Limiter {
                 }
             }
         }
-        if let Some(lo) = est.rate_lo
+        if let Some(lo) = est.rate_lo()
             && sampled > lo
             && self.standing(est) <= p.budget + a_time
         {
             est.set_rate_lo(Some(sampled));
         }
+    }
+
+    /// Leaves `d`, a time until `now` with nothing in flight, out of the
+    /// spans a probe waits for. It took no sample, so it does not show that
+    /// the base rose, and a probe would hold the first data after it to a
+    /// fraction of the rate.
+    pub(crate) fn idle(&mut self, now: Instant, d: Duration) {
+        self.near_at = now.min(self.near_at + d);
+        self.explained_at = now.min(self.explained_at + d);
     }
 
     /// Starts a probe when no sample was near the base for 10 s, or none
@@ -1172,7 +1196,7 @@ mod tests {
             "base {:?}",
             p.lim.base
         );
-        assert_eq!(p.est.rate_lo, None);
+        assert_eq!(p.est.rate_lo(), None);
         let delivered = p.run(Duration::from_secs(5));
         let mbps = f64_of(delivered) * 8.0 / 5.0 / 1e6;
         assert!(mbps > 8.5, "{mbps} Mbit/s");
@@ -1339,6 +1363,25 @@ mod tests {
         assert_eq!(gain(&lim, &est, 121 * MS), 1.0);
     }
 
+    /// Before its first data no wake-up is late: a pipe that carried only
+    /// control for a while starts with one quantum, less what control took.
+    #[test]
+    fn the_first_data_finds_one_quantum() {
+        let p = params();
+        let t0 = Instant::now();
+        let est = Estimator::new(10 * MS, t0);
+        let mut lim = Limiter::new(t0);
+        let quantum = f64_of(2 * p.chunk);
+        lim.on_sent(t0, 100, || 0, &est, &p);
+        assert_eq!(lim.tokens(t0, &est, &p), quantum - 100.0);
+        let later = t0 + Duration::from_secs(1);
+        lim.refresh(later, 0, &est, &p);
+        assert_eq!(lim.tokens(later, &est, &p), quantum);
+        lim.on_sent(later, 1, || 1, &est, &p);
+        let last = later + Duration::from_secs(1);
+        assert_eq!(lim.tokens(last, &est, &p), 2.0 * quantum);
+    }
+
     #[test]
     fn a_late_wake_up_sends_what_accrued_up_to_two_quanta() {
         // 100 Mbit/s, gain 1: a quantum of 2 x spread_chunk (32 KiB), more
@@ -1388,7 +1431,7 @@ mod tests {
         lim.on_ack(now + Duration::from_secs(5), &ev, &mut est, &p);
         assert_eq!(est.rate, 2_000_000);
         lim.on_ack(now + Duration::from_secs(10), &ev, &mut est, &p);
-        assert_eq!(est.rate_lo, None);
+        assert_eq!(est.rate_lo(), None);
         assert_eq!(est.rate, 10_000_000);
     }
 

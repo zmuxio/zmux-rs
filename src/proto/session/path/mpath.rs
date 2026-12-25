@@ -14,10 +14,11 @@ use crate::proto::record::Framing;
 use crate::proto::seal::{Group, RecordMode, SessionCrypto, Suite, session_crypto};
 use crate::proto::session::config::MAX_ONE_WAY_PROBE;
 use crate::proto::session::epoch::Epochs;
+use crate::proto::session::estimator::initial_pto;
 use crate::proto::session::join::{JoinKeys, LocalJoin};
 use crate::proto::session::pipes::{
     Attachment, DirectionState, InPipe, InState, InboundState, OutLanes, OutPipe, OutState,
-    OutboundState, PipeHalf, PrioritySource,
+    OutboundState, PipeHalf, PrioritySource, WriteStall,
 };
 use crate::proto::session::{
     Cap, CloseFrame, CoreEvent, Inherit, InvalidConfig, LaneId, Liveness, Period, PipeEnd,
@@ -48,7 +49,7 @@ pub(in crate::proto::session) const ACK_COPY_INTERVAL: Duration = Duration::from
 /// // A blocking call of 16 KiB: in progress, then returned.
 /// let call = PipeWrite::started(start, 16 * 1024);
 /// assert_eq!(call.end, None);
-/// let done = PipeWrite::returned(start, Instant::now(), 16 * 1024, 0, false);
+/// let done = PipeWrite::returned(start, Instant::now(), 16 * 1024, false);
 /// assert!(!done.refused);
 /// ```
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -61,11 +62,6 @@ pub struct PipeWrite {
     /// The bytes the carrier took; while the call is in progress, the bytes
     /// it was handed.
     pub bytes: u64,
-    /// U: what the carrier still holds unsent when the call returned (its
-    /// unsent count; for a non-blocking carrier with a low-water mark, up
-    /// to that mark plus what the call added; 0 for a blocking adapter,
-    /// whose call returns once the bytes are handed on).
-    pub unsent: u64,
     /// The carrier refused bytes: it takes more only once it drains.
     pub refused: bool,
 }
@@ -78,20 +74,18 @@ impl PipeWrite {
             start,
             end: None,
             bytes,
-            unsent: 0,
             refused: false,
         }
     }
 
     /// A call that ran from `start` to `end`: the carrier took `bytes`,
-    /// held `unsent` unsent then, and `refused` the rest.
+    /// and `refused` the rest.
     #[must_use]
-    pub fn returned(start: Instant, end: Instant, bytes: u64, unsent: u64, refused: bool) -> Self {
+    pub fn returned(start: Instant, end: Instant, bytes: u64, refused: bool) -> Self {
         Self {
             start,
             end: Some(end),
             bytes,
-            unsent,
             refused,
         }
     }
@@ -1157,12 +1151,12 @@ pub(crate) struct Mp {
     /// The chunk of the session's round-robin being filled: its pipe and
     /// bytes so far (`sched.rs`).
     pub(in crate::proto::session) rr_fill: (u64, u64),
-    /// The `affinity` bindings' re-evaluation (`sched.rs`).
-    affinity: crate::proto::session::sched::Affinity,
+    /// The judgements of the `affinity` bindings (`binding.rs`).
+    bindings: crate::proto::session::binding::Bindings,
     /// The pipe views, tier waits and probation histories (`tier.rs`).
     tiers: crate::proto::session::tier::Tiers,
-    /// Stream directions held back by stream credit (`opp.rs`).
-    blocked: crate::proto::session::opp::CreditBlocked,
+    /// The opportunistic copies outstanding (`opp.rs`).
+    repairs: crate::proto::session::opp::Repairs,
     /// The SUSPENDED state (`resume.rs`).
     suspension: crate::proto::session::resume::Suspension,
     /// Counts the changes of the session's pipes (state, hold, attachment)
@@ -1337,6 +1331,8 @@ impl Mp {
             + self.batch.heap_bytes()
             + self.acks.heap_bytes()
             + self.ledger.borrow().amounts_heap_bytes()
+            + self.bindings.heap_bytes()
+            + self.repairs.heap_bytes()
             + self
                 .replica_budget
                 .as_ref()
@@ -1357,6 +1353,12 @@ impl Mp {
     #[inline]
     pub(crate) fn resume(&self) -> bool {
         self.resume
+    }
+
+    /// Since when missing acknowledgements tell something about a pipe.
+    #[inline]
+    pub(crate) fn detect_from(&self) -> Instant {
+        self.detect_from
     }
 
     /// The peer's `zmux_max_ack_delay`.
@@ -1477,13 +1479,13 @@ impl Mp {
     }
 
     #[inline]
-    pub(crate) fn affinity(&self) -> &crate::proto::session::sched::Affinity {
-        &self.affinity
+    pub(crate) fn bindings(&self) -> &crate::proto::session::binding::Bindings {
+        &self.bindings
     }
 
     #[inline]
-    pub(crate) fn affinity_mut(&mut self) -> &mut crate::proto::session::sched::Affinity {
-        &mut self.affinity
+    pub(crate) fn bindings_mut(&mut self) -> &mut crate::proto::session::binding::Bindings {
+        &mut self.bindings
     }
 
     #[inline]
@@ -1496,23 +1498,25 @@ impl Mp {
         &mut self.tiers
     }
 
-    pub(super) fn batch_and_repairs(
+    /// What accounting a batch changes.
+    pub(super) fn batch_parts(
         &mut self,
     ) -> (
         &mut crate::proto::session::output::BatchLog,
-        &mut super::opp::CreditBlocked,
+        &mut super::binding::Bindings,
+        &mut super::opp::Repairs,
     ) {
-        (&mut self.batch, &mut self.blocked)
+        (&mut self.batch, &mut self.bindings, &mut self.repairs)
     }
 
     #[inline]
-    pub(crate) fn blocked(&self) -> &crate::proto::session::opp::CreditBlocked {
-        &self.blocked
+    pub(crate) fn repairs(&self) -> &crate::proto::session::opp::Repairs {
+        &self.repairs
     }
 
     #[inline]
-    pub(crate) fn blocked_mut(&mut self) -> &mut crate::proto::session::opp::CreditBlocked {
-        &mut self.blocked
+    pub(crate) fn repairs_mut(&mut self) -> &mut crate::proto::session::opp::Repairs {
+        &mut self.repairs
     }
 
     #[inline]
@@ -1729,9 +1733,9 @@ impl SessionCore {
             batch: crate::proto::session::output::BatchLog::default(),
             picks: crate::proto::session::sched::Picks::default(),
             rr_fill: (0, 0),
-            affinity: crate::proto::session::sched::Affinity::default(),
+            bindings: crate::proto::session::binding::Bindings::default(),
             tiers: crate::proto::session::tier::Tiers::default(),
-            blocked: crate::proto::session::opp::CreditBlocked::default(),
+            repairs: crate::proto::session::opp::Repairs::default(),
             suspension: crate::proto::session::resume::Suspension::new(grace),
             topology: 0,
             busy_until: now + BUSY_WINDOW,
@@ -2766,7 +2770,7 @@ impl SessionCore {
             })
             .map(Attachment::id)
             .collect();
-        let kind = report.kind;
+        let error = report.error.clone();
         let control = self.mp_mut().join_control.as_mut().expect("recorded round");
         control.applying_failure = Some(Arc::new(super::CarrierFailureEvent {
             report,
@@ -2774,7 +2778,7 @@ impl SessionCore {
             retry_at,
         }));
         for id in affected {
-            self.fail_attachment(id, PipeFailure::Carrier(kind), now);
+            self.fail_attachment(id, PipeFailure::Carrier(error.clone()), now);
         }
         self.after_pipe_change(now);
         self.mp_mut()
@@ -2949,6 +2953,7 @@ impl SessionCore {
             return;
         }
         self.unsettle(id);
+        self.leave_soon();
         self.pipe_event(id, PipeHalf::Outbound);
     }
 
@@ -2985,11 +2990,11 @@ impl SessionCore {
         if !self.atts.at_mut(i).fail() {
             return;
         }
-        self.atts.at_mut(i).set_failure(cause);
+        self.atts.at_mut(i).set_failure(cause.clone());
         if self.atts.at(i).out().is_some() {
             self.push_event(CoreEvent::PipeSendEnded {
                 pipe: PipeId(id),
-                failure: Some(cause),
+                failure: Some(cause.clone()),
             });
         }
         self.mp_mut().last_failure = Some(cause);
@@ -3084,6 +3089,9 @@ impl SessionCore {
     pub(in crate::proto::session) fn try_recover_pipe(&mut self, id: u64, now: Instant) {
         if !self.out_mut(id).is_some_and(OutPipe::try_recover) {
             return;
+        }
+        if let Some(health) = self.att_mut(id).and_then(Attachment::health_mut) {
+            health.fault = None;
         }
         self.restore_retained(id);
         // A pipe back from SUSPECT is in probation, and may end a suspension.
@@ -3411,7 +3419,7 @@ impl SessionCore {
             return;
         }
         // Without resume, or before establishment, the session ends.
-        let last = self.mp().last_failure;
+        let last = self.mp().last_failure.clone();
         self.set_error(SessionError::PipesLost { last });
         if live_out && self.established {
             self.enter_closing(
@@ -3589,7 +3597,7 @@ impl SessionCore {
             return None;
         }
         let cause = deadline.cause();
-        self.fail_attachment(id, cause, now);
+        self.fail_attachment(id, cause.clone(), now);
         self.after_pipe_change(now);
         Some(cause)
     }
@@ -3773,7 +3781,6 @@ impl SessionCore {
             injection_rejected_clipped_room: cover.clipped_room,
             injection_rejected_insufficient_credit: cover.insufficient_credit,
             injection_rejected_overhead_limit: cover.overhead_limit,
-            health,
             accounting: a.accounting().map(|ledger| ledger.snapshot()),
             record_mode: self.pipe_record_mode(PipeId(a.id())),
             pipe: PipeId(a.id()),
@@ -3862,6 +3869,7 @@ impl SessionCore {
             ack_delivery: acked
                 .and_then(|o| o.est().ack_delivery())
                 .filter(|sample| sample.current(now, &health)),
+            health,
             delivery_version: acked.map_or(0, |o| o.est().delivery_version),
             smoothed_rtt: rtt.srtt,
             latest_rtt: rtt.latest,
@@ -4060,24 +4068,33 @@ impl SessionCore {
         Ok(())
     }
 
-    /// Absolute suspect and drain deadlines. Other consumers of the
-    /// absolute suspect threshold (idle copies and ACK routing) share it.
+    /// `T_suspect` of an outbound pipe's own costs. Other consumers of the
+    /// threshold (idle copies and ACK routing) share it.
     pub(in crate::proto::session) fn absolute_stall_limit(&self, o: &OutPipe) -> Duration {
-        Self::absolute_stall_limit_at_cost(o, o.stall_cost(self.mp().peer_mad))
-    }
-
-    fn absolute_stall_limit_at_cost(o: &OutPipe, cost: Duration) -> Duration {
+        let cost = o.stall_cost(self.mp().peer_mad);
         o.detection().0.max(cost.saturating_mul(2))
     }
 
-    fn drain_limit(&self, o: &OutPipe) -> Duration {
-        Duration::from_secs(2).max(o.stall_cost(self.mp().peer_mad).saturating_mul(8))
+    /// When a write stall of pipe `id` makes it suspect, if it has one: the
+    /// bytes the carrier was handed may take their time.
+    fn write_stall_due(&self, id: u64, o: &OutPipe) -> Option<Instant> {
+        let stall = self.write_stall(id, o)?;
+        let cost = o.write_cost(stall.bytes, self.mp().peer_mad);
+        let limit = self.absolute_stall_limit(o).max(cost.saturating_mul(2));
+        stall.from.checked_add(limit)
     }
 
-    fn stall_fail_limit(cost: Duration, absolute: Duration) -> Duration {
+    /// `T_fail` of an outbound pipe under the suspect floor `floor`.
+    fn stall_fail_limit(&self, o: &OutPipe, floor: Duration) -> Duration {
+        let cost = o.stall_cost(self.mp().peer_mad);
         Duration::from_secs(2)
-            .max(absolute)
+            .max(floor)
             .max(cost.saturating_mul(8))
+    }
+
+    /// When a pipe that entered DRAINING at `since` fails.
+    fn drain_due(&self, o: &OutPipe, since: Instant) -> Option<Instant> {
+        since.checked_add(self.stall_fail_limit(o, o.detection().0))
     }
 
     fn ack_stall_from(&self, out: &OutPipe, inbound_live: bool) -> Option<Instant> {
@@ -4105,14 +4122,13 @@ impl SessionCore {
         {
             return None;
         }
-        let cost = o.stall_cost(self.mp().peer_mad);
+        let cost = o.proven_cost(self.mp().peer_mad);
         let proof = o.delivery_proof_at(now, cost)?;
         if self
             .ack_stall_from(o, inbound_live)
             .is_some_and(|at| now.saturating_duration_since(at) >= cost)
             || self
-                .write_stall_from(a.id(), o)
-                .and_then(|at| at.checked_add(Self::absolute_stall_limit_at_cost(o, cost)))
+                .write_stall_due(a.id(), o)
                 .is_some_and(|due| due <= now)
         {
             return None;
@@ -4129,8 +4145,7 @@ impl SessionCore {
     ) -> Option<(Instant, PipeHealthReason)> {
         let absolute = self.absolute_stall_limit(o);
         let write = self
-            .write_stall_from(id, o)
-            .and_then(|at| at.checked_add(absolute))
+            .write_stall_due(id, o)
             .map(|due| (due, PipeHealthReason::WriteStall));
         let ack = self
             .ack_stall_from(o, inbound_live)
@@ -4141,6 +4156,9 @@ impl SessionCore {
                     && absolute > floor
                     && self.atts.len() > 1
                 {
+                    // Only a cheaper pipe: a pipe being withdrawn cannot
+                    // withdraw another by its stale proof.
+                    let own = (o.proven_cost(self.mp().peer_mad), id);
                     let reference = self
                         .atts
                         .iter()
@@ -4149,9 +4167,13 @@ impl SessionCore {
                             let (proof, cost) = self.delivery_reference(a, inbound_live, now)?;
                             (proof > at).then_some((cost, a.id()))
                         })
+                        .filter(|&reference| reference < own)
                         .min();
+                    // However fast the reference is, the pipe's bytes take
+                    // their time.
                     reference.map_or(absolute, |(cost, _)| {
-                        absolute.min(cost.saturating_mul(3).max(floor))
+                        let own = o.proven_time().saturating_mul(2);
+                        absolute.min(cost.saturating_mul(3).max(own).max(floor))
                     })
                 } else {
                     absolute
@@ -4165,9 +4187,9 @@ impl SessionCore {
         }
     }
 
-    /// The reference time of a write stall, if the pipe has one.
-    fn write_stall_from(&self, id: u64, o: &OutPipe) -> Option<Instant> {
-        o.write_stall_from(|| self.bytes_wait_for(id).then_some(self.now))
+    /// The write stall of pipe `id`, if it has one.
+    fn write_stall(&self, id: u64, o: &OutPipe) -> Option<WriteStall> {
+        o.write_stall(|| self.bytes_wait_for(id).then_some(self.now))
     }
 
     /// Whether bytes wait for an unwritable pipe: stream data within its flow-control limits is
@@ -4207,9 +4229,7 @@ impl SessionCore {
         }
         self.streams.queue().keys().any(|k| {
             self.streams.send(k).is_some_and(|s| {
-                s.mp()
-                    .bound
-                    .is_some_and(|b| b.pipe == id && b.move_to.is_none())
+                s.mp().bound == Some(id)
                     && (!s.buf.is_empty() || s.preamble_left > 0)
                     && s.offset < s.max_data
             })
@@ -4235,13 +4255,43 @@ impl SessionCore {
         }
     }
 
-    /// The stall reference of a pipe: the earlier of its ack and write
-    /// stalls (ack stalls only while an inbound pipe is live).
-    fn stall_from(&self, id: u64, o: &OutPipe, inbound_live: bool) -> Option<Instant> {
+    /// When a suspect pipe fails, if it still stalls: by the ack or the
+    /// write stall that started first (ack stalls only while an inbound pipe
+    /// is live), under the detection settings held on entry to SUSPECT.
+    ///
+    /// The peer's acknowledgements wait behind the data it sends: while that
+    /// arrives, a late one is no failure. With another ACTIVE pipe to take
+    /// over, that postpones the failure up to the limit of the last pipe.
+    pub(super) fn failure_due(&self, id: u64, o: &OutPipe, inbound_live: bool) -> Option<Instant> {
         let ack = self.ack_stall_from(o, inbound_live);
-        match (ack, self.write_stall_from(id, o)) {
-            (Some(a), Some(w)) => Some(a.min(w)),
-            (a, w) => a.or(w),
+        let write = self.write_stall(id, o).map(|stall| stall.from);
+        let (from, quiet) = match (ack, write) {
+            (Some(ack), write) if write.is_none_or(|write| ack <= write) => {
+                (ack, o.data_at().map_or(ack, |at| at.max(ack)))
+            }
+            (_, write) => (write?, write?),
+        };
+        let (floor, setting) = o.held_detection();
+        let fail = self.stall_fail_limit(o, floor);
+        let dead = match setting {
+            crate::DeadTimeout::Off => return None,
+            crate::DeadTimeout::After(timeout) => {
+                let cost = o.stall_cost(self.mp().peer_mad);
+                timeout.max(floor).max(cost.saturating_mul(2))
+            }
+            crate::DeadTimeout::Auto if self.mp().resume => fail,
+            crate::DeadTimeout::Auto => {
+                let idle = self
+                    .idle_timeout()
+                    .unwrap_or(crate::proto::session::DEFAULT_MAX_IDLE_TIMEOUT);
+                fail.max(idle / 2)
+            }
+        };
+        if self.other_active(id) {
+            let last = from.checked_add(dead.max(fail));
+            quiet.checked_add(fail).into_iter().chain(last).min()
+        } else {
+            quiet.checked_add(dead)
         }
     }
 
@@ -4271,16 +4321,12 @@ impl SessionCore {
                         .map(|(due, _)| due));
                 }
                 OutState::Suspect if o.confirmed() => {
-                    if let Some(from) = self.stall_from(a.id(), o, inbound_live) {
-                        at(self
-                            .failure_limit(a.id(), o)
-                            .and_then(|limit| from.checked_add(limit)));
-                    }
+                    at(self.failure_due(a.id(), o, inbound_live));
                 }
                 _ => {}
             }
             if let Some(since) = o.drain_since() {
-                at(since.checked_add(self.drain_limit(o)));
+                at(self.drain_due(o, since));
             }
             // Probes of idle pipes; an owed PIPE_PING waits only for the
             // rate limit (writing it is the transmit path's business).
@@ -4489,32 +4535,6 @@ impl SessionCore {
         }
     }
 
-    /// The failure and last-direction limits use the source's own running
-    /// clocks and the detection options held on entry to SUSPECT.
-    fn failure_limit(&self, id: u64, o: &OutPipe) -> Option<Duration> {
-        let (floor, setting) = o.held_detection();
-        if setting == crate::DeadTimeout::Off {
-            return None;
-        }
-        let cost = o.stall_cost(self.mp().peer_mad);
-        let absolute = floor.max(cost.saturating_mul(2));
-        let fail = Self::stall_fail_limit(cost, absolute);
-        if self.other_active(id) {
-            return Some(fail);
-        }
-        Some(match setting {
-            crate::DeadTimeout::Off => unreachable!(),
-            crate::DeadTimeout::After(timeout) => absolute.max(timeout),
-            crate::DeadTimeout::Auto if self.mp().resume => fail,
-            crate::DeadTimeout::Auto => {
-                let idle = self
-                    .idle_timeout()
-                    .unwrap_or(crate::proto::session::DEFAULT_MAX_IDLE_TIMEOUT);
-                fail.max(idle / 2)
-            }
-        })
-    }
-
     /// The inbound silence limit `L_in` of an attachment's inbound pipe, when
     /// the rule applies.
     fn silence_limit(&self, a: &Attachment) -> Option<Duration> {
@@ -4544,11 +4564,7 @@ impl SessionCore {
                 .filter(|o| o.is_live())
                 .map(|o| o.est().pto(self.mp().peer_mad))
                 .max()
-                .unwrap_or_else(|| {
-                    crate::proto::session::pipes::INITIAL_RTT
-                        + crate::proto::session::pipes::INITIAL_RTT * 2
-                        + self.mp().peer_mad
-                });
+                .unwrap_or_else(|| initial_pto(self.mp().peer_mad));
             let t_suspect = self.config.scheduling.liveness.suspect_floor.max(pto * 2);
             let t_fail = Duration::from_secs(2).max(pto * 8);
             let dead = self
@@ -4625,6 +4641,7 @@ impl SessionCore {
             mp.join_backoff.filter(|_| !mp.deferred.is_empty()),
             self.ack_timer(),
             self.opp_deadline(),
+            self.look_deadline(),
             self.tier_deadline(),
             self.epoch_deadline(),
         ]
@@ -4665,6 +4682,7 @@ impl SessionCore {
         self.epoch_progress(now);
         self.probation_timers(now);
         self.health_timeouts();
+        self.look_timeout(now);
         loop {
             const EMPTY: PipeStates = (0, None, None);
             let count = self.atts.len();
@@ -4712,7 +4730,7 @@ impl SessionCore {
             let cost = a
                 .out()
                 .filter(|o| o.state() == OutState::Active)
-                .map_or(Duration::ZERO, |o| o.stall_cost(mad));
+                .map_or(Duration::ZERO, |o| o.proven_cost(mad));
             (cost, a.id())
         };
         let mut inline = [(Duration::ZERO, 0); 8];
@@ -4768,15 +4786,15 @@ impl SessionCore {
                         self.suspect_for(id, reason, now);
                     }
                 }
-                OutState::Suspect if o.confirmed() => {
-                    let limit = self.failure_limit(id, o);
-                    if self.stall_from(id, o, inbound_live).is_some_and(|from| {
-                        limit.is_some_and(|limit| now.saturating_duration_since(from) >= limit)
-                    }) {
-                        self.fail_attachment(id, PipeFailure::Stalled, now);
-                        self.after_pipe_change(now);
-                        return;
-                    }
+                OutState::Suspect
+                    if o.confirmed()
+                        && self
+                            .failure_due(id, o, inbound_live)
+                            .is_some_and(|due| now >= due) =>
+                {
+                    self.fail_attachment(id, PipeFailure::Stalled, now);
+                    self.after_pipe_change(now);
+                    return;
                 }
                 _ => {}
             }
@@ -4785,9 +4803,7 @@ impl SessionCore {
             };
             if let Some(since) = o.drain_since()
                 && o.state() == OutState::Draining
-                && since
-                    .checked_add(self.drain_limit(o))
-                    .is_some_and(|t| now >= t)
+                && self.drain_due(o, since).is_some_and(|due| now >= due)
             {
                 // The drain did not complete in time.
                 self.fail_attachment(id, PipeFailure::Stalled, now);

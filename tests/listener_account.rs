@@ -246,7 +246,7 @@ fn the_first_record_timeout_has_one_exported_default() {
 }
 
 #[tokio::test(start_paused = true)]
-async fn a_new_limit_must_cover_live_reservations() {
+async fn a_new_limit_keeps_live_reservations() {
     let mut config = ListenerConfig::default();
     config.memory_budget = Some(zmux::MemoryBudget::new(None));
     let budget = config.memory_budget.clone().unwrap();
@@ -254,11 +254,10 @@ async fn a_new_limit_must_cover_live_reservations() {
     let listener = Listener::new(Config::default(), config).unwrap();
     let adapter = listener.adapter();
     let mut grant = adapter.reserve_memory(512).unwrap();
-    assert!(budget.set_limit(Some(511)).is_err());
-    assert_eq!(budget.limit(), None);
+    budget.set_limit(Some(511));
+    assert_eq!((budget.used(), budget.limit()), (512, Some(511)));
+    assert!(budget.pressure());
     grant.resize(511).unwrap();
-    budget.set_limit(Some(511)).unwrap();
-    assert_eq!(budget.limit(), Some(511));
     assert!(grant.resize(512).is_err());
     assert!(sibling.adapter().reserve_memory(1).is_err());
     drop(grant);
@@ -315,6 +314,9 @@ async fn embedded_shared_budget_exhausts_and_wakes_both_diallers() {
     assert!(one.adapter().reserve_memory(1).is_err());
     assert!(budget.pressure());
     for (core, key) in &mut clients {
+        // What a session holds for writes is not shared.
+        while core.write(*key, &[0; 1024]).unwrap() != 0 {}
+        assert_eq!(budget.used(), LIMIT);
         assert_eq!(core.poll_write_room(*key), Ok(0));
         assert_eq!(core.write(*key, b"z"), Ok(0));
     }

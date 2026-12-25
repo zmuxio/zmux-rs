@@ -195,7 +195,9 @@ impl Row {
     }
 }
 
-/// Original anchors for 64-bit Apple and Linux targets.
+/// Anchors for 64-bit Apple and Linux targets. Each standard mutex on Apple
+/// platforms owns a 64-byte heap allocation and a pointer to it; on Linux
+/// it is a word in its structure.
 const fn anchor(apple: u64, linux_arm64: u64, linux_x86_64: u64) -> Option<u64> {
     if cfg!(target_vendor = "apple") {
         Some(apple)
@@ -219,7 +221,7 @@ const fn anchor(apple: u64, linux_arm64: u64, linux_x86_64: u64) -> Option<u64> 
 const CORE: Row = Row {
     name: "idle core per session",
     bound: None,
-    per_end: anchor(4120, 4120, 4296),
+    per_end: anchor(4432, 4120, 4296),
     calibration: Calibration {
         count: 1_000,
         totals: [4_295_821, 4_295_933, 4_295_764, 4_296_287, 4_296_039],
@@ -242,10 +244,15 @@ const STREAM: Row = Row {
 /// An idle session, both ends, over an in-memory pipe (its buffers
 /// counted), N = 200 after a warm-up.
 /// The x86-64 Linux anchor includes the established carrier, credit
-/// state and shaping-byte history from the bootstrap.
+/// state and shaping-byte history from the bootstrap. The mutexes of a
+/// pair take 1152 bytes more on Apple platforms (see `anchor`).
 const PAIR_MEMORY: Row = Row {
     name: "idle session pair, in-memory pipe",
-    bound: Some(17_408),
+    bound: Some(if cfg!(target_vendor = "apple") {
+        17_408 + 1_152
+    } else {
+        17_408
+    }),
     per_end: None,
     calibration: Calibration {
         count: 200,

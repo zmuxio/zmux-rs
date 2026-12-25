@@ -14,7 +14,9 @@ use std::time::Instant;
 
 use super::pipes::{Attachment, LaneEnd, LaneState, OutLane, OutLanes, OutPipe, OutState};
 use super::tp::TpValues;
-use super::{CoreEvent, LaneId, PipeEnd, SessionCore, SessionError, State, StreamKey};
+use super::{
+    CarrierError, CoreEvent, LaneId, PipeEnd, SessionCore, SessionError, State, StreamKey,
+};
 
 use crate::proto::Error;
 use crate::proto::frame::{Frame, FrameType};
@@ -189,7 +191,7 @@ impl SessionCore {
         let Some(p) = self.inp_mut(pipe) else {
             return;
         };
-        match p.lane_ended(li, end == PipeEnd::Eof) {
+        match p.lane_ended(li, matches!(end, PipeEnd::Eof)) {
             LaneEnd::Nothing => {}
             LaneEnd::Graceful => self.inbound_ended(pipe, end, true, now),
             LaneEnd::Failed => self.inbound_ended(pipe, end, false, now),
@@ -203,7 +205,7 @@ impl SessionCore {
         &mut self,
         pipe: u64,
         n: u64,
-        kind: std::io::ErrorKind,
+        error: CarrierError,
         now: Instant,
     ) {
         let Some(o) = self.out_mut(pipe) else {
@@ -223,7 +225,7 @@ impl SessionCore {
         if confirmed {
             self.outbound_failed(
                 super::PipeId::new(pipe).lane(n),
-                super::PipeFailure::Carrier(kind),
+                super::PipeFailure::Carrier(error),
                 now,
             );
         }

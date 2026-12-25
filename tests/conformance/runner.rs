@@ -388,8 +388,10 @@ impl Runner {
         if let Some(m) = cfg.max_pipes {
             config.multipath.steady_attachments = m;
         }
-        // Idle pairs are probed every 15 s, whatever the idle timeout.
-        config.scheduling.liveness.probe_interval = Some(zmux::Cap::Fixed(Duration::from_secs(15)));
+        if let Some(ms) = cfg.probe_interval {
+            config.scheduling.liveness.probe_interval =
+                (ms != 0).then_some(zmux::Cap::Fixed(Duration::from_millis(ms)));
+        }
         // The test-mode sender : the ETA choice,
         // no probation, no redundant copies, standby pipes probed at 15 s.
         match cfg.sender.as_deref() {
@@ -1225,7 +1227,8 @@ impl Runner {
         p.early_out = false;
         p.out.closed.get_or_insert(ClosedHow::Abort);
         p.in_closed.get_or_insert(ClosedHow::Abort);
-        self.session.carrier_handshake_failed(now);
+        self.session
+            .carrier_handshake_failed(std::io::ErrorKind::ConnectionAborted, now);
         self.drain_events();
         Ok(())
     }
@@ -1988,7 +1991,7 @@ impl Runner {
                 let now = self.now();
                 let end = match how {
                     DownHow::Eof => PipeEnd::Eof,
-                    DownHow::Error => PipeEnd::Error(std::io::ErrorKind::ConnectionReset),
+                    DownHow::Error => PipeEnd::Error(std::io::ErrorKind::ConnectionReset.into()),
                 };
                 let at = match (pipe, carrier) {
                     (Some(p), _) => PipeId::new(*p).lane(lane.unwrap_or(0)),
@@ -2028,7 +2031,7 @@ impl Runner {
                 for lane in lanes {
                     self.session.pipe_write(
                         PipeId::new(*pipe).lane(lane),
-                        PipeWrite::returned(now, now, 0, 0, !*writable),
+                        PipeWrite::returned(now, now, 0, !*writable),
                         now,
                     );
                 }
@@ -3201,7 +3204,7 @@ fn session_fields(e: &SessionError) -> (ErrorSpace, Value, bool) {
         }
         SessionError::IdleTimeout { remote } => (ErrorSpace::Local, json!("IDLE_TIMEOUT"), *remote),
         SessionError::HandshakeTimeout => (ErrorSpace::Local, json!("HANDSHAKE_TIMEOUT"), false),
-        SessionError::HandshakeFailed => (ErrorSpace::Local, json!("HANDSHAKE_FAILED"), false),
+        SessionError::HandshakeFailed(_) => (ErrorSpace::Local, json!("HANDSHAKE_FAILED"), false),
         SessionError::PipesLost { .. } => (ErrorSpace::Local, json!("PIPES_LOST"), false),
         // Locally, CONNECTION_CLOSE(ZMUX_RESUME_TIMEOUT) (the resume deadline passed).
         SessionError::ResumeTimeout { .. } => (

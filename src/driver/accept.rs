@@ -16,8 +16,8 @@ use crate::proto::record::Framing;
 use crate::proto::seal::RecordMode;
 use crate::proto::seal::join::JoinHello;
 use crate::proto::session::{
-    ClaimedHello, ConfirmedJoin, JoinRecords, OpenedHello, PeerCarrier, PeerJoin, PipeId,
-    RecordPolicyInput,
+    CarrierError, ClaimedHello, ConfirmedJoin, JoinRecords, OpenedHello, PeerCarrier, PeerJoin,
+    PipeId, RecordPolicyInput,
 };
 
 /// What the acceptor knows of the carrier a Hello arrived on.
@@ -371,16 +371,12 @@ impl<D: Driver> JoinAccept<D> {
         result
     }
 
-    pub(crate) fn carrier_failed(&mut self, kind: std::io::ErrorKind) -> HandleError {
-        if self.deadline_elapsed() || kind == std::io::ErrorKind::TimedOut {
+    pub(crate) fn carrier_failed(&mut self, error: CarrierError) -> HandleError {
+        if self.deadline_elapsed() || error.kind() == std::io::ErrorKind::TimedOut {
             return self.failed(crate::JoinError::Timeout);
         }
-        self.failure = Some(match kind {
-            std::io::ErrorKind::InvalidData => crate::JoinError::Handshake(
-                crate::PipeError::Failed(crate::PipeFailure::JoinFailed),
-            ),
-            _ => crate::JoinError::PipeGone,
-        });
+        let failure = crate::PipeError::Failed(crate::PipeFailure::Carrier(error));
+        self.failure = Some(failure.into());
         HandleError::Rejected
     }
 
@@ -788,10 +784,10 @@ impl<D: Driver> JoinDial<D> {
     }
 
     /// After [`DialStep::Write`]: the write's outcome (a failed one fails
-    /// the join with its error kind).
+    /// the join with its error).
     pub(crate) fn written(&mut self, wrote: std::io::Result<()>) -> DialStep {
         if let Err(e) = wrote {
-            self.failed(e.kind());
+            self.failed(e);
             return DialStep::End;
         }
         match std::mem::replace(&mut self.state, Dialing::Done) {
@@ -810,22 +806,22 @@ impl<D: Driver> JoinDial<D> {
     /// One read of a [`DialStep::Read`]: its outcome, and the input's
     /// length with what it read. `true` to go on reading (an interrupted
     /// read is retried); `false` once the join failed: the carrier ended
-    /// (`UnexpectedEof`), its error's kind, or more input than a join
+    /// (`UnexpectedEof`), its error, or more input than a join
     /// reads before the Reply verifies ([`JOIN_READ_BOUND`], `InvalidData`).
     /// A driver that reads into a separate buffer checks before appending.
     ///
     /// [`JOIN_READ_BOUND`]: crate::proto::session::JOIN_READ_BOUND
     pub(crate) fn read(&mut self, r: std::io::Result<usize>, total: usize) -> bool {
-        let kind = match r {
-            Ok(0) => std::io::ErrorKind::UnexpectedEof,
+        let error = match r {
+            Ok(0) => std::io::ErrorKind::UnexpectedEof.into(),
             Ok(_) if total > crate::proto::session::JOIN_READ_BOUND => {
-                std::io::ErrorKind::InvalidData
+                std::io::ErrorKind::InvalidData.into()
             }
             Ok(_) => return true,
             Err(e) if e.kind() == std::io::ErrorKind::Interrupted => return true,
-            Err(e) => e.kind(),
+            Err(e) => CarrierError::from(e),
         };
-        self.failed(kind);
+        self.failed(error);
         false
     }
 
@@ -932,12 +928,12 @@ impl<D: Driver> JoinDial<D> {
         }
     }
 
-    /// The carrier failed with `kind`: the join fails.
-    pub(crate) fn failed(&mut self, kind: std::io::ErrorKind) {
+    /// The carrier failed with `error`: the join fails.
+    pub(crate) fn failed(&mut self, error: impl Into<CarrierError>) {
         self.state = Dialing::Done;
         let mut st = self.shared.lock();
         let now = st.now();
-        st.core.join_carrier_failed(self.id, kind, now);
+        st.core.join_carrier_failed(self.id, error, now);
         st.after_command();
     }
 
@@ -1010,9 +1006,15 @@ mod tests {
             },
             crate::proto::listener::CarrierId(0),
         );
-        let io_error = std::io::ErrorKind::UnexpectedEof;
-        assert_eq!(accept.carrier_failed(io_error), HandleError::Rejected);
-        assert!(matches!(accept.failure, Some(crate::JoinError::PipeGone)));
+        let io_error = CarrierError::from(std::io::ErrorKind::UnexpectedEof);
+        assert_eq!(
+            accept.carrier_failed(io_error.clone()),
+            HandleError::Rejected
+        );
+        assert!(matches!(
+            accept.failure,
+            Some(crate::JoinError::PipeGone(Some(_)))
+        ));
         server.shared().lock().core.join_clock(deadline);
         assert_eq!(accept.carrier_failed(io_error), HandleError::TimedOut);
         assert!(matches!(accept.failure, Some(crate::JoinError::Timeout)));

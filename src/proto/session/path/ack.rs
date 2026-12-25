@@ -7,7 +7,7 @@ use crate::PipeHalf;
 use std::time::{Duration, Instant};
 
 use crate::proto::frame::{Frame, PipeAck, PipeAckEntry};
-use crate::proto::session::estimator::AckSample;
+use crate::proto::session::estimator::{AckSample, initial_pto};
 use crate::proto::session::output::Records;
 use crate::proto::session::pipes::{Attachment, Batch, InPipe, OutPipe, OutState, SentFrame};
 use crate::proto::session::stream::{RecvState, SendState};
@@ -716,6 +716,7 @@ impl SessionCore {
             acked.reclaim();
         }
         self.mp_mut().acks_mut().frames = acked;
+        self.look_again();
         let revalidated = ack.as_ref().is_some_and(|ack| ack.revalidated);
         if let Some(ack) = ack {
             if ack.activity {
@@ -797,11 +798,10 @@ impl SessionCore {
             return !matches!(policy, Scheduler::Custom(_));
         }
         matches!(policy, Scheduler::Affinity)
-            && self.streams.send(key).is_some_and(|send| {
-                send.mp()
-                    .bound
-                    .is_some_and(|binding| binding.pipe == pipe && binding.move_to.is_none())
-            })
+            && self
+                .streams
+                .send(key)
+                .is_some_and(|send| send.mp().bound == Some(pipe))
     }
 
     /// A retained frame was acknowledged.
@@ -859,11 +859,7 @@ impl SessionCore {
                 break;
             }
         }
-        let pto = pto.unwrap_or_else(|| {
-            crate::proto::session::pipes::INITIAL_RTT
-                + crate::proto::session::pipes::INITIAL_RTT * 2
-                + mad
-        });
+        let pto = pto.unwrap_or_else(|| initial_pto(mad));
         Duration::from_secs(2).max(pto * 3)
     }
 
@@ -913,6 +909,7 @@ impl SessionCore {
             self.wake_send_waiters();
         }
         self.acknowledge_repair(key);
+        self.head_moved(key);
         self.check_send_done(key);
     }
 
@@ -945,6 +942,8 @@ impl SessionCore {
         if !done {
             return;
         }
+        self.cancel_leaving(key);
+        let send = self.streams.send_mut(key).expect("present");
         let reset = send.state == SendState::ResetSent;
         let kept = send.flight();
         send.state = if reset {
@@ -1189,7 +1188,10 @@ impl SessionCore {
             SentFrame::Stream {
                 key, off, len, fin, ..
             } => {
-                let repairs = self.mp.as_deref().expect("multipath").blocked().copies(key);
+                // Reinjection comes first: what is left to leave afterwards
+                // is looked for again.
+                self.cancel_leaving(key);
+                let repairs = self.mp.as_deref().expect("multipath").repairs().copies(key);
                 let Some(send) = self.streams.send_mut(key) else {
                     return;
                 };

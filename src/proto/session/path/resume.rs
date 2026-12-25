@@ -200,7 +200,7 @@ impl SessionCore {
         }
         self.set_error(if code == T::ZMUX_RESUME_TIMEOUT {
             SessionError::ResumeTimeout {
-                last: self.mp.as_deref().and_then(|m| m.last_failure),
+                last: self.mp.as_deref().and_then(|m| m.last_failure.clone()),
             }
         } else {
             SessionError::ResumeFailed {

@@ -2,7 +2,6 @@
 //! every change of what a stream awaits.
 
 use super::*;
-use crate::proto::session::policy::Binding;
 use crate::proto::session::sched::tests::two_pipes;
 
 /// A multipath session of two pipes under the affinity policy and a stream
@@ -12,12 +11,7 @@ fn rig() -> (SessionCore, StreamKey) {
 }
 
 fn bind(s: &mut SessionCore, key: StreamKey, pipe: Option<u64>) {
-    s.streams.send_mut(key).unwrap().mp_mut().bound = pipe.map(|pipe| Binding {
-        pipe,
-        provisional: false,
-        epoch: 0,
-        move_to: None,
-    });
+    s.streams.send_mut(key).unwrap().mp_mut().bound = pipe;
     s.sync_credit(key);
 }
 
@@ -42,16 +36,8 @@ fn a_stream_awaiting_credit_is_counted_where_it_may_go() {
     // Syncing again changes nothing.
     s.sync_credit(key);
     assert_eq!(counts(&s), (0, 1, 0));
-    // A binding that moves is counted where it goes.
-    s.streams
-        .send_mut(key)
-        .unwrap()
-        .mp_mut()
-        .bound
-        .as_mut()
-        .unwrap()
-        .move_to = Some(2);
-    s.sync_credit(key);
+    // A binding that moves takes the count along.
+    s.bind(key, 2);
     assert_eq!(counts(&s), (0, 0, 1));
     // A direction without a binding may go on any pipe.
     bind(&mut s, key, None);

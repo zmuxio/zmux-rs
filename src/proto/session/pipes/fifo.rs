@@ -730,7 +730,6 @@ impl SampleStore<Batch> {
             // A full ledger must not keep moving the oldest stall timer.
             if old.eliciting {
                 b.time = old.time;
-                b.queue_ns = old.queue_ns;
             }
             b.start = old.start;
             b.timed = (0, 0);
@@ -820,7 +819,7 @@ mod tests {
         assert_eq!(log.room(&ledger), Record::PAGE);
         assert_eq!(budget.used(), minimum);
         log.push_back((next + 1, SentFrame::MaxData(0)));
-        budget.set_limit(None).unwrap();
+        budget.set_limit(None);
         assert_eq!(log.room(&ledger), Record::PAGE);
         assert_eq!(budget.used(), minimum + FrameLog::UNIT as u64);
         for i in 0..Record::PAGE {

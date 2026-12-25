@@ -7,7 +7,9 @@
 use std::sync::{Arc, Mutex, PoisonError};
 use std::time::Instant;
 
-use super::handle::{self, BootstrapShape, Driver, PendingLocator, PendingLocators, Shared};
+use super::handle::{
+    self, BootstrapShape, Driver, PendingLocator, PendingLocators, Promise, Shared,
+};
 use super::setup::ListenerLock;
 use crate::error::ConnectError;
 use crate::proto::listener::{
@@ -92,17 +94,16 @@ impl BootstrapPipe {
 }
 
 /// The core of a session on the carrier `pipe` describes, with what the
-/// carrier offers that its parameters announce, and before any I/O. With an
-/// `offer`, the peer holds the parameters already and the core takes them
-/// over; what the session then owes to the offered record follows with
-/// [`Offer::transfer`].
+/// carrier offers that its parameters announce, and before any I/O. When the
+/// peer holds the parameters already, the core takes them over; what the
+/// session then owes to the offered record follows with [`Offer::transfer`].
 pub(crate) fn bootstrap_core(
     pipe: &BootstrapPipe,
     config: Arc<Config>,
     (role, transport): (Role, Option<Role>),
     locator: Option<&[u8]>,
     listener_budget: Option<Arc<Ledger>>,
-    offer: Option<&mut Offer>,
+    promise: Promise<'_>,
     now: Instant,
 ) -> Result<SessionCore, ConnectError> {
     let mut core = handle::bootstrap_core(
@@ -111,7 +112,7 @@ pub(crate) fn bootstrap_core(
         locator,
         &pipe.shape,
         listener_budget,
-        offer,
+        promise,
         now,
     )?;
     // As `CarrierInfo::describe` will: the first record is shaped and sized
@@ -285,6 +286,9 @@ struct Bootstrap {
     offered: Option<Offered>,
     /// A secure handshake authenticated the client of this carrier.
     authenticated: bool,
+    /// The carrier is the secure one its handshake made, whether or not the
+    /// host took the client.
+    secured: bool,
     admission: Option<Result<(), bytes::Bytes>>,
     stage: Stage,
     /// The host's value for the offered configuration.
@@ -297,6 +301,15 @@ struct Bootstrap {
 }
 
 impl Bootstrap {
+    /// The carrier starts a new session: what an offer holds is the
+    /// session's from now on.
+    fn identified(&mut self) {
+        self.stage = Stage::Identified;
+        if let Some(plan) = self.offered.as_mut().and_then(|o| o.plan.as_mut()) {
+            plan.offer.identified();
+        }
+    }
+
     fn sample(&mut self, core: &ListenerCore) {
         self.admission
             .get_or_insert_with(|| core.bootstrap_refusal().map_or(Ok(()), Err));
@@ -436,6 +449,7 @@ impl CarrierSetup {
                 based: false,
                 offered: None,
                 authenticated: false,
+                secured: false,
                 admission: None,
                 stage: Stage::Carrier,
                 offer_value: None,
@@ -547,7 +561,7 @@ impl CarrierSetup {
         if matches!(first, Classified::NewSession { .. }) {
             b.sample(core);
             if b.stage == Stage::Carrier {
-                b.stage = Stage::Identified;
+                b.identified();
                 let identity = &mut b.carrier;
                 identity.admitted.clone_from(&identity.entry);
             }
@@ -575,21 +589,29 @@ impl CarrierSetup {
         self.listener.sample(self);
         let mut b = self.lock();
         b.authenticated = true;
+        b.secured = true;
         b.carrier.admitted = Some(admitted.clone());
-        b.stage = Stage::Identified;
+        b.identified();
         drop(b);
         self.clock.restart(now);
     }
 
-    /// The host refused the client a transform's handshake authenticated:
-    /// when the parameters went out with the handshake, it is told.
-    pub fn refuse(&self, refusal: RefusalError) {
-        self.lock().refusal = Some(refusal);
+    /// The host refused the client a transform's handshake authenticated.
+    /// Whether the client is told, for which the transform hands back the
+    /// finished carrier: when it holds the parameters, and always of an
+    /// application close.
+    #[must_use]
+    pub fn refuse(&self, refusal: RefusalError) -> bool {
+        let mut b = self.lock();
+        let sent = b.offered.as_ref().is_some_and(|o| o.sent == Sent::Whole);
+        let told = sent || matches!(refusal, RefusalError::Application { .. });
+        b.secured = true;
+        b.refusal = Some(refusal);
+        told
     }
 
-    /// How a transform's refusal ends the setup: with the close owed to a
-    /// client that holds the parameters, on the finished carrier, else
-    /// silently.
+    /// How a transform's refusal ends the setup: with the close owed on the
+    /// finished carrier ([`Self::refuse`]), else silently.
     pub(crate) fn refused(&self) -> Ending {
         let mut b = self.lock();
         let sent = b.offered.as_ref().is_some_and(|o| o.sent == Sent::Whole);
@@ -619,7 +641,7 @@ impl CarrierSetup {
         layer: Option<SecureLayer>,
     ) -> Result<Option<Vec<Vec<u8>>>, HandleError> {
         let carried = layer.is_some();
-        let request = {
+        let (request, known) = {
             let mut b = self.lock();
             if b.offered.is_some() {
                 return Err(HandleError::SetupFailed);
@@ -630,10 +652,11 @@ impl CarrierSetup {
             let ask = !std::mem::replace(&mut b.based, true);
             let mut identity = b.carrier.clone();
             identity.admitted.clone_from(&identity.entry);
-            ask.then_some(OfferRequest {
+            let request = ask.then_some(OfferRequest {
                 carrier: identity,
                 layer,
-            })
+            });
+            (request, b.stage.pending())
         };
         let host = self.host();
         let based = match (&host.offer_config, &request) {
@@ -664,14 +687,19 @@ impl CarrierSetup {
         let now = self.now();
         let locator = own_locator(&config, &host.instance_id);
         let planned = host.run(|| {
-            Offer::plan(&config, carried, now, |candidate| {
+            Offer::plan(&config, carried, now, |candidate, share| {
                 bootstrap_core(
                     &pipe,
                     candidate,
                     (Role::Server, Some(Role::Server)),
                     locator.as_deref(),
                     Some(host.ledger.clone()),
-                    None,
+                    // A session known already is no offer to a stranger.
+                    if known {
+                        Promise::None
+                    } else {
+                        Promise::Offer(share)
+                    },
                     now,
                 )
             })
@@ -791,7 +819,7 @@ impl CarrierSetup {
     ) -> Result<Option<(SessionConfigFn, SessionRequest)>, Ending> {
         self.clock.identify();
         let mut b = self.lock();
-        b.stage = Stage::Identified;
+        b.identified();
         b.carrier.admitted = admitted
             .or_else(|| b.carrier.admitted.take())
             .or_else(|| b.carrier.entry.clone());
@@ -908,13 +936,23 @@ impl CarrierSetup {
         };
         let now = self.now();
         let roles = (Role::Server, Some(Role::Server));
-        let offer = plan.map(|p| &mut p.offer);
-        host.run(|| bootstrap_core(pipe, config, roles, locator.as_deref(), ledger, offer, now))
-            .ok_or_else(|| Ending::host_failed("a hook of the configuration panicked"))?
-            .map_err(|e| {
-                host.log(&format!("zmux: a new session was refused ({e})"));
-                unstarted(&e)
-            })
+        let promise = plan.map_or(Promise::None, |p| Promise::Made(&mut p.offer));
+        host.run(|| {
+            bootstrap_core(
+                pipe,
+                config,
+                roles,
+                locator.as_deref(),
+                ledger,
+                promise,
+                now,
+            )
+        })
+        .ok_or_else(|| Ending::host_failed("a hook of the configuration panicked"))?
+        .map_err(|e| {
+            host.log(&format!("zmux: a new session was refused ({e})"));
+            unstarted(&e)
+        })
     }
 
     /// The session is registered: it owns the carrier and its close, and
@@ -977,7 +1015,7 @@ impl CarrierSetup {
         }
         let mut ended = b.end(ending);
         let config = b.config.clone();
-        let secure = b.authenticated;
+        let secure = b.secured;
         drop(b);
         let result = ended.ending.result();
         let offered = ended.offered.take();

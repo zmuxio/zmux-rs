@@ -160,7 +160,7 @@ fn reserved_stream_is_offered_under_pressure_without_preamble() {
     cfg.memory_budget = Some(budget.clone());
     let mut p = Pair::new(a_cfg, cfg);
     assert!(!p.b.features().preamble);
-    budget.set_limit(Some(budget.used())).unwrap();
+    budget.set_limit(Some(budget.used()));
     let k = p.a.open(Dir::Bidi).unwrap();
     p.a.write(k, b"request").unwrap();
     p.send(true);
@@ -1256,7 +1256,7 @@ fn lane_zero_write_failure_times_out_with_the_original_error() {
     assert!(matches!(
         p.a.error(),
         Some(zmux::SessionError::PipesLost {
-            last: Some(zmux::PipeFailure::Carrier(std::io::ErrorKind::BrokenPipe)),
-        })
+            last: Some(zmux::PipeFailure::Carrier(e)),
+        }) if e.kind() == std::io::ErrorKind::BrokenPipe
     ));
 }

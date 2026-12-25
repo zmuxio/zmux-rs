@@ -51,7 +51,7 @@ pub(crate) struct ReadPlan {
     pub(crate) chunk: Option<super::Chunk>,
 }
 
-use crate::proto::memory::{Storage, WritePlan};
+use crate::proto::memory::{Funds, Storage, WritePlan};
 
 /// Storage available to a write. A binding can contribute an existing
 /// grant for the directory, root slots and a writable tail. Compact
@@ -376,23 +376,57 @@ impl SessionCore {
         if min > max || (min == 0 && max != 0) || segments == 0 || segments as u64 > max.max(1) {
             return Err(ReserveError::Impossible);
         }
-        let input = storage.view;
-
         let min = min.max((segments as u64).min(max));
-        let upper = max.min(self.send_room(key));
+        let shape = (overhead, owner, segments);
+        let lease = self.lease_write(key, (min, max), shape, storage, Funds::Shared);
+        if !matches!(lease, Err(ReserveError::Exhausted)) || !self.backed() {
+            return lease;
+        }
+        let credit = self.stream_credit(key);
+        if min > credit {
+            return lease;
+        }
+        self.lease_write(key, (min, max.min(credit)), shape, storage, Funds::Own)
+    }
+
+    /// One attempt to fund a lease from `source`. The send space pays for
+    /// copies only. While part of it is drawn, a lease beyond the credit of
+    /// the stream gets storage of its own.
+    #[cfg(all(any(feature = "tokio", feature = "blocking"), not(loom)))]
+    fn lease_write(
+        &mut self,
+        key: StreamKey,
+        (min, max): (u64, u64),
+        (overhead, owner, segments): (u64, crate::Attribution, usize),
+        storage: &mut WriteInput<'_>,
+        source: Funds,
+    ) -> Result<WriteLease, crate::ReserveError> {
+        use crate::ReserveError;
         let domain = self.write_domain().ok_or(ReserveError::Closed)?.clone();
-        let funding = domain.write_funding();
+        let reach = if domain.own_settled() {
+            u64::MAX
+        } else {
+            self.stream_credit(key)
+        };
+        let input = storage
+            .view
+            .filter(|_| source == Funds::Shared && min <= reach);
+        let upper = max.min(self.send_room(key));
+        let funding = domain.funding(source);
         let quote =
             |view| self.lease_peak(key, min, overhead, owner, segments, funding.quote(view));
         let room = funding.room();
         let decision = &mut storage.plan;
-        *decision = WritePlan::default();
+        *decision = WritePlan {
+            source,
+            ..WritePlan::default()
+        };
         if let Some(view) = input {
             match quote(input) {
                 Ok(reference) => {
                     let fits = upper >= min && reference.need <= room;
                     decision.consider(
-                        if fits { upper } else { 0 },
+                        if fits { upper.min(reach) } else { 0 },
                         reference.need,
                         Storage::Shared,
                     );
@@ -536,10 +570,10 @@ impl SessionCore {
         let (peak, retained) = send.buf.lease_peak(cost, segments, quote.root.is_some());
         let root = quote.root.unwrap_or(0);
         let need = peak.checked_add(root).ok_or(ReserveError::Impossible)?;
-        if self.impossible_at_limit(cost.saturating_add(root), quote.limit)
+        if self.impossible_write(cost.saturating_add(root), quote.limit)
             || (send.buf.is_empty()
                 && send.buf.kept() == 0
-                && self.impossible_at_limit(need, quote.limit))
+                && self.impossible_write(need, quote.limit))
         {
             return Err(ReserveError::Impossible);
         }
@@ -614,7 +648,7 @@ impl SessionCore {
             && self.writable_part(key).is_ok()
         {
             let n = chunk.len();
-            if self.streams.stage_bytes(key, &mut chunk) == Some(true) {
+            if self.streams.stage_bytes(key, &mut chunk, Funds::Shared) == Some(true) {
                 written = n;
             }
         }
@@ -629,6 +663,7 @@ impl SessionCore {
         }
         if (written as u64) < len {
             self.wake_send_waiters();
+            self.retry_credit_wait(key);
         }
         written
     }
@@ -640,6 +675,7 @@ impl SessionCore {
             .map(|plan| plan.len)
     }
 
+    #[inline]
     fn write_plan(
         &self,
         key: StreamKey,
@@ -648,27 +684,163 @@ impl SessionCore {
         receipt: bool,
     ) -> Result<WritePlan, StreamError> {
         let send = self.writable_part(key)?;
-
-        let Some(domain) = self.write_domain().filter(|_| logical != 0) else {
-            return Ok(WritePlan {
-                len: logical,
-                need: 0,
-                storage: if view.is_some() {
-                    Storage::Shared
-                } else {
-                    Storage::Blocks
-                },
-            });
+        let free = |len, storage| WritePlan {
+            len,
+            need: 0,
+            storage,
+            source: Funds::Shared,
         };
-        let plan = send.buf.plan(logical, domain, view, receipt);
+        let Some(domain) = self.write_domain().filter(|_| logical != 0) else {
+            let storage = if view.is_some() {
+                Storage::Shared
+            } else {
+                Storage::Blocks
+            };
+            return Ok(free(logical, storage));
+        };
+        if view.is_none() && domain.own_drawn() == 0 && send.buf.fits(logical) {
+            return Ok(free(logical, Storage::Blocks));
+        }
+        self.funded_plan(key, logical, view, receipt)
+    }
+
+    /// The plan of a write that needs more storage than its stream has.
+    fn funded_plan(
+        &self,
+        key: StreamKey,
+        logical: u64,
+        view: Option<&mut super::Chunk>,
+        receipt: bool,
+    ) -> Result<WritePlan, StreamError> {
+        let send = self.streams.send(key).expect("a writable part");
+        let domain = self.write_domain().expect("a funded write");
+        // While part of the send space is drawn, nothing beyond the credit
+        // may join what it paid for.
+        let within = if domain.own_settled() {
+            logical
+        } else {
+            logical.min(self.stream_credit(key))
+        };
+        let plan = if within == 0 {
+            WritePlan::default()
+        } else {
+            send.buf.plan(within, domain, view, receipt, Funds::Shared)
+        };
+        if plan.len == logical {
+            return Ok(plan);
+        }
+        self.plan_short(key, logical, receipt, plan)
+    }
+
+    /// The plan of a write when the budget covers only `plan` of it.
+    #[cold]
+    fn plan_short(
+        &self,
+        key: StreamKey,
+        logical: u64,
+        receipt: bool,
+        mut plan: WritePlan,
+    ) -> Result<WritePlan, StreamError> {
+        let send = self.streams.send(key).expect("a writable part");
+        let domain = self.write_domain().expect("a funded write");
+        if domain.own_size() != 0 {
+            let within = logical.min(self.stream_credit(key));
+            if within > plan.len {
+                // A copy leaves with the stream. A view would hold the space
+                // for as long as anyone else keeps it.
+                let own = send.buf.plan(within, domain, None, receipt, Funds::Own);
+                if own.len > plan.len || plan.len == 0 {
+                    plan = own;
+                }
+            } else if plan.len == 0 {
+                // It waits for credit, or until the budget covers the write
+                // and what is drawn.
+                let drawn = domain.own_drawn();
+                if drawn != 0 {
+                    let shared = send.buf.plan(logical, domain, None, receipt, Funds::Shared);
+                    plan.need = shared.need.saturating_add(drawn);
+                }
+                return Ok(plan);
+            }
+        }
         if plan.len == 0
             && send.buf.is_empty()
             && send.buf.kept() == 0
-            && self.impossible_grant(plan.need)
+            && self.impossible_write(plan.need, domain.snapshot().limit)
         {
             return Err(StreamError::MemoryBudget { permanent: true });
         }
         Ok(plan)
+    }
+
+    /// Whether the session has send space of its own.
+    fn backed(&self) -> bool {
+        self.write_domain()
+            .is_some_and(|domain| domain.own_size() != 0)
+    }
+
+    /// The stream credit that nothing written or reserved has claimed. The
+    /// session's own send space pays only for bytes within it. The credit
+    /// of the session does not count: it returns whatever this stream does.
+    pub(super) fn stream_credit(&self, key: StreamKey) -> u64 {
+        let Some(s) = self.streams.get(key) else {
+            return 0;
+        };
+        let Some(send) = s.send.as_ref() else {
+            return 0;
+        };
+        if s.local && s.id.is_none() {
+            // More streams than the peer admits: this one may have to wait.
+            let dir = self.streams.local_dir(di(s.dir));
+            if dir.reserved > dir.peer_max {
+                return 0;
+            }
+        }
+        let claimed = send.offset + send.buf.len() + send.preamble_left as u64;
+        send.max_data
+            .saturating_sub(claimed.saturating_add(send.cold().reserved))
+    }
+
+    /// Has the writer tried again once the stream gets credit, when its
+    /// refused admission could not use the send space without.
+    pub(crate) fn await_credit(&mut self, key: StreamKey, source: Funds) {
+        if source == Funds::Shared && self.backed() {
+            self.send_part(key).cold_mut().credit_wait = true;
+        }
+    }
+
+    /// The stream credit of `key` grew.
+    pub(super) fn retry_credit_wait(&mut self, key: StreamKey) {
+        if let Some(send) = self.streams.send_mut(key)
+            && send.cold().credit_wait
+        {
+            send.cold_mut().credit_wait = false;
+            self.notify_writable(key);
+        }
+    }
+
+    /// The peer may admit every open stream of type `d` now.
+    pub(super) fn retry_unopened(&mut self, d: usize) {
+        let dir = self.streams.local_dir(d);
+        if dir.reserved > dir.peer_max || !self.backed() {
+            return;
+        }
+        let unopened: Vec<_> = self
+            .streams
+            .keys()
+            .filter(|&key| {
+                self.streams.get(key).is_some_and(|s| {
+                    let waits = |send: &SendPart| send.cold().credit_wait;
+                    s.local
+                        && s.id.is_none()
+                        && di(s.dir) == d
+                        && s.send.as_ref().is_some_and(waits)
+                })
+            })
+            .collect();
+        for key in unopened {
+            self.retry_credit_wait(key);
+        }
     }
 
     /// Room for new data on the stream's sending part, as
@@ -682,7 +854,7 @@ impl SessionCore {
         let room = plan.len;
         if room == 0 {
             if plan.need > 0 {
-                self.wait_for_write_memory(key, epoch, plan.need, false);
+                self.wait_for_write_memory(key, epoch, (plan.need, plan.source), false);
             } else {
                 self.streams.add_send_waiter(key);
             }
@@ -795,7 +967,7 @@ impl SessionCore {
                 if plan.need == 0 {
                     self.blocked_write(key, data.len());
                 } else {
-                    self.wait_for_write_memory(key, epoch, plan.need, true);
+                    self.wait_for_write_memory(key, epoch, (plan.need, plan.source), true);
                 }
             }
             return Ok(0);
@@ -813,10 +985,10 @@ impl SessionCore {
         let n = usize_sat(plan.len);
         let written = self
             .streams
-            .write_slice(key, &data[..n])
+            .write_slice(key, &data[..n], plan.source)
             .expect("checked by write_room");
         if written < n {
-            self.wait_for_write_memory(key, epoch, plan.need, true);
+            self.wait_for_write_memory(key, epoch, (plan.need, plan.source), true);
         }
         self.wrote(
             key,
@@ -906,7 +1078,7 @@ impl SessionCore {
         let plan = self.write_plan(key, n as u64, Some(data), receipt_required)?;
         let n = usize_sat(plan.len);
         if n == 0 {
-            self.wait_for_write_memory(key, epoch, plan.need, true);
+            self.wait_for_write_memory(key, epoch, (plan.need, plan.source), true);
             return Ok(0);
         }
         let mut copy;
@@ -915,8 +1087,15 @@ impl SessionCore {
             Storage::Shared => data,
             Storage::Exact => {
                 let (stream, pool) = self.streams.stream_and_chunks(key).unwrap();
-                let Some(paid) = stream.send.as_mut().unwrap().buf.exact_copy(data, n, pool) else {
-                    self.wait_for_write_memory(key, epoch, plan.need, true);
+                let Some(paid) =
+                    stream
+                        .send
+                        .as_mut()
+                        .unwrap()
+                        .buf
+                        .exact_copy(data, n, pool, plan.source)
+                else {
+                    self.wait_for_write_memory(key, epoch, (plan.need, plan.source), true);
                     return Ok(0);
                 };
                 copy = paid;
@@ -929,8 +1108,8 @@ impl SessionCore {
             data.handoff = Some(receipt.clone());
             receipt
         });
-        if self.streams.write_bytes(key, data) != Some(true) {
-            self.wait_for_write_memory(key, epoch, plan.need, true);
+        if self.streams.write_bytes(key, data, plan.source) != Some(true) {
+            self.wait_for_write_memory(key, epoch, (plan.need, plan.source), true);
             return Ok(0);
         }
         #[cfg(all(feature = "tokio", not(loom)))]
@@ -997,9 +1176,6 @@ impl SessionCore {
         }
         self.sync_holder(key);
         self.schedule(key);
-        // Data that a moving binding holds back waits for the blocking data on the
-        // old pipe: the direction is held, for opportunistic reinjection.
-        self.note_credit_blocked(key);
         self.sync_credit(key);
     }
 
@@ -1031,14 +1207,14 @@ impl SessionCore {
 
     // A driver ticket takes over the dependency from the sans-IO event list.
     #[cfg(all(any(feature = "tokio", feature = "blocking"), not(loom)))]
-    pub(crate) fn take_write_dependency(&mut self, key: StreamKey) -> Option<(u64, u64)> {
-        let i = self.memory_writers.iter().position(|&(k, _)| k == key)?;
-        let (_, cost) = self.memory_writers.swap_remove(i);
+    pub(crate) fn take_write_dependency(&mut self, key: StreamKey) -> Option<(u64, u64, Funds)> {
+        let i = self.memory_writers.iter().position(|&(k, ..)| k == key)?;
+        let (_, cost, source) = self.memory_writers.swap_remove(i);
         let epoch = self.memory_blocked_at?;
         if self.memory_writers.is_empty() && !self.memory_opener {
             self.memory_blocked_at = None;
         }
-        Some((epoch, cost))
+        Some((epoch, cost, source))
     }
 
     #[cfg(all(any(feature = "tokio", feature = "blocking"), not(loom)))]
@@ -1066,9 +1242,10 @@ impl SessionCore {
         &mut self,
         key: StreamKey,
         epoch: Option<u64>,
-        need: u64,
+        (need, source): (u64, Funds),
         consumer: bool,
     ) {
+        self.await_credit(key, source);
         if consumer
             && let Some(a) = self
                 .streams
@@ -1078,16 +1255,25 @@ impl SessionCore {
             a.pending = 0;
             a.refill = None;
         }
-        // A failed request must not sleep on its own idle anchors.
-        // The epoch captured before admission covers these releases too.
-        self.streams.clear_free_chunks();
+        // A failed request must not sleep on its own idle anchors, nor on
+        // what idle streams hold of the send space. Under pressure they
+        // hold nothing. The epoch captured before admission covers these
+        // releases too.
+        if self
+            .write_domain()
+            .is_some_and(|domain| !domain.pressure() && domain.own_drawn() != 0)
+        {
+            self.streams.release_idle_write_roots();
+        } else {
+            self.streams.clear_free_chunks();
+        }
         if self.memory_blocked_at.is_none() {
             self.memory_blocked_at = epoch;
         }
-        if let Some((_, cost)) = self.memory_writers.iter_mut().find(|(k, _)| *k == key) {
-            *cost = need;
+        if let Some(wait) = self.memory_writers.iter_mut().find(|(k, ..)| *k == key) {
+            *wait = (key, need, source);
         } else {
-            self.memory_writers.push((key, need));
+            self.memory_writers.push((key, need, source));
         }
     }
 
@@ -1356,6 +1542,7 @@ impl SessionCore {
             if self.streams.unreserve_local(d) {
                 self.push_event(CoreEvent::StreamsAvailable(dir_of_index(d)));
             }
+            self.retry_unopened(d);
             self.unschedule(key);
             self.wake_send_waiters();
             self.notify_writable(key);
@@ -1549,6 +1736,48 @@ impl SessionCore {
                 (chunk, fin)
             })
         })
+    }
+
+    /// [`SessionCore::read_chunk`] for readers of the library itself: a copy
+    /// when no lease is left, so that views the application keeps of one
+    /// stream do not end the reading of another.
+    #[cfg(all(any(feature = "tokio", feature = "blocking"), not(loom)))]
+    pub(crate) fn read_chunk_or_copy(
+        &mut self,
+        key: StreamKey,
+        max: usize,
+    ) -> Result<Option<(super::Chunk, bool)>, StreamError> {
+        match self.read_chunk(key, max) {
+            Err(StreamError::BorrowLimit) => {}
+            read => return read,
+        }
+        let read = self.read_segment(key, max)?;
+        Ok(read.map(|(segment, fin)| (super::Chunk::copy_from_slice(&segment.bytes), fin)))
+    }
+
+    /// Prepares a read of a chunk for the library itself: a copy when no
+    /// lease is left.
+    #[cfg(all(feature = "tokio", not(loom)))]
+    pub(crate) fn prepare_chunk_or_copy(
+        &mut self,
+        key: StreamKey,
+        max: usize,
+    ) -> Result<Option<ReadPlan>, StreamError> {
+        match self.prepare_read(key, max, true) {
+            Err(StreamError::BorrowLimit) => {}
+            plan => return plan,
+        }
+        let plan = self.prepare_read(key, max, false)?;
+        Ok(plan.map(|plan| {
+            let recv = self.streams.recv(key).expect("readable stream");
+            let segment = recv.buf.peek(&self.receive, plan.len);
+            let segment = segment.expect("readable range");
+            ReadPlan {
+                len: segment.bytes.len(),
+                chunk: Some(super::Chunk::copy_from_slice(&segment.bytes)),
+                ..plan
+            }
+        }))
     }
 
     pub(crate) fn read_segment(

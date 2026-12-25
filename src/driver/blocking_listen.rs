@@ -33,7 +33,7 @@ use crate::proto::listener::{
     ListenerCore, ListenerLimits, ListenerStats, RejectAction, RejectError, RejectInfo, Slot,
 };
 use crate::proto::record::Framing;
-use crate::proto::session::{CarrierPayment, Config};
+use crate::proto::session::{CarrierError, CarrierPayment, Config};
 use crate::proto::setup::{Close, Ending, SetupClock};
 use crate::shaping::EstablishReceipts;
 
@@ -733,7 +733,7 @@ impl Listener {
         };
         let info = RejectInfo::from_error(refusal.clone(), hint.source);
         match (carrier.refused(), back) {
-            (ending @ Ending::Closed(..), Some(mut back)) => {
+            (ending, Some(mut back)) if ending.closes() => {
                 // Told by a close already; the policy only learns of it.
                 self.reject_response(&info, pending.id);
                 Err(alarm.close(&mut back, ending))
@@ -1134,31 +1134,31 @@ impl Listener {
                     c(Shutdown::Both);
                 }
             }
-            let io_failed = |acc: &mut JoinAccept<Blocking>, kind| {
+            let io_failed = |acc: &mut JoinAccept<Blocking>, error: CarrierError| {
                 if let Err(e) = owner.checkpoint() {
                     acc.commit_failed(e)
                 } else if timed_out() {
                     HandleError::TimedOut
                 } else {
-                    acc.carrier_failed(kind)
+                    acc.carrier_failed(error)
                 }
             };
             let mut write = super::accept::JoinWrite::new(session.clone(), reply);
             pipe.write_join(&mut write)
-                .map_err(|e| io_failed(&mut acc, e.kind()))?;
+                .map_err(|e| io_failed(&mut acc, e.into()))?;
             let mut input = Vec::new();
             let rest = loop {
                 match acc.confirm(&mut input) {
                     Ok(true) => break input,
                     Ok(false) => {}
-                    Err(()) => return Err(acc.carrier_failed(io::ErrorKind::InvalidData)),
+                    Err(()) => return Err(acc.carrier_failed(io::ErrorKind::InvalidData.into())),
                 }
                 match pipe.read_handshake(&mut input) {
                     Ok(0) => {
-                        return Err(io_failed(&mut acc, io::ErrorKind::UnexpectedEof));
+                        return Err(io_failed(&mut acc, io::ErrorKind::UnexpectedEof.into()));
                     }
                     Ok(_) => {}
-                    Err(e) => return Err(io_failed(&mut acc, e.kind())),
+                    Err(e) => return Err(io_failed(&mut acc, e.into())),
                 }
             };
             if acc.sends_on_pipe() {
@@ -1199,7 +1199,7 @@ impl Listener {
                     }
                     spawn_pipe(&session, attached.0, io).map_err(|e| {
                         let reason = session.lock().core.error().cloned().map_or_else(
-                            || crate::PipeError::Failed(crate::PipeFailure::Carrier(e.kind())),
+                            || crate::PipeError::Failed(crate::PipeFailure::Carrier(e.into())),
                             crate::PipeError::SessionLost,
                         );
                         acc.failed(reason.into())
@@ -1220,7 +1220,7 @@ impl Listener {
                 super::activation::release(&session, id);
                 spawn_pipe(&session, id.0, io).map_err(|e| {
                     let reason = session.lock().core.error().cloned().map_or_else(
-                        || crate::PipeError::Failed(crate::PipeFailure::Carrier(e.kind())),
+                        || crate::PipeError::Failed(crate::PipeFailure::Carrier(e.into())),
                         crate::PipeError::SessionLost,
                     );
                     acc.failed(reason.into())
@@ -1561,7 +1561,7 @@ impl Interrupter {
     /// Fixes `ending`. `true` when the carrier stays open until the close
     /// bound for what its peer is told; otherwise it can be shut down.
     fn end(&self, ending: Ending) -> bool {
-        if !matches!(self.carrier.decide(ending), Ending::Closed(..)) {
+        if !self.carrier.decide(ending).closes() {
             return false;
         }
         let end = self
@@ -1657,7 +1657,9 @@ impl Alarm {
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
             .clone_from(&end);
-        if let (Some(end), Some(Ending::Closed(..))) = (end, self.carrier.decided()) {
+        if let Some(end) = end
+            && self.carrier.decided().is_some_and(|ending| ending.closes())
+        {
             end.settle(true);
         }
     }

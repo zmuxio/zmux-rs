@@ -654,6 +654,9 @@ impl SessionCore {
                 | Frame::Datagram(_)
         ) {
             self.note_traffic(id, now);
+            if let Some(o) = self.out_mut(id) {
+                o.data_arrived(now);
+            }
         }
         let ty = frame.frame_type().0;
         if self.mp.is_some() {
@@ -712,6 +715,7 @@ impl SessionCore {
                     if ld.reserved > ld.next_index {
                         // Streams opened before establishment beyond the limit.
                         self.schedule_unopened(di(f.dir));
+                        self.retry_unopened(d);
                     }
                     Ok(())
                 } else {
@@ -1403,6 +1407,7 @@ impl SessionCore {
             // capacity wait that is over.
             self.sync_holder(key);
             self.check_capacity_wait(key);
+            self.retry_credit_wait(key);
             return Ok(());
         }
         if send.state.is_terminal() {
@@ -2169,6 +2174,7 @@ impl SessionCore {
             };
         }
         self.schedule(key);
+        self.retry_credit_wait(key);
     }
 }
 

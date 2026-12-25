@@ -19,6 +19,7 @@ use std::collections::{HashMap, VecDeque};
 use std::time::{Duration, Instant};
 
 use super::QueuedCopy;
+use super::out::WriteStall;
 use crate::proto::record::Framing;
 use crate::proto::session::stream::StreamKey;
 
@@ -704,20 +705,23 @@ impl OutLanes {
         self.progress = Some(now);
     }
 
-    /// The write stall of the pipe's lanes: each lane with bytes waiting
-    /// is a carrier of its own, the pipe's stall is the shortest of
-    /// theirs and no longer than the time since any lane progressed.
-    /// `zero` is lane 0's stall reference, if it has one; a lane that
-    /// takes bytes has none, and then neither has the pipe unless lane 0
-    /// has. Returns the reference time.
-    pub(crate) fn stall_from(&self, zero: Option<Instant>) -> Option<Instant> {
-        let stalled = self
+    /// The write stall of the pipe's lanes. They share a connection, so
+    /// the pipe has one stall: it starts with the oldest lane that takes no
+    /// bytes while some wait for it, but not before any lane last took
+    /// some, as what holds one lane alone is the peer's flow control.
+    /// `zero` is lane 0's own stall, if it has one.
+    pub(crate) fn stall(&self, zero: Option<WriteStall>) -> Option<WriteStall> {
+        let refused = self
             .lanes
             .iter()
             .filter(|l| !l.out_closed && !l.shutdown_reported)
-            .filter_map(|l| l.refused_since);
-        let from = zero.into_iter().chain(stalled).max()?;
-        Some(self.progress.map_or(from, |p| from.max(p)))
+            .filter_map(|l| l.refused_since)
+            .map(|from| WriteStall { from, bytes: 0 });
+        let oldest = zero.into_iter().chain(refused).min_by_key(|s| s.from)?;
+        Some(WriteStall {
+            from: self.progress.map_or(oldest.from, |p| oldest.from.max(p)),
+            ..oldest
+        })
     }
 
     /// The driver will not write lane `n` any more: its carrier failed or
@@ -973,32 +977,37 @@ mod tests {
     use super::*;
     use std::time::Duration;
 
-    /// The pipe's write stall with lanes: the shortest stall of the lanes
-    /// that refuse bytes, none longer than the time since any lane
-    /// progressed.
+    /// The pipe's write stall with lanes: it starts with the oldest lane
+    /// that refuses bytes, but not before any lane last took some.
     #[test]
-    fn the_shortest_lane_stall_capped_by_any_progress() {
+    fn the_oldest_lane_stall_since_any_lane_progressed() {
         let t0 = Instant::now();
         let ms = |m: u64| t0 + Duration::from_millis(m);
         let mut l = OutLanes::new(0, 0, 0, 0);
         assert_eq!(l.request(), 1);
         assert_eq!(l.request(), 2);
-        assert_eq!(l.stall_from(None), None);
+        let stall = |l: &OutLanes, zero: Option<Instant>| {
+            let stall = l.stall(zero.map(|from| WriteStall { from, bytes: 7 }))?;
+            Some((stall.from, stall.bytes))
+        };
+        assert_eq!(stall(&l, None), None);
         l.set_writable(1, false, ms(10));
-        assert_eq!(l.stall_from(None), Some(ms(10)));
-        // A refusal reported again keeps its start.
+        assert_eq!(stall(&l, None), Some((ms(10), 0)));
+        // A refusal reported again keeps its start, and another lane that
+        // stalls later does not restart the pipe's stall.
         l.set_writable(1, false, ms(15));
         l.set_writable(2, false, ms(20));
-        assert_eq!(l.stall_from(None), Some(ms(20)));
-        assert_eq!(l.stall_from(Some(ms(30))), Some(ms(30)));
+        assert_eq!(stall(&l, None), Some((ms(10), 0)));
+        assert_eq!(stall(&l, Some(ms(30))), Some((ms(10), 0)));
+        assert_eq!(stall(&l, Some(ms(5))), Some((ms(5), 7)));
         // Lane 0 progressed: no stall is longer than the time since.
         l.zero_progress(ms(40));
-        assert_eq!(l.stall_from(None), Some(ms(40)));
+        assert_eq!(stall(&l, None), Some((ms(40), 0)));
         // Lane 2 takes bytes again: lane 1 is left, still since lane 2's
         // progress.
         l.set_writable(2, true, ms(50));
-        assert_eq!(l.stall_from(None), Some(ms(50)));
+        assert_eq!(stall(&l, None), Some((ms(50), 0)));
         l.set_writable(1, true, ms(60));
-        assert_eq!(l.stall_from(None), None);
+        assert_eq!(stall(&l, None), None);
     }
 }

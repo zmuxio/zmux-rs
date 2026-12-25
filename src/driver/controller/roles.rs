@@ -74,7 +74,7 @@ fn primary_count(n: usize, percent: u8) -> usize {
 }
 
 /// Whether standby `x`, ranked strictly before primary `y`, takes `y`'s
-/// place now. `x` must be settled, not degraded and without a pending
+/// place once it is settled. `x` must be not degraded and without a pending
 /// retry, under every choice. An unranked `y`, a better standby status or
 /// tier, or registration order under static choice, is a standing
 /// preference; under score ranking at the same status and tier `x` must
@@ -83,7 +83,7 @@ fn promotes<K>(rk: RoleRanking, x: &RoleInput<'_, K>, y: &RoleInput<'_, K>) -> b
     let Some(xc) = x.candidate else {
         return false;
     };
-    if xc.degraded || !x.settled || xc.score.retry_at.is_some() {
+    if xc.degraded || xc.score.retry_at.is_some() {
         return false;
     }
     let Some(yc) = y.candidate else {
@@ -114,13 +114,15 @@ fn rank<'a, K>(m: &RoleInput<'a, K>) -> (bool, Option<&'a K>) {
 
 /// Evaluates the roles of one quota's members, starting from `previous`.
 /// Zero percent keeps every member primary. A held member keeps its role
-/// (standby when it never had one) and is not counted.
+/// (standby when it never had one) and is not counted. Returns also the
+/// standby members that only have to settle to become primary.
 pub(super) fn evaluate<K: Ord>(
     rk: RoleRanking,
     inputs: &[RoleInput<'_, K>],
     previous: &Applied,
-) -> Applied {
+) -> (Applied, Vec<MemberId>) {
     let mut out = Applied::new();
+    let mut unsettled = Vec::new();
     let mut members = Vec::with_capacity(inputs.len());
     for m in inputs {
         if rk.percent == 0 {
@@ -132,7 +134,7 @@ pub(super) fn evaluate<K: Ord>(
         }
     }
     if members.is_empty() {
-        return out;
+        return (out, unsettled);
     }
     // Rank: candidate order (missing last), then MemberID.
     members.sort_by(|a, b| rank(a).cmp(&rank(b)).then(a.id.cmp(&b.id)));
@@ -163,9 +165,14 @@ pub(super) fn evaluate<K: Ord>(
     // Each swap moves a primary to a strictly better rank, so this ends.
     while let Some(worst) = primary.iter().rposition(|&p| p) {
         let challenger = (0..members.len()).find(|&i| {
-            !primary[i]
-                && rank(members[i]) < rank(members[worst])
-                && promotes(rk, members[i], members[worst])
+            let x = members[i];
+            if primary[i] || rank(x) >= rank(members[worst]) || !promotes(rk, x, members[worst]) {
+                return false;
+            }
+            if !x.settled && !unsettled.contains(&x.id) {
+                unsettled.push(x.id);
+            }
+            x.settled
         });
         let Some(i) = challenger else {
             break;
@@ -174,7 +181,7 @@ pub(super) fn evaluate<K: Ord>(
         primary[worst] = false;
     }
     out.extend(members.iter().map(|m| m.id).zip(primary));
-    out
+    (out, unsettled)
 }
 
 /// Starts a new member's outbound directions standby: it joins as standby

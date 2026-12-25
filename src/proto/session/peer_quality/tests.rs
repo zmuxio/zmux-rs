@@ -548,11 +548,11 @@ fn denied_minimum_does_not_stop_ack_or_publish_a_partial_window() {
     };
     push(&mut core, 10, 10);
     let base = budget.used();
-    budget.set_limit(Some(base + TIMING_COST as u64)).unwrap();
+    budget.set_limit(Some(base + TIMING_COST as u64));
     push(&mut core, 20, 19);
     assert_eq!(budget.used(), base);
     assert!(!budget.snapshot().pressure);
-    budget.set_limit(Some(1 << 30)).unwrap();
+    budget.set_limit(Some(1 << 30));
     push(&mut core, 30, 28);
     let q = &core.peer_quality.as_ref().unwrap().received[&0].lanes[&0];
     assert_eq!(q.previous, Some(at(20)));

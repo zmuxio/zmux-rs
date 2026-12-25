@@ -26,7 +26,7 @@ pub(crate) use att::Attachment;
 pub(crate) use att::CarrierCounters;
 pub(crate) use inp::{Classified, InPipe, LaneEnd};
 pub(crate) use lanes::{LaneState, OutLane, OutLanes};
-pub(crate) use out::{BatchStart, Channel, Detection, OutPipe, QueuedCopy, splitmix};
+pub(crate) use out::{BatchStart, Channel, Detection, OutPipe, QueuedCopy, WriteStall, splitmix};
 pub(crate) use probation::History;
 pub(crate) use rate::{RateLimiter, TokenBucket};
 pub(crate) use tier_state::{RequestStatus, TierSettings, TierState};

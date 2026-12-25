@@ -9,10 +9,11 @@ use crate::proto::listener::{Classified, ListenerConfig, ListenerCore};
 use crate::proto::record::Framing;
 use crate::proto::seal::RecordMode;
 use crate::proto::seal::join::JoinHello;
-use crate::proto::session::pipes::{Estimator, INITIAL_RTT, OutPipe};
+use crate::proto::session::pipes::{Estimator, INITIAL_RTT, OutPipe, SentFrame};
 use crate::proto::session::{
-    ClaimedHello, Config, ConfirmedJoin, JoinStep, OpenedHello, PeerCarrier, PipeAuth, PipeId,
-    PipeOptions, Role, Scheduler, SessionCore, StreamKey, TransmitBuf,
+    ClaimedHello, Config, ConfirmedJoin, JoinStep, OpenedHello, PeerCarrier, PipeAuth,
+    PipeHealthReason, PipeId, PipeOptions, PipeWrite, Role, Scheduler, SessionCore, StreamKey,
+    TransmitBuf,
 };
 use crate::util::f64_of;
 
@@ -38,7 +39,7 @@ fn eta_at_the_carrier_queue_limit_stays_large() {
     );
 }
 
-fn config(policy: Scheduler) -> Config {
+pub(in crate::proto::session) fn config(policy: Scheduler) -> Config {
     let mut c = Config {
         multipath: crate::MultipathConfig {
             steady_attachments: 4,
@@ -66,7 +67,13 @@ fn config(policy: Scheduler) -> Config {
 
 /// Runs a pipe handshake on in-memory bytes: Hello through B's listener, Reply,
 /// Confirm. Records on it start after that.
-fn join(a: &mut SessionCore, b: &mut SessionCore, l: &mut ListenerCore, id: PipeId, now: Instant) {
+pub(in crate::proto::session) fn join(
+    a: &mut SessionCore,
+    b: &mut SessionCore,
+    l: &mut ListenerCore,
+    id: PipeId,
+    now: Instant,
+) {
     a.join_prepare(id, now).unwrap().expect("not deferred");
     let plan = crate::shaping::UnitPlan::default();
     let hello = a.join_hello(id, (BS, 0), &plan, now).unwrap();
@@ -241,8 +248,8 @@ fn a_joined_pipe_is_placed_as_fast_as_its_tier_for_four_round_trips() {
     let i = a.att_index(2).unwrap();
     let round = a.atts.at(i).out().unwrap().est().round;
     assert_eq!(
-        a.atts.at(i).out().unwrap().est().placed_from.get(),
-        Some(round)
+        a.atts.at(i).out().unwrap().est().placed_until.get(),
+        std::num::NonZeroU64::new(round + 4)
     );
     std::sync::Arc::make_mut(&mut a.config)
         .test_hooks
@@ -286,7 +293,7 @@ fn a_joined_pipe_is_placed_as_fast_as_its_tier_for_four_round_trips() {
     a.views_changed();
     let (att, o) = (a.atts.at(i), a.atts.at(i).out().unwrap());
     assert_eq!(a.placement_rate(att, o), 1_000_000);
-    assert_eq!(o.est().placed_from.get(), None);
+    assert_eq!(o.est().placed_until.get(), None);
 }
 
 #[test]
@@ -432,33 +439,82 @@ fn bytes_the_limiter_holds_back_do_not_wait_for_the_carrier() {
     assert!(!a.bytes_wait_for(0), "held by the limiter");
 }
 
-/// `T_suspect` includes `queue_p` on a carrier that reports no unsent count:
-/// the oldest ack-eliciting batch went out behind a batch whose write call
-/// on another lane had not returned.
+/// The stall limits count the time the pipe's own bytes take: those the next
+/// acknowledgement waits for, and those of a write call in progress.
 #[test]
-fn t_suspect_includes_the_write_calls_in_progress_ahead() {
+fn stall_limits_include_the_time_the_bytes_take() {
     let (mut a, _) = two_pipes(Scheduler::SpreadEta, Some(100_000), 0);
-    let now = Instant::now();
+    let now = a.now + 1000 * MS;
+    a.tick(now);
     let mad = a.mp().peer_mad();
     let o = a.out_mut(2).unwrap();
-    assert!(o.oldest_eliciting_batch().is_none());
-    assert_eq!(o.request_lane(), 1);
-    assert!(o.lane_attached(1, BS));
-    o.lanes_mut().unwrap().wrote_first(1, 23);
-    o.batch_sent(0, 50_000, 1, None, 0);
-    o.mp_batch_sent(0, false, None, now);
-    o.batch_sent(1, 1000, 1, Some(1000), 0);
-    o.mp_batch_sent(1, true, None, now);
+    o.est_mut().srtt = 20 * MS;
+    o.est_mut().rttvar = MS;
+    o.show_pace(16_000, 250 * MS);
+    let (pto, floor) = (o.est().pto(mad), o.detection().0);
+    assert_eq!(a.absolute_stall_limit(a.out_ref(2).unwrap()), floor);
+    let o = a.out_mut(2).unwrap();
+    o.batch_sent(0, 32_000, 1, Some(32_000), 0);
+    o.mp_batch_sent(0, true, None, now);
     let o = a.out_ref(2).unwrap();
-    assert_eq!(o.oldest_eliciting_batch().unwrap().unsent_ahead, 50_000);
-    let queue =
-        Duration::from_secs_f64(50_000.0 / f64_of(o.est().rate)).min(Duration::from_secs(1));
-    assert!(queue >= 100 * MS, "{queue:?}");
-    let pto = o.est().pto(mad);
-    let floor = o.detection().0;
-    let t_suspect = a.absolute_stall_limit(o);
-    assert_eq!(t_suspect, floor.max((pto + queue) * 2));
-    assert!(t_suspect > floor.max(pto * 2));
+    assert_eq!(a.absolute_stall_limit(o), (pto + 500 * MS) * 2);
+    assert_eq!(o.proven_cost(mad), pto + 500 * MS);
+    let suspect = |a: &SessionCore| {
+        let (due, reason) = a
+            .suspect_deadline(2, a.out_ref(2).unwrap(), true, now)
+            .unwrap();
+        (due - now, reason)
+    };
+    assert_eq!(
+        suspect(&a),
+        ((pto + 500 * MS) * 2, PipeHealthReason::AckStall)
+    );
+    // Many more bytes than shown may still take as long as before the first
+    // sample, which ranks no pipe.
+    let o = a.out_mut(2).unwrap();
+    o.show_pace(8000, MS);
+    let initial = crate::proto::session::estimator::initial_pto(mad);
+    assert_eq!(o.stall_cost(mad), initial);
+    assert_eq!(o.proven_cost(mad), pto + 4 * MS);
+    // A write call in progress has the time its bytes take.
+    o.show_pace(16_000, 250 * MS);
+    let ack = o.eliciting_end();
+    a.process_ack(2, 0, ack, Duration::ZERO, None, now);
+    a.out_mut(2).unwrap().show_pace(16_000, 250 * MS);
+    let pto = a.out_ref(2).unwrap().est().pto(mad);
+    a.pipe_write(PipeId(2), PipeWrite::started(now, 32_000), now);
+    assert_eq!(
+        suspect(&a),
+        ((pto + 500 * MS) * 2, PipeHealthReason::WriteStall)
+    );
+}
+
+/// Arriving data postpones the failure of a suspect pipe, never its
+/// suspicion, and not beyond the limit of the last pipe.
+#[test]
+fn arriving_data_postpones_a_failure() {
+    let (mut a, _) = two_pipes(Scheduler::SpreadEta, Some(100_000), 0);
+    let now = a.now + 1000 * MS;
+    a.tick(now);
+    let o = a.out_mut(2).unwrap();
+    o.batch_sent(0, 1000, 1, Some(1000), 0);
+    o.mp_batch_sent(0, true, None, now);
+    let suspected = |a: &SessionCore| a.suspect_deadline(2, a.out_ref(2).unwrap(), true, now);
+    let before = suspected(&a);
+    a.out_mut(2).unwrap().data_arrived(now + 1000 * MS);
+    assert_eq!(suspected(&a), before);
+    assert!(a.out_mut(2).unwrap().suspect(now));
+    let after = |a: &mut SessionCore, data: Duration| {
+        a.out_mut(2).unwrap().data_arrived(now + data);
+        a.failure_due(2, a.out_ref(2).unwrap(), true).unwrap() - now
+    };
+    let fail = after(&mut a, Duration::ZERO);
+    let most = after(&mut a, Duration::from_secs(3600));
+    assert!(most > fail + 1000 * MS);
+    assert_eq!(after(&mut a, 1000 * MS), fail + 1000 * MS);
+    // The last pipe has no further bound.
+    assert!(a.out_mut(0).unwrap().suspect(now));
+    assert_eq!(after(&mut a, 1000 * MS), most + 1000 * MS);
 }
 
 /// `spread-round-robin` shares bytes by chunks of `spread_chunk`, not by
@@ -515,8 +571,10 @@ fn round_robin_keeps_the_current_value_of_a_pipe_that_is_not_writable() {
     let now = a.now;
     let s = a.streams.send_mut(k).unwrap();
     s.max_data = s.offset;
-    // One chunk of credit at a time, so each write is one chunk.
+    // One chunk of credit at a time, so each write is one chunk, and time for
+    // the limiter to allow it.
     let mut write = |a: &mut SessionCore, id: u64| {
+        let now = a.now + 10 * MS;
         a.streams.send_mut(k).unwrap().max_data += chunk;
         a.schedule(k);
         a.poll_transmit(PipeId(id), now, &mut out);
@@ -798,14 +856,15 @@ fn z19_degraded_rate_recovery_and_placement() {
     est.srtt = 50 * MS;
     assert!(est.reject_inflated(12, None));
     assert_eq!(est.rate, FAST);
-    assert!(est.reject_inflated(12, Some(49 * MS)));
+    assert!(est.reject_inflated(12, Some((60 * MS, 49 * MS))));
     assert_eq!(est.rate, FAST);
     assert_eq!(place(&a), initial);
     let est = a.out_mut(0).unwrap().est_mut();
-    assert!(est.reject_inflated(12, Some(50 * MS)));
-    assert_eq!(est.rate, 12);
+    assert!(est.reject_inflated(12, Some((64 * MS, 50 * MS))));
+    // 16 KiB per delay, whatever the size of the range.
+    assert_eq!(est.rate, 256_000);
     est.srtt = 10 * MS;
-    assert!(!est.reject_inflated(6, Some(60 * MS)));
+    assert!(!est.reject_inflated(6, Some((60 * MS, 60 * MS))));
     est.rate_sample(FAST, true, now);
     est.rate_sample(1, true, now);
     assert_eq!(est.rate, FAST);
@@ -1061,7 +1120,7 @@ fn z19_zero_room_reinjection_and_control() {
     let now = a.now;
     let domain = a.write_domain().unwrap().clone();
     let used = domain.snapshot().used;
-    assert!(domain.set_limit(Some(used)));
+    domain.set_limit(Some(used));
     let mut out = TransmitBuf::default();
     a.poll_transmit(PipeId(0), now, &mut out);
     let mut lost = Vec::new();
@@ -1239,12 +1298,7 @@ fn queue_floor_only_models_explicit_refusal() {
     pipe.batch_sent(0, 1024, 1, None, 0);
     pipe.write_progress(&PipeWrite::started(now, 1024), false, false, now);
     assert_eq!(SessionCore::placement_queue(pipe), 1024);
-    pipe.write_progress(
-        &PipeWrite::returned(now, now, 0, 0, true),
-        false,
-        false,
-        now,
-    );
+    pipe.write_progress(&PipeWrite::returned(now, now, 0, true), false, false, now);
     assert_eq!(SessionCore::placement_queue(pipe), super::NOTSENT_LOWAT);
     pipe.set_unsent(50_000, now);
     assert_eq!(SessionCore::placement_queue(pipe), 51_024);
@@ -1312,7 +1366,8 @@ fn write_refusal_changes_placement_until_recovery_without_changing_tier_load() {
                 Duration::from_secs_f64(residual.excess_delay),
                 Duration::from_micros(20_000_u64.saturating_sub(visible))
             );
-            assert_eq!(core.passing_tier(key), Some(u64::from(visible > 10_000)));
+            let room = visible <= 10_000;
+            assert_eq!(core.binding_choice(key), Some(if room { 2 } else { 0 }));
             assert_eq!(core.pipe_info(id).unwrap().queued_bytes, unsent);
             assert_eq!(tiers(core), before);
         };
@@ -1320,7 +1375,7 @@ fn write_refusal_changes_placement_until_recovery_without_changing_tier_load() {
         if batch != 0 {
             core.pipe_write(id, PipeWrite::started(now, batch), now);
             check(&core, actual);
-            core.pipe_write(id, PipeWrite::returned(now, now, 0, 0, false), now);
+            core.pipe_write(id, PipeWrite::returned(now, now, 0, false), now);
         }
         if !low_water && unsent.is_none() {
             let pipe = core.out_mut(2).unwrap();
@@ -1329,22 +1384,22 @@ fn write_refusal_changes_placement_until_recovery_without_changing_tier_load() {
             check(&core, actual);
         }
         for accepted in [0, 1] {
-            core.pipe_write(id, PipeWrite::returned(now, now, 0, 0, true), now);
+            core.pipe_write(id, PipeWrite::returned(now, now, 0, true), now);
             check(&core, actual.max(32_768));
-            core.pipe_write(id, PipeWrite::returned(now, now, accepted, 0, false), now);
+            core.pipe_write(id, PipeWrite::returned(now, now, accepted, false), now);
             check(&core, actual);
         }
     }
 }
 
 #[test]
-fn affinity_bulk_cost_recovers_on_the_first_writable_report() {
+fn a_binding_avoids_a_refusing_pipe_until_the_first_writable_report() {
     use crate::proto::session::PipeWrite;
 
     let (mut core, key) = two_pipes(Scheduler::Affinity, Some(FAST), 1 << 20);
     let now = core.now;
     for (refused, preferred) in [(false, 0), (true, 2), (false, 0)] {
-        core.pipe_write(PipeId(0), PipeWrite::returned(now, now, 0, 0, refused), now);
+        core.pipe_write(PipeId(0), PipeWrite::returned(now, now, 0, refused), now);
         assert_eq!(core.binding_choice(key), Some(preferred));
     }
 }
@@ -1405,7 +1460,6 @@ fn retained_on_recovery_then_failure() {
 
 #[test]
 fn retained_on_recovery_reset_waits_for_another_pipe() {
-    use crate::proto::session::pipes::SentFrame;
     let (mut a, k) = two_pipes(Scheduler::SpreadEta, Some(FAST), 1);
     let now = a.now;
     let exclude = |a: &mut SessionCore, send| {
@@ -1445,4 +1499,84 @@ fn retained_on_recovery_reset_waits_for_another_pipe() {
     exclude(&mut a, false);
     flush(&mut a, 2);
     assert_eq!(resets(&a, 2), 1);
+}
+
+/// What a pipe's failure leaves to send again goes at the turn of its own
+/// stream, before new data of that. It needs no credit and no room in the
+/// retransmit budget, so it does not wait for a stream that does.
+#[test]
+fn lost_data_goes_at_its_streams_turn() {
+    #[derive(Debug, Clone, Copy, PartialEq)]
+    enum Short {
+        Nothing,
+        Credit,
+        Budget,
+    }
+    /// The streams' bytes written on a pipe, in order: from where to where.
+    fn transmit(a: &mut SessionCore, id: u64) -> Vec<(StreamKey, u64, u64)> {
+        let (now, before) = (a.now, a.out_ref(id).unwrap().sent());
+        let mut buf = TransmitBuf::default();
+        while a.wants_write(PipeId(id)) {
+            a.poll_transmit(PipeId(id), now, &mut buf);
+            a.pipe_written(PipeId(id), buf.stream_len(), now);
+        }
+        let mut parts: Vec<(StreamKey, u64, u64)> = Vec::new();
+        for frame in a.out_ref(id).unwrap().frames_after(before) {
+            let SentFrame::Stream { key, off, len, .. } = frame else {
+                continue;
+            };
+            match parts.last_mut() {
+                Some((last, _, end)) if *last == key && *end == off => *end += len,
+                _ => parts.push((key, off, off + len)),
+            }
+        }
+        parts
+    }
+    for (urgency, short) in [
+        (0, Short::Nothing),
+        (3, Short::Nothing),
+        (7, Short::Nothing),
+        (0, Short::Credit),
+        (0, Short::Budget),
+    ] {
+        let size = if short == Short::Budget {
+            1 << 20
+        } else {
+            4096
+        };
+        let ((mut a, bulk), _b) = setup_paths(Scheduler::Affinity, Some(1_000_000), 0, false);
+        hooks(&mut a).unpaced = true;
+        a.streams.send_flow_mut().max = 8 << 20;
+        a.streams.send_mut(bulk).unwrap().max_data = 8 << 20;
+        assert_eq!(a.write(bulk, &vec![7; size]).unwrap(), size);
+        let sent = transmit(&mut a, 0);
+        let end = a.streams.send(bulk).unwrap().offset;
+        assert_eq!(sent, [(bulk, 0, end)]);
+        let other = more_streams(&mut a, 1, 100)[0];
+        a.set_priority(other, Priority::new(urgency, true).unwrap())
+            .unwrap();
+        let now = a.now;
+        a.write_failed(PipeId(0), std::io::ErrorKind::BrokenPipe, now);
+        assert!(a.streams.send(bulk).unwrap().has_lost());
+        assert_eq!(a.write(bulk, &[7; 100]).unwrap(), 100);
+        if short == Short::Credit {
+            let flow = a.streams.send_flow_mut();
+            flow.max -= flow.room();
+        }
+        let sent = transmit(&mut a, 2);
+        let message = (other, 0, a.streams.send(other).unwrap().offset);
+        let case = format!("urgency {urgency}, short of {short:?}: {sent:?}");
+        match (short, urgency) {
+            (Short::Nothing, 7) => assert_eq!(sent, [(bulk, 0, end + 100), message], "{case}"),
+            (Short::Nothing, _) => assert_eq!(sent, [message, (bulk, 0, end + 100)], "{case}"),
+            (Short::Credit, _) => assert_eq!(sent, [(bulk, 0, end)], "{case}"),
+            (Short::Budget, _) => {
+                // As much as the reinjection hold lets go now.
+                let [(key, 0, to)] = sent[..] else {
+                    panic!("{case}");
+                };
+                assert!(key == bulk && to <= end, "{case}");
+            }
+        }
+    }
 }

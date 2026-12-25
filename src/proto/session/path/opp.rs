@@ -1,34 +1,64 @@
-//! Repairs a blocked STREAM prefix through the existing opportunistic
-//! reinjection scheduler and reliable send ranges.
+//! Opportunistic reinjection: sends the lowest unacknowledged data of a
+//! stream once more when it is late on its pipe and another one delivers it
+//! earlier.
 
 use std::cell::RefCell;
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BinaryHeap};
 use std::time::{Duration, Instant};
 
-use crate::proto::session::ledger::{Blocking, Held};
-use crate::proto::session::mpath::Mp;
+use crate::proto::session::binding::{Flying, JUDGE_EVERY};
 use crate::proto::session::output::Records;
 use crate::proto::session::pipes::{OutPipe, OutState};
+use crate::proto::session::sched::Eta;
 use crate::proto::session::stream::{Carry, SendPart};
 use crate::proto::session::tier::Gate;
 use crate::proto::session::{SessionCore, StreamKey};
 
-/// The stream directions held back by stream credit, for opportunistic
-/// reinjection, and the next place in that list.
+/// The least time by which a copy must arrive before the original does, and
+/// so the least age of what is sent again.
+pub(super) const LEAST_MARGIN: Duration = Duration::from_millis(50);
+
+/// What was sent again of each stream although the pipe that carries it
+/// still works.
 #[derive(Debug, Default)]
-pub(crate) struct CreditBlocked {
-    list: Vec<StreamKey>,
-    seq: u64,
-    // poll_timeout and wants_write both observe the same range and may
-    // tighten its deadline. Only the session owner accesses this index.
-    work: RefCell<BTreeMap<StreamKey, PrefixWork>>,
+pub(crate) struct Repairs {
     copies: BTreeMap<StreamKey, Vec<RepairCopy>>,
+    watch: RefCell<Watch>,
 }
 
+/// When to look at the streams in flight for late data, and what the last
+/// look found. Between looks no stream is examined but those in `due`.
 #[derive(Debug, Default)]
-struct PrefixWork {
-    opening: bool,
-    cap: Option<(Blocking, Instant)>,
+struct Watch {
+    /// The next look. An input that may bring a repair forward brings the
+    /// look forward ([`Repairs::look_by`]).
+    next: Option<Instant>,
+    /// Set when the last look left streams aside whose repair another input
+    /// may allow. Time is one: a silent pipe seems slower as it goes by. So
+    /// a write opportunity looks again from here on, but no timer does.
+    waiting: Option<Instant>,
+    /// More is late than `due` lists.
+    more: bool,
+    /// The late data that some pipe delivers earlier, the earliest sent
+    /// last: no more than may be on its way as copies at a time.
+    due: Vec<DueRepair>,
+    /// Scratch: the pipes as one look sees them.
+    routes: Vec<Route>,
+    /// Scratch: the pipes whose late data has no copy for this writer.
+    passed: Vec<u64>,
+    #[cfg(test)]
+    examined: u64,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+struct DueRepair {
+    sent: Instant,
+    key: StreamKey,
+    original: Original,
+    len: u64,
+    /// It is late for a pipe that could take it at the last look; else only
+    /// for one that could not then.
+    ripe: bool,
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -38,24 +68,87 @@ pub(super) struct RepairCopy {
     pub(super) end: u64,
 }
 
+/// The frame that holds the lowest unacknowledged data of a stream: its
+/// pipe, its record's position there and its stream offset.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+struct Original {
+    pipe: u64,
+    pos: u64,
+    off: u64,
+}
+
+/// When the lowest unacknowledged data of a stream is late: the earliest
+/// time found for the frame that carries it.
+#[derive(Debug, Clone, Copy)]
+pub(super) struct Late {
+    original: Original,
+    at: Instant,
+}
+
+/// The data that holds up a stream, and where and when it was sent.
+#[derive(Debug, Clone, Copy)]
+struct Blocking {
+    key: StreamKey,
+    /// The part to copy: the unacknowledged rest of the frame.
+    start: u64,
+    end: u64,
+    /// The original handoff and its frozen confirmation wait.
+    original: Original,
+    sent: Instant,
+    source_wait: Duration,
+}
+
+impl Blocking {
+    /// The range with the whole preamble, which goes in one frame.
+    fn whole(self, send: &SendPart) -> Self {
+        let start = if self.start < send.base {
+            0
+        } else {
+            self.start
+        };
+        Self { start, ..self }
+    }
+
+    /// When it is late for a pipe that is worth a copy `after` the handoff.
+    fn late_at(&self, after: Duration) -> Option<Instant> {
+        self.sent.checked_add(after.min(self.source_wait))
+    }
+}
+
 struct Opportunity {
     range: Blocking,
     penalize: bool,
 }
 
-#[derive(Default)]
-struct RepairPlan {
-    due: Option<Opportunity>,
-    next: Option<Instant>,
+/// What the choice of a repair needs of a pipe.
+#[derive(Debug)]
+struct Route {
+    id: u64,
+    eta: Eta,
+    half_trip: Duration,
+    /// By how much a copy on the pipe must arrive before the original.
+    margin: Duration,
+    /// The pipe is about to be judged by its stall.
+    suspect: bool,
+    /// Its last delivery proof, while it may be relied on.
+    proof: Option<Instant>,
+    /// The bytes it takes now. What makes it none changes from one write to
+    /// the next, and only delays a copy.
+    room: u64,
 }
 
-impl CreditBlocked {
-    pub(super) fn note_opening(&mut self, key: StreamKey) {
-        self.work.get_mut().entry(key).or_default().opening = true;
-    }
+/// The pipes that deliver a range earlier than the one that carries it.
+#[derive(Debug, Clone, Copy, Default)]
+struct Targets {
+    /// The first to deliver it of those that can take it now, and the time
+    /// from the handoff after which that is worth a copy.
+    now: Option<(u64, Duration)>,
+    /// The same time of the first of those that cannot.
+    later: Option<Duration>,
+}
 
+impl Repairs {
     pub(super) fn forget(&mut self, key: StreamKey) {
-        self.work.get_mut().remove(&key);
         self.copies.remove(&key);
     }
 
@@ -63,36 +156,76 @@ impl CreditBlocked {
         self.copies.get(&key).map_or(&[], Vec::as_slice)
     }
 
-    /// The directions listed; a stream gone since stays until the next
-    /// prune (`prune_credit_blocked`, every batch of new data), and readers
-    /// skip it.
-    pub(in crate::proto::session) fn keys(&self) -> &[StreamKey] {
-        &self.list
+    pub(super) fn heap_bytes(&self) -> usize {
+        let watch = self.watch.borrow();
+        watch.due.capacity() * size_of::<DueRepair>()
+            + watch.routes.capacity() * size_of::<Route>()
+            + watch.passed.capacity() * size_of::<u64>()
+    }
+
+    /// How many times a stream was examined for late data.
+    #[cfg(test)]
+    pub(super) fn examined(&self) -> u64 {
+        self.watch.borrow().examined
+    }
+
+    /// Looks for late data at `at`, unless a look comes earlier.
+    pub(super) fn look_by(&mut self, at: Option<Instant>) {
+        self.watch.get_mut().look_by(at);
+    }
+
+    /// Delivery proof, an estimate or a pipe changed: what waits may go now.
+    pub(in crate::proto::session) fn input_changed(&mut self, now: Instant) {
+        let watch = self.watch.get_mut();
+        if watch.waiting.is_some() {
+            watch.look_by(Some(now));
+        }
+    }
+}
+
+impl Targets {
+    // Choose the minimum ETA over destinations that can admit this exact
+    // range. The ACK detector independently chooses by PTO plus queue.
+    fn of(b: &Blocking, routes: &[Route]) -> Self {
+        let mut found = Self::default();
+        let from = b.original.pipe;
+        let Some(source) = routes.iter().find(|r| r.id == from && !r.suspect) else {
+            return found;
+        };
+        let len = b.end - b.start;
+        let source_arrival = source.eta.of(len) + source.half_trip.as_secs_f64();
+        let (mut first, mut blocked) = (f64::INFINITY, f64::INFINITY);
+        for r in routes {
+            if r.id == from || r.suspect || r.proof.is_none_or(|proof| proof <= b.sent) {
+                continue;
+            }
+            let eta = r.eta.of(len);
+            if eta + r.margin.as_secs_f64() >= source_arrival {
+                continue;
+            }
+            let Ok(after) = Duration::try_from_secs_f64(eta) else {
+                continue;
+            };
+            let after = after.saturating_add(r.margin);
+            if r.room < len {
+                if eta < blocked {
+                    (blocked, found.later) = (eta, Some(after));
+                }
+            } else if eta < first || eta <= first && found.now.is_some_and(|(id, _)| r.id < id) {
+                (first, found.now) = (eta, Some((r.id, after)));
+            }
+        }
+        found
+    }
+}
+
+impl Watch {
+    fn look_by(&mut self, at: Option<Instant>) {
+        self.next = self.next.into_iter().chain(at).min();
     }
 }
 
 impl SessionCore {
-    fn connection_credit_blocked(&self) -> bool {
-        self.streams.send_flow().used >= self.streams.send_flow().max
-            && !self.streams.queue().is_empty()
-    }
-
-    /// What a direction listed as held back by stream credit contributes
-    /// to the ledger: its place in the list, whether stream credit holds
-    /// it back now, and then its blocking data.
-    pub(in crate::proto::session) fn held_of(
-        &self,
-        key: StreamKey,
-        send: &SendPart,
-    ) -> Option<Held> {
-        let seq = send.mp.as_deref()?.listed?;
-        let blocked = send.held_back();
-        Some(Held {
-            seq,
-            blocking: blocked.then(|| self.stream_blocking(key, send)).flatten(),
-        })
-    }
-
     /// The lowest unacknowledged range of the first transmission.
     /// A partial repair continues in that same frame, while an already
     /// copied frame awaits ACK or ordinary reinjection.
@@ -107,7 +240,7 @@ impl SessionCore {
             return None;
         }
         let mut b = self.blocking_at(o, c, key, send, lowest)?;
-        let start = b.start.max(send.mp().opportunistic_to);
+        let start = send.mp().repeated.contiguous_end(b.start);
         // A proactive copy may already own the range in the shared budget.
         let (first, end) = send.mp().copied.gaps(start.min(b.end), b.end).next()?;
         if first != start || (start < send.base && end < send.base.min(b.end)) {
@@ -128,7 +261,6 @@ impl SessionCore {
         send: &SendPart,
         x: u64,
     ) -> Option<Blocking> {
-        let (pipe, frame_end) = (c.pipe, c.end);
         let batch = o.batch_reaching(c.pos)?;
         // The part ends at the next acknowledged byte, and never goes past
         // the Reliable Size of a reset: the peer does not need what a reset
@@ -142,7 +274,7 @@ impl SessionCore {
             .acked
             .iter()
             .find(|&(s, _)| s > x)
-            .map_or(frame_end, |(s, _)| s.min(frame_end))
+            .map_or(c.end, |(s, _)| s.min(c.end))
             .min(send.offset)
             .min(reliable)
             .min(x.saturating_add(
@@ -155,166 +287,241 @@ impl SessionCore {
             key,
             start: x,
             end,
-            pipe,
+            original: Original {
+                pipe: c.pipe,
+                pos: c.pos,
+                off: c.off,
+            },
             sent: batch.time,
             source_wait: batch
                 .confirmation?
                 .after(end - if x < send.base { 0 } else { x }),
-            original: (c.pos, c.off),
         })
     }
 
-    // Choose the minimum ETA over destinations that can admit this exact
-    // range. The ACK detector independently chooses by PTO plus queue.
-    fn opp_target(&self, b: &Blocking, gate: Gate, now: Instant) -> Option<(u64, Duration)> {
-        let source = self.att(b.pipe)?;
-        let out = source.out()?;
+    /// Reads what the choice of a repair needs of each pipe.
+    fn read_routes(&self, gate: Option<Gate>, now: Instant, routes: &mut Vec<Route>) {
         let inbound_live = self.atts.any_in_live();
-        if self
-            .suspect_deadline(b.pipe, out, inbound_live, now)
-            .is_some_and(|(due, _)| due <= now)
-        {
-            return None;
-        }
-        let len = b.end - b.start;
-        let source_arrival = self.eta(source, out, len) + (out.est().srtt / 2).as_secs_f64();
         let mad = self.mp().peer_mad();
-        self.atts
-            .iter()
-            .filter(|a| a.id() != b.pipe && gate.admits(a))
-            .filter_map(|a| {
-                let o = a.out()?;
-                let (proof, _) = self.delivery_reference(a, inbound_live, now)?;
-                if proof <= b.sent
-                    || !o.open()
-                    || !o.write_idle()
-                    || o.limiter_held()
-                    || self.reinject_room(a.id()) < len
-                    || self.shape_held(a.id())
-                    || self.shape_delayed(a.id())
-                    || self
-                        .suspect_deadline(a.id(), o, inbound_live, now)
-                        .is_some_and(|(due, _)| due <= now)
+        routes.clear();
+        routes.extend(self.atts.iter().filter_map(|a| {
+            let (id, o) = (a.id(), a.out()?);
+            let half_trip = o.est().srtt / 2;
+            Some(Route {
+                id,
+                eta: self.eta_inputs(a, o),
+                half_trip,
+                margin: LEAST_MARGIN.max(half_trip + mad),
+                suspect: self
+                    .suspect_deadline(id, o, inbound_live, now)
+                    .is_some_and(|(due, _)| due <= now),
+                proof: self
+                    .delivery_reference(a, inbound_live, now)
+                    .map(|(proof, _)| proof),
+                room: if gate.is_some_and(|gate| gate.admits(a))
+                    && o.open()
+                    && o.write_idle()
+                    && !o.limiter_held()
+                    && !self.shape_held(id)
+                    && !self.shape_delayed(id)
                 {
-                    return None;
+                    self.reinject_room(id)
+                } else {
+                    0
+                },
+            })
+        }));
+    }
+
+    /// Whether credit keeps the sender from new data of the stream.
+    fn credit_keeps_back(&self, send: &SendPart) -> bool {
+        (send.preamble_left > 0 || !send.buf.is_empty())
+            && (send.offset >= send.max_data || self.streams.send_flow().exhausted())
+    }
+
+    /// Late data starts no earlier than this long after its handoff.
+    fn least_age(b: &Blocking) -> Duration {
+        LEAST_MARGIN.min(b.source_wait)
+    }
+
+    /// Looks at every stream in flight once the time for it has come: notes
+    /// what is late, and when to look next.
+    fn look_for_late(&self, watch: &mut Watch, now: Instant) {
+        if watch.next.is_none_or(|at| now < at) {
+            return;
+        }
+        (watch.next, watch.waiting, watch.more) = (None, None, false);
+        let again = now.checked_add(JUDGE_EVERY);
+        let mut found = std::mem::take(&mut watch.due);
+        found.clear();
+        let mut found = BinaryHeap::from(found);
+        let Some(mp) = self.mp.as_deref().filter(|_| self.atts.len() > 1) else {
+            watch.due = found.into_vec();
+            return;
+        };
+        watch.routes.clear();
+        let bound = self.copy_bound();
+        let mut bytes = 0;
+        for Flying { key, late } in mp.bindings().flying() {
+            let Some(send) = self.streams.send(*key) else {
+                continue;
+            };
+            if send.mp().carried.is_empty() {
+                continue;
+            }
+            #[cfg(test)]
+            {
+                watch.examined += 1;
+            }
+            let Some(b) = self.stream_blocking(*key, send) else {
+                late.set(None);
+                watch.waiting = again;
+                continue;
+            };
+            // Split writes share the time of the original frame.
+            let prior = late.get().filter(|l| l.original == b.original);
+            let prior = prior.map(|l| l.at);
+            let least = b.sent + Self::least_age(&b);
+            if prior.unwrap_or(least).min(least) > now {
+                watch.look_by(Some(least));
+                continue;
+            }
+            let b = b.whole(send);
+            if watch.routes.is_empty() {
+                self.read_routes(self.gate(), now, &mut watch.routes);
+            }
+            let targets = Targets::of(&b, &watch.routes);
+            let time = |after| b.late_at(after);
+            let at = prior
+                .into_iter()
+                .chain(targets.now.and_then(|(_, after)| time(after)))
+                .min();
+            late.set(at.map(|at| Late {
+                original: b.original,
+                at,
+            }));
+            let ripe = at.is_some_and(|at| at <= now);
+            let at = at.into_iter().chain(targets.later.and_then(time)).min();
+            let len = b.end - b.start;
+            if let Some(at) = at.filter(|&at| at > now) {
+                watch.look_by(Some(at));
+                watch.waiting = again;
+            } else if targets.now.is_none() && targets.later.is_none() || len > bound {
+                watch.waiting = again;
+            } else {
+                bytes += len;
+                found.push(DueRepair {
+                    sent: b.sent,
+                    key: *key,
+                    original: b.original,
+                    len,
+                    ripe,
+                });
+                while let Some(newest) = found.peek().map(|d| d.len)
+                    && bytes - newest >= bound
+                {
+                    bytes -= newest;
+                    watch.more = true;
+                    found.pop();
                 }
-                let eta = self.eta(a, o, len);
-                let margin = Duration::from_millis(50).max(o.est().srtt / 2 + mad);
-                (eta + margin.as_secs_f64() < source_arrival).then_some((eta, a.id(), margin))
-            })
-            .min_by(|a, b| a.0.total_cmp(&b.0).then(a.1.cmp(&b.1)))
-            .and_then(|(eta, id, margin)| {
-                Some((
-                    id,
-                    Duration::try_from_secs_f64(eta)
-                        .ok()?
-                        .saturating_add(margin),
-                ))
-            })
+            }
+        }
+        watch.due = found.into_sorted_vec();
+        watch.due.reverse();
     }
 
-    fn opening_unacked(send: &SendPart) -> bool {
-        let lowest = send.first_unacked(0);
-        send.mp()
-            .carried
-            .front()
-            .is_some_and(|head| head.off == 0 && lowest < head.end.min(send.owed_end()))
-    }
-
-    fn repair_plan(
+    /// What to send again on pipe `writer` now. Of the late data of each
+    /// pipe only the earliest sent is tried: what `writer` cannot do for
+    /// that, it cannot for the rest.
+    fn due_repair(
         &self,
         now: Instant,
         gate: impl FnOnce() -> Option<Gate>,
-        writer: Option<u64>,
-    ) -> RepairPlan {
-        let mut result = RepairPlan::default();
-        let Some(mp) = self.mp.as_deref().filter(|_| self.atts.len() > 1) else {
-            return result;
-        };
-        let connection_blocked = self.connection_credit_blocked();
-        let mut work = mp.blocked().work.borrow_mut();
-        if work.is_empty() && !connection_blocked && mp.blocked().keys().is_empty() {
-            return result;
+        writer: u64,
+    ) -> Option<Opportunity> {
+        let watch = &mut *self.mp.as_deref()?.repairs().watch.borrow_mut();
+        if watch.waiting.is_some_and(|at| at <= now) {
+            watch.look_by(Some(now));
         }
-        let ledger = self.ledger();
-        if connection_blocked {
-            for key in self.streams.keys() {
-                if self
-                    .streams
-                    .send(key)
-                    .is_some_and(|send| send.first_unacked(0) < send.offset)
-                {
-                    work.entry(key).or_default();
+        self.look_for_late(watch, now);
+        if watch.due.is_empty() {
+            return None;
+        }
+        let outstanding = self.ledger().map_or(0, |l| l.copies());
+        let budget = self.copy_bound().saturating_sub(outstanding);
+        if budget == 0 {
+            return None;
+        }
+        self.read_routes(gate(), now, &mut watch.routes);
+        watch.passed.clear();
+        watch.passed.push(writer);
+        let mut i = watch.due.len();
+        while i > 0 {
+            i -= 1;
+            let due = watch.due[i];
+            if watch.passed.contains(&due.original.pipe) {
+                continue;
+            }
+            #[cfg(test)]
+            {
+                watch.examined += 1;
+            }
+            let b = self.streams.send(due.key).and_then(|send| {
+                let b = self.stream_blocking(due.key, send)?;
+                (b.original == due.original).then(|| (b.whole(send), send))
+            });
+            let targets = b.map(|(b, _)| Targets::of(&b, &watch.routes));
+            let (Some((b, send)), Some(targets)) = (b, targets) else {
+                watch.due.remove(i);
+                watch.waiting = now.checked_add(JUDGE_EVERY);
+                continue;
+            };
+            match targets.now {
+                Some((_, after)) if !due.ripe && b.late_at(after).is_some_and(|at| at > now) => {
+                    watch.due.remove(i);
+                    watch.look_by(b.late_at(after));
                 }
-            }
-        } else if let Some(ledger) = ledger.as_ref() {
-            for b in ledger.blocking() {
-                work.entry(b.key).or_default();
-            }
-        }
-        if work.is_empty() {
-            return result;
-        }
-        let budget = self
-            .copy_bound()
-            .saturating_sub(ledger.map_or(0, |l| l.copies()));
-        let gate = gate();
-        work.retain(|&key, item| {
-            let Some(send) = self.streams.send(key) else {
-                return false;
-            };
-            item.opening &= Self::opening_unacked(send);
-            let blocked_credit =
-                connection_blocked || (send.mp().listed.is_some() && send.held_back());
-            let Some(b) = self.stream_blocking(key, send) else {
-                item.cap = None;
-                return item.opening;
-            };
-            if !blocked_credit && !item.opening {
-                return item.cap.is_some();
-            }
-            let start = if b.start < send.base { 0 } else { b.start };
-            // Split writes share the cap of the original frame.
-            let prior = item
-                .cap
-                .filter(|(old, _)| old.pipe == b.pipe && old.original == b.original)
-                .map(|(_, due)| due);
-            let target = gate.and_then(|gate| self.opp_target(&Blocking { start, ..b }, gate, now));
-            let cap = target.and_then(|(_, after)| b.sent.checked_add(after.min(b.source_wait)));
-            let due = prior.into_iter().chain(cap).min();
-            item.cap = due.map(|t| (b, t));
-            if let Some(due) = due {
-                if due > now {
-                    result.next = Some(result.next.map_or(due, |t: Instant| t.min(due)));
-                } else if let Some((target, _)) = target
-                    && writer == Some(target)
-                    && b.end - start <= budget
-                    && result
-                        .due
-                        .as_ref()
-                        .is_none_or(|copy| (b.sent, b.key) < (copy.range.sent, copy.range.key))
-                {
-                    result.due = Some(Opportunity {
-                        range: Blocking { start, ..b },
-                        penalize: blocked_credit,
+                Some((target, _)) if target == writer && b.end - b.start <= budget => {
+                    return Some(Opportunity {
+                        range: b,
+                        penalize: self.credit_keeps_back(send),
                     });
                 }
+                None if targets.later.is_none() => {
+                    watch.due.remove(i);
+                    watch.waiting = now.checked_add(JUDGE_EVERY);
+                }
+                _ => watch.passed.push(due.original.pipe),
             }
-            true
-        });
-        result
+        }
+        if watch.due.is_empty() && watch.more {
+            watch.look_by(Some(now));
+        }
+        None
     }
 
     pub(in crate::proto::session) fn opp_due(&self, writer: u64, now: Instant) -> bool {
-        self.repair_plan(now, || self.gate(), Some(writer))
-            .due
-            .is_some()
+        self.due_repair(now, || self.gate(), writer).is_some()
     }
 
-    /// Only a future deadline wakes the timer. Past-due work waits for an
+    /// Only a future look wakes the timer. Past-due work waits for an
     /// input that changes delivery proof or scheduler admission.
     pub(in crate::proto::session) fn opp_deadline(&self) -> Option<Instant> {
-        self.repair_plan(self.now, || self.gate(), None).next
+        let watch = &mut *self.mp.as_deref()?.repairs().watch.borrow_mut();
+        self.look_for_late(watch, self.now);
+        watch.next.filter(|&at| at > self.now)
+    }
+
+    /// Bytes of `key` were acknowledged: what holds it up now may be late
+    /// before the next look.
+    pub(super) fn head_moved(&mut self, key: StreamKey) {
+        let at = self
+            .streams
+            .send(key)
+            .filter(|send| !send.mp().carried.is_empty())
+            .and_then(|send| self.stream_blocking(key, send))
+            .map(|b| b.sent + Self::least_age(&b));
+        self.mp_mut().repairs_mut().look_by(at);
     }
 
     pub(in crate::proto::session) fn write_opportunistic(
@@ -327,7 +534,7 @@ impl SessionCore {
         if self.tx_lane != 0 {
             return true;
         }
-        let Some(copy) = self.repair_plan(now, || gate, Some(id)).due else {
+        let Some(copy) = self.due_repair(now, || gate, id) else {
             return true;
         };
         let b = copy.range;
@@ -337,53 +544,48 @@ impl SessionCore {
         if n == 0 {
             return true;
         }
-        let end = b.start + n;
         if let Some(send) = self.streams.send_mut(b.key) {
-            send.mp_mut().opportunistic_to = end;
-            send.mp_mut().copy(b.start, end);
+            send.mp_mut().copy(b.start, b.start + n);
         }
-        self.mp_mut()
-            .blocked_mut()
-            .copies
-            .entry(b.key)
-            .or_default()
-            .push(RepairCopy {
+        self.repair_sent(id, b.key, b.start, n);
+        if copy.penalize {
+            self.penalize(b.original.pipe);
+        }
+        true
+    }
+
+    /// `n` bytes of `key` from `start` went on pipe `id` although the pipe
+    /// that carries them still works: should that fail meanwhile, they are
+    /// not sent a third time.
+    pub(super) fn repair_sent(&mut self, id: u64, key: StreamKey, start: u64, n: u64) {
+        if n == 0 {
+            return;
+        }
+        let end = start + n;
+        let mp = self.mp_mut();
+        let copies = mp.repairs_mut().copies.entry(key).or_default();
+        match copies.last_mut() {
+            Some(last) if last.target == id && last.end == start => last.end = end,
+            _ => copies.push(RepairCopy {
                 target: id,
-                start: b.start,
+                start,
                 end,
-            });
-        self.mp_mut().counters.bytes_opportunistic += n;
+            }),
+        }
+        mp.counters.bytes_opportunistic += n;
+        mp.counters.bytes_reinjected += n;
         if let Some(o) = self.out_mut(id) {
             o.opportunistic(n);
         }
-        if copy.penalize {
-            self.penalize(b.pipe);
-        }
-        true
     }
 
     /// Acknowledgement on any transmission releases the corresponding
     /// repair reservation through the stream's normal copy accounting.
     pub(super) fn acknowledge_repair(&mut self, key: StreamKey) {
-        let send = self.streams.send(key);
-        if let Some(work) = self
-            .mp
-            .as_deref_mut()
-            .map(|mp| mp.blocked_mut().work.get_mut())
-            && let Some(item) = work.get_mut(&key)
-        {
-            item.opening &= send.is_some_and(Self::opening_unacked);
-            item.cap = item.cap.filter(|(b, _)| {
-                send.is_some_and(|send| send.first_unacked(b.start) < b.end.min(send.owed_end()))
-            });
-            if !item.opening && item.cap.is_none() {
-                work.remove(&key);
-            }
-        }
         if let Some(copies) = self
             .mp
             .as_deref_mut()
-            .and_then(|mp| mp.blocked_mut().copies.get_mut(&key))
+            .and_then(|mp| mp.repairs_mut().copies.get_mut(&key))
         {
             copies.retain(|c| {
                 self.streams
@@ -391,7 +593,7 @@ impl SessionCore {
                     .is_some_and(|send| send.first_unacked(c.start) < c.end.min(send.owed_end()))
             });
             if copies.is_empty() {
-                self.mp_mut().blocked_mut().copies.remove(&key);
+                self.mp_mut().repairs_mut().copies.remove(&key);
             }
         }
     }
@@ -402,7 +604,7 @@ impl SessionCore {
         let Some(mp) = self.mp.as_deref_mut() else {
             return;
         };
-        mp.blocked_mut().copies.retain(|&key, copies| {
+        mp.repairs_mut().copies.retain(|&key, copies| {
             copies.retain(|copy| {
                 if copy.target != id {
                     return true;
@@ -419,90 +621,17 @@ impl SessionCore {
     /// The opportunistic-reinjection penalty, once per episode: the
     /// pipe's rate samples are discarded and its rate halved, and it
     /// takes no new stream data until everything sent on it so far is
-    /// acknowledged. Each direction bound to it moves off, and its stream data
-    /// on the pipe not yet acknowledged is re-sent once, for the new binding:
-    /// on a later penalty only what is still unacknowledged then and was not
-    /// re-sent before. The penalty is the only trigger, and the copies are
-    /// bounded by what the pipe has in flight.
+    /// acknowledged. Directions may now have reason to leave it.
     fn penalize(&mut self, id: u64) {
         let Some(first) = self.out_mut(id).and_then(OutPipe::penalize) else {
             return;
         };
-        self.resend_on_penalty(id);
+        self.leave_soon();
         self.advance_pick_generation();
         self.check_standby_takeover();
         if first {
             self.mp_mut().counters.penalties += 1;
         }
         self.quality_sample(id, self.now);
-    }
-
-    /// Re-sends the unacknowledged stream data on pipe `id` of the directions
-    /// bound to it, which its penalty moves off.
-    fn resend_on_penalty(&mut self, id: u64) {
-        let mut bound: Vec<StreamKey> = self
-            .streams
-            .keys()
-            .filter(|&k| {
-                self.streams
-                    .send(k)
-                    .and_then(|s| s.mp().bound)
-                    .is_some_and(|b| b.pipe == id)
-            })
-            .collect();
-        if bound.is_empty() {
-            return;
-        }
-        bound.sort_unstable();
-        let mut frames = Vec::new();
-        if let Some(o) = self.out_mut(id) {
-            o.take_penalty_resend(|k| bound.binary_search(&k).is_ok(), &mut frames);
-        }
-        let now = self.now;
-        for f in frames.drain(..) {
-            self.reinject_frame(f, now);
-        }
-        self.subtract_live(Some(id), &mut frames);
-    }
-
-    /// Records a stream direction that stream credit, or a binding that waits on
-    /// another pipe, holds back.
-    pub(in crate::proto::session) fn note_credit_blocked(&mut self, key: StreamKey) {
-        let Some(blocked) = self.mp.as_deref_mut().map(Mp::blocked_mut) else {
-            return;
-        };
-        let seq = blocked.seq;
-        let Some(send) = self.streams.send_mut(key) else {
-            return;
-        };
-        if send.held_back() && send.mp().listed.is_none() {
-            send.mp_mut().listed = Some(seq);
-            blocked.seq += 1;
-            blocked.list.push(key);
-        }
-    }
-
-    /// Forgets stream directions no longer held back.
-    pub(in crate::proto::session) fn prune_credit_blocked(&mut self) {
-        let Some(mut list) = self
-            .mp
-            .as_deref_mut()
-            .map(|m| std::mem::take(&mut m.blocked_mut().list))
-        else {
-            return;
-        };
-        list.retain(|&k| {
-            let Some(send) = self.streams.send(k) else {
-                return false;
-            };
-            if send.held_back() {
-                return true;
-            }
-            if let Some(send) = self.streams.send_mut(k) {
-                send.mp_mut().listed = None;
-            }
-            false
-        });
-        self.mp_mut().blocked_mut().list = list;
     }
 }

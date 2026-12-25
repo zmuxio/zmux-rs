@@ -16,7 +16,8 @@ pub const DEFAULT_MAX_REDIRECTS: usize = 5;
 /// from a secure scheme to an insecure one, one that would change a
 /// `POST` into a `GET`, with credentials in the location, past the bound,
 /// or without a valid `Location`. A dial fails with an [`io::Error`] of
-/// kind [`io::ErrorKind::ConnectionRefused`] that carries it.
+/// kind [`io::ErrorKind::ConnectionRefused`] that carries it: the source of
+/// the [`CarrierError`](crate::CarrierError) made from that error.
 #[derive(Debug, Clone, PartialEq, Eq)]
 #[non_exhaustive]
 pub struct RedirectError {

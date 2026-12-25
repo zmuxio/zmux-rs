@@ -16,7 +16,7 @@
   },
   "sha256": {
     "assets/registry.json": "31c902666acc372b27798d45ba8e8d99018f4de870f70793c160a983a0429d6e",
-    "fixtures/profiles.json": "a460bdf62e7ef00b98a81c4ee5ed4484e87dda188210b57efe10651029bca811",
+    "fixtures/profiles.json": "d5d5d327b0cdba1f97d053a9102efbf2dce3db8d3a8b726bad311b0faf426972",
     "fixtures/wire/valid.ndjson": "8a36e8fd20de1a53965cff898652166ab319fb1c164e7b961cde9dcd60e3b3be",
     "fixtures/wire/invalid.ndjson": "7056573b3a86b33624839a491bb7df22fda1061c3b10cd96b3ee6ecfea7efbb2",
     "fixtures/traces/index.json": "f4b1ed0008a40fb318d8d241ce44cc231fc29e464323c6f9de3b93fa1b59bf27",

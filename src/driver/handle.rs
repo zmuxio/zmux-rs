@@ -15,7 +15,7 @@
 //! threads), the tokio driver's write-through and read-through fast paths
 //! (`super::through`), and how a carrier is attached.
 
-use crate::proto::memory::WritePlan;
+use crate::proto::memory::{Funds, OwnUse, WritePlan};
 use std::collections::VecDeque;
 use std::future::Future;
 use std::pin::Pin;
@@ -44,13 +44,13 @@ use crate::proto::frame::{Dir, Priority};
 use crate::proto::limit::{self, DatagramLimiter};
 use crate::proto::meter::Meter;
 use crate::proto::record::Framing;
-use crate::proto::session::TraceRecord;
 use crate::proto::session::{
     self as core, CapacityFloor, Config, CoreEvent, DatagramError, LaneId, OpenError, PipeError,
     PipeHalf, PipeId, PipeOptions, PipeStats, Preamble, QualityBand, ReceivedDatagram, Role,
     Scheduler, SendOutcomeKind, SessionError, SessionStats, State as CoreState, StreamError,
     StreamKey, StreamStats,
 };
+use crate::proto::session::{CarrierError, TraceRecord};
 use crate::proto::session::{DirectionState, InboundState, LogLevel, Logger, OutboundState};
 #[cfg(feature = "tokio")]
 use crate::proto::session::{Piece, PieceCursor, TransmitBuf};
@@ -276,16 +276,24 @@ pub(crate) struct BootstrapShape {
     pub(crate) outbound: Option<Framing>,
 }
 
+/// What the peer knows of a session before its core exists.
+pub(crate) enum Promise<'a> {
+    None,
+    /// Its parameters go out now, before the carrier is known to start it.
+    Offer(&'a mut crate::proto::memory::OfferShare),
+    /// It was sent the parameters.
+    Made(&'a mut core::Offer),
+}
+
 /// The core of a session on a bootstrap carrier, with the carrier attached
 /// and before any I/O: everything its parameters announce is fixed here.
-/// With an `offer`, they are the parameters the peer was sent.
 pub(crate) fn bootstrap_core(
     config: Arc<Config>,
     (role, transport): (Role, Option<Role>),
     locator: Option<&[u8]>,
     carrier: &BootstrapShape,
     listener_budget: Option<Arc<crate::proto::memory::Ledger>>,
-    mut offer: Option<&mut core::Offer>,
+    promise: Promise<'_>,
     now: Instant,
 ) -> Result<core::SessionCore, ConnectError> {
     if carrier.first_mode.is_none() && config.multipath.pipe_auth.exporter && !carrier.exporter {
@@ -296,6 +304,11 @@ pub(crate) fn bootstrap_core(
     }
     check_pipe_record_limit(carrier.max_record).map_err(ConnectError::InvalidConfig)?;
     let carrier_memory = carrier.memory.ok_or(ConnectError::MemoryBudget)?;
+    let (share, mut offer) = match promise {
+        Promise::None => (None, None),
+        Promise::Offer(share) => (Some(share), None),
+        Promise::Made(offer) => (None, Some(offer)),
+    };
     let mut core = match &mut offer {
         Some(offer) => core::SessionCore::resume_offer(config, offer, now)?,
         None => core::SessionCore::new_in(
@@ -305,6 +318,7 @@ pub(crate) fn bootstrap_core(
             now,
             listener_budget,
             carrier_memory,
+            share,
         )?,
     };
     if let Some(l) = locator {
@@ -945,7 +959,7 @@ impl<D: Driver> State<D> {
             slot,
             w,
         );
-        if let Some((epoch, need)) = self.core.take_write_dependency(key)
+        if let Some((epoch, need, source)) = self.core.take_write_dependency(key)
             && let Some(domain) = self.core.write_domain()
         {
             if domain.watch(
@@ -954,6 +968,11 @@ impl<D: Driver> State<D> {
                 &mut request,
                 w,
                 interest == WriteInterest::Observer,
+                match (source, interest) {
+                    (Funds::Shared, _) => OwnUse::None,
+                    (Funds::Own, WriteInterest::Observer) => OwnUse::Watch,
+                    (Funds::Own, _) => OwnUse::Claim,
+                },
             ) {
                 self.wakes.push(w.clone());
             }
@@ -1871,18 +1890,23 @@ impl<D: Driver> Shared<D> {
         }
     }
 
+    /// The host's limiter, if received datagrams wait for its decision.
+    pub(crate) fn due_limiter(&self, st: &State<D>) -> Option<&dyn limit::Limiter> {
+        self.datagram_limiter
+            .receive
+            .as_deref()
+            .filter(|_| st.core.has_received_datagrams())
+    }
+
     /// After input: the received datagrams the core holds for the receive
     /// limiter pass it here, outside the lock, and go
     /// back to the core with the verdicts. Takes the lock of the critical
     /// section that received them; returns the core locked again, and
     /// whether it was unlocked meanwhile.
     pub(crate) fn police_datagrams<'a>(&'a self, mut locked: Lock<'a, D>) -> (Lock<'a, D>, bool) {
-        let Some(limiter) = self.datagram_limiter.receive.as_deref() else {
+        let Some(limiter) = self.due_limiter(&locked) else {
             return (locked, false);
         };
-        if !locked.core.has_received_datagrams() {
-            return (locked, false);
-        }
         let mut batch = std::mem::take(&mut locked.datagram_batch);
         locked.core.take_received_datagrams(&mut batch);
         drop(locked);
@@ -2658,8 +2682,8 @@ pub enum JoinError {
     Cancelled,
     /// The listener stopped.
     ListenerClosed,
-    /// The joining carrier ended.
-    PipeGone,
+    /// The joining carrier ended, with its error when it failed.
+    PipeGone(Option<CarrierError>),
     /// The pipe was aborted locally before peer attachment.
     PipeAborted,
     /// A handshake or carrier validation failed.
@@ -2672,7 +2696,7 @@ impl JoinError {
     /// Whether the carrier disappeared before confirmation, including local abort.
     #[must_use]
     pub const fn is_gone(&self) -> bool {
-        matches!(self, Self::PipeGone | Self::PipeAborted)
+        matches!(self, Self::PipeGone(_) | Self::PipeAborted)
     }
 }
 
@@ -2686,12 +2710,12 @@ impl From<PipeError> for JoinError {
             PipeError::Failed(crate::PipeFailure::JoinRefused) | PipeError::Deferred => {
                 Self::Refused
             }
-            PipeError::Failed(crate::PipeFailure::Carrier(std::io::ErrorKind::InvalidData)) => {
-                Self::Handshake(e)
+            PipeError::Failed(crate::PipeFailure::Carrier(carrier))
+                if carrier.kind() != std::io::ErrorKind::InvalidData =>
+            {
+                Self::PipeGone(Some(carrier))
             }
-            PipeError::Failed(crate::PipeFailure::Carrier(_)) | PipeError::UnknownPipe => {
-                Self::PipeGone
-            }
+            PipeError::UnknownPipe => Self::PipeGone(None),
             PipeError::Failed(crate::PipeFailure::Aborted) => Self::PipeAborted,
             PipeError::SessionLost(e) => Self::SessionLost(e),
             e => Self::Handshake(e),
@@ -2935,7 +2959,7 @@ impl<D: Driver> Session<D> {
                 let Some(domain) = st.core.write_domain() else {
                     return a;
                 };
-                if !domain.watch(epoch, need, &mut request, w, false) {
+                if !domain.watch(epoch, need, &mut request, w, false, OwnUse::None) {
                     return Attempt::Blocked;
                 }
             },
@@ -4459,7 +4483,8 @@ async fn wait_packet<D: Driver, T>(
                 if let (Some(domain), Some(epoch)) = (st.core.write_domain(), epoch)
                     && !st.core.impossible_grant(need)
                 {
-                    retry = domain.watch(epoch, need, &mut subscription, waker, false);
+                    retry =
+                        domain.watch(epoch, need, &mut subscription, waker, false, OwnUse::None);
                     return None;
                 }
                 st.core.packet_refused();
@@ -5082,10 +5107,22 @@ impl<D: Driver> SendStream<D> {
                             } else {
                                 let domain =
                                     st.core.write_domain().ok_or(crate::ReserveError::Closed)?;
-                                let need = storage.plan.need;
-                                if domain.watch(epoch.unwrap(), need, &mut subscription, w, false) {
+                                let WritePlan { need, source, .. } = storage.plan;
+                                let own = match source {
+                                    Funds::Shared => OwnUse::None,
+                                    Funds::Own => OwnUse::Claim,
+                                };
+                                if domain.watch(
+                                    epoch.unwrap(),
+                                    need,
+                                    &mut subscription,
+                                    w,
+                                    false,
+                                    own,
+                                ) {
                                     continue;
                                 }
+                                st.core.await_credit(self.key, source);
                             }
                             st.wait_stream(List::Writer(self.key), t, w);
                             if let Some(request) = subscription {
@@ -5433,7 +5470,7 @@ impl<D: Driver> SendStream<D> {
                 }
                 st.wait_stream(List::Writable(self.key), t, w);
                 let domain = st.core.write_domain().ok_or(DatagramError::ClosedStream)?;
-                if domain.watch(epoch.unwrap(), need, &mut request, w, false) {
+                if domain.watch(epoch.unwrap(), need, &mut request, w, false, OwnUse::None) {
                     st.wakes.push(w.clone());
                 }
                 st.waiters
@@ -5994,12 +6031,19 @@ impl<D: Driver> RecvStream<D> {
         Ok(())
     }
 
+    /// A copy when `copy` and the session lends no more views.
     fn chunk_step(
         core: &mut core::SessionCore,
         key: StreamKey,
         max: usize,
+        copy: bool,
     ) -> Option<Result<Option<crate::Chunk>, StreamError>> {
-        match core.read_chunk(key, max) {
+        let read = if copy {
+            core.read_chunk_or_copy(key, max)
+        } else {
+            core.read_chunk(key, max)
+        };
+        match read {
             Ok(None) => None,
             Ok(Some((b, true))) if b.is_empty() => Some(Ok(None)),
             Ok(Some((b, _))) => Some(Ok(Some(b))),
@@ -6025,7 +6069,7 @@ impl<D: Driver> RecvStream<D> {
         &self,
         max: usize,
     ) -> impl Future<Output = Result<Option<crate::Chunk>, StreamError>> + '_ {
-        self.read_wait(move |core, key| Self::chunk_step(core, key, max))
+        self.read_wait(move |core, key| Self::chunk_step(core, key, max, false))
     }
 
     pub(crate) fn read_chunks_op<'a>(
@@ -6187,7 +6231,9 @@ impl<D: Driver> RecvStream<D> {
         slot: &mut Option<Ticket>,
         max: usize,
     ) -> Poll<Result<Option<crate::Chunk>, StreamError>> {
-        self.poll_read_cmd(waker, slot, |core, key| Self::chunk_step(core, key, max))
+        self.poll_read_cmd(waker, slot, |core, key| {
+            Self::chunk_step(core, key, max, true)
+        })
     }
 
     /// Reads a range for a nested carrier, keeping its original backing.
@@ -6213,7 +6259,7 @@ impl<D: Driver> RecvStream<D> {
         self.poll_read_keep(
             waker,
             slot,
-            |core, key| Self::chunk_step(core, key, max),
+            |core, key| Self::chunk_step(core, key, max, true),
             |r| matches!(r, Ok(Some(_))),
         )
     }
@@ -6228,11 +6274,14 @@ impl<D: Driver> RecvStream<D> {
             waker,
             slot,
             |core, key| {
-                core.prepare_read(key, max, true).transpose().map(|result| {
-                    result.map(|plan| {
-                        (plan.len != 0).then(|| (plan.offset, plan.chunk.expect("prepared chunk")))
+                core.prepare_chunk_or_copy(key, max)
+                    .transpose()
+                    .map(|result| {
+                        result.map(|plan| {
+                            (plan.len != 0)
+                                .then(|| (plan.offset, plan.chunk.expect("prepared chunk")))
+                        })
                     })
-                })
             },
             |r| matches!(r, Ok(Some(_))),
         )

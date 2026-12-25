@@ -17,7 +17,7 @@ const TY: u64 = 0x08;
 
 fn exhaust_budget(core: &mut SessionCore) {
     let domain = core.write_domain().unwrap();
-    assert!(domain.set_limit(Some(domain.snapshot().used)));
+    domain.set_limit(Some(domain.snapshot().used));
     core.tick(core.now);
 }
 
@@ -652,13 +652,13 @@ fn pressure_at_input_entry_preserves_the_current_root_until_idle() {
     let mut wire = Vec::new();
     batch.copy_to_vec(&mut wire);
     let ledger = receiver.write_domain().unwrap().clone();
-    assert!(ledger.set_limit(Some(ledger.snapshot().used)));
+    ledger.set_limit(Some(ledger.snapshot().used));
     let root = Backing::new(wire.capacity());
     receiver.receive_buffer(PipeId(0), &Bytes::from(wire), root, now);
     assert_eq!(receiver.recv_bound(), (0, 3));
     let key = key(&receiver, UNI);
     receiver.read(key, &mut [0; 3]).unwrap();
-    assert!(ledger.set_limit(None));
+    ledger.set_limit(None);
     receiver.tick(now);
     receiver.release_idle();
     assert_eq!(receiver.recv_refs.current.capacity(), 0);
@@ -1063,8 +1063,12 @@ fn session_errors_keep_close_data_and_concrete_pipe_sources() {
     );
     let last = PipeFailure::JoinRefused;
     for end in [
-        SessionError::ResumeTimeout { last: Some(last) },
-        SessionError::PipesLost { last: Some(last) },
+        SessionError::ResumeTimeout {
+            last: Some(last.clone()),
+        },
+        SessionError::PipesLost {
+            last: Some(last.clone()),
+        },
     ] {
         assert_eq!(
             end.source()
@@ -1124,8 +1128,16 @@ fn a_shared_listener_advertises_more_streams_before_the_peer_blocks() {
     let ledger = Ledger::new(Some(crate::DEFAULT_MEMORY_BUDGET));
     let config = Config::default();
     let mut sender = SessionCore::new(config.clone(), Role::Client, None, now).unwrap();
-    let mut receiver =
-        SessionCore::new_in(config.into(), Role::Server, None, now, Some(ledger), 0).unwrap();
+    let mut receiver = SessionCore::new_in(
+        config.into(),
+        Role::Server,
+        None,
+        now,
+        Some(ledger),
+        0,
+        None,
+    )
+    .unwrap();
     sender.attach_pipe(PipeId(0), Framing::ByteStream, now);
     receiver.attach_pipe(PipeId(0), Framing::ByteStream, now);
     pump(&mut sender, &mut receiver, now);
@@ -1502,7 +1514,7 @@ fn z19_receive_longest_queue_and_empty_packet_funding() {
     let capacity = c.stats().memory.receive_descriptor_capacity;
     assert!(capacity > 0);
     assert_eq!(budget.snapshot().receive_descriptor_capacity, capacity);
-    budget.set_limit(Some(budget.used())).unwrap();
+    budget.set_limit(Some(budget.used()));
     let losses = c.stats().datagrams_dropped_recv;
     assert!(!c.queue_stream_datagram(b, 5, crate::Chunk::new(), None));
     assert_eq!(c.stats().datagrams_dropped_resource, 1);

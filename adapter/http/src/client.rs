@@ -17,7 +17,9 @@ use zmux::CarrierConnId;
 use zmux::adapter::redirect::{self, RedirectError};
 use zmux::adapter::within;
 use zmux::control::Candidate;
-use zmux::{CarrierInfo, CarrierKind, Dial, DialRequest, HttpTarget, PipeDirection, PipeIo};
+use zmux::{
+    CarrierError, CarrierInfo, CarrierKind, Dial, DialRequest, HttpTarget, PipeDirection, PipeIo,
+};
 use zmux_http_head::InputCheck;
 
 use crate::Options;
@@ -311,7 +313,7 @@ where
                 let _worker = worker;
                 match tokio::io::copy(&mut reader, &mut tokio::io::sink()).await {
                     Ok(_) => ended.run(),
-                    Err(e) => ended.fail(e.kind()),
+                    Err(e) => ended.fail(e.into()),
                 }
             });
             io.with_drain(response.finish(), timeout)
@@ -338,11 +340,11 @@ pub(crate) struct ResponseReader {
 
 enum ReaderState {
     Waiting(
-        tokio::sync::oneshot::Receiver<io::Result<Response<Incoming>>>,
+        tokio::sync::oneshot::Receiver<Result<Response<Incoming>, CarrierError>>,
         InputCheck,
     ),
     Body(BodyReader<Incoming>),
-    Failed(io::ErrorKind, String),
+    Failed(CarrierError),
 }
 
 impl ResponseReader {
@@ -381,10 +383,10 @@ impl ResponseReader {
                     Err(_) => t.reset(),
                 }
             }
-            let r = r.map(|(resp, _)| resp);
+            let r = r.map(|(resp, _)| resp).map_err(CarrierError::from);
             match (&r, request) {
                 (Ok(_), Some(a)) => a.answered(),
-                (Err(e), Some(a)) => a.fail(e.kind()),
+                (Err(e), Some(a)) => a.fail(e.clone()),
                 (_, None) => {}
             }
             let _ = tx.send(r);
@@ -433,9 +435,7 @@ impl AsyncRead for ResponseReader {
         loop {
             match &mut self.state {
                 ReaderState::Body(b) => return Pin::new(b).poll_read(cx, buf),
-                ReaderState::Failed(kind, msg) => {
-                    return Poll::Ready(Err(io::Error::new(*kind, msg.clone())));
-                }
+                ReaderState::Failed(e) => return Poll::Ready(Err(e.clone().into())),
                 ReaderState::Waiting(rx, check) => {
                     let head = InputCheck::poll(Some(check), || Pin::new(&mut *rx).poll(cx));
                     self.state = match std::task::ready!(head) {
@@ -443,15 +443,13 @@ impl AsyncRead for ResponseReader {
                             let (head, body) = resp.into_parts();
                             ReaderState::Body(BodyReader::new(body, &head.extensions))
                         }
-                        Ok(Err(e)) => {
-                            // The first read has the error itself, a
-                            // `RedirectError` among them.
-                            self.state = ReaderState::Failed(e.kind(), e.to_string());
-                            return Poll::Ready(Err(e));
-                        }
+                        Ok(Err(e)) => ReaderState::Failed(e),
                         Err(_) => ReaderState::Failed(
-                            io::ErrorKind::ConnectionAborted,
-                            "the exchange ended without a response".into(),
+                            io::Error::new(
+                                io::ErrorKind::ConnectionAborted,
+                                "the exchange ended without a response",
+                            )
+                            .into(),
                         ),
                     };
                 }

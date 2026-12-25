@@ -647,11 +647,8 @@ impl ServerConfig {
             Ok(value) => value,
             Err(Uncommitted::Expired) => return Err(refuse("handshake_timeout")),
             Err(Uncommitted::Refused { reason, refusal }) => {
-                if let Some(setup) = setup {
-                    setup.refuse(refusal.clone());
-                }
-                if offered.is_some() {
-                    // The listener closes the finished carrier behind the parameters.
+                if setup.is_some_and(|setup| setup.refuse(refusal.clone())) {
+                    // The listener tells the client on the finished carrier.
                     *slot = Some(
                         take(slot)?
                             .finish(rest, complete, mode)

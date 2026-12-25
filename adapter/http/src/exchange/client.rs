@@ -23,7 +23,7 @@ use tokio::sync::{Notify, watch};
 use tokio::task::{AbortHandle, JoinSet};
 use tokio::time::Instant;
 use zmux::adapter::redirect::{self, RedirectError};
-use zmux::{CarrierCredential, CarrierInfo, PipeIo};
+use zmux::{CarrierCredential, CarrierError, CarrierInfo, PipeIo};
 
 use super::ExchangeOptions;
 use super::wire::{self, BUSY, CarrierId, FIN, GONE, Key, Kind, Outgoing, REQ_FIN, RESPONSE_HEAD};
@@ -264,8 +264,8 @@ struct HalfState {
     aborted: bool,
     /// The carrier failed.
     failed: bool,
-    /// Why, when it is known: the error of the next read.
-    error: Option<io::Error>,
+    /// Why, when it is known: the error of the reads and writes.
+    error: Option<CarrierError>,
 }
 
 impl HalfState {
@@ -275,6 +275,14 @@ impl HalfState {
     /// transport holds is not counted.
     fn unsent(&self) -> u64 {
         self.up.len() as u64
+    }
+
+    /// The error of a write that is not taken.
+    fn write_error(&self) -> io::Error {
+        match &self.error {
+            Some(error) if self.failed => error.clone().into(),
+            _ => io::ErrorKind::BrokenPipe.into(),
+        }
     }
 }
 
@@ -296,9 +304,10 @@ impl AsyncRead for Reader {
         let mut st = self.0.lock();
         if st.down.is_empty() {
             if st.failed {
-                return Poll::Ready(Err(st.error.take().unwrap_or_else(|| {
-                    io::Error::new(io::ErrorKind::ConnectionReset, "exchange carrier failed")
-                })));
+                return Poll::Ready(Err(st.error.clone().map_or_else(
+                    || io::Error::new(io::ErrorKind::ConnectionReset, "exchange carrier failed"),
+                    io::Error::from,
+                )));
             }
             if st.down_eof {
                 return Poll::Ready(Ok(()));
@@ -350,7 +359,7 @@ impl AsyncWrite for Writer {
     ) -> Poll<io::Result<usize>> {
         let mut st = self.0.lock();
         if st.failed || st.up_closed || st.aborted {
-            return Poll::Ready(Err(io::ErrorKind::BrokenPipe.into()));
+            return Poll::Ready(Err(st.write_error()));
         }
         if buf.is_empty() {
             return Poll::Ready(Ok(0));
@@ -374,7 +383,7 @@ impl AsyncWrite for Writer {
     fn poll_shutdown(self: Pin<&mut Self>, _cx: &mut Context<'_>) -> Poll<io::Result<()>> {
         let mut st = self.0.lock();
         if st.failed {
-            return Poll::Ready(Err(io::ErrorKind::BrokenPipe.into()));
+            return Poll::Ready(Err(st.write_error()));
         }
         st.up_closed = true;
         drop(st);
@@ -913,7 +922,7 @@ impl Driver {
         let (flags, data) = match outcome {
             Outcome::Invalid => return Some(End::Failed { close: true }),
             Outcome::Failed(e) => {
-                self.halves.lock().error = Some(e);
+                self.halves.lock().error = Some(e.into());
                 return Some(End::Failed { close: true });
             }
             Outcome::NoResult => return self.repeat(kind, seq, false),

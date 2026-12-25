@@ -313,15 +313,21 @@ impl Bubbles {
     /// The acknowledged position reached `pos`.
     pub(crate) fn acked(&mut self, pos: u64) {
         if pos >= self.latest {
-            *self = Self::default();
+            *self = Self {
+                latest: self.latest,
+                ..Self::default()
+            };
         } else if pos >= self.earlier {
             self.both = false;
         }
     }
 
-    /// Whether one is in flight.
-    pub(crate) fn any(&self) -> bool {
-        self.credit.is_some()
+    /// Whether what is sent while `acked` is acknowledged is application
+    /// limited: that has not passed the last moment. Bytes sent just when it
+    /// is reached follow an idle time, which their sample spans. A new pipe
+    /// starts with a moment at position 0.
+    pub(crate) fn hold(&self, acked: u64) -> bool {
+        acked <= self.latest
     }
 
     /// The limits of a batch sent now.
@@ -434,7 +440,7 @@ impl SessionCore {
         let local = self.shape_instance(id).is_some()
             || self
                 .out_ref(id)
-                .is_some_and(|out| out.est().rate_lo.is_some() || self.paced(out));
+                .is_some_and(|out| out.est().rate_lo().is_some() || self.paced(out));
         if self.conn_credit_holds() {
             DeliveryLoad::CreditLimited
         } else if local {

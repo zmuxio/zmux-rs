@@ -61,7 +61,9 @@ pub struct ListenerLimits {
     /// its slot, or is closed at once (counted as refused) when none is
     /// stalled. Stalled carriers hold at most half of the slots (rounded
     /// down, so that with one slot no carrier stalls: a Stall then closes
-    /// it at once, as `stall_overflow`).
+    /// it at once, as `stall_overflow`). The memory budget does not cover
+    /// the first bytes a carrier buffers here: a small budget goes with a
+    /// lower bound.
     pub max_pending: Option<usize>,
     /// Carriers before a session per source (default 8; a source counted
     /// by its prefix, [`ListenerLimits::source_prefix_v4`] and
@@ -229,6 +231,9 @@ pub struct ListenerConfig {
     /// `CONNECTION_REFUSED`. Concurrent bootstraps can publish in any order.
     pub max_unaccepted: Option<usize>,
     /// Shared memory commitments. If omitted, the listener gets a private 1 GiB budget.
+    /// Parameters sent before a carrier is known to start a session never
+    /// hold more of a limited budget than they leave free. Where they do
+    /// not fit, they are sent once the session is known.
     pub memory_budget: Option<crate::MemoryBudget>,
     /// Bytes at the start of every session locator, for load-balancer
     /// stickiness; random bytes fill the rest of the 16-byte locator. At
@@ -280,7 +285,8 @@ pub struct ListenerConfig {
     /// with no answer, the listener's.
     pub offer_config: Option<OfferConfigFn>,
     /// Chooses the [`Config`](crate::Config) of each new session (not of a
-    /// join); unset, the offered one, else the listener's.
+    /// join); unset, the offered one, else the listener's. It can refuse the
+    /// session with a [`RefusalError`].
     pub session_config: Option<SessionConfigFn>,
     /// Told of every new session that never reaches `accept`.
     pub on_abandon: Option<AbandonFn>,
@@ -588,8 +594,9 @@ pub struct OfferRequest {
 }
 
 /// The host's refusal of a new session, by [`ListenerConfig::session_config`]
-/// or by the gate of a secure carrier. A peer that was sent the session
-/// parameters is closed as the variant says; any other carrier closes
+/// or by the gate of a secure carrier. An application close always reaches
+/// the peer, behind the listener's parameters. The other variants reach a
+/// peer that was sent the parameters; without them the carrier closes
 /// without a byte.
 #[derive(Debug, Clone, PartialEq, Eq)]
 #[non_exhaustive]

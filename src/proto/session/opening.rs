@@ -6,6 +6,7 @@ use super::{
     BIDI, Config, InvalidConfig, MemoryLedger, Role, UNI, memory, random_key, random_u64,
     recv_store, tp,
 };
+use crate::proto::memory::OfferShare;
 use crate::proto::params::TransportParameters;
 
 /// What a session promises its peer before it exists: the parameter values
@@ -28,6 +29,7 @@ impl Opening {
         role: Role,
         ledger: Option<Arc<MemoryLedger>>,
         carrier_memory: u64,
+        offer: Option<&mut OfferShare>,
     ) -> Result<Self, crate::ConnectError> {
         let role_nonce = (role == Role::Auto).then(|| {
             configured!(None::<u64>, config.test_hooks.role_nonce).unwrap_or_else(random_u64)
@@ -52,7 +54,7 @@ impl Opening {
         })?;
         let requested = Self::streams(&tp);
         let (credit, window) = memory::ReceiveCredit::admit(
-            &ledger,
+            (&ledger, offer),
             tp.initial_max_data.unwrap_or(0),
             carrier_memory,
             memory::send_price(config),

@@ -1,6 +1,6 @@
 [package]
 name = "zmux"
-version = "1.4.9"
+version = "1.4.10"
 edition = "2024"
 rust-version = "1.95"
 license = "Apache-2.0"
@@ -132,7 +132,7 @@ missing_docs = "warn"
 unsafe_code = "deny"
 unreachable_pub = "warn"
 unused_qualifications = "warn"
-unexpected_cfgs = { level = "warn", check-cfg = ['cfg(loom)', 'cfg(shuttle)', 'cfg(zmux_dev_contracts)', 'cfg(zmux_dev_checkout)'] }
+unexpected_cfgs = { level = "warn", check-cfg = ['cfg(loom)', 'cfg(shuttle)', 'cfg(zmux_dev_checkout)'] }
 
 [workspace.lints.clippy]
 pedantic = { level = "warn", priority = -1 }

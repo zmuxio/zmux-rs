@@ -625,7 +625,7 @@ mod tests {
         let mut root = Chunk::from(vec![1; 4096]);
         assert!(root.reserve(&a, None));
         let before = budget.used();
-        budget.set_limit(Some(before)).unwrap();
+        budget.set_limit(Some(before));
         assert!(root.reserve(&b, None));
         assert_eq!((a.session_cut().1, b.session_cut().1), (0, before));
         assert_eq!(b.session_cut().4.foreign, 4096);
@@ -645,7 +645,7 @@ mod tests {
         let initial = a.used();
         assert!(!root.reserve(&dest, None));
         assert_eq!((a.used(), b.used()), (initial, 0));
-        b.set_limit(None).unwrap();
+        b.set_limit(None);
         assert!(root.reserve(&dest, None));
         assert_eq!(ptr, root.as_ptr());
         assert_eq!(a.used(), 0);

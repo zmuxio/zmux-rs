@@ -175,8 +175,12 @@ async fn cached_session(candidate: Candidate, cache: &CarrierCache, domain: &str
     session
 }
 
-/// The error a failed session establishment carries, as text.
-async fn refused(addr: std::net::SocketAddr, path: &str, options: Options) -> String {
+/// The refused redirect that a failed session establishment carries.
+async fn refused(
+    addr: std::net::SocketAddr,
+    path: &str,
+    options: Options,
+) -> zmux::adapter::redirect::RedirectError {
     let options = options.with_path(path);
     let io = zmux_http::dial_http1(&addr.to_string(), &options)
         .await
@@ -184,7 +188,12 @@ async fn refused(addr: std::net::SocketAddr, path: &str, options: Options) -> St
     let Err(e) = within(Session::start(io, zmux::Role::Client, Config::default())).await else {
         panic!("established");
     };
-    format!("{e:?}")
+    std::iter::successors(Some(&e as &(dyn std::error::Error + 'static)), |&e| {
+        e.source()
+    })
+    .find_map(|e| e.downcast_ref())
+    .cloned()
+    .unwrap_or_else(|| panic!("not a redirect error: {e:?}"))
 }
 
 #[test]
@@ -197,16 +206,16 @@ fn redirects_to_another_host_or_past_the_bound_are_refused() {
         )
         .await;
         let e = refused(addr, "/host", Options::default()).await;
-        assert!(e.contains("ConnectionRefused"), "{e}");
+        assert_eq!(e.location, "http://localhost:1/zmux");
         assert_eq!(count.swap(0, Ordering::SeqCst), 1);
         let e = refused(addr, "/loop", Options::default()).await;
-        assert!(e.contains("ConnectionRefused"), "{e}");
+        assert_eq!(e.reason, "too many redirects");
         assert_eq!(
             count.swap(0, Ordering::SeqCst),
             zmux::adapter::redirect::DEFAULT_MAX_REDIRECTS + 1
         );
         let e = refused(addr, "/loop", Options::default().with_max_redirects(0)).await;
-        assert!(e.contains("ConnectionRefused"), "{e}");
+        assert_eq!(e.reason, "too many redirects");
         assert_eq!(count.load(Ordering::SeqCst), 1);
         front.abort();
         serving.abort();
@@ -322,8 +331,7 @@ fn a_redirect_over_an_established_connection_is_reported() {
             .await
             .unwrap_err();
         assert_eq!(e.kind(), std::io::ErrorKind::ConnectionRefused);
-        let redirect: &zmux::adapter::redirect::RedirectError = e
-            .get_ref()
+        let redirect: &zmux::adapter::redirect::RedirectError = std::error::Error::source(&e)
             .and_then(|e| e.downcast_ref())
             .unwrap_or_else(|| panic!("not a redirect error: {e}"));
         assert_eq!(redirect.status, 307);
@@ -564,8 +572,7 @@ fn a_refused_exchange_redirect_is_reported() {
         let e = within(io.read_handshake(&mut Vec::new()))
             .await
             .unwrap_err();
-        let redirect: &zmux::adapter::redirect::RedirectError = e
-            .get_ref()
+        let redirect: &zmux::adapter::redirect::RedirectError = std::error::Error::source(&e)
             .and_then(|e| e.downcast_ref())
             .unwrap_or_else(|| panic!("not a redirect error: {e}"));
         assert_eq!(redirect.location, "http://localhost:1/zmux/exchange");

@@ -432,8 +432,8 @@ impl<D: Driver> Drop for PendingEstablishment<D> {
 
 /// The outcome of a carrier that failed to open: a refusal (an HTTP status,
 /// a refused connection or upgrade), a timeout, or another failure.
-fn io_outcome(e: &io::Error) -> CandidateOutcome {
-    match e.kind() {
+fn io_outcome(kind: io::ErrorKind) -> CandidateOutcome {
+    match kind {
         io::ErrorKind::ConnectionRefused => CandidateOutcome::Refused,
         io::ErrorKind::TimedOut => CandidateOutcome::TimedOut,
         _ => CandidateOutcome::Failed,
@@ -442,11 +442,11 @@ fn io_outcome(e: &io::Error) -> CandidateOutcome {
 
 fn connect_outcome(e: &ConnectError) -> CandidateOutcome {
     match e {
-        ConnectError::Io(e) => io_outcome(e),
+        ConnectError::Io(e) => io_outcome(e.kind()),
         ConnectError::SessionLost(SessionError::HandshakeTimeout) => CandidateOutcome::TimedOut,
         ConnectError::SessionLost(SessionError::PipesLost {
-            last: Some(PipeFailure::Carrier(kind)),
-        }) => io_outcome(&io::Error::from(*kind)),
+            last: Some(PipeFailure::Carrier(e)),
+        }) => io_outcome(e.kind()),
         _ => CandidateOutcome::Failed,
     }
 }
@@ -551,7 +551,7 @@ async fn prepare_bootstrap<D: Driver>(
             admission.record_refusal(&error);
             return Err(result(
                 &candidate,
-                Err((io_outcome(&error), ConnectError::Io(Arc::new(error)))),
+                Err((io_outcome(error.kind()), ConnectError::Io(Arc::new(error)))),
             ));
         }
         Some(Ok(Err(reason))) => {
@@ -1618,6 +1618,55 @@ fn score_order_treats_signed_zero_as_one_bucket() {
     assert!(score_order(-1.0) < score_order(-0.5));
     assert!(score_order(-0.5) < score_order(0.0));
     assert!(score_order(0.0) < score_order(0.5));
+}
+
+#[cfg(test)]
+#[test]
+fn a_carrier_error_while_draining_is_no_fault_of_the_carrier() {
+    let cache = CarrierCache::default();
+    let joined = crate::ClockDomain::default().now();
+    let observer = MemberFaults {
+        joined,
+        window_end: None,
+        state: Mutex::new(MemberFaultState {
+            source: Some(FeedbackSource {
+                cache: cache.clone(),
+                key: ("route".into(), CarrierKind::Streaming, String::new()),
+                outage: None,
+            }),
+            needed: Vec::new(),
+            window_closed: false,
+            faulted: false,
+            service_since: None,
+            exposure_since: None,
+            sampled_rtt: None,
+            health: None,
+        }),
+    };
+    for (reason, faults) in [
+        (crate::PipeHealthReason::PlannedDrain, 0),
+        (crate::PipeHealthReason::CarrierError, 1),
+    ] {
+        let error = io::ErrorKind::ConnectionReset;
+        observer.observe(&crate::PipeHealthChange {
+            seq: 1,
+            pipe: PipeId(0),
+            half: crate::PipeHalf::Outbound,
+            before: crate::DirectionHealth::default(),
+            after: crate::DirectionHealth {
+                reason,
+                state: crate::PipeHealthState::Ended,
+                ..crate::DirectionHealth::default()
+            },
+            reason,
+            at: joined,
+            since_join: Duration::ZERO,
+            failure: Some(PipeFailure::Carrier(error.into())),
+            physical_failure: None,
+        });
+        let metrics = cache.retry_metrics("route", CarrierKind::Streaming, "");
+        assert_eq!(metrics.faults, faults, "{reason:?}");
+    }
 }
 
 #[cfg(test)]

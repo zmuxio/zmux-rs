@@ -5,7 +5,9 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use super::pipes::{InPipe, InState, OutPipe, OutState, PipeHalf};
-use super::{CarrierConnId, CoreEvent, Directions, PipeFailure, PipeId, SessionCore, State};
+use super::{
+    CarrierConnId, CarrierError, CoreEvent, Directions, PipeFailure, PipeId, SessionCore, State,
+};
 
 /// A physical failure reported by the carrier that owns a connection.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -15,8 +17,8 @@ pub struct CarrierFailureReport {
     pub connection: CarrierConnId,
     /// Monotonically increasing failure round of that connection.
     pub round: NonZeroU64,
-    /// The underlying I/O error classification.
-    pub kind: std::io::ErrorKind,
+    /// The carrier's error.
+    pub error: CarrierError,
     /// Any authoritative minimum delay before retrying this carrier.
     pub retry_after: Option<Duration>,
 }
@@ -24,15 +26,15 @@ pub struct CarrierFailureReport {
 impl CarrierFailureReport {
     /// Reports a failure with the carrier's connection identity and round.
     #[must_use]
-    pub const fn new(
+    pub fn new(
         connection: CarrierConnId,
         round: NonZeroU64,
-        kind: std::io::ErrorKind,
+        error: impl Into<CarrierError>,
     ) -> Self {
         Self {
             connection,
             round,
-            kind,
+            error: error.into(),
             retry_after: None,
         }
     }
@@ -122,7 +124,8 @@ pub enum PipeHealthReason {
     WriteStall,
     /// The inbound silence bound elapsed.
     InboundSilence,
-    /// A carrier error or unexpected EOF ended the direction.
+    /// A carrier error or unexpected EOF ended the direction before any
+    /// drain.
     CarrierError,
     /// The carrier ended when more protocol input was required.
     UnexpectedEof,
@@ -130,7 +133,8 @@ pub enum PipeHealthReason {
     JoinTimeout,
     /// Current-round progress was observed.
     Progress,
-    /// A graceful drain was requested.
+    /// A graceful drain was requested, and ended the direction whatever
+    /// happened to its carrier meanwhile.
     PlannedDrain,
     /// The session is closing.
     SessionClosing,
@@ -196,7 +200,7 @@ impl DirectionHealth {
 }
 
 /// Both directions of an attachment, at one protocol state commit.
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct PipeHealth {
     /// Last directional transition in the session's sequence space.
     pub seq: u64,
@@ -234,7 +238,7 @@ pub struct DirectionEvidence {
 impl PipeHealth {
     /// Whether all present directions completed the current stability hold.
     #[must_use]
-    pub fn settled(self) -> bool {
+    pub fn settled(&self) -> bool {
         self.peer_attached
             && [self.send, self.receive]
                 .into_iter()
@@ -243,7 +247,7 @@ impl PipeHealth {
 
     /// Whether all present directions can currently serve the member.
     #[must_use]
-    pub fn can_carry(self) -> bool {
+    pub fn can_carry(&self) -> bool {
         self.peer_attached
             && [self.send, self.receive]
                 .into_iter()
@@ -252,7 +256,7 @@ impl PipeHealth {
 
     /// Whether a direction of this member is draining or ended.
     #[must_use]
-    pub fn ending(self) -> bool {
+    pub fn ending(&self) -> bool {
         [self.send, self.receive].into_iter().any(|direction| {
             matches!(
                 direction.state,
@@ -496,15 +500,15 @@ enum DirectionPhase {
     Open,
 }
 
-struct DirectionInputs {
+struct DirectionInputs<'a> {
     round: Option<DirectionEvidence>,
     attachment: AttachmentPhase,
     evidence: Evidence,
-    failure: Option<PipeFailure>,
+    failure: Option<&'a PipeFailure>,
     fault: Option<PipeHealthReason>,
 }
 
-pub(super) fn covered_directions(health: PipeHealth) -> (Directions, Directions) {
+pub(super) fn covered_directions(health: &PipeHealth) -> (Directions, Directions) {
     let covers = |d: DirectionHealth| {
         health.peer_attached
             && matches!(d.state, PipeHealthState::Usable | PipeHealthState::Unknown)
@@ -520,7 +524,7 @@ pub(super) fn covered_directions(health: PipeHealth) -> (Directions, Directions)
     )
 }
 
-impl DirectionInputs {
+impl DirectionInputs<'_> {
     fn project(
         &self,
         before: DirectionHealth,
@@ -539,11 +543,16 @@ impl DirectionInputs {
                 let reason = match self.failure {
                     Some(PipeFailure::JoinTimedOut | PipeFailure::CallerDeadline) => R::JoinTimeout,
                     Some(PipeFailure::Aborted | PipeFailure::JoinRefused) => R::Canceled,
-                    Some(PipeFailure::Carrier(std::io::ErrorKind::UnexpectedEof)) => {
+                    // A stall before the drain was reported when it began,
+                    // and what ends a pipe that leaves is no fault of its
+                    // carrier. The failure still names the cause.
+                    _ if self.attachment == AttachmentPhase::Draining => R::PlannedDrain,
+                    Some(PipeFailure::Carrier(e))
+                        if e.kind() == std::io::ErrorKind::UnexpectedEof =>
+                    {
                         R::UnexpectedEof
                     }
                     Some(PipeFailure::Stalled) => self.fault.unwrap_or(R::InboundSilence),
-                    None if self.attachment == AttachmentPhase::Draining => R::PlannedDrain,
                     Some(_) | None => R::CarrierError,
                 };
                 (S::Ended, reason)
@@ -603,7 +612,7 @@ impl SessionCore {
             let Some(h) = self.pipe_health(id) else {
                 continue;
             };
-            let (att_covered, att_stable) = covered_directions(h);
+            let (att_covered, att_stable) = covered_directions(&h);
             covered = covered.union(att_covered);
             stable = stable.union(att_stable);
             if stable == Directions::BOTH {
@@ -799,6 +808,24 @@ impl SessionCore {
             .map(Round::previous_pings)
     }
 
+    /// Starts the service of `pipe` anew without asking for its proof.
+    #[cfg(all(test, any(feature = "tokio", feature = "blocking"), not(loom)))]
+    pub(crate) fn restart_unproved(&mut self, pipe: PipeId, now: Instant) {
+        self.tick(now);
+        let Some(pings) = self.out_ref(pipe.0).map(OutPipe::pings_sent) else {
+            return;
+        };
+        let a = self.att_mut(pipe.0).expect("a pipe with an outbound half");
+        let (send, receive) = (true, a.inp().is_some());
+        let health = a.health_mut().expect("a multipath session");
+        let mut rounds = health.rounds(send, receive);
+        for round in rounds.iter_mut().flatten() {
+            *round = Round::new(now, round.generation + 1, pings);
+        }
+        health.save_rounds(rounds, send, receive);
+        self.sync_pipe_health(pipe.0);
+    }
+
     #[cfg(all(feature = "test-hooks", feature = "tokio", not(loom)))]
     pub(crate) fn fixture_prove_stability(&mut self, pipe: PipeId, at: Instant) {
         self.tick(at);
@@ -953,7 +980,7 @@ impl SessionCore {
                     phase
                 },
                 evidence,
-                failure,
+                failure: failure.as_ref(),
                 fault: h.fault,
             }
         };
@@ -1009,7 +1036,7 @@ impl SessionCore {
                 reason: after.reason,
                 at: now,
                 since_join,
-                failure,
+                failure: failure.clone(),
                 physical_failure: after
                     .reason
                     .is_fault()
@@ -1019,6 +1046,9 @@ impl SessionCore {
         }
         if let Some(h) = self.atts.at_mut(i).health_mut() {
             h.snapshot = next;
+        }
+        if before.send != next.send {
+            self.mp_mut().repairs_mut().input_changed(now);
         }
         if released_hold {
             self.views_changed();

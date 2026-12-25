@@ -574,10 +574,8 @@ fn oversized_piece_fails_at_the_deadline() {
             matches!(
                 e,
                 zmux::SessionError::PipesLost {
-                    last: Some(zmux::PipeFailure::Carrier(
-                        std::io::ErrorKind::ConnectionReset
-                    )),
-                }
+                    last: Some(zmux::PipeFailure::Carrier(ref e)),
+                } if e.kind() == std::io::ErrorKind::ConnectionReset
             ),
             "{e:?}"
         );

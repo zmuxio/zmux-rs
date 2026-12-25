@@ -76,10 +76,6 @@ pub(crate) struct Progress {
     pending: Option<Pending>,
     /// What the reports sent left the core with.
     told: Told,
-    /// The bytes of the last call that took any, across reports: what a
-    /// carrier with a low-water mark may hold beyond the mark when a later
-    /// call finds it full.
-    last_added: u64,
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -114,9 +110,6 @@ impl Progress {
     /// `bytes`, and `refused` the rest.
     pub(crate) fn returned(&mut self, start: Instant, end: Instant, bytes: usize, refused: bool) {
         let bytes = bytes as u64;
-        if bytes > 0 {
-            self.last_added = bytes;
-        }
         let p = match &mut self.pending {
             // A later call of the same round.
             Some(p) if p.end.is_some() => {
@@ -135,17 +128,8 @@ impl Progress {
     }
 
     /// Hands the report to the core, under its lock, when it changes what
-    /// the core holds; returns whether it did. U is 0 unless the carrier
-    /// refused bytes; then, with a low-water mark (`low_water`), up to the
-    /// mark the core gives it plus what the last call added.
-    pub(crate) fn report(
-        &mut self,
-        core: &mut Core,
-        id: impl Into<LaneId>,
-        low_water: bool,
-        now: Instant,
-    ) -> bool {
-        let id = id.into();
+    /// the core holds; returns whether it did.
+    pub(crate) fn report(&mut self, core: &mut Core, id: impl Into<LaneId>, now: Instant) -> bool {
         let Some(p) = self.pending.take() else {
             return false;
         };
@@ -160,23 +144,10 @@ impl Progress {
         self.told = told;
         let write = match p.end {
             None => PipeWrite::started(p.start, p.bytes),
-            Some(end) => {
-                let unsent = self.unsent(p.refused, low_water.then(|| core.notsent_lowat(id.pipe)));
-                PipeWrite::returned(p.start, end, p.bytes, unsent, p.refused)
-            }
+            Some(end) => PipeWrite::returned(p.start, end, p.bytes, p.refused),
         };
         core.pipe_write(id, write, now);
         true
-    }
-
-    /// U of a call that ended: 0 unless the carrier refused bytes; then,
-    /// with a low-water mark `mark`, the mark plus what the last call that
-    /// took bytes added, however many reports ago it was.
-    fn unsent(&self, refused: bool, mark: Option<u64>) -> u64 {
-        match mark {
-            Some(m) if refused => m + self.last_added,
-            _ => 0,
-        }
     }
 }
 
@@ -1096,9 +1067,9 @@ mod tests {
         let start = budget.used();
         let mut out = Outbound::new(Framing::ByteStream, Calls::Blocking);
         let record = crate::proto::receive::FRAMED_RECORD;
-        budget.set_limit(Some(start)).unwrap();
+        budget.set_limit(Some(start));
         assert_eq!(out.fund_batch(&core, record * 3), record);
-        budget.set_limit(None).unwrap();
+        budget.set_limit(None);
         assert_eq!(out.fund_batch(&core, record * 3), record * 3);
         assert_eq!(budget.used() - start, (2 * record) as u64);
         assert_eq!(budget.snapshot().carrier_backing, (2 * record) as u64);
@@ -1139,7 +1110,7 @@ mod tests {
         let extra = (DEFAULT_BATCH - record) as u64;
         assert_eq!(budget.used(), start + extra);
         assert_eq!(budget.snapshot().carrier_backing, extra);
-        budget.set_limit(Some(budget.used())).unwrap();
+        budget.set_limit(Some(budget.used()));
         out.tell(&mut core, id, now);
         assert_eq!(budget.used(), start);
         assert_eq!(budget.snapshot().carrier_backing, 0);
@@ -1155,41 +1126,23 @@ mod tests {
         let mut p = Progress::default();
         // Non-blocking calls that took everything: nothing to tell.
         p.returned(now, now, 100, false);
-        assert!(!p.report(&mut core, id, false, now));
+        assert!(!p.report(&mut core, id, now));
         // A refusal, merged with the call of the round before it.
         p.returned(now, now, 100, false);
         p.returned(now, now, 0, true);
-        assert!(p.report(&mut core, id, true, now));
+        assert!(p.report(&mut core, id, now));
         assert!(!writable(&core));
         // Refused again: nothing new.
         p.returned(now, now, 0, true);
-        assert!(!p.report(&mut core, id, true, now));
+        assert!(!p.report(&mut core, id, now));
         p.returned(now, now, 10, false);
-        assert!(p.report(&mut core, id, true, now));
+        assert!(p.report(&mut core, id, now));
         assert!(writable(&core));
         // A blocking call: reported as it starts and as it returns.
         p.started(now, 1000);
-        assert!(p.report(&mut core, id, false, now));
+        assert!(p.report(&mut core, id, now));
         p.returned(now, now, 1000, false);
-        assert!(p.report(&mut core, id, false, now));
+        assert!(p.report(&mut core, id, now));
         assert!(writable(&core));
-    }
-
-    /// A carrier with a low-water mark that refuses bytes holds the mark
-    /// plus what the last call that took bytes added, also when that call
-    /// was in an earlier round whose report changed nothing.
-    #[test]
-    fn the_unsent_bytes_count_the_last_call_of_an_earlier_round() {
-        let now = Instant::now();
-        let mut core = Core::new(Config::default(), Role::Client, None, now).unwrap();
-        let id = PipeId(0);
-        core.attach_pipe(id, Framing::ByteStream, now);
-        let mut p = Progress::default();
-        p.returned(now, now, 16_384, false);
-        assert!(!p.report(&mut core, id, true, now));
-        p.returned(now, now, 0, true);
-        assert_eq!(p.unsent(true, Some(4096)), 4096 + 16_384);
-        assert_eq!(p.unsent(true, None), 0);
-        assert!(p.report(&mut core, id, true, now));
     }
 }

@@ -460,11 +460,11 @@ mod tests {
         let first = 4 * size_of::<Loop>() as u64;
         assert_eq!(budget.used(), first);
         // The replacement must fit alongside the original.
-        budget.set_limit(Some(2 * first)).unwrap();
+        budget.set_limit(Some(2 * first));
         tuner.sent(5, 5, None, now, Some(&ledger));
         assert!(tuner.0.as_ref().unwrap().pending.is_empty());
         assert_eq!(budget.used(), first);
-        budget.set_limit(None).unwrap();
+        budget.set_limit(None);
         for old in 6..=10 {
             tuner.sent(old, old, None, now, Some(&ledger));
         }

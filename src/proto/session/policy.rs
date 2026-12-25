@@ -271,19 +271,3 @@ impl PipeSnapshot {
         self.shaping.flatten()
     }
 }
-
-/// The pipe an `affinity` stream direction is bound to.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) struct Binding {
-    pub(crate) pipe: u64,
-    /// Made before every usable pipe had an RTT sample.
-    pub(crate) provisional: bool,
-    /// The usable-pipe generation the binding was made in: a binding made
-    /// before a pipe that is usable now became usable is re-evaluated like
-    /// a provisional one.
-    pub(crate) epoch: u64,
-    /// A move decided when the provisional binding was re-evaluated: no
-    /// new data until the data on `pipe` is acknowledged (the idle point
-    /// the sender creates), then the direction binds here.
-    pub(crate) move_to: Option<u64>,
-}

@@ -27,8 +27,8 @@ use crate::proto::session::shaping::{
 };
 use crate::proto::session::stream::SendState;
 use crate::proto::session::{
-    CarrierPayment, CoreEvent, InvalidConfig, JoinFirstBatch, PipeDirection, PipeError,
-    PipeFailure, PipeId, PipeOptions, SessionCore, State, check_record_limit,
+    CarrierError, CarrierPayment, CoreEvent, InvalidConfig, JoinFirstBatch, PipeDirection,
+    PipeError, PipeFailure, PipeId, PipeOptions, SessionCore, State, check_record_limit,
 };
 use crate::proto::{Error, TransportErrorCode as T, keys};
 
@@ -1652,7 +1652,7 @@ impl SessionCore {
             if let Some(a) = self.att_mut(pipe.0) {
                 a.abandon(T::ZMUX_PIPE_RESOURCE_LIMIT.0);
             }
-            let cause = PipeFailure::Carrier(std::io::ErrorKind::InvalidInput);
+            let cause = PipeFailure::Carrier(std::io::ErrorKind::InvalidInput.into());
             self.fail_attachment(pipe.0, cause, now);
             self.after_pipe_change(now);
         })
@@ -1846,10 +1846,15 @@ impl SessionCore {
     }
 
     /// The carrier of a JOINING attachment failed.
-    pub fn join_carrier_failed(&mut self, pipe: PipeId, kind: std::io::ErrorKind, now: Instant) {
+    pub fn join_carrier_failed(
+        &mut self,
+        pipe: PipeId,
+        error: impl Into<CarrierError>,
+        now: Instant,
+    ) {
         let now = self.join_clock(now);
         if self.expire_join(pipe.0, now).is_none() {
-            self.fail_attachment(pipe.0, PipeFailure::Carrier(kind), now);
+            self.fail_attachment(pipe.0, PipeFailure::Carrier(error.into()), now);
             self.after_pipe_change(now);
         }
     }

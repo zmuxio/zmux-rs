@@ -210,6 +210,12 @@ pub mod replay {
         core.fixture_replay_estimates(pipe, srtt, rttvar, eta, deviation);
     }
 
+    /// The pipe showed that the bytes its next acknowledgement waits for
+    /// take `time`.
+    pub fn show_pace(core: &mut SessionCore, pipe: PipeId, time: Duration) {
+        core.fixture_show_pace(pipe, time);
+    }
+
     /// Owes a `PIPE_PING` on the pipe from `now`.
     pub fn want_ping(core: &mut SessionCore, pipe: PipeId, now: Instant) {
         core.fixture_want_ping(pipe, now);

@@ -14,6 +14,10 @@ pub(super) mod domain;
 mod eligibility;
 mod evidence;
 mod roles;
+#[cfg(all(test, feature = "blocking"))]
+mod settle_blocking;
+#[cfg(all(test, feature = "tokio"))]
+mod settle_managed;
 pub use affinity::{AffinityCause, AffinitySwitches, QuotaAffinity, QuotaAffinityView, ReturnHold};
 pub use claims::MemberClaim;
 use claims::apply_claims;
@@ -1883,6 +1887,18 @@ struct CandidateSelection {
     moves: Option<affinity::Move>,
     retry: Option<(Instant, ControllerBlock)>,
     suppressed: Vec<BlockedStart>,
+    /// The start is due but for one of these members, which has to settle.
+    unsettled: Vec<MemberId>,
+}
+
+impl CandidateSelection {
+    /// The start waits until one of `members` settles.
+    fn awaiting(members: Vec<MemberId>) -> Self {
+        Self {
+            unsettled: members,
+            ..Self::default()
+        }
+    }
 }
 
 /// See [`Controller::rank`].
@@ -2120,6 +2136,7 @@ impl<D: Driver> Controller<D> {
         selection
     }
 
+    /// The upgrade of `member`, once it is settled.
     fn upgrade(
         &self,
         schedule: &DialSchedule,
@@ -2128,7 +2145,7 @@ impl<D: Driver> Controller<D> {
         quota: &MemberQuota,
         at: Instant,
     ) -> CandidateSelection {
-        if self.choice != ChoicePolicy::D160 || !member.stable.contains(member.expected) {
+        if self.choice != ChoicePolicy::D160 || is_held(member) {
             return CandidateSelection::default();
         }
         let Some(&current) = member.candidate.as_ref().and_then(|id| self.by_id.get(id)) else {
@@ -2150,14 +2167,21 @@ impl<D: Driver> Controller<D> {
             })
             .cloned()
             .collect();
-        self.choose(
+        let mut selection = self.choose(
             (schedule, session),
             &alternatives,
             quota.directions,
             false,
             at,
             (&BTreeSet::new(), &BTreeMap::new()),
-        )
+        );
+        if !is_settled(member) {
+            if selection.dial.is_some() {
+                return CandidateSelection::awaiting(vec![member.id]);
+            }
+            selection.suppressed.clear();
+        }
+        selection
     }
 
     /// One candidate's start opportunity and, when it is unavailable in the
@@ -2405,9 +2429,11 @@ impl<D: Driver> Controller<D> {
         out
     }
 
-    /// Steady-state replacement of a quota with affinity: converge a member
-    /// not on the anchor, else return to a better-ranked candidate. Both go
-    /// through the planned replacement path one member at a time.
+    /// Steady-state replacement of a quota with affinity: return to a
+    /// better-ranked candidate, else converge a member not on the anchor,
+    /// which would move twice if it went before a due return. Both go
+    /// through the planned replacement path one member at a time and wait
+    /// until any member of the anchor is settled.
     fn affine_replace(
         &self,
         anchor: Option<&CandidateId>,
@@ -2416,56 +2442,40 @@ impl<D: Driver> Controller<D> {
         matched: &[&MemberSnapshot],
         at: Instant,
     ) -> (CandidateSelection, Option<MemberId>) {
-        let Some(anchor_id) = anchor else {
-            return (CandidateSelection::default(), None);
+        let none = || (CandidateSelection::default(), None);
+        let Some(path) = anchor.and_then(|id| rule.candidates.iter().find(|p| p.id == *id)) else {
+            return none();
         };
-        let Some(path) = rule.candidates.iter().find(|p| p.id == *anchor_id) else {
-            return (CandidateSelection::default(), None);
-        };
-        let anchor = self.by_id[anchor_id];
-        // A kept member can settle the anchor, but is never replaced.
-        let replaceable = |m: &&&MemberSnapshot| !m.kept && m.held.is_empty();
-        let mut mixed: Vec<_> = matched
+        let (on_anchor, mixed): (Vec<&MemberSnapshot>, Vec<_>) = matched
             .iter()
-            .filter(replaceable)
-            .filter(|m| m.candidate.as_ref() != Some(anchor_id))
-            .map(|m| m.id)
-            .collect();
-        mixed.sort_unstable();
-        if let Some(&first) = mixed.first() {
-            let settled = matched.iter().any(|m| {
-                m.candidate.as_ref() == Some(anchor_id)
-                    && m.held.is_empty()
-                    && m.stable.contains(m.expected)
-            });
-            if !settled {
-                return (CandidateSelection::default(), None);
-            }
-            let (selection, _) = self.affinity_probe(schedule, session, path, rule.directions, at);
-            let drain = selection.dial.map(|_| first);
-            return (selection, drain);
-        }
-        let Some(path) = self
-            .return_target((schedule, session), rule, anchor, at)
-            .ready
-        else {
-            return (CandidateSelection::default(), None);
+            .filter(|m| !is_held(m))
+            .partition(|m| m.candidate.as_ref() == Some(&path.id));
+        // A kept member can settle the anchor, but is never replaced.
+        let first = |members: &[&MemberSnapshot]| {
+            let replaceable = members.iter().filter(|m| !m.kept);
+            replaceable.map(|m| m.id).min()
         };
-        let (mut selection, _) = self.affinity_probe(schedule, session, &path, rule.directions, at);
+        let back = first(&on_anchor).and_then(|member| {
+            let target = self.return_target((schedule, session), rule, self.by_id[&path.id], at);
+            Some((target.ready?, member))
+        });
+        let (path, member, moves) = if let Some((back, member)) = &back {
+            (back, *member, Some(affinity::Move::Return))
+        } else if let Some(member) = first(&mixed) {
+            (path, member, None)
+        } else {
+            return none();
+        };
+        let (mut selection, _) = self.affinity_probe(schedule, session, path, rule.directions, at);
         if selection.dial.is_none() {
             return (selection, None);
         }
-        let drain = matched
-            .iter()
-            .filter(replaceable)
-            .filter(|m| m.candidate.as_ref() == Some(anchor_id))
-            .map(|m| m.id)
-            .min();
-        if drain.is_none() {
-            return (CandidateSelection::default(), None);
+        if !on_anchor.iter().any(|m| is_settled(m)) {
+            let members = on_anchor.iter().map(|m| m.id).collect();
+            return (CandidateSelection::awaiting(members), None);
         }
-        selection.moves = Some(affinity::Move::Return);
-        (selection, drain)
+        selection.moves = moves;
+        (selection, Some(member))
     }
 }
 
@@ -2487,6 +2497,11 @@ fn earliest(a: Option<Instant>, b: Option<Instant>) -> Option<Instant> {
         (Some(a), Some(b)) => Some(a.min(b)),
         (a, b) => a.or(b),
     }
+}
+
+/// Whether every direction of the member is stable.
+fn is_settled(member: &MemberSnapshot) -> bool {
+    member.stable.contains(member.expected)
 }
 
 /// Whether the host holds a part of the member.
@@ -2792,6 +2807,8 @@ struct Plan {
     /// Missing members of quotas whose growth waits on a key in flight.
     in_flight: BTreeMap<usize, usize>,
     in_flight_quotas: BTreeSet<(String, String)>,
+    /// The members that a move only waits for to settle.
+    unsettled: Vec<MemberId>,
 }
 
 impl Plan {
@@ -2860,6 +2877,7 @@ impl Plan {
     /// Applies one start opportunity's result: the only place a choice's
     /// suppressions, retry and block reach the plan.
     fn consider(&mut self, selection: CandidateSelection) -> Option<usize> {
+        self.unsettled.extend(selection.unsettled);
         if selection.dial.is_some() {
             self.suppressed.extend(selection.suppressed);
             return selection.dial;
@@ -3050,16 +3068,17 @@ impl Plan {
 
     /// Installs each matched member's candidate preferences, with every
     /// direction standby where a quota's primary percent keeps the member
-    /// standby.
+    /// standby. Returns the standby members that would be primary were they
+    /// settled.
     fn install_preferences<D: Driver>(
         binding: &Binding<D>,
         session: &Session<D>,
         target: &SessionTarget,
         slots: &QuotaMatching,
         (members, at): (&[MemberSnapshot], Instant),
-    ) {
+    ) -> Vec<MemberId> {
         let controller = &binding.controller;
-        let (standby, flipped) = binding.assign_roles(slots, members, at);
+        let (standby, unsettled, flipped) = binding.assign_roles(slots, members, at);
         for (&quota, member) in slots.quota_slots.iter().zip(&slots.members) {
             if let Some(index) = *member {
                 let member = &members[index];
@@ -3093,6 +3112,7 @@ impl Plan {
                 .role_notices
                 .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         }
+        unsettled
     }
 
     /// The members to drain, in order: those that an intent names, those due
@@ -3191,9 +3211,10 @@ impl Plan {
             affinity_wake: None,
             in_flight: BTreeMap::new(),
             in_flight_quotas: BTreeSet::new(),
+            unsettled: Vec::new(),
         };
         let need = plan.needed;
-        Self::install_preferences(binding, session, target, &slots, (members, at));
+        plan.unsettled = Self::install_preferences(binding, session, target, &slots, (members, at));
         let anchored = binding.observe_affinity(session, target, &slots, members, at, &mut plan);
         if need != Directions::NONE {
             let all: Vec<_> = controller
@@ -3825,7 +3846,8 @@ impl<D: Driver> Binding<D> {
 
     /// Evaluates the roles of every quota from the roles last applied,
     /// records those of the quotas with a primary percent and returns the
-    /// standby members and whether a role flipped. A quota whose percent
+    /// standby members, those of them that would be primary were they
+    /// settled, and whether a role flipped. A quota whose percent
     /// became zero returns its members to primary, which flips the standby
     /// ones.
     fn assign_roles(
@@ -3833,12 +3855,13 @@ impl<D: Driver> Binding<D> {
         slots: &QuotaMatching<'_>,
         members: &[MemberSnapshot],
         at: Instant,
-    ) -> (BTreeSet<MemberId>, bool) {
+    ) -> (BTreeSet<MemberId>, Vec<MemberId>, bool) {
         let controller = &self.controller;
         let d160 = controller.choice == ChoicePolicy::D160;
         let mut applied = lock(&self.roles);
         let mut next = BTreeMap::new();
         let mut standby = BTreeSet::new();
+        let mut unsettled = Vec::new();
         let mut flipped = false;
         let empty = roles::Applied::new();
         for (quota, (group, rule)) in slots.quotas.iter().enumerate() {
@@ -3879,7 +3902,7 @@ impl<D: Driver> Binding<D> {
                 .map(|member| roles::RoleInput {
                     id: member.id,
                     candidate: member.candidate.as_ref().and_then(|id| candidates.get(id)),
-                    settled: member.stable.contains(member.expected),
+                    settled: is_settled(member),
                     held: !member.held.is_empty(),
                 })
                 .collect();
@@ -3888,7 +3911,8 @@ impl<D: Driver> Binding<D> {
                 ratio: controller.upgrade_ratio,
                 d160,
             };
-            let roles = roles::evaluate(ranking, &inputs, previous);
+            let (roles, waiting) = roles::evaluate(ranking, &inputs, previous);
+            unsettled.extend(waiting);
             flipped |= roles::flipped(rule.primary_percent, previous, &roles);
             if rule.primary_percent != 0 {
                 standby.extend(roles.iter().filter(|&(_, &p)| !p).map(|(&id, _)| id));
@@ -3896,7 +3920,29 @@ impl<D: Driver> Binding<D> {
             }
         }
         *applied = next;
-        (standby, flipped)
+        (standby, unsettled, flipped)
+    }
+
+    /// Asks for the evidence that settles `members`: an idle pipe is
+    /// otherwise probed late or never. A pipe that was asked and has not
+    /// answered is not asked again.
+    fn observe_stability(&self, session: &Session<D>, revision: u64, members: &[MemberId]) {
+        if members.is_empty() {
+            return;
+        }
+        session.command(|state| {
+            if !state.controller_current((self.generation, revision)) {
+                return;
+            }
+            let at = state.now();
+            for member in state.core.members() {
+                if members.contains(&member.id) {
+                    for pipe in member.pipes {
+                        state.core.observe_pipe_stability(pipe, at);
+                    }
+                }
+            }
+        });
     }
 
     /// The applied roles of the target's quotas with a primary percent.
@@ -4090,6 +4136,7 @@ async fn reconcile<D: Driver>(binding: Arc<Binding<D>>) {
             );
         }
         plan.next = earliest(earliest(plan.next, feedback), plan.affinity_wake);
+        binding.observe_stability(&session, target.revision, &plan.unsettled);
         let mut attempts: Vec<_> = recovery
             .running
             .iter()

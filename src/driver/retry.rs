@@ -259,7 +259,7 @@ impl MemberHealth {
             .all(|info| info.as_ref().is_some_and(|info| info.health.settled()));
         let recovered = infos.iter().all(|info| {
             info.as_ref().is_some_and(|info| {
-                let health = info.health;
+                let health = &info.health;
                 health.peer_attached && health.send.recovered() && health.receive.recovered()
             })
         });

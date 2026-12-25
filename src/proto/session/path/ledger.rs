@@ -3,8 +3,8 @@
 //! and per direction in order (the round robin's share of ECF's backlog), and the incremental
 //! directions with data ready (BLEST's n), the reinjected information pending, the oldest wait
 //! start, per pipe the expected bytes of the directions bound to it (`A_p` of `affinity`), the
-//! directions with new data by how a decision treats them, the blocking data of the directions held
-//! back by stream credit, the waiting writers, and the redundant copy bytes outstanding.
+//! directions with new data by how a decision treats them, the waiting writers, and the redundant
+//! copy bytes outstanding.
 //!
 //! The ledger keeps what each stream contributes. The stream slab notes
 //! every stream it hands out for change, and those are brought up to date
@@ -14,7 +14,7 @@
 
 use crate::util::Reclaim;
 use std::collections::{BTreeMap, BTreeSet};
-use std::time::{Duration, Instant};
+use std::time::Instant;
 
 mod amounts;
 
@@ -27,22 +27,6 @@ use crate::proto::session::{Redundancy, Scheduler};
 /// dropped: the fixed tags (Lost, eight Chunk levels, `SessionAffinity`,
 /// `RoundRobin`, Each) and the Bound tags of a few pipes.
 const TAGS_KEPT: usize = 32;
-
-/// The data that blocks the window, where and when it was last sent.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(in crate::proto::session) struct Blocking {
-    pub(in crate::proto::session) key: StreamKey,
-    /// Stream offsets of the part to copy: the unacknowledged rest of the
-    /// frame that carried `start`.
-    pub(in crate::proto::session) start: u64,
-    pub(in crate::proto::session) end: u64,
-    /// The original handoff and its frozen confirmation wait.
-    pub(in crate::proto::session) pipe: u64,
-    pub(in crate::proto::session) sent: Instant,
-    pub(in crate::proto::session) source_wait: Duration,
-    /// Record position and frame offset on the original handoff.
-    pub(in crate::proto::session) original: (u64, u64),
-}
 
 /// What one scheduled stream direction contributes.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -66,7 +50,7 @@ pub(in crate::proto::session) struct Share {
     /// When its writer started to wait or its reinjected information was
     /// queued, whichever is first.
     wait: Option<Instant>,
-    /// The pipe it is bound to (or moves to), and its expected bytes.
+    /// The pipe it is bound to, and its expected bytes.
     load: Option<(u64, u64)>,
     /// How a decision for a pipe treats it.
     pub(in crate::proto::session) tag: Tag,
@@ -76,12 +60,11 @@ pub(in crate::proto::session) struct Share {
 /// (`data_for_pipe`): alike for all directions of a tag, or one by one.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
 pub(in crate::proto::session) enum Tag {
-    /// Reinjected information pending: it goes first, alike for every
-    /// direction.
+    /// Lost data pending: it goes before the direction's new data, and alike
+    /// for every direction.
     Lost,
-    /// `affinity`, bound to this pipe with data of it unacknowledged
-    /// there and no move decided: it goes there while the pipe is usable,
-    /// and nowhere else.
+    /// `affinity`, bound to this pipe: it goes there while the pipe is
+    /// usable, and nowhere else.
     Bound(u64),
     /// `spread-eta` with a whole chunk ready within stream credit, by
     /// urgency.
@@ -117,8 +100,8 @@ impl Share {
                 Tag::Each
             }
             Scheduler::Affinity => match m.bound {
-                Some(b) if b.move_to.is_none() && send.unacked() > 0 => Tag::Bound(b.pipe),
-                _ => Tag::Each,
+                Some(pipe) => Tag::Bound(pipe),
+                None => Tag::Each,
             },
             Scheduler::SpreadEta if raw >= chunk && ready >= chunk => {
                 Tag::Chunk(send.priority.urgency())
@@ -140,9 +123,7 @@ impl Share {
             small: ready > 0 && raw <= crate::proto::session::streams::SHARE_FLOOR,
             mark,
             wait,
-            load: m
-                .bound
-                .map(|b| (b.move_to.unwrap_or(b.pipe), send.demand())),
+            load: m.bound.map(|pipe| (pipe, send.demand())),
             tag,
         })
     }
@@ -155,16 +136,6 @@ struct PipeLoad {
     streams: u64,
     /// The sum of the known expected bytes.
     bytes: u128,
-}
-
-/// What a stream direction listed as held back by stream credit
-/// contributes to opportunistic reinjection.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(in crate::proto::session) struct Held {
-    /// Its place in the list.
-    pub(in crate::proto::session) seq: u64,
-    /// The data that blocks it, where and when it was last sent.
-    pub(in crate::proto::session) blocking: Option<Blocking>,
 }
 
 /// A writer waiting for send-buffer room,
@@ -201,7 +172,6 @@ impl Waiter {
 struct Entry {
     key: StreamKey,
     share: Option<Share>,
-    held: Option<Held>,
     waiter: Option<Waiter>,
     copies: u64,
 }
@@ -210,7 +180,6 @@ struct Entry {
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub(in crate::proto::session) struct Parts {
     pub(in crate::proto::session) share: Option<Share>,
-    pub(in crate::proto::session) held: Option<Held>,
     pub(in crate::proto::session) waiter: Option<Waiter>,
     /// Its redundant copy bytes outstanding.
     pub(in crate::proto::session) copies: u64,
@@ -238,11 +207,6 @@ pub(crate) struct Ledger {
     loads: Vec<PipeLoad>,
     /// The directions with new data, by how a decision treats them.
     tags: BTreeMap<Tag, BTreeSet<StreamKey>>,
-    /// Blocking data of listed directions, by handoff time. Ties use list order.
-    blocking: BTreeMap<(Instant, u64), Blocking>,
-    /// The view generation the blocking data was found in: it depends on
-    /// which pipes are live.
-    pub(in crate::proto::session) held_generation: Option<u64>,
     /// The entries of the waiting writers whose room depends only on the
     /// bytes they hold, by those bytes, and of the others, with their
     /// streams (while entries are renumbered, two streams may name one for
@@ -291,7 +255,6 @@ impl Ledger {
         let new = (p != Parts::default()).then_some(Entry {
             key,
             share: p.share,
-            held: p.held,
             waiter: p.waiter,
             copies: p.copies,
         });
@@ -325,15 +288,6 @@ impl Ledger {
             p.share.map(|s| s.tag),
         );
         self.count(old.and_then(|e| e.share), p.share);
-        let (a, b) = (old.and_then(|e| e.held), p.held);
-        if a != b {
-            if let Some(h) = a {
-                self.count_held(&h, false);
-            }
-            if let Some(h) = b {
-                self.count_held(&h, true);
-            }
-        }
         let (a, b) = (old.and_then(|e| e.waiter), p.waiter);
         if a != b {
             if let Some(w) = a {
@@ -344,28 +298,6 @@ impl Ledger {
             }
         }
         self.copies = self.copies - old.map_or(0, |e| e.copies) + p.copies;
-    }
-
-    /// Brings the blocking data of a listed direction up to date.
-    pub(in crate::proto::session) fn update_held(&mut self, key: StreamKey, held: Option<Held>) {
-        if self
-            .entries
-            .get(key.slot as usize)
-            .is_some_and(|e| e.is_some_and(|e| e.key != key))
-        {
-            // A stale key: its slot belongs to another stream now.
-            return;
-        }
-        let e = self.entry(key);
-        self.update(
-            key,
-            Parts {
-                share: e.and_then(|e| e.share),
-                held,
-                waiter: e.and_then(|e| e.waiter),
-                copies: e.map_or(0, |e| e.copies),
-            },
-        );
     }
 
     fn count_waiter(&mut self, key: StreamKey, w: Waiter, add_it: bool) {
@@ -400,26 +332,11 @@ impl Ledger {
         }
     }
 
-    fn count_held(&mut self, h: &Held, add_it: bool) {
-        if let Some(b) = h.blocking {
-            if add_it {
-                self.blocking.insert((b.sent, h.seq), b);
-            } else {
-                self.blocking.remove(&(b.sent, h.seq));
-            }
-        }
-    }
-
     fn entry(&self, key: StreamKey) -> Option<Entry> {
         match self.entries.get(key.slot as usize) {
             Some(&Some(e)) if e.key == key => Some(e),
             _ => None,
         }
-    }
-
-    /// Blocking ranges of the listed directions, earliest handoff first.
-    pub(in crate::proto::session) fn blocking(&self) -> impl Iterator<Item = Blocking> + '_ {
-        self.blocking.values().copied()
     }
 
     /// Replaces a contribution `old` by `new`, touching the multisets only
@@ -588,11 +505,6 @@ impl Ledger {
             .map(|(&t, s)| (t, s))
     }
 
-    /// The scheduled directions with reinjected information pending.
-    pub(in crate::proto::session) fn losing(&self) -> Option<&BTreeSet<StreamKey>> {
-        self.tags.get(&Tag::Lost).filter(|s| !s.is_empty())
-    }
-
     /// Whether a scheduled small direction has new data ready.
     pub(in crate::proto::session) fn any_small(&self) -> bool {
         self.small > 0
@@ -659,7 +571,6 @@ impl Ledger {
             "ledger: pipe loads"
         );
         debug_assert!(self.tags().eq(fresh.tags()), "ledger: decision tags");
-        debug_assert_eq!(self.blocking, fresh.blocking, "ledger: blocking data");
         debug_assert_eq!(self.holds, fresh.holds, "ledger: waiting writers");
         debug_assert_eq!(self.others, fresh.others, "ledger: other writers");
         debug_assert_eq!(self.copies, fresh.copies, "ledger: copy bytes");
@@ -672,28 +583,16 @@ impl crate::proto::session::SessionCore {
     /// a recount.
     pub(in crate::proto::session) fn ledger(&self) -> Option<std::cell::Ref<'_, Ledger>> {
         let mp = self.mp.as_deref()?;
-        let generation = Some(mp.tiers().view_generation());
         let ledger = mp.ledger();
         // A read nested in another (a `Ref` held up the call chain) sees the
         // outer read's snapshot: the refresh is the outermost read's.
-        if (self.streams.has_touched() || ledger.borrow().held_generation != generation)
+        if self.streams.has_touched()
             && let Ok(mut l) = ledger.try_borrow_mut()
         {
-            if l.held_generation != generation {
-                // Pipes went live or stopped being so.
-                l.held_generation = generation;
-                for &key in mp.blocked().keys() {
-                    let held = self
-                        .streams
-                        .send(key)
-                        .and_then(|send| self.held_of(key, send));
-                    l.update_held(key, held);
-                }
-            }
             self.streams.take_touched(|key, s| {
                 let parts = s
                     .and_then(|s| s.send.as_ref())
-                    .map_or_else(Parts::default, |send| self.parts_of(key, send));
+                    .map_or_else(Parts::default, |send| self.parts_of(send));
                 l.update(key, parts);
             });
         }
@@ -706,7 +605,7 @@ impl crate::proto::session::SessionCore {
     }
 
     /// What a stream contributes to the ledger.
-    fn parts_of(&self, key: StreamKey, send: &SendPart) -> Parts {
+    fn parts_of(&self, send: &SendPart) -> Parts {
         Parts {
             share: Share::of(
                 send,
@@ -714,15 +613,13 @@ impl crate::proto::session::SessionCore {
                 self.config.scheduling.spread_chunk as u64,
                 self.config.scheduling.redundancy,
             ),
-            held: self.held_of(key, send),
             waiter: Waiter::of(send),
             copies: send.copies_outstanding(),
         }
     }
 
     /// A ledger counted from scratch, from the scheduler queues, the
-    /// directions held back by stream credit, the waiting writers and the
-    /// directions with copies outstanding.
+    /// waiting writers and the directions with copies outstanding.
     #[cfg(debug_assertions)]
     fn recount(&self) -> Ledger {
         let mut fresh = Ledger::default();
@@ -739,7 +636,6 @@ impl crate::proto::session::SessionCore {
                 }
             }
         }
-        keys.extend(self.mp().blocked().keys());
         keys.extend(self.streams.send_waiters());
         keys.extend(self.streams.keys().filter(|&k| {
             self.streams
@@ -750,7 +646,7 @@ impl crate::proto::session::SessionCore {
         keys.dedup();
         for key in keys {
             if let Some(send) = self.streams.send(key) {
-                fresh.update(key, self.parts_of(key, send));
+                fresh.update(key, self.parts_of(send));
             }
         }
         fresh
@@ -773,22 +669,15 @@ mod tests {
             slot: 3,
             generation: 2,
         };
-        let held = Held {
-            seq: 7,
-            blocking: None,
-        };
         let mut l = Ledger::default();
         l.update(
             new,
             Parts {
-                held: Some(held),
+                copies: 7,
                 ..Parts::default()
             },
         );
-        l.update_held(old, None);
         l.update(old, Parts::default());
-        assert_eq!(l.entry(new).and_then(|e| e.held), Some(held));
-        l.update_held(old, Some(Held { seq: 8, ..held }));
-        assert_eq!(l.entry(new).and_then(|e| e.held), Some(held));
+        assert_eq!(l.entry(new).map(|e| e.copies), Some(7));
     }
 }

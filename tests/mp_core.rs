@@ -490,7 +490,7 @@ fn a_carrier_verdict_fails_the_pipe_at_once() {
         |n, id| {
             n.ends[A].pipe_ended(
                 PipeId::new(id),
-                PipeEnd::Error(std::io::ErrorKind::ConnectionReset),
+                PipeEnd::Error(std::io::ErrorKind::ConnectionReset.into()),
                 n.now,
             );
         },
@@ -912,6 +912,23 @@ fn session_affinity_churn_with_removals_completes() {
     run_churn(Scheduler::SessionAffinity, true, ops);
 }
 
+/// A pipe asked for writes of the copies queued for it although it drained
+/// (found by `exactly_once_under_pipe_churn`).
+#[test]
+fn a_draining_pipe_asks_for_no_copies() {
+    use Op::{Add, Advance, Open, Remove, Step};
+    let ops = vec![
+        Add,
+        Step(102),
+        Step(50),
+        Open(1),
+        Step(16),
+        Advance(27),
+        Remove(55, true),
+    ];
+    run_churn(Scheduler::Affinity, false, ops);
+}
+
 /// A stream that never completed after a churn of joins and failures
 /// (found by `exactly_once_under_pipe_churn`).
 #[test]
@@ -1217,7 +1234,7 @@ fn the_end_of_the_bootstrap_pair_is_no_failed_join() {
     assert_eq!(n.ends[A].stats().join_failures, 0);
     n.ends[A].pipe_ended(
         PipeId::new(0),
-        PipeEnd::Error(std::io::ErrorKind::ConnectionReset),
+        PipeEnd::Error(std::io::ErrorKind::ConnectionReset.into()),
         n.now,
     );
     assert_eq!(n.ends[A].stats().join_failures, 0);
@@ -1600,6 +1617,12 @@ fn the_close_wait_may_outlast_the_hand_off_limit() {
     let id = n.add_pipe(&PipeOptions::default()).unwrap();
     n.pump(10);
     assert!(n.links[&id].attached());
+    // Both pipes show how fast they are, so that the stall is no slow
+    // first write.
+    for _ in 0..2 {
+        n.open_and_write(64 << 10, true);
+    }
+    n.pump(10);
     n.links.get_mut(&id).unwrap().flows[A].blackhole = true;
     for _ in 0..2 {
         n.open_and_write(64 << 10, true);
@@ -1913,18 +1936,25 @@ fn embedded_shared_budget() {
         }
         if round == 0 {
             let used = budget.used();
-            assert!(budget.set_limit(Some(used - 1)).is_err());
-            assert_eq!(budget.limit(), Some(LIMIT));
-            budget.set_limit(Some(used)).unwrap();
+            budget.set_limit(Some(used - 1));
+            assert_eq!(budget.limit(), Some(used - 1));
             assert!(budget.pressure());
             let extra = n.ends[A].open(Dir::Bidi);
             assert!(extra.is_err());
+            // What a session holds for writes is not shared.
+            while n.ends[A].poll_write_room(first).unwrap() != 0 {
+                let len = n.ends[A].write(first, &[A as u8; 1024]).unwrap();
+                assert_ne!(len, 0);
+                sent[A] += len;
+            }
+            assert_eq!(budget.used(), used);
             assert_eq!(n.ends[A].poll_write_room(first), Ok(0));
             assert_eq!(n.ends[A].write(first, b"x"), Ok(0));
+            let buffered = n.ends[A].stats().send_buffered;
             n.step(usize::MAX);
-            assert_eq!(n.ends[A].stats().send_buffered, 0);
+            assert!(n.ends[A].stats().send_buffered < buffered);
             assert!(n.ends[A].stats().retained > 0);
-            budget.set_limit(Some(LIMIT)).unwrap();
+            budget.set_limit(Some(LIMIT));
         }
         if round == 64 {
             n.fail(0);
@@ -2047,7 +2077,8 @@ fn check_recovery(limit: usize, exclude: bool) {
         n.read_b();
         n.advance(10);
     }
-    assert!(exclude || suspect);
+    // However slow, the carrier takes bytes: only the pause is a stall.
+    assert_eq!(suspect, !exclude && limit > 640);
     assert_eq!(n.s.recv, n.s.sent);
     assert_eq!(n.s.received_fin, n.s.fin);
     assert_eq!(n.ends[A].stats().retained, 0);

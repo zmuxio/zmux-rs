@@ -616,7 +616,7 @@ impl Attachment {
 
     /// Why the attachment failed, once it did.
     pub(crate) fn failure(&self) -> Option<crate::proto::session::PipeFailure> {
-        self.mp().failure
+        self.mp().failure.clone()
     }
 
     /// Why our join ended before it was confirmed, if it did.

@@ -1098,7 +1098,7 @@ fn timer_cover_reuses_the_idle_floor_only_after_its_window_scrolls() {
 fn g4_unwritable_carrier_does_not_spend_the_gate_delay() {
     use zmux::__private::session::PipeWrite;
     let mut p = deterministic_pair();
-    p.a.pipe_write(P0, PipeWrite::returned(p.now, p.now, 0, 1, true), p.now);
+    p.a.pipe_write(P0, PipeWrite::returned(p.now, p.now, 0, true), p.now);
     install(
         &mut p,
         Some(event_factory(|event, effects| {

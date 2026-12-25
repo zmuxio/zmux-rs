@@ -25,6 +25,7 @@
       "keep_alive_period": 0,
       "handshake_timeout": 10000,
       "max_incoming_uni_streams": null,
+      "probe_interval": 15000,
       "probe_jitter": 0
     },
     "test": {
@@ -66,6 +67,7 @@
       "keep_alive_period": 0,
       "handshake_timeout": 10000,
       "max_incoming_uni_streams": 4,
+      "probe_interval": 15000,
       "probe_jitter": 0
     },
     "test": {
@@ -109,6 +111,7 @@
       "handshake_timeout": 10000,
       "enable_datagrams": true,
       "max_incoming_uni_streams": 4,
+      "probe_interval": 15000,
       "probe_jitter": 0
     },
     "test": {
@@ -155,6 +158,7 @@
       "handshake_timeout": 10000,
       "role": "auto",
       "max_incoming_uni_streams": 4,
+      "probe_interval": 15000,
       "probe_jitter": 0
     },
     "test": {
@@ -224,6 +228,7 @@
       "probation": 0,
       "redundancy": "off",
       "standby_probe": 0,
+      "probe_interval": 15000,
       "probe_jitter": 0
     },
     "test": {
@@ -297,6 +302,7 @@
       "probation": 0,
       "redundancy": "off",
       "standby_probe": 0,
+      "probe_interval": 15000,
       "probe_jitter": 0
     },
     "test": {

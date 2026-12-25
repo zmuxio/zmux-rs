@@ -376,7 +376,9 @@ impl SessionCore {
             });
             let (health, health_stable) = self
                 .pipe_health(pipe)
-                .map_or((Directions::NONE, Directions::NONE), covered_directions);
+                .map_or((Directions::NONE, Directions::NONE), |h| {
+                    covered_directions(&h)
+                });
             // A held attachment serves no direction, but completeness looks
             // through the hold: a warm attachment is not broken.
             let (covered, stable) = if attachment.held() {

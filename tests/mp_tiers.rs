@@ -198,11 +198,7 @@ fn a_burst_that_drains_within_the_overflow_delay_stays_in_its_tier() {
     // drain within D waits for it.
     n.links.get_mut(&0).unwrap().flows[A].takes = false;
     let now = n.now;
-    n.ends[A].pipe_write(
-        PipeId::new(0),
-        PipeWrite::returned(now, now, 0, 0, true),
-        now,
-    );
+    n.ends[A].pipe_write(PipeId::new(0), PipeWrite::returned(now, now, 0, true), now);
     let before = n.stream_bytes(2);
     n.write(32 * 1024);
     n.run_for(60);

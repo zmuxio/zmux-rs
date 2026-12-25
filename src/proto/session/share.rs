@@ -73,14 +73,11 @@ impl SessionCore {
     // Dropping an unsubmitted lease now refunds its descriptors.
     pub(crate) fn prepay_write_index(&mut self, key: StreamKey) {
         let (stream, chunks) = self.streams.stream_and_chunks(key).unwrap();
-        assert!(
-            stream
-                .send
-                .as_mut()
-                .unwrap()
-                .buf
-                .reserve_segments(1, chunks)
-        );
+        assert!(stream.send.as_mut().unwrap().buf.reserve_segments(
+            1,
+            chunks,
+            crate::proto::memory::Funds::Shared
+        ));
     }
 
     pub(crate) fn write_observation(&self, key: StreamKey) -> (u64, u64, u64, u64) {

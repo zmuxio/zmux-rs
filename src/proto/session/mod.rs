@@ -88,7 +88,7 @@ mod pacing;
 mod packet_send;
 mod path;
 pub use hold::HoldSource;
-use path::{ack, epoch, hold, join, ledger, mpath, opp, redundancy, resume, sched, tier};
+use path::{ack, binding, epoch, hold, join, ledger, mpath, opp, redundancy, resume, sched, tier};
 pub use tier::PipeUpdate;
 mod accounts;
 pub(crate) mod peer_quality;
@@ -107,6 +107,7 @@ mod reasm;
 mod recv_buf;
 mod recv_store;
 mod rtt;
+mod service;
 mod shape;
 #[cfg(feature = "test-hooks")]
 #[doc(hidden)]
@@ -136,9 +137,9 @@ use bytes::Bytes;
 
 use crate::proto::frame::{Dir, Priority};
 use crate::proto::ident::Classifier;
-use crate::proto::memory::Ledger as MemoryLedger;
 #[cfg(all(any(feature = "tokio", feature = "blocking"), not(loom)))]
 use crate::proto::memory::Reservation;
+use crate::proto::memory::{Funds, Ledger as MemoryLedger, OfferShare};
 use crate::proto::meter::{Count, Meter};
 pub use crate::proto::params::Role;
 use crate::proto::params::{Features, TransportParameters};
@@ -216,9 +217,10 @@ pub use epoch::{
     DEFAULT_EPOCH_JOINS, DEFAULT_EPOCH_PERIOD, EPOCH_RETENTION, EpochPolicy, MAX_JOIN_TIMEOUT,
 };
 pub use error::PacketError;
+pub(crate) use error::io_cause;
 pub use error::{
-    DatagramError, InvalidConfig, JoinMissing, OpenError, PipeError, PipeFailure, SessionError,
-    StreamError,
+    CarrierError, DatagramError, InvalidConfig, JoinMissing, OpenError, PipeError, PipeFailure,
+    SessionError, StreamError,
 };
 pub use event::CoreEvent;
 pub use health::{
@@ -395,20 +397,20 @@ fn select_protocol(ours: &[String], theirs: &[Vec<u8>], server: bool) -> Option<
 }
 
 /// How an inbound pipe ended.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub enum PipeEnd {
     /// End of stream (TCP FIN, TLS `close_notify`, end of a body).
     Eof,
-    /// A carrier error or reset, of this kind.
-    Error(std::io::ErrorKind),
+    /// A carrier error or reset.
+    Error(CarrierError),
 }
 
 impl PipeEnd {
     /// The pipe failure an unexpected end of this kind is.
     pub(crate) fn failure(self) -> PipeFailure {
         PipeFailure::Carrier(match self {
-            Self::Eof => std::io::ErrorKind::UnexpectedEof,
-            Self::Error(kind) => kind,
+            Self::Eof => std::io::ErrorKind::UnexpectedEof.into(),
+            Self::Error(error) => error,
         })
     }
 }
@@ -1542,7 +1544,7 @@ pub struct SessionCore {
     /// The budget's release epoch when a writer or an opener last found
     /// it short; both retry after the next release.
     memory_blocked_at: Option<u64>,
-    memory_writers: Vec<(StreamKey, u64)>,
+    memory_writers: Vec<(StreamKey, u64, Funds)>,
     /// A bidirectional open found no receive funding.
     memory_opener: bool,
     receive_credit: Option<memory::ReceiveCredit>,
@@ -1728,19 +1730,21 @@ impl SessionCore {
         transport_role: Option<Role>,
         now: Instant,
     ) -> Result<Self, InvalidConfig> {
-        Self::new_in(config.into(), role, transport_role, now, None, 0).map_err(|error| match error
-        {
-            crate::ConnectError::InvalidConfig(error) => error,
-            crate::ConnectError::MemoryBudget => InvalidConfig::new(
-                "memory_budget",
-                "cannot reserve initial receive credit and carrier working space",
-            ),
-            _ => unreachable!("core bootstrap performs no carrier I/O"),
+        Self::new_in(config.into(), role, transport_role, now, None, 0, None).map_err(|error| {
+            match error {
+                crate::ConnectError::InvalidConfig(error) => error,
+                crate::ConnectError::MemoryBudget => InvalidConfig::new(
+                    "memory_budget",
+                    "cannot reserve initial receive credit and carrier working space",
+                ),
+                _ => unreachable!("core bootstrap performs no carrier I/O"),
+            }
         })
     }
 
     /// [`SessionCore::new`] with the listener's `ledger` and the memory the
-    /// bootstrap carrier holds.
+    /// bootstrap carrier holds; with `offer`, for parameters sent before the
+    /// carrier is known to start the session.
     pub(crate) fn new_in(
         mut config: Arc<Config>,
         role: Role,
@@ -1748,9 +1752,10 @@ impl SessionCore {
         now: Instant,
         ledger: Option<Arc<MemoryLedger>>,
         carrier_memory: u64,
+        offer: Option<&mut OfferShare>,
     ) -> Result<Self, crate::ConnectError> {
         Self::prepare(&mut config)?;
-        let opening = opening::Opening::new(&config, role, ledger, carrier_memory)?;
+        let opening = opening::Opening::new(&config, role, ledger, carrier_memory, offer)?;
         Self::open_with_credit(config, opening, (role, transport_role), now)
     }
 
@@ -2196,7 +2201,7 @@ impl SessionCore {
                 let m = send.mp();
                 st.pinned = m.acked.covered(m.buf_floor, m.buf_floor + send.buf.kept());
             }
-            st.pipe = send.mp().bound.map(|b| PipeId(b.pipe));
+            st.pipe = send.mp().bound.map(PipeId);
         }
         if let Some(r) = &s.recv {
             // Application bytes: none before a peer stream's preamble.
@@ -2504,10 +2509,14 @@ impl SessionCore {
         }
     }
 
-    /// A write to the pipe failed with an error of `kind`, or to one of
-    /// its lanes: the carrier is gone. A lane that is not confirmed is
+    /// A write to the pipe failed with `error`, or to one of its lanes: the carrier is gone. A lane that is not confirmed is
     /// refused instead, and its pipe goes on.
-    pub fn write_failed(&mut self, at: impl Into<LaneId>, kind: std::io::ErrorKind, now: Instant) {
+    pub fn write_failed(
+        &mut self,
+        at: impl Into<LaneId>,
+        error: impl Into<CarrierError>,
+        now: Instant,
+    ) {
         let at = at.into();
         self.tick(now);
         if self.state == State::Closing
@@ -2522,10 +2531,10 @@ impl SessionCore {
             ledger.write_imprecise();
         }
         if at.lane.0 != 0 {
-            self.outbound_lane_failed(at.pipe.0, at.lane.0, kind, now);
+            self.outbound_lane_failed(at.pipe.0, at.lane.0, error.into(), now);
             return;
         }
-        self.outbound_failed(at, PipeFailure::Carrier(kind), now);
+        self.outbound_failed(at, PipeFailure::Carrier(error.into()), now);
     }
 
     /// Reports completion of the sending half's carrier shutdown.
@@ -3333,10 +3342,10 @@ impl SessionCore {
     /// which never processed the peer's input, is closed without
     /// `CONNECTION_CLOSE` with [`SessionError::HandshakeFailed`]. Nothing
     /// happens to an established session.
-    pub fn carrier_handshake_failed(&mut self, now: Instant) {
+    pub fn carrier_handshake_failed(&mut self, error: impl Into<CarrierError>, now: Instant) {
         self.tick(now);
         if self.state == State::Establishing {
-            self.set_error(SessionError::HandshakeFailed);
+            self.set_error(SessionError::HandshakeFailed(error.into()));
             self.closed_now();
         }
     }

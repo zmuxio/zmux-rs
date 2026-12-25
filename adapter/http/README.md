@@ -135,7 +135,8 @@ bytes already authenticated and assembled across their requests.
   connection (HTTP/1.1) or a further request of the connection (HTTP/2);
   the candidate's next carriers start at the URL it led to. A carrier over
   one connection the caller gave follows none. A redirect not followed fails
-  the carrier with a `zmux::adapter::redirect::RedirectError`.
+  the carrier with a `zmux::adapter::redirect::RedirectError`: the last
+  `source` of the error a session over it ends with.
 
 TLS is the caller's concern: the adapter speaks HTTP over the connections
 it is given.

@@ -1103,7 +1103,7 @@ fn a_carrier_error_uses_the_cores_advanced_join_clock() {
         let cause = if expired {
             PipeFailure::JoinTimedOut
         } else {
-            PipeFailure::Carrier(kind)
+            PipeFailure::Carrier(kind.into())
         };
         assert!(
             matches!(p.a.pipe_joined(id), Some(Err(PipeError::Failed(actual))) if actual == cause),

@@ -58,10 +58,8 @@ enum Step {
     SessionBlocked,
     /// The batch is full.
     Full,
-    /// Nothing more from this stream on this pipe now: the retransmit
-    /// budget is spent, the pipe is JOINING while new data has another
-    /// usable pipe, the reinjection hold is used up, or only reinjected
-    /// information is owed, which goes elsewhere.
+    /// No more new data on this pipe now: the retransmit budget is spent, or
+    /// the pipe is JOINING while new data has another usable pipe.
     Budget,
 }
 
@@ -98,6 +96,11 @@ pub(super) trait Pick {
 
     /// Whether a direction was passed over.
     fn passed_any(&self) -> bool;
+
+    /// The batch takes no more new data. Whether something else may go.
+    fn refuse_new(&mut self) -> bool {
+        false
+    }
 }
 
 /// A single pipe: the scheduler's turn, round robin within each urgency.
@@ -215,6 +218,8 @@ struct MpPick<'a> {
     /// Directions passed over in this batch because what is left of the
     /// session credit is too little for their preamble: rare, and few.
     skipped: Vec<StreamKey>,
+    /// The batch takes no more new data, only what was lost.
+    full: bool,
     /// The decision of the last chunk, and the pipe views it saw.
     kept: Option<(Decision, u64)>,
     /// Where the scan goes on: (level, index).
@@ -240,6 +245,11 @@ impl Pick for MpPick<'_> {
     // The batch's stream data ends where the decision says.
     fn passed_any(&self) -> bool {
         false
+    }
+
+    fn refuse_new(&mut self) -> bool {
+        self.at = (0, 0);
+        !std::mem::replace(&mut self.full, true)
     }
 }
 
@@ -1860,7 +1870,6 @@ impl SessionCore {
                 }
                 Step::Blocked => {
                     self.streams.dequeue_at(u, i);
-                    self.note_credit_blocked(key);
                     self.sync_credit(key);
                 }
                 Step::SessionBlocked => {
@@ -1873,6 +1882,10 @@ impl SessionCore {
                         self.streams.data_blocked_written(limit);
                     }
                     if self.streams.send_flow().exhausted() {
+                        if pick.refuse_new() {
+                            self.streams.stall_if_queued();
+                            continue;
+                        }
                         if self.write_credit_free(w, pick.decision()) {
                             self.streams.stall_if_queued();
                         }
@@ -1881,7 +1894,8 @@ impl SessionCore {
                         pick.pass(self, u, i, key);
                     }
                 }
-                Step::Full | Step::Budget => streams_done = true,
+                Step::Full => streams_done = true,
+                Step::Budget => streams_done = !pick.refuse_new(),
             }
             if streams_done && !DATAGRAMS {
                 break;
@@ -1900,9 +1914,9 @@ impl SessionCore {
         }
     }
 
-    /// Stream data for pipe `pipe` in a multipath session: reinjected data
-    /// first, then new data of the streams the scheduler places on the pipe, by urgency and round
-    /// robin.
+    /// Stream data for pipe `pipe` in a multipath session: the streams the
+    /// scheduler places on the pipe, by urgency and round robin, each with
+    /// what it lost before its new data.
     pub(super) fn write_data_mp(
         &mut self,
         pipe: u64,
@@ -1914,6 +1928,7 @@ impl SessionCore {
             return;
         }
         if self.streams.queue().is_empty()
+            && self.next_leaving(pipe).is_none()
             && !self.opp_due(pipe, self.now)
             && (datagram_limit.is_none() || self.ready_record_datagram(pipe).is_none())
         {
@@ -1934,27 +1949,24 @@ impl SessionCore {
         w: &mut Records<'_>,
         datagram_limit: Option<usize>,
     ) {
-        // The binding refresh and first decision use the same snapshot
-        // unless refreshing the bindings changed a dependency.
+        self.judge_bindings();
         let generation = self.mp().tiers().view_generation();
         let backlog = self.waiting_data();
         let gate = self.gate_from(inputs, backlog);
-        self.refresh_bindings(gate.as_ref());
-        self.prune_credit_blocked();
         let mut pick = MpPick {
             inputs,
             gate: (generation, backlog, gate),
             skipped: Vec::new(),
+            full: false,
             kept: None,
             at: (0, 0),
         };
         self.write_streams(pipe, &mut pick, w, datagram_limit);
     }
 
-    /// The next decision of a multipath batch, and what goes before new
-    /// data under it (reinjected information, opportunistic copies); the
-    /// next direction for new data on the pipe, or how the batch's stream
-    /// data ends.
+    /// The next decision of a multipath batch, and the copies that go before
+    /// the streams' turns under it; the next direction to write on the pipe,
+    /// or how the batch's stream data ends.
     #[allow(
         clippy::many_single_char_names,
         reason = "the batch notation: p the pick, w the records, d the decision, g its generation"
@@ -1979,29 +1991,6 @@ impl SessionCore {
                     self.decision(pipe, gate)
                 }
             };
-            // Reinjected information goes first.
-            // Reinjected information goes to the eligible pipe with the
-            // earliest arrival; other pipes go on with new data meanwhile.
-            if let Some((u, key)) = self.first_lost().filter(|&(_, k)| {
-                self.reinject_room(pipe) > 0
-                    && self.stream_on_pipe(&d, k)
-                    && self
-                        .out_ref(pipe)
-                        .is_none_or(|o| self.lane_for(o, k) == self.tx_lane)
-            }) {
-                if let Step::Full = self.write_lost_frame(key, w) {
-                    return Next::Stop;
-                }
-                let pending = self.streams.send(key).is_some_and(SendPart::has_pending);
-                if !pending {
-                    self.streams.dequeue(u, key);
-                    self.after_stream_frame(key);
-                }
-                // Queues and holds moved: the scan starts over.
-                p.kept = Some((d, generation));
-                p.at = (0, 0);
-                continue;
-            }
             // Opportunistic copies of the data that blocks the window.
             let copied = self.mp().counters.bytes_opportunistic;
             if !self.write_opportunistic(pipe, self.now, d.gate, w) {
@@ -2013,17 +2002,33 @@ impl SessionCore {
                 d = self.decision(pipe, d.gate);
                 p.at = (0, 0);
             }
-            if self.streams.session_stalled() {
+            // Copies for directions that leave a slow pipe for this one go
+            // before new data of the same urgency, and use no credit.
+            let leaving = self.next_leaving(pipe).filter(|_| self.tx_lane == 0);
+            // Lost data needs neither session credit nor retransmit budget.
+            let fresh = !p.full
+                && !self.streams.session_stalled()
+                && self.mp().retained() < self.retransmit_budget();
+            // Without a direction that goes on the pipe, the ledger tells
+            // so without a pass over the queues.
+            let found = self
+                .any_stream_on(&d, fresh)
+                .then(|| self.scan_mp(pipe, &d, fresh, &p.skipped, &mut p.at))
+                .flatten();
+            if let Some((urgency, key)) = leaving
+                && found.is_none_or(|(u, _)| usize::from(urgency) <= u)
+            {
+                p.kept = Some((d, generation));
+                if !self.write_leaving(pipe, key, w) {
+                    return Next::Stop;
+                }
+                p.at = (0, 0);
+                continue;
+            }
+            if found.is_none() && !fresh {
                 // Only FIN-only frames go.
                 self.write_credit_free(w, Some(&d));
-                return Next::Stop;
             }
-            if !self.any_stream_on(&d, true) {
-                // No direction goes on the pipe: the ledger tells without
-                // a pass over the queues.
-                return Next::Stop;
-            }
-            let found = self.scan_mp(pipe, &d, &p.skipped, &mut p.at);
             p.kept = Some((d, generation));
             return match found {
                 Some((u, i)) => Next::Write(u, i),
@@ -2033,15 +2038,15 @@ impl SessionCore {
     }
 
     /// Finds the next direction from `at` on that goes on the decision's
-    /// pipe: its level and index. `at` is left where the scan goes on next
-    /// time: there while every
-    /// direction before it was skipped or passed over for good (bound to
-    /// another usable pipe, which no chunk of another direction changes),
-    /// else at the start.
+    /// pipe, without `fresh` only for lost data: its level and index. `at` is
+    /// left where the scan goes on next time: there while every direction
+    /// before it was skipped or passed over for good (bound to another usable
+    /// pipe, which no chunk of another direction changes), else at the start.
     fn scan_mp(
         &mut self,
         pipe: u64,
         d: &Decision,
+        fresh: bool,
         skipped: &[StreamKey],
         at: &mut (usize, usize),
     ) -> Option<(usize, usize)> {
@@ -2054,6 +2059,10 @@ impl SessionCore {
             while i < self.streams.queue().level(u).len() {
                 let key = self.streams.queue().level(u)[i].key;
                 if !skipped.is_empty() && skipped.contains(&key) {
+                    i += 1;
+                    continue;
+                }
+                if !fresh && !self.streams.send(key).is_some_and(SendPart::has_lost) {
                     i += 1;
                     continue;
                 }
@@ -2107,39 +2116,16 @@ impl SessionCore {
                     .map(|s| (s.mp().lost.first(), s.mp().fin_lost))
             };
             let before = owed(self);
-            if matches!(self.write_lost_frame(key, w), Step::Full | Step::Budget)
-                || owed(self) == before
-            {
+            if matches!(self.write_lost_frame(key, w), Step::Full) || owed(self) == before {
                 // Full, held, or nothing more this batch can carry.
                 return;
             }
         }
     }
 
-    /// The first direction with reinjected information pending, by urgency
-    /// and then queue order: the lowest level among the ledger's losing
-    /// directions, then the first of them in that queue.
-    fn first_lost(&self) -> Option<(usize, StreamKey)> {
-        let ledger = self.ledger()?;
-        let losing = ledger.losing()?;
-        let level = losing
-            .iter()
-            .filter_map(|&k| ledger.share(k))
-            .map(|s| usize::from(s.level))
-            .min()?;
-        let key = self
-            .streams
-            .queue()
-            .level(level)
-            .iter()
-            .map(|ready| ready.key)
-            .find(|k| losing.contains(k))?;
-        Some((level, key))
-    }
-
     /// Whether a direction is bound to another pipe that is usable under
     /// the decision's gate (ledger tag [`Tag::Bound`]): it goes there and
-    /// nowhere else until its own data is acknowledged.
+    /// nowhere else.
     fn bound_elsewhere(&self, d: &Decision, key: StreamKey) -> bool {
         let Some(class) = d.gate.map(|g| g.class()) else {
             return false;
@@ -2172,7 +2158,7 @@ impl SessionCore {
             if let Some(o) = self.out_mut(self.tx) {
                 o.exhaust_reinject_hold(chunk);
             }
-            return Step::Budget;
+            return Step::More { rotate: false };
         }
         let end = end.min(start.saturating_add(room));
         let Ok((n, fin)) = self.write_copy(key, start, end, fin_ok, w, false) else {
@@ -2212,8 +2198,8 @@ impl SessionCore {
     }
 
     /// Writes a STREAM frame with a copy of the sent bytes from `start`, at
-    /// most up to `end`, and the FIN when `fin_ok` and the copy reaches the
-    /// final size; logs it for the pipe. The frame at offset 0 carries the
+    /// most up to `end`, and the FIN when the copy reaches the final size
+    /// and that was sent; the FIN alone only when `fin_ok`; logs it for the pipe. The frame at offset 0 carries the
     /// whole preamble. Returns the bytes copied and whether the FIN went.
     pub(super) fn write_copy(
         &mut self,
@@ -2271,7 +2257,9 @@ impl SessionCore {
         };
         let n = want.min(room) as u64;
         Self::spend_data_room(&mut self.pace_left, w, n);
-        let fin = fin_ok && start + n == final_off;
+        // A copy of the last byte carries the FIN that went with it.
+        let fin_sent = send.fin_sent && !send.mp().fin_acked && send.cold().reset.is_none();
+        let fin = (fin_ok || n > 0 && fin_sent) && start + n == final_off;
         let header = StreamHeader {
             stream_id: id,
             offset: start,
@@ -2285,6 +2273,7 @@ impl SessionCore {
         let send = self.stream_mut(key).send.as_mut().expect("present");
         let mut at = start;
         let stop = start + n;
+        send.mp_mut().repeated.insert(start, stop);
         if at < base {
             if let Some(p) = &send.preamble {
                 let (from, k) = (usize_sat(at), usize_sat(base.min(stop) - at));
@@ -2368,8 +2357,8 @@ impl SessionCore {
         true
     }
 
-    /// Writes one STREAM frame of new data for a stream (on pipe `pipe` in
-    /// a multipath session).
+    /// Writes the next STREAM frame of a stream (on pipe `pipe` in a
+    /// multipath session): what it lost goes before its new data.
     fn write_stream_frame(
         &mut self,
         pipe: u64,
@@ -2381,6 +2370,9 @@ impl SessionCore {
         let Some(s) = self.streams.get(key).filter(|s| s.goaway.is_none()) else {
             return Step::Done;
         };
+        if s.send.as_ref().is_some_and(SendPart::has_lost) {
+            return self.write_lost_frame(key, w);
+        }
         if s.id.is_none() {
             let d = di(s.dir);
             if self.streams.local_dir(d).goaway.is_some() {
@@ -2499,33 +2491,18 @@ impl SessionCore {
                     Err(Full) => Step::Full,
                 };
             }
-            if !send.has_pending() {
-                // Nothing is owed any more (reinjected information was
-                // acknowledged meanwhile): the direction leaves the queue
-                // rather than end the batch for the others.
-                return Step::Done;
-            }
-            // Only reinjected information is owed, which goes elsewhere or
-            // later: nothing new here, and no credit is short. With none
-            // owed either (a copy elsewhere was acknowledged meanwhile),
-            // nothing is left to schedule.
-            return if send.has_lost() {
-                Step::Budget
-            } else {
-                Step::Done
-            };
+            // Nothing is owed any more (what was lost was acknowledged
+            // meanwhile): the direction leaves the queue rather than end the
+            // batch for the others.
+            return Step::Done;
         }
         if credit == 0 && !(fin_owed && available == 0) {
             if stream_room == 0 {
-                let lost = send.has_lost();
                 if send.blocked_reported != Some(send.max_data) {
                     send.blocked_at = Some(send.max_data);
                     self.streams.queue_ctrl(key);
                 }
-                // Reinjected information owes no credit and keeps the
-                // direction queued: it goes elsewhere or later, and the
-                // peer may give no credit until it arrives.
-                return if lost { Step::Budget } else { Step::Blocked };
+                return Step::Blocked;
             }
             return Step::SessionBlocked;
         }
@@ -2669,13 +2646,11 @@ impl SessionCore {
             Step::Done
         } else if blocked {
             let send = self.stream_mut(key).send.as_mut().expect("sending part");
-            let lost = send.has_lost();
             if send.blocked_reported != Some(send.max_data) {
                 send.blocked_at = Some(send.max_data);
                 self.streams.queue_ctrl(key);
             }
-            // Reinjected information keeps the direction queued.
-            if lost { Step::Budget } else { Step::Blocked }
+            Step::Blocked
         } else {
             Step::More {
                 rotate: rotate && (incremental || contested),
@@ -3481,8 +3456,16 @@ mod receive_credit_tests {
             .reserve(ReceiveStore::cost(initial + delta) - ReceiveStore::cost(initial + half))
             .unwrap();
         let now = Instant::now();
-        let mut core =
-            SessionCore::new_in(config.into(), Role::Client, None, now, Some(ledger), 0).unwrap();
+        let mut core = SessionCore::new_in(
+            config.into(),
+            Role::Client,
+            None,
+            now,
+            Some(ledger),
+            0,
+            None,
+        )
+        .unwrap();
         core.streams.set_session_window(initial + delta);
         core.streams.data_blocked_received(initial);
         assert!(core.max_data_ready());

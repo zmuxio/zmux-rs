@@ -1280,7 +1280,7 @@ mod tests {
         let lanes = lanes.expect("lane capabilities");
         assert!(lanes.conn.is_some() && lanes.on == Some(true));
         assert_eq!(conn_memory, 6);
-        assert!(taken.is_some() && close_code.is_some() && drain.is_some());
+        assert!(taken.is_some() && close_code.0.is_some() && drain.is_some());
     }
 
     #[tokio::test]

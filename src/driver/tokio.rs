@@ -37,8 +37,9 @@ use crate::proto::memory::Reservation;
 use crate::proto::receive::MAX_CLASS;
 use crate::proto::record::Framing;
 use crate::proto::session::{
-    Backing, Config, DatagramError, LaneAccept, LaneId, OpenError, PickRequest, PipeEnd, PipeError,
-    PipeHalf, PipeId, Preamble, Role, Segment, SessionError, State as CoreState, StreamError,
+    Backing, CarrierError, Config, DatagramError, LaneAccept, LaneId, OpenError, PickRequest,
+    PipeEnd, PipeError, PipeHalf, PipeId, Preamble, Role, Segment, SessionError,
+    State as CoreState, StreamError,
 };
 
 type BoxRead = Pin<Box<dyn AsyncRead + Send>>;
@@ -660,8 +661,11 @@ pub fn peer_join_claimed(session: &Session, pipe: PipeId) -> bool {
 pub fn transport_failure(session: &Session, pipe: PipeId) {
     session.command(|st| {
         let now = st.now();
-        st.core
-            .pipe_ended(pipe, PipeEnd::Error(io::ErrorKind::ConnectionReset), now);
+        st.core.pipe_ended(
+            pipe,
+            PipeEnd::Error(io::ErrorKind::ConnectionReset.into()),
+            now,
+        );
     });
 }
 
@@ -702,7 +706,7 @@ fn report_fixture_writability(
     writable: bool,
 ) {
     for &pipe in pipes {
-        let write = crate::proto::session::PipeWrite::returned(now, now, 0, 0, !writable);
+        let write = crate::proto::session::PipeWrite::returned(now, now, 0, !writable);
         core.pipe_write(pipe, write, now);
     }
 }
@@ -842,7 +846,7 @@ pub struct PipeIo {
     pub(crate) split_bootstrap: bool,
     /// Told the session's close code once the session is done with the
     /// carrier ([`PipeIo::with_close_code`]).
-    pub(crate) close_code: Option<TellCloseCode>,
+    pub(crate) close_code: TellCloseCode,
     /// Run after the carrier's graceful end ([`PipeIo::with_drain`]).
     pub(crate) drain: Option<Box<Drain>>,
     pub(crate) attachment: Option<Arc<Attachment>>,
@@ -966,14 +970,14 @@ fn close_code_of(e: Option<&SessionError>) -> VarInt {
 }
 
 /// A [`PipeIo::with_close_code`] hook, called with its code (dropped
-/// uncalled without one) when this is dropped, after the core lock.
-pub(crate) struct TellCloseCode(Option<CloseCode>, VarInt);
+/// uncalled without one) when this is dropped, after the core lock; the
+/// default is a carrier without a hook.
+#[derive(Default)]
+pub(crate) struct TellCloseCode(pub(super) Option<CloseCode>, VarInt);
 
-impl TellCloseCode {
-    fn new(f: impl FnOnce(VarInt) + Send + 'static) -> Self {
-        Self(Some(Box::new(f)), VarInt::ZERO)
-    }
-}
+// Every pipe holds one: no more than the hook and its code.
+#[cfg(target_pointer_width = "64")]
+const _: () = assert!(size_of::<TellCloseCode>() == 24);
 
 impl Drop for TellCloseCode {
     fn drop(&mut self) {
@@ -1262,7 +1266,7 @@ impl PipeIo {
             early: None,
             taken: None,
             split_bootstrap: false,
-            close_code: None,
+            close_code: TellCloseCode::default(),
             drain: None,
             attachment: None,
             max_record: None,
@@ -1591,15 +1595,12 @@ impl PipeIo {
             })),
             (a, b) => a.or(b),
         };
-        up.close_code = match (
-            up.close_code.as_mut().and_then(|t| t.0.take()),
-            down.close_code.as_mut().and_then(|t| t.0.take()),
-        ) {
-            (Some(a), Some(b)) => Some(TellCloseCode::new(move |code| {
+        up.close_code.0 = match (up.close_code.0.take(), down.close_code.0.take()) {
+            (Some(a), Some(b)) => Some(Box::new(move |code| {
                 a(code);
                 b(code);
             })),
-            (a, b) => a.or(b).map(|f| TellCloseCode(Some(f), VarInt::ZERO)),
+            (a, b) => a.or(b),
         };
         // The PSK identity of an Establish that ran on a half goes with the pair.
         up.drain = match (up.drain.take(), down.drain.take()) {
@@ -1998,7 +1999,7 @@ impl PipeIo {
     /// close sets 0 again, the code being that of the connection's end.
     #[must_use]
     pub fn with_close_code(mut self, close_code: impl FnOnce(VarInt) + Send + 'static) -> Self {
-        self.close_code = Some(TellCloseCode::new(close_code));
+        self.close_code.0 = Some(Box::new(close_code));
         self
     }
 
@@ -3057,7 +3058,7 @@ impl Shared<Tokio> {
             (role, transport),
             locator,
             listener_budget,
-            None,
+            handle::Promise::None,
             now,
         )?;
         Self::create_on(pending, core, transport, before_start)
@@ -3525,7 +3526,7 @@ fn poll_message(
         Ok(()) if n == 0 => ReadOutcome::Eof,
         Ok(()) => ReadOutcome::Message(buffer.publish(0..n)),
         Err(e) if super::is_empty_message(&e) => ReadOutcome::Message(buffer.publish(0..0)),
-        Err(e) => ReadOutcome::Error(e.kind()),
+        Err(e) => ReadOutcome::Error(e.into()),
     })
 }
 
@@ -3654,7 +3655,7 @@ pub(crate) enum ReadOutcome {
     Sealed(Segment),
     Message(crate::proto::ReceivedRecord),
     Eof,
-    Error(io::ErrorKind),
+    Error(CarrierError),
 }
 
 thread_local! {
@@ -4021,7 +4022,7 @@ impl ReadSide {
                 && !checking_input()
                 && let Err(error) = std::task::ready!(tcp.as_ref().poll_read_ready(cx))
             {
-                return Poll::Ready(ReadOutcome::Error(error.kind()));
+                return Poll::Ready(ReadOutcome::Error(error.into()));
             }
             return self.poll_sealed_batch(cx);
         }
@@ -4040,11 +4041,11 @@ impl ReadSide {
                 return poll.map(|result| match result {
                     Ok(Some(record)) => ReadOutcome::Message(record),
                     Ok(None) => ReadOutcome::Eof,
-                    Err(e) => ReadOutcome::Error(e.kind()),
+                    Err(e) => ReadOutcome::Error(e.into()),
                 });
             }
             if matches!(reader, Reader::Stream(_)) {
-                return Poll::Ready(ReadOutcome::Error(io::ErrorKind::InvalidData));
+                return Poll::Ready(ReadOutcome::Error(io::ErrorKind::InvalidData.into()));
             }
             return poll_message(reader, cx, owner);
         }
@@ -4054,7 +4055,7 @@ impl ReadSide {
                 .map(|r| match r {
                     Ok(Some(chunk)) => ReadOutcome::Chunk(chunk),
                     Ok(None) => ReadOutcome::Eof,
-                    Err(e) => ReadOutcome::Error(e.kind()),
+                    Err(e) => ReadOutcome::Error(e.into()),
                 });
         }
         // An idle pipe reads into a small stack buffer first; reads in a
@@ -4087,7 +4088,7 @@ impl ReadSide {
                     self.filled = true;
                     ReadOutcome::Data(n)
                 }
-                Err(e) => ReadOutcome::Error(e.kind()),
+                Err(e) => ReadOutcome::Error(e.into()),
             });
         }
         // A speculative poll after draining TCP often has no input.
@@ -4097,7 +4098,7 @@ impl ReadSide {
             && !checking_input()
             && let Err(error) = std::task::ready!(tcp.as_ref().poll_read_ready(cx))
         {
-            return Poll::Ready(ReadOutcome::Error(error.kind()));
+            return Poll::Ready(ReadOutcome::Error(error.into()));
         }
         // A speculative poll can race the application releasing its last
         // view. Use the prepaid suffix while it is pinned and reclaim the
@@ -4121,7 +4122,7 @@ impl ReadSide {
                 self.filled = n >= space;
                 ReadOutcome::Data(n)
             }
-            Err(e) => ReadOutcome::Error(e.kind()),
+            Err(e) => ReadOutcome::Error(e.into()),
         })
     }
 
@@ -4159,7 +4160,7 @@ impl ReadSide {
                         backing: self.backing,
                     }));
                 }
-                Err(error) => return Poll::Ready(ReadOutcome::Error(error.kind())),
+                Err(error) => return Poll::Ready(ReadOutcome::Error(error.into())),
                 Ok(None) => {}
             }
             self.make_room(READ_ROOM);
@@ -4169,9 +4170,11 @@ impl ReadSide {
             let room = self.buf.capacity() - self.buf.len();
             match std::task::ready!(Self::poll_into(reader.lower(), &mut self.buf, cx, room)) {
                 Ok(0) if self.buf.is_empty() => return Poll::Ready(ReadOutcome::Eof),
-                Ok(0) => return Poll::Ready(ReadOutcome::Error(io::ErrorKind::UnexpectedEof)),
+                Ok(0) => {
+                    return Poll::Ready(ReadOutcome::Error(io::ErrorKind::UnexpectedEof.into()));
+                }
                 Ok(_) => {}
-                Err(e) => return Poll::Ready(ReadOutcome::Error(e.kind())),
+                Err(e) => return Poll::Ready(ReadOutcome::Error(e.into())),
             }
         }
     }
@@ -4251,7 +4254,12 @@ impl ReadSide {
             outcome
         } else {
             self.late = Some(Box::new(LateExporter::Failed));
-            ReadOutcome::Error(io::ErrorKind::ConnectionAborted)
+            // What the carrier says of its failed handshake is the error of
+            // its next read.
+            match self.poll_once(cx, max) {
+                Poll::Ready(ReadOutcome::Error(error)) => ReadOutcome::Error(error),
+                _ => ReadOutcome::Error(io::ErrorKind::ConnectionAborted.into()),
+            }
         })
     }
 
@@ -4317,8 +4325,11 @@ impl ReadSide {
                     if left.len() >= READ_BUFFER {
                         // Cannot happen: records are smaller than the
                         // buffer.
-                        st.core
-                            .pipe_ended(id, PipeEnd::Error(io::ErrorKind::InvalidData), now);
+                        st.core.pipe_ended(
+                            id,
+                            PipeEnd::Error(io::ErrorKind::InvalidData.into()),
+                            now,
+                        );
                         self.ended = true;
                         return;
                     }
@@ -4331,14 +4342,14 @@ impl ReadSide {
                 st.core.pipe_ended(id, PipeEnd::Eof, now);
                 self.ended = true;
             }
-            ReadOutcome::Error(kind) => {
+            ReadOutcome::Error(error) => {
                 if matches!(self.late.as_deref(), Some(LateExporter::Failed)) {
                     // No session existed: a handshake failure, without
                     // CONNECTION_CLOSE.
                     self.late = None;
-                    st.core.carrier_handshake_failed(now);
+                    st.core.carrier_handshake_failed(error.clone(), now);
                 }
-                st.core.pipe_ended(id, PipeEnd::Error(kind), now);
+                st.core.pipe_ended(id, PipeEnd::Error(error), now);
                 self.ended = true;
             }
         }
@@ -4430,8 +4441,8 @@ pub(crate) struct PipeTask {
     /// What the writes without the core lock found, for the core: their
     /// progress, or a failure of the write side.
     progress: Progress,
-    /// The write side failed, with this kind of error.
-    failed: Option<io::ErrorKind>,
+    /// The write side failed, with this error.
+    failed: Option<CarrierError>,
     /// The pipe's lanes other than lane 0, allocated for a carrier that
     /// can open them or with the first one the peer opens.
     lanes: Option<Box<PipeLanes>>,
@@ -4439,7 +4450,7 @@ pub(crate) struct PipeTask {
     /// [`PipeTask::tell_close_code`] set (0 without it). Declared after
     /// the carrier's halves and lanes, so that it is called once they are
     /// dropped: when the task drops the pipe, after the lock.
-    close_code: Option<TellCloseCode>,
+    close_code: TellCloseCode,
     /// The carrier's [`PipeIo::with_drain`] future, armed by a graceful
     /// end of the sending half; dropped after the halves too.
     drain: Option<Box<Drain>>,
@@ -4453,9 +4464,6 @@ pub(crate) struct PipeTask {
 struct PipeQueries {
     probe: Option<Probe>,
     unsent: Option<UnsentQuery>,
-    /// The carrier has a low-water mark: a carrier that refuses bytes may
-    /// hold up to the mark plus the last write unsent.
-    low_water: bool,
 }
 
 /// A pipe's lanes: how to open more, the framing they share with lane 0,
@@ -4485,8 +4493,8 @@ struct LaneTask {
     /// Its count among the lanes on an outer session, while it lives.
     _outer: Option<super::lanes::OuterLane>,
     progress: Progress,
-    /// The write side failed, with this kind of error.
-    failed: Option<io::ErrorKind>,
+    /// The write side failed, with this error.
+    failed: Option<CarrierError>,
     /// The lane's unsent query.
     unsent: Option<UnsentQuery>,
     _lease: Option<Arc<Attachment>>,
@@ -4599,14 +4607,14 @@ impl LaneTask {
                         PipeIo::arm_drain(&mut self.drain);
                         true
                     }
-                    Poll::Ready(Err(error)) => self.fail(error.kind()),
+                    Poll::Ready(Err(error)) => self.fail(error.into()),
                     Poll::Pending => false,
                 };
             }
             if let Some(Writer::Stream(w)) = &mut ws.writer
                 && let Err(e) = w.watch(cx)
             {
-                return self.fail(e.kind());
+                return self.fail(e.into());
             }
             if ws.needs_flush
                 && let Some(w) = ws.writer.as_mut()
@@ -4614,7 +4622,7 @@ impl LaneTask {
             {
                 ws.needs_flush = false;
                 if let Err(e) = r {
-                    return self.fail(e.kind());
+                    return self.fail(e.into());
                 }
             }
             return false;
@@ -4646,12 +4654,12 @@ impl LaneTask {
 
     /// The lane's write side failed or ended under it: closed, and the core
     /// told in the next critical section.
-    fn fail(&mut self, kind: io::ErrorKind) -> bool {
+    fn fail(&mut self, error: CarrierError) -> bool {
         if let Some(ws) = self.write.as_mut() {
             ws.writer = None;
             ws.out.clear();
         }
-        self.failed = Some(kind);
+        self.failed = Some(error);
         true
     }
 
@@ -4712,10 +4720,8 @@ impl PipeTask {
     /// gets the session's code once the session is closing, and 0 for a
     /// pipe that left a session that goes on, when the pipe is dropped.
     fn tell_close_code(&mut self, st: &State<Tokio>) {
-        if let Some(t) = &mut self.close_code
-            && st.core.state() >= CoreState::Closing
-        {
-            t.1 = close_code_of(st.core.error());
+        if st.core.state() >= CoreState::Closing {
+            self.close_code.1 = close_code_of(st.core.error());
         }
     }
 
@@ -4750,9 +4756,8 @@ impl PipeTask {
         let queries = PipeQueries {
             probe: io.socket.map(|s| Probe::new(s, lowat, now())),
             unsent: io.unsent.map(|q| UnsentQuery::new(q, now())),
-            low_water: io.low_water,
         };
-        let some = queries.probe.is_some() || queries.unsent.is_some() || queries.low_water;
+        let some = queries.probe.is_some() || queries.unsent.is_some();
         let workspace = io
             .attachment
             .as_deref()
@@ -4901,11 +4906,11 @@ impl PipeTask {
                     ws.out.tell(&mut st.core, at, now)
                 }
             });
-            if l.progress.report(&mut st.core, at, false, now) || written {
+            if l.progress.report(&mut st.core, at, now) || written {
                 st.dispatch();
             }
-            if let Some(kind) = l.failed.take() {
-                st.core.write_failed(at, kind, now);
+            if let Some(error) = l.failed.take() {
+                st.core.write_failed(at, error, now);
                 st.dispatch();
             }
         }
@@ -5081,12 +5086,11 @@ impl PipeTask {
                 ws.out.tell(&mut st.core, id, now)
             }
         });
-        let low_water = self.queries.as_deref().is_some_and(|q| q.low_water);
-        if self.progress.report(&mut st.core, id, low_water, now) || written {
+        if self.progress.report(&mut st.core, id, now) || written {
             st.dispatch();
         }
-        if let Some(kind) = self.failed.take() {
-            st.core.write_failed(id, kind, now);
+        if let Some(error) = self.failed.take() {
+            st.core.write_failed(id, error, now);
             st.dispatch();
         }
     }
@@ -5139,7 +5143,7 @@ impl PipeTask {
                         true
                     }
                     Poll::Ready(Err(error)) => {
-                        Self::fail_write(ws, &mut self.write_closed, &mut self.failed, error.kind())
+                        Self::fail_write(ws, &mut self.write_closed, &mut self.failed, error.into())
                     }
                     Poll::Pending => false,
                 };
@@ -5150,7 +5154,7 @@ impl PipeTask {
             if let Some(Writer::Stream(w)) = &mut ws.writer
                 && let Err(e) = w.watch(cx)
             {
-                return Self::fail_write(ws, &mut self.write_closed, &mut self.failed, e.kind());
+                return Self::fail_write(ws, &mut self.write_closed, &mut self.failed, e.into());
             }
             if ws.needs_flush
                 && let Some(w) = ws.writer.as_mut()
@@ -5162,7 +5166,7 @@ impl PipeTask {
                         ws,
                         &mut self.write_closed,
                         &mut self.failed,
-                        e.kind(),
+                        e.into(),
                     );
                 }
             }
@@ -5203,14 +5207,14 @@ impl PipeTask {
     fn fail_write(
         mut ws: TryMutexGuard<'_, WriteSide>,
         write_closed: &mut bool,
-        failed: &mut Option<io::ErrorKind>,
-        kind: io::ErrorKind,
+        failed: &mut Option<CarrierError>,
+        error: CarrierError,
     ) -> bool {
         ws.writer = None;
         ws.out.clear();
         drop(ws);
         *write_closed = true;
-        *failed = Some(kind);
+        *failed = Some(error);
         true
     }
 
@@ -5273,10 +5277,11 @@ fn in_turn(n: usize, copy: Option<usize>, next: usize) -> impl Iterator<Item = u
     )
 }
 
-/// The kind of a write call's failure: its error, or `WriteZero` for a
-/// carrier that took nothing.
-fn write_error(r: io::Result<usize>) -> io::ErrorKind {
-    r.err().map_or(io::ErrorKind::WriteZero, |e| e.kind())
+/// A write call's failure: its error, or `WriteZero` for a carrier that
+/// took nothing.
+fn write_error(r: io::Result<usize>) -> CarrierError {
+    r.err()
+        .map_or_else(|| io::ErrorKind::WriteZero.into(), CarrierError::from)
 }
 
 /// Takes the next batch of pipe `id` from the core when the last one is
@@ -5302,17 +5307,19 @@ fn take_batch(
         let now_start = st.core.bootstrap_start();
         if *start != now_start {
             *start = now_start;
-            let restarted = restart().map_err(|error| error.kind()).and_then(|sources| {
+            let restarted = restart().map_err(CarrierError::from).and_then(|sources| {
                 if let Some(sources) = sources {
-                    st.core.switch_pipe_accounting(id.pipe, sources)
+                    st.core
+                        .switch_pipe_accounting(id.pipe, sources)
+                        .map_err(CarrierError::from)
                 } else {
                     Ok(())
                 }
             });
-            if let Err(kind) = restarted {
+            if let Err(error) = restarted {
                 // No byte stream to start again on: the pipe and session fail.
                 ws.writer = None;
-                st.core.pipe_ended(id, PipeEnd::Error(kind), now);
+                st.core.pipe_ended(id, PipeEnd::Error(error), now);
                 st.dispatch();
                 return false;
             }
@@ -5567,7 +5574,7 @@ fn lane_opened(
         // Not opened this time (a stream carrier with no stream for it
         // now): asked again later, no refusal.
         Err(e) if e.kind() == io::ErrorKind::WouldBlock => st.core.lane_unopened(at, now),
-        Err(e) if !st.io.task_ended => st.core.write_failed(at, e.kind(), now),
+        Err(e) if !st.io.task_ended => st.core.write_failed(at, e, now),
         Err(_) => {}
     }
     st.after_command();
@@ -7057,7 +7064,8 @@ mod tests {
             1000,
             &mut request,
             Waker::noop(),
-            false
+            false,
+            crate::proto::memory::OwnUse::None
         ));
         assert!(!budget.pressure());
         assert_eq!(read.release_idle(read.active), None);
@@ -7072,7 +7080,8 @@ mod tests {
             need,
             &mut request,
             Waker::noop(),
-            false
+            false,
+            crate::proto::memory::OwnUse::None
         ));
         read.make_room(READ_BUFFER);
         assert_eq!(read.backing.size, READ_BUFFER);
@@ -7642,7 +7651,7 @@ pub fn stream_pipe(send: SendStream, recv: RecvStream) -> PipeIo {
         early: None,
         taken: None,
         split_bootstrap: false,
-        close_code: None,
+        close_code: TellCloseCode::default(),
         drain: None,
         attachment: None,
         max_record: None,

@@ -5,6 +5,7 @@ use crate::util::Reclaim;
 
 use std::cell::Cell;
 use std::collections::VecDeque;
+use std::num::NonZeroU64;
 use std::time::{Duration, Instant};
 
 /// One write call handed to the carrier: its
@@ -39,14 +40,12 @@ pub(crate) struct Batch {
     pub(crate) delivered: u64,
     pub(crate) delivered_time: Instant,
     pub(crate) first_sent_time: Instant,
-    /// Sent before the pipe's first acknowledgement advance.
-    pub(crate) before_first_ack: bool,
     /// The pipe's bottleneck epoch at sending: a sample is not
     /// application-limited when the pipe refused bytes while data waited
     /// between the send and the acknowledgement.
     pub(crate) bottleneck_epoch: u64,
-    /// Sent while an application-limited bubble was in flight (BBR's
-    /// `app_limited` mark).
+    /// Sent before the acknowledged position passed the last
+    /// application-limited moment (BBR's `app_limited` mark).
     pub(crate) in_bubble: bool,
     /// What keeps the bytes it acknowledges from proving a backlog; the
     /// limits of batches absorbed into it are kept.
@@ -60,9 +59,6 @@ pub(crate) struct Batch {
     /// handed over, without the batch itself: the bytes of the write calls
     /// in progress on the pipe's lanes plus the carrier's unsent count.
     pub(crate) unsent_ahead: u64,
-    /// `queue_p`, min(1 s, `unsent_ahead` / `R_p`),
-    /// with `R_p` taken with `unsent_ahead`, when the batch was handed over.
-    pub(crate) queue_ns: u32,
     /// The lane of the pipe it went on; its
     /// positions are the pipe's send order.
     pub(crate) lane: u32,
@@ -86,10 +82,23 @@ impl Confirmation {
 
 /// RFC 9002 initial smoothed RTT.
 pub(crate) const INITIAL_RTT: Duration = Duration::from_millis(333);
+/// The PTO before the first RTT sample (RFC 9002 Section 6.2.2): of
+/// [`INITIAL_RTT`] and half of it as its variation.
+pub(crate) fn initial_pto(peer_max_ack_delay: Duration) -> Duration {
+    pto(INITIAL_RTT, INITIAL_RTT / 2, peer_max_ack_delay)
+}
+
+fn pto(srtt: Duration, rttvar: Duration, peer_max_ack_delay: Duration) -> Duration {
+    srtt + (rttvar * 4).max(Duration::from_millis(1)) + peer_max_ack_delay
+}
+
 /// The initial delivery rate, 1 MB/s.
 pub(crate) const INITIAL_RATE: u64 = 1_000_000;
 pub(super) const RATE_WINDOW: Duration = Duration::from_secs(10);
 const RATE_ROUNDS: usize = 10;
+/// The first bottleneck samples come from a window that still grows: a rate
+/// is known once it has been measured for this many smoothed RTTs.
+const SETTLE_ROUNDS: u32 = 4;
 pub(super) const RTT_EVIDENCE_WINDOW: Duration = Duration::from_secs(30);
 
 /// Scripted path estimates of the outbound-stall replay fixtures: they
@@ -146,19 +155,21 @@ pub(crate) struct Estimator {
     /// The maximum of the delivery-rate samples in the window.
     pub(crate) peak: u64,
     /// The limiter's rate bound `R_lo`.
-    pub(crate) rate_lo: Option<u64>,
+    rate_lo: Option<NonZeroU64>,
     pub(crate) rate_sampled: bool,
-    /// A sample was taken while the pipe was the bottleneck: the rate is
-    /// measured, not only a lower bound.
-    pub(crate) rate_measured: bool,
+    /// Since when samples taken while the pipe was the bottleneck give the
+    /// rate, the first of them since the window was empty: the rate is
+    /// measured, not only a lower bound. A penalty and a rejected maximum
+    /// end it, for no such sample gave the rate they leave.
+    pub(crate) measured: Option<Instant>,
     /// A penalty measured the pipe slow: like
     /// a bottleneck sample, it ends the placement rate.
     pub(crate) penalized: bool,
-    /// The round trip in which the placement rate first counted for more
-    /// than `R_p`: it lasts four of the pipe's round trips from then. Set
-    /// where a spreading policy places data, which reads the estimates
-    /// only.
-    pub(crate) placed_from: Cell<Option<u64>>,
+    /// The round trip from which the placement rate counts no more, once it
+    /// has counted for more than `R_p`: four of the pipe's round trips
+    /// later. Set where a spreading policy places data, which reads the
+    /// estimates only.
+    pub(crate) placed_until: Cell<Option<NonZeroU64>>,
     pub(super) delivery_version: u64,
     pub(super) delivered: Option<super::delivery::Latest>,
     /// The delivery window, allocated with the first one opened and given
@@ -167,7 +178,7 @@ pub(crate) struct Estimator {
     pub(super) window: Option<Box<super::delivery::Window>>,
     /// The delivery-rate window: per round trip its largest sample, when
     /// taken, its round and value; `R_p` is their maximum.
-    rate_window: VecDeque<(Instant, u64, u64)>,
+    pub(in crate::proto::session) rate_window: VecDeque<(Instant, u64, u64)>,
     pub(crate) round: u64,
     pub(crate) round_end: u64,
     pub(crate) delivered_time: Instant,
@@ -218,9 +229,9 @@ impl Estimator {
             peak: INITIAL_RATE,
             rate_lo: None,
             rate_sampled: false,
-            rate_measured: false,
+            measured: None,
             penalized: false,
-            placed_from: Cell::new(None),
+            placed_until: Cell::new(None),
             rate_window: VecDeque::new(),
             delivered: None,
             delivery_version: 0,
@@ -278,14 +289,26 @@ impl Estimator {
 
     /// A probe or an idle bubble cannot renew a stale peak. Only a
     /// qualifying data ACK can disprove it. This is never a limiter sample.
-    pub(crate) fn reject_inflated(&mut self, rate: u64, data_delay: Option<Duration>) -> bool {
+    /// `data` has the delay of that ACK, and the part of it that data
+    /// queued ahead does not explain.
+    pub(crate) fn reject_inflated(
+        &mut self,
+        rate: u64,
+        data: Option<(Duration, Duration)>,
+    ) -> bool {
         if !self.inflated() {
             return false;
         }
         let minimum = self.min_rtt.get().expect("positive measured minimum");
-        if data_delay.is_some_and(|d| d.saturating_sub(minimum) >= minimum.saturating_mul(4)) {
+        if let Some((delay, unexplained)) = data
+            && unexplained.saturating_sub(minimum) >= minimum.saturating_mul(4)
+        {
             self.rate_window.clear();
-            self.peak = self.rate.min(rate);
+            // A range of a few bytes shows its own size, not the pace of
+            // the pipe: it counts as at least 16 KiB per delay.
+            let least = crate::util::u64_sat(16_384.0 / delay.as_secs_f64());
+            self.peak = self.rate.min(rate.max(least));
+            self.measured = None;
             self.bound();
         }
         true
@@ -293,18 +316,18 @@ impl Estimator {
 
     /// A delivery-rate sample in bytes per second.
     pub(crate) fn rate_sample(&mut self, rate: u64, app_limited: bool, now: Instant) {
-        self.rate_measured |= !app_limited;
         if app_limited && rate <= self.rate {
             return;
         }
+        self.drop_expired(now);
+        if !app_limited && (self.measured.is_none() || self.rate_window.is_empty()) {
+            self.measured = Some(now);
+        }
         // One entry per round trip, its largest sample and when it was
         // taken: a smaller sample of the round
-        // can never be the maximum; one whose round's entry already left
-        // the window by time starts a new entry.
+        // can never be the maximum.
         match self.rate_window.back_mut() {
-            Some((t, rd, r))
-                if *rd == self.round && now.saturating_duration_since(*t) <= RATE_WINDOW =>
-            {
+            Some((t, rd, r)) if *rd == self.round => {
                 if rate > *r {
                     (*t, *r) = (now, rate);
                 }
@@ -312,18 +335,34 @@ impl Estimator {
             _ => self.rate_window.push_back((now, self.round, rate)),
         }
         self.rate_sampled = true;
-        self.expire_rates(now);
+        self.refresh_peak();
+    }
+
+    /// Whether the rate is known at `now`: measured for long enough, and
+    /// with a recent sample, for nothing measures an unused pipe again.
+    pub(crate) fn rate_known(&self, now: Instant) -> bool {
+        self.measured
+            .is_some_and(|at| now.saturating_duration_since(at) >= self.srtt * SETTLE_ROUNDS)
+            && self
+                .rate_window
+                .iter()
+                .any(|&(t, ..)| now.saturating_duration_since(t) < RATE_WINDOW)
     }
 
     /// Sets the limiter's rate bound `R_lo` (`None` drops it).
     pub(crate) fn set_rate_lo(&mut self, lo: Option<u64>) {
-        self.rate_lo = lo;
+        self.rate_lo = lo.and_then(|lo| NonZeroU64::new(lo.max(1)));
         self.bound();
+    }
+
+    /// The limiter's rate bound `R_lo`, at least 1.
+    pub(crate) fn rate_lo(&self) -> Option<u64> {
+        self.rate_lo.map(NonZeroU64::get)
     }
 
     /// `R_p`: the windowed maximum within the rate bound.
     fn bound(&mut self) {
-        self.rate = self.rate_lo.map_or(self.peak, |lo| lo.min(self.peak));
+        self.rate = self.rate_lo().map_or(self.peak, |lo| lo.min(self.peak));
     }
 
     /// Drops the samples older than 10 rounds or 10 s, as time and the
@@ -332,6 +371,13 @@ impl Estimator {
     /// `R_p`, so idle periods never lower it, and a sample that left the
     /// window never comes back when the rate bound is dropped.
     pub(crate) fn expire_rates(&mut self, now: Instant) {
+        self.drop_expired(now);
+        if self.rate_sampled {
+            self.refresh_peak();
+        }
+    }
+
+    fn drop_expired(&mut self, now: Instant) {
         let round = self.round;
         while self.rate_window.front().is_some_and(|&(t, rd, _)| {
             rd + (RATE_ROUNDS as u64) < round || now.saturating_duration_since(t) > RATE_WINDOW
@@ -339,9 +385,9 @@ impl Estimator {
             self.rate_window.pop_front();
             self.rate_window.reclaim();
         }
-        if !self.rate_sampled {
-            return;
-        }
+    }
+
+    fn refresh_peak(&mut self) {
         // An empty window keeps the maximum it had: the filter's value,
         // not the limiter's bound on it. At most 11 entries (one a round).
         if let Some(r) = self.rate_window.iter().map(|&(_, _, r)| r).max() {
@@ -353,6 +399,7 @@ impl Estimator {
     /// Opportunistic-reinjection penalty.
     pub(crate) fn penalize(&mut self) {
         self.penalized = true;
+        self.measured = None;
         self.rate_window.clear();
         self.peak = (self.rate / 2).max(1);
         self.bound();
@@ -369,9 +416,9 @@ impl Estimator {
             .saturating_add(peer_mad)
     }
 
-    /// PTO without the queue term (RFC 9002 Section 6.2.1).
+    /// The PTO (RFC 9002 Section 6.2.1).
     pub(crate) fn pto(&self, peer_max_ack_delay: Duration) -> Duration {
-        self.srtt + (self.rttvar * 4).max(Duration::from_millis(1)) + peer_max_ack_delay
+        pto(self.srtt, self.rttvar, peer_max_ack_delay)
     }
 }
 
@@ -490,6 +537,42 @@ mod tests {
         // Then the window empties: the last R_p is kept.
         est.expire_rates(t0 + Duration::from_secs(13));
         assert_eq!(est.rate, 2_500_000);
+    }
+
+    /// A rate is known once measured for four smoothed RTTs, while a sample
+    /// is recent; an emptied window, a penalty and a rejected maximum start
+    /// over.
+    #[test]
+    fn a_rate_is_known_while_settled_and_recent() {
+        let ms = Duration::from_millis;
+        let t0 = Instant::now();
+        let mut est = Estimator::new(INITIAL_RTT, t0);
+        est.rtt_sample(ms(10), Duration::ZERO, false, t0);
+        // A sample that shows a lower bound only measures nothing.
+        est.rate_sample(2_000_000, true, t0);
+        assert_eq!(est.measured, None);
+        est.rate_sample(3_000_000, false, t0 + ms(5));
+        assert!(!est.rate_known(t0 + ms(44)));
+        assert!(est.rate_known(t0 + ms(45)));
+        // Later samples do not start over, but keep the rate known.
+        est.round = 1;
+        est.rate_sample(1_000_000, false, t0 + ms(9000));
+        assert_eq!(est.measured, Some(t0 + ms(5)));
+        assert!(est.rate_known(t0 + ms(18_999)));
+        assert!(!est.rate_known(t0 + ms(19_000)));
+        // The window is empty: this sample is the first again.
+        est.rate_sample(1_000_000, false, t0 + ms(20_000));
+        assert_eq!(est.measured, Some(t0 + ms(20_000)));
+        let settled = t0 + ms(20_040);
+        assert!(est.rate_known(settled));
+        let mut penalized = est.clone();
+        penalized.penalize();
+        assert_eq!((penalized.measured, penalized.rate), (None, 500_000));
+        // The delay stays inflated: what is left is no measured rate.
+        est.srtt = ms(50);
+        assert!(est.reject_inflated(1000, Some((ms(60), ms(60)))));
+        assert_eq!(est.measured, None);
+        assert!(!est.rate_known(settled));
     }
 
     /// Quiet samples: a sample taken while the session is quiet enters

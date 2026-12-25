@@ -2,8 +2,15 @@
 //! when the pipe can take bytes (late binding).
 
 use std::cell::{Cell, OnceCell, RefCell};
+use std::num::NonZeroU64;
 use std::sync::Arc;
-use std::time::{Duration, Instant};
+use std::time::Duration;
+#[cfg(all(
+    feature = "test-hooks",
+    any(feature = "tokio", feature = "blocking"),
+    not(loom)
+))]
+use std::time::Instant;
 
 use crate::util::{f64_of, u64_sat};
 
@@ -11,10 +18,10 @@ use crate::proto::session::ledger::Tag;
 use crate::proto::session::mpath::Mp;
 use crate::proto::session::pipes::{Attachment, Attachments, OutPipe};
 use crate::proto::session::policy::{
-    Binding, FrameInfo, PickAnswer, PickRequest, Picked, PipeSnapshot, Scheduler,
+    FrameInfo, PickAnswer, PickRequest, Picked, PipeSnapshot, Scheduler,
 };
 use crate::proto::session::stream::SendPart;
-use crate::proto::session::tier::{Class, Gate};
+use crate::proto::session::tier::Gate;
 use crate::proto::session::{PipeId, SessionCore, StreamKey};
 
 /// Fixed minimum of the multipath low-water formula.
@@ -22,17 +29,8 @@ pub(in crate::proto::session) const NOTSENT_LOWAT: u64 = 32 * 1024;
 
 /// ECF hysteresis.
 const BETA: f64 = 0.25;
-/// Stream directions expected to be smaller are bound to the lowest-delay
-/// pipe.
-const SMALL_STREAM: u64 = 256 * 1024;
 /// The placement rate lasts this many of the pipe's own round trips.
-const PLACEMENT_ROUNDS: u64 = 4;
-
-/// Bulk `affinity` directions are rebalanced at most once per
-/// max(this, 4 x `RTT_max`).
-const REBALANCE: Duration = Duration::from_secs(1);
-/// A bulk direction moves only for at least this much more share.
-const REBALANCE_GAIN: f64 = 1.25;
+const PLACEMENT_ROUNDS: NonZeroU64 = NonZeroU64::new(4).unwrap();
 
 /// The custom-policy decisions of a multipath session.
 #[derive(Debug, Default)]
@@ -76,47 +74,17 @@ impl Picks {
     }
 }
 
-/// The re-evaluation of `affinity` bindings.
-#[derive(Debug, Default)]
-pub(crate) struct Affinity {
-    /// Provisional bindings wait for re-evaluation.
-    provisional: bool,
-    /// The usable outbound pipes at the last look, and a generation that
-    /// grows when a pipe becomes usable.
-    usable_seen: Vec<u64>,
-    usable_epoch: u64,
-    /// A scheduled binding may be older than the generation: set when the
-    /// generation grows or such a direction is queued, cleared once every
-    /// scheduled binding was brought up to it.
-    bindings_stale: bool,
-    /// When bulk directions may be rebalanced next, and the scratch of that
-    /// pass.
-    rebalance_at: Option<Instant>,
-    rebalance_scratch: Vec<(u64, u64, u64, u64, bool)>,
-}
-
-impl Affinity {
-    /// A direction bound in generation `epoch` is queued: its binding is
-    /// re-evaluated with the next batch when it is older than the usable
-    /// pipes.
-    pub(in crate::proto::session) fn queued(&mut self, epoch: u64) {
-        if epoch < self.usable_epoch {
-            self.bindings_stale = true;
-        }
-    }
-}
-
 /// [`SessionCore::placement_rate`] of `a`'s outbound pipe `o` among the
 /// attachments `atts`; `off` is the ablation without it.
 fn placement_rate(atts: &Attachments, a: &Attachment, o: &OutPipe, off: bool) -> u64 {
     let own = o.est().rate;
     let est = o.est();
-    let from = est.placed_from.get();
+    let until = est.placed_until.get();
     if off
         || est.inflated()
-        || est.rate_measured
+        || est.measured.is_some()
         || est.penalized
-        || from.is_some_and(|r| est.round >= r.saturating_add(PLACEMENT_ROUNDS))
+        || until.is_some_and(|end| est.round >= end.get())
         || !o.usable(false)
     {
         return own;
@@ -127,7 +95,9 @@ fn placement_rate(atts: &Attachments, a: &Attachment, o: &OutPipe, off: bool) ->
         .filter(|q| q.id() != a.id() && q.send_tier() == tier && q.standby() == standby)
         .filter_map(|q| q.out())
         .filter(|q| {
-            !q.est().inflated() && (q.est().rate_measured || q.est().penalized) && q.usable(false)
+            !q.est().inflated()
+                && (q.est().measured.is_some() || q.est().penalized)
+                && q.usable(false)
         })
         .map(|q| q.est().rate)
         .max()
@@ -135,9 +105,10 @@ fn placement_rate(atts: &Attachments, a: &Attachment, o: &OutPipe, off: bool) ->
     if fastest <= own {
         return own;
     }
-    if from.is_none() {
+    if until.is_none() {
         // The four round trips start now, while the pipe is usable.
-        est.placed_from.set(Some(est.round));
+        est.placed_until
+            .set(Some(PLACEMENT_ROUNDS.saturating_add(est.round)));
     }
     fastest
 }
@@ -155,7 +126,6 @@ pub(in crate::proto::session) struct Decision {
     /// The pipe is usable, and takes new data under the gate.
     usable: bool,
     takes: bool,
-    /// A JOINING pipe takes data while no pipe is usable.
     /// The pipe of the tier with the earliest arrival of a whole chunk.
     fastest: Option<u64>,
     /// Computed when a policy needs them: the reorder budget, the session
@@ -165,8 +135,7 @@ pub(in crate::proto::session) struct Decision {
     session_pipe: OnceCell<Option<u64>>,
     round_robin: OnceCell<Option<u64>>,
     /// The `affinity` bindings chosen in the decision, by what they depend
-    /// on (expected bytes, small or urgent, the pipe whose load counts the
-    /// direction).
+    /// on (expected bytes, the pipe whose load counts the direction).
     bindings: Cell<[Option<Bound>; BINDING_MEMO]>,
     /// The ETA inputs of the pipe and of the fastest of its tier.
     etas: OnceCell<(Option<Eta>, Option<Eta>)>,
@@ -290,7 +259,7 @@ struct Reorder {
 }
 
 /// What an `affinity` binding choice depends on besides the pipes.
-type Like = (u64, bool, Option<u64>);
+type Like = (u64, Option<u64>);
 
 /// A binding chosen in a decision, by what it depended on.
 type Bound = (Like, Option<u64>);
@@ -316,7 +285,7 @@ const BACKLOG_MEMO: usize = 8;
 impl SessionCore {
     /// Only visible wait and binding costs use this estimate. Tier backlog,
     /// carrier room and counters always read the actual queue from the pipe.
-    fn placement_queue(o: &OutPipe) -> u64 {
+    pub(super) fn placement_queue(o: &OutPipe) -> u64 {
         if o.is_writable() {
             o.queued()
         } else {
@@ -604,29 +573,21 @@ impl SessionCore {
         false
     }
 
-    /// The pipe an `affinity` stream direction sends on now: its binding while
-    /// data of it is unacknowledged there, none
-    /// while a decided move waits for that, and at an idle point (or when
-    /// the pipe is no longer usable) a new binding.
+    /// The pipe an `affinity` stream direction sends on now: the one it is
+    /// bound to while that is usable, else the one it would bind to.
     fn affinity_target(&self, key: StreamKey, d: &Decision) -> Option<u64> {
-        let send = self.streams.get(key)?.send.as_ref()?;
+        let send = self.streams.send(key)?;
         let class = d.gate?.class();
-        let works = |p: u64| self.att(p).is_some_and(|a| class.usable(a));
-        let idle = send.unacked() == 0 && !send.has_lost();
         match send.mp().bound {
-            Some(b) if !idle && works(b.pipe) => b.move_to.is_none().then_some(b.pipe),
-            Some(Binding {
-                move_to: Some(m), ..
-            }) if works(m) => Some(m),
-            Some(b) => self.binding_for(d, key, send, Some(b.move_to.unwrap_or(b.pipe))),
-            None => self.binding_for(d, key, send, None),
+            Some(p) if self.att(p).is_some_and(|a| class.usable(a)) => Some(p),
+            bound => self.binding_for(d, key, send, bound),
         }
     }
 
     /// [`Self::binding_choice`] within a decision: directions alike in
-    /// what the choice depends on (their expected bytes, whether they are
-    /// small, and the pipe whose load counts them) get the same pipe, so
-    /// the first answer serves the others.
+    /// what the choice depends on (their expected bytes, and the pipe whose
+    /// load counts them) get the same pipe, so the first answer serves the
+    /// others.
     fn binding_for(
         &self,
         d: &Decision,
@@ -634,8 +595,7 @@ impl SessionCore {
         send: &SendPart,
         counted_on: Option<u64>,
     ) -> Option<u64> {
-        let expected = send.demand();
-        let like = (expected, send.priority.urgency() <= 2, counted_on);
+        let like = (send.demand(), counted_on);
         let mut memo = d.bindings.get();
         if let Some((_, pipe)) = memo.iter().flatten().find(|(l, _)| *l == like) {
             debug_assert_eq!(*pipe, self.binding_choice(key), "unlike bindings");
@@ -679,331 +639,7 @@ impl SessionCore {
                 }
             }
         }
-        let class = self.class();
-        let all_sampled = self
-            .atts
-            .iter()
-            .filter(|a| class.is_some_and(|c| c.usable(a)))
-            .filter_map(|a| a.out())
-            .all(|o| o.est().sampled);
-        let epoch = self.mp().affinity().usable_epoch;
-        let Some(send) = self.streams.send_mut(key) else {
-            return;
-        };
-        if send
-            .mp()
-            .bound
-            .is_some_and(|b| b.pipe == id && b.move_to.is_none())
-        {
-            return;
-        }
-        send.mp_mut().bound = Some(Binding {
-            pipe: id,
-            provisional: !all_sampled,
-            epoch,
-            move_to: None,
-        });
-        if !all_sampled {
-            self.mp_mut().affinity_mut().provisional = true;
-        }
-        self.sync_credit(key);
-    }
-
-    /// Re-evaluates `affinity` bindings, once per batch:
-    /// provisional bindings once every usable pipe has an RTT sample,
-    /// bindings made before a pipe that is usable now became usable, and
-    /// bindings in a less-preferred tier when a more-preferred tier passes
-    /// the binding wait test for them. A direction that should move stops
-    /// new data until its data on the old pipe is acknowledged.
-    pub(in crate::proto::session) fn refresh_bindings(&mut self, gate: Option<&Gate>) {
-        let Some(gate) = gate else {
-            return;
-        };
-        let class = gate.class();
-        let top = gate.top();
-        let all_sampled = self
-            .atts
-            .iter()
-            .filter(|a| class.usable(a))
-            .filter_map(|a| a.out())
-            .all(|o| o.est().sampled);
-        let provisional =
-            self.mp.as_deref().is_some_and(|m| m.affinity().provisional) && all_sampled;
-        if provisional {
-            self.mp_mut().affinity_mut().provisional = false;
-        }
-        // A pipe became usable since the last look: a new generation.
-        let mut seen = std::mem::take(&mut self.mp_mut().affinity_mut().usable_seen);
-        let grew = self
-            .atts
-            .iter()
-            .any(|a| class.usable(a) && !seen.contains(&a.id()));
-        seen.clear();
-        seen.extend(
-            self.atts
-                .iter()
-                .filter(|a| class.usable(a))
-                .map(Attachment::id),
-        );
-        let mp = self.mp_mut().affinity_mut();
-        mp.usable_seen = seen;
-        if grew {
-            mp.usable_epoch += 1;
-            mp.bindings_stale = true;
-        }
-        let epoch = mp.usable_epoch;
-        // Nothing to re-evaluate: no provisional binding to firm up, no
-        // scheduled one older than the usable pipes (one with a move
-        // decided waits for it anyway), and no pipe in a less-preferred
-        // tier to move up from.
-        let stale = all_sampled && mp.bindings_stale;
-        if !provisional && !stale && self.atts.iter().all(|a| a.send_tier() <= top) {
-            if all_sampled {
-                self.rebalance_bulk(class);
-            }
-            return;
-        }
-        if all_sampled {
-            self.mp_mut().affinity_mut().bindings_stale = false;
-        }
-        for u in 0..self.streams.queue().levels().len() {
-            for i in 0..self.streams.queue().level(u).len() {
-                let key = self.streams.queue().level(u)[i].key;
-                if !matches!(self.policy_for(key), Scheduler::Affinity) {
-                    continue;
-                }
-                let Some(b) = self
-                    .streams
-                    .send(key)
-                    .and_then(|s| s.mp().bound)
-                    .filter(|b| b.move_to.is_none())
-                else {
-                    continue;
-                };
-                let stale = all_sampled && b.epoch < epoch;
-                let target = if (provisional && b.provisional) || stale {
-                    self.binding_choice(key)
-                } else {
-                    let tier = self.att(b.pipe).map_or(top, Attachment::send_tier);
-                    if tier <= top {
-                        continue;
-                    }
-                    // Up only, to a tier that passes the test.
-                    self.passing_tier(key)
-                        .filter(|&t| t < tier)
-                        .and_then(|t| self.binding_pipe(key, Some(t)))
-                };
-                if let Some(send) = self.streams.send_mut(key) {
-                    send.mp_mut().bound = Some(Binding {
-                        provisional: false,
-                        epoch: if stale { epoch } else { b.epoch },
-                        move_to: target.filter(|&t| t != b.pipe),
-                        ..b
-                    });
-                    self.note_credit_blocked(key);
-                    self.sync_credit(key);
-                }
-            }
-        }
-        if all_sampled {
-            self.rebalance_bulk(class);
-        }
-    }
-
-    /// Whether a stream direction counts as bulk for `affinity`: expected
-    /// bytes of at least 256 KiB, and not urgent.
-    fn is_bulk(send: &SendPart) -> bool {
-        send.demand() >= SMALL_STREAM && send.priority.urgency() > 2
-    }
-
-    /// Fair shares for bulk `affinity` directions: a bulk direction never
-    /// reaches an idle point, so a binding made with poor estimates (a new
-    /// pipe has no rate sample) would be permanent. At most once per
-    /// interval, bulk directions move, through the idle point the sender
-    /// creates, from the pipe where each gets the smallest share of
-    /// capacity (`R_p` / `n_p`) to the one where it would get the largest
-    /// (`R_q` / (`n_q` + 1)) while that is at least 25 % more. A move to a
-    /// less-preferred tier keeps a bulk direction on the donor pipe, so
-    /// that the preferred tier stays fully used and only the excess goes
-    /// down; a pipe without bulk directions (whose rate is not measured
-    /// yet) takes one per interval.
-    fn rebalance_bulk(&mut self, class: Class) {
-        let now = self.now;
-        if self.mp().affinity().rebalance_at.is_some_and(|t| now < t) {
-            return;
-        }
-        let rtt_max = self
-            .atts
-            .iter()
-            .filter(|a| class.usable(a))
-            .filter_map(|a| a.out())
-            .map(|o| o.est().srtt)
-            .max()
-            .unwrap_or_default();
-        self.mp_mut().affinity_mut().rebalance_at = Some(now + REBALANCE.max(rtt_max * 4));
-        // (pipe, tier, rate, bulk directions, took one this round).
-        let mut pipes = std::mem::take(&mut self.mp_mut().affinity_mut().rebalance_scratch);
-        pipes.clear();
-        // A pipe whose rate was never measured as a bottleneck (only
-        // application-limited samples, or none) counts with the best rate of
-        // its tier, so that it gets a bulk direction that measures it.
-        let best = |tier: u64| {
-            self.atts
-                .iter()
-                .filter(|a| class.usable(a) && a.send_tier() == tier)
-                .filter_map(|a| a.out())
-                .map(|o| o.est().rate)
-                .max()
-                .unwrap_or(1)
-        };
-        pipes.extend(
-            self.atts
-                .iter()
-                .filter(|a| class.usable(a))
-                .filter_map(|a| {
-                    let o = a.out()?;
-                    let tier = a.send_tier();
-                    let rate = if o.est().rate_measured {
-                        o.est().rate
-                    } else {
-                        o.est().rate.max(best(tier))
-                    };
-                    Some((a.id(), tier, rate.max(1), 0u64, false))
-                }),
-        );
-        for k in self.streams.queue().keys() {
-            if !matches!(self.policy_for(k), Scheduler::Affinity) {
-                continue;
-            }
-            let Some(send) = self.streams.send(k) else {
-                continue;
-            };
-            if let Some(b) = send.mp().bound.filter(|_| Self::is_bulk(send))
-                && let Some(p) = pipes
-                    .iter_mut()
-                    .find(|p| p.0 == b.move_to.unwrap_or(b.pipe))
-            {
-                p.3 += 1;
-            }
-        }
-        let share = |rate: u64, n: u64| f64_of(rate) / f64_of(n.max(1));
-        // The pipe whose bulk directions get the smallest share.
-        let donor = |pipes: &[(u64, u64, u64, u64, bool)]| {
-            (0..pipes.len())
-                .filter(|&i| pipes[i].3 > 0)
-                .min_by(|&i, &j| {
-                    share(pipes[i].2, pipes[i].3).total_cmp(&share(pipes[j].2, pipes[j].3))
-                })
-        };
-        while let Some(d) = donor(&pipes) {
-            let from = share(pipes[d].2, pipes[d].3);
-            let Some(r) = (0..pipes.len())
-                .filter(|&i| i != d && !pipes[i].4)
-                .filter(|&i| pipes[i].1 <= pipes[d].1 || pipes[d].3 >= 2)
-                .max_by(|&i, &j| {
-                    share(pipes[i].2, pipes[i].3 + 1).total_cmp(&share(pipes[j].2, pipes[j].3 + 1))
-                })
-            else {
-                break;
-            };
-            if share(pipes[r].2, pipes[r].3 + 1) < from * REBALANCE_GAIN {
-                break;
-            }
-            let (donor, receiver) = (pipes[d].0, pipes[r].0);
-            let mover = self.streams.queue().keys().find(|&k| {
-                matches!(self.policy_for(k), Scheduler::Affinity)
-                    && self.streams.send(k).is_some_and(|s| {
-                        Self::is_bulk(s)
-                            && s.mp()
-                                .bound
-                                .is_some_and(|b| b.pipe == donor && b.move_to.is_none())
-                    })
-            });
-            let Some(key) = mover else {
-                break;
-            };
-            if let Some(b) = self
-                .streams
-                .send_mut(key)
-                .and_then(|s| s.mp_mut().bound.as_mut())
-            {
-                b.move_to = Some(receiver);
-            }
-            self.note_credit_blocked(key);
-            self.sync_credit(key);
-            pipes[d].3 -= 1;
-            if pipes[r].3 == 0 {
-                pipes[r].4 = true;
-            }
-            pipes[r].3 += 1;
-        }
-        self.mp_mut().affinity_mut().rebalance_scratch = pipes;
-    }
-
-    /// The most-preferred tier whose binding wait (`Q_t` + `A_t`) / `R_t` is at
-    /// most the overflow delay for a stream direction, with
-    /// the session send buffer `sb` in force.
-    fn passing_tier(&self, key: StreamKey) -> Option<u64> {
-        let d = self.overflow_delay().as_secs_f64();
-        let views = self.views();
-        let ledger = self.ledger()?;
-        views.tiers().iter().map(|t| t.priority).find(|&tier| {
-            let (mut wait, mut rate) = (0u64, 0u64);
-            for &i in views.pipes(views.tier(tier).expect("listed")) {
-                let a = self.atts.at(i);
-                if let Some(o) = a.out() {
-                    wait = wait
-                        .saturating_add(Self::placement_queue(o))
-                        .saturating_add(ledger.load(a.id(), key));
-                    rate = rate.saturating_add(o.est().rate.max(1));
-                }
-            }
-            f64_of(wait) / f64_of(rate) <= d
-        })
-    }
-
-    /// The pipe an `affinity` stream direction binds to:
-    /// within the most-preferred tier that passes the binding wait test,
-    /// the smallest OWD + (Q + A + expected) / R, or the smallest OWD for
-    /// small and urgent directions. When no tier passes, small and urgent
-    /// directions bind in the most-preferred tier, and the others where
-    /// they get the largest share of capacity over all usable tiers, so
-    /// that bulk directions spread in proportion to capacity and share it
-    /// fairly; such a binding is never moved for lack of room.
-    fn binding_choice(&self, key: StreamKey) -> Option<u64> {
-        let tier = self.passing_tier(key);
-        self.binding_pipe(key, tier)
-    }
-
-    /// The pipe within `tier` (or, `None`, the fallback when no tier
-    /// passes) for a stream direction.
-    fn binding_pipe(&self, key: StreamKey, tier: Option<u64>) -> Option<u64> {
-        let send = self.streams.get(key)?.send.as_ref()?;
-        let expected = send.demand();
-        let small = expected < SMALL_STREAM || send.priority.urgency() <= 2;
-        let views = self.views();
-        let ledger = self.ledger()?;
-        let within = match tier {
-            Some(t) => views.tier(t).map(|t| views.pipes(t)),
-            None if small => views.tiers().first().map(|t| views.pipes(t)),
-            None => Some(views.usable()),
-        };
-        within?
-            .iter()
-            .filter_map(|&i| {
-                let a = self.atts.at(i);
-                let o = a.out()?;
-                let mut score = views.owd(o).as_secs_f64();
-                if !small {
-                    let load = Self::placement_queue(o)
-                        .saturating_add(ledger.load(a.id(), key))
-                        .saturating_add(expected);
-                    score += f64_of(load) / f64_of(o.est().rate.max(1));
-                }
-                Some((score, a.id()))
-            })
-            .min_by(|a, b| a.0.total_cmp(&b.0).then(a.1.cmp(&b.1)))
-            .map(|(_, id)| id)
+        self.bind(key, id);
     }
 
     /// `spread-eta`.
@@ -1625,7 +1261,7 @@ impl SessionCore {
                 stream: s.id,
                 urgency: send.priority.urgency(),
                 len: send.demand(),
-                last_pipe: send.mp().bound.map(|b| PipeId(b.pipe)),
+                last_pipe: send.mp().bound.map(PipeId),
                 eligible_tier: Some(gate.top()),
             });
             req.keys.push(key);
@@ -1855,11 +1491,19 @@ impl SessionCore {
         Some((PipeId::new(copy.pipe), copy.off, copy.end, copy.pos))
     }
 
+    /// The pipe showed that the bytes the next acknowledgement waits for take
+    /// `time`.
+    pub(crate) fn fixture_show_pace(&mut self, pipe: PipeId, time: Duration) {
+        if let Some(o) = self.out_mut(pipe.get()) {
+            o.show_pace(o.next_ack_bytes(), time);
+        }
+    }
+
     pub(crate) fn fixture_delivery_fresh(&self, pipe: PipeId, now: Instant) -> bool {
         let Some(out) = self.out_ref(pipe.get()) else {
             return false;
         };
-        let cost = out.stall_cost(self.mp().peer_mad());
+        let cost = out.proven_cost(self.mp().peer_mad());
         out.delivery_proof_at(now, cost).is_some()
     }
 

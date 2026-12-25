@@ -3,7 +3,7 @@
 
 use super::WriteReservation;
 use crate::driver::fixture;
-use crate::proto::memory::BudgetWait;
+use crate::proto::memory::{BudgetWait, OwnUse};
 use crate::proto::memory::{CopyBlocks, Ledger, Reservation};
 use crate::proto::session::WriteInput;
 use crate::{Attribution, Chunk, Config, MemoryBudget, PipeIo, SendStream, Session, WriteOptions};
@@ -58,6 +58,7 @@ impl Operation {
                 &mut self.ticket,
                 &waker,
                 self.whole.is_none(),
+                OwnUse::Claim,
             ) {
                 return json!({"pending":true});
             }
@@ -83,6 +84,8 @@ struct Writer<'a> {
 impl<'a> Writer<'a> {
     fn new(send: &'a SendStream, setup: &Value) -> Self {
         let domain = send.conn.lock().core.write_domain().unwrap().clone();
+        // The script prices the room of the budget alone.
+        domain.set_own_size(0);
         let block = setup["copy_block_bytes"].as_u64().unwrap_or(1);
         let tail = setup["tail_bytes"].as_u64().unwrap_or_default();
         let root = setup["funded_capacity_bytes"].as_u64().map(|size| {
@@ -329,7 +332,7 @@ async fn run(case: &fixture::Case) -> fixture::Result {
     let fixed = before - writer.hold.bytes();
     let ceiling = || budget.limit().unwrap_or(u64::MAX) - fixed;
     if let Some(free) = case.setup["free_bytes"].as_u64() {
-        budget.set_limit(Some(before + free)).unwrap();
+        budget.set_limit(Some(before + free));
     }
     for step in &case.steps {
         match step.op.as_str() {
@@ -367,7 +370,8 @@ async fn run(case: &fixture::Case) -> fixture::Result {
                             writer.blocks.block,
                             &mut op.ticket,
                             &Waker::from(op.signal.clone()),
-                            true
+                            true,
+                            OwnUse::Claim
                         ));
                         op.signal.0.store(true, Ordering::Release);
                     }
@@ -375,10 +379,7 @@ async fn run(case: &fixture::Case) -> fixture::Result {
                         waits.remove(step.target());
                     }
                     "set_limit" => {
-                        let accepted = budget
-                            .set_limit(Some(fixed + step.args["bytes"].as_u64().unwrap()))
-                            .is_ok();
-                        writer.results.insert(id, json!({"accepted":accepted}));
+                        budget.set_limit(Some(fixed + step.args["bytes"].as_u64().unwrap()));
                     }
                     _ => {
                         target.call(step)?;
@@ -468,8 +469,9 @@ async fn admission_writer_turn_survives_reverse_poll_and_cancellation() {
     let (client, _peer) = (client.unwrap(), peer.unwrap());
     let (send, _read) = client.open_bi(None).await.unwrap();
     let domain = send.conn.lock().core.write_domain().unwrap().clone();
+    domain.set_own_size(0);
     let hold = domain.reserve(65536).unwrap();
-    budget.set_limit(Some(budget.used())).unwrap();
+    budget.set_limit(Some(budget.used()));
     let mut first = Box::pin(send.write(b"a"));
     let mut middle = Box::pin(send.write(b"b"));
     let mut last = Box::pin(send.write(b"c"));
@@ -508,9 +510,30 @@ fn admission_cancel_during_delivery_preserves_other_session() {
     let (mut a, mut b, mut c) = (None, None, None);
     let signal = Arc::<Signal>::default();
     let waker = Waker::from(signal.clone());
-    assert!(!left.watch(hold.release_epoch(), 6, &mut a, &waker, false));
-    assert!(!right.watch(hold.release_epoch(), 2, &mut b, &waker, false));
-    assert!(!right.watch(hold.release_epoch(), 4, &mut c, &waker, false));
+    assert!(!left.watch(
+        hold.release_epoch(),
+        6,
+        &mut a,
+        &waker,
+        false,
+        OwnUse::Claim
+    ));
+    assert!(!right.watch(
+        hold.release_epoch(),
+        2,
+        &mut b,
+        &waker,
+        false,
+        OwnUse::Claim
+    ));
+    assert!(!right.watch(
+        hold.release_epoch(),
+        4,
+        &mut c,
+        &waker,
+        false,
+        OwnUse::Claim
+    ));
     let scope = crate::lock_scope::ReceiptScope::new();
     assert!(hold.resize(5));
     let cut = budget.snapshot();
@@ -582,10 +605,17 @@ async fn admission_logical_share_allows_one_bypass_and_independent_floors() {
 fn admission_fixed_window_and_multi_allocation_turn() {
     let budget = MemoryBudget::new(Some(100));
     let ledger = budget.0.session();
-    let (_boot, window, ()) = ledger.reserve_receive(|_| Some((0, 50, ()))).unwrap();
+    let (_boot, window, ()) = ledger.reserve_receive(None, |_| Some((0, 50, ()))).unwrap();
     let mut hold = ledger.reserve(50).unwrap();
     let mut head = None;
-    assert!(!ledger.watch(hold.release_epoch(), 60, &mut head, Waker::noop(), false));
+    assert!(!ledger.watch(
+        hold.release_epoch(),
+        60,
+        &mut head,
+        Waker::noop(),
+        false,
+        OwnUse::Claim
+    ));
     assert!(hold.resize(30));
     let directory = ledger.reserve(5).unwrap();
     assert_eq!(budget.snapshot().protected_bytes, 0);
@@ -596,7 +626,14 @@ fn admission_fixed_window_and_multi_allocation_turn() {
     drop((head, directory, root));
     assert!(hold.resize(100));
     let mut head = None;
-    assert!(!ledger.watch(hold.release_epoch(), 60, &mut head, Waker::noop(), false));
+    assert!(!ledger.watch(
+        hold.release_epoch(),
+        60,
+        &mut head,
+        Waker::noop(),
+        false,
+        OwnUse::Claim
+    ));
     assert!(hold.resize(80));
     let turn = ledger.write_turn().unwrap();
     let directory = ledger.reserve(5).unwrap();
@@ -616,9 +653,9 @@ fn admission_closed_domain_refunds_an_unpolled_offer() {
     let hold = left.reserve(12).unwrap();
     let (mut a, mut b, mut c) = (None, None, None);
     let epoch = hold.release_epoch();
-    assert!(!left.watch(epoch, 8, &mut a, Waker::noop(), false));
-    assert!(!right.watch(epoch, 4, &mut b, Waker::noop(), false));
-    assert!(!right.watch(epoch, 7, &mut c, Waker::noop(), false));
+    assert!(!left.watch(epoch, 8, &mut a, Waker::noop(), false, OwnUse::Claim));
+    assert!(!right.watch(epoch, 4, &mut b, Waker::noop(), false, OwnUse::Claim));
+    assert!(!right.watch(epoch, 7, &mut c, Waker::noop(), false, OwnUse::Claim));
     drop(hold);
     assert_eq!(budget.snapshot().offered_bytes, 12);
     left.close_waits();

@@ -236,8 +236,8 @@ async fn lane_zero_write_failure_with_no_peer_close_keeps_the_write_error() {
         matches!(
             error,
             SessionError::PipesLost {
-                last: Some(zmux::PipeFailure::Carrier(io::ErrorKind::BrokenPipe)),
-            }
+                last: Some(zmux::PipeFailure::Carrier(ref e)),
+            } if e.kind() == io::ErrorKind::BrokenPipe
         ),
         "{error:?}"
     );

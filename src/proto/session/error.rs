@@ -26,6 +26,10 @@
 //! blocking call's own bound); [`SessionError::in_io`] finds the session
 //! error inside an [`io::Error`] made from any of these types.
 //!
+//! The error a carrier failed with stays reachable from every one of them:
+//! following [`source`](std::error::Error::source) ends at the carrier's own
+//! error, to be downcast to its type. [`CarrierError`] holds it.
+//!
 //! A blocking call's timeout and its refusal on a thread that drives
 //! sessions are not variants of these types: the std driver's
 //! `blocking::WaitError` wraps the error of the call. A few variants are
@@ -36,6 +40,7 @@
 
 use std::fmt;
 use std::io;
+use std::sync::Arc;
 
 use bytes::Bytes;
 
@@ -128,6 +133,149 @@ impl From<InvalidConfig> for io::Error {
     }
 }
 
+/// Why a carrier failed: the error its I/O returned, shared by the clones,
+/// or only a kind where no call returned one (an unexpected end, or a
+/// carrier this endpoint could not use).
+///
+/// [`source`](std::error::Error::source) is the carrier's own error, taken
+/// out of the [`io::Error`] that wraps it, so that it can be downcast to its
+/// type; an [`io::Error`] that wraps nothing (one of the operating system)
+/// is the source itself.
+///
+/// Two are equal when their kinds are equal; the errors held are not compared.
+///
+/// `Display` and `Debug` show the kind alone: the error held may quote the
+/// peer, and is shown only by who asks for it.
+///
+/// One pointer wide, allocated when a carrier fails.
+#[derive(Clone)]
+pub struct CarrierError(Arc<io::Error>);
+
+/// Sessions and pipes hold these for their whole life, mostly without one.
+#[cfg(target_pointer_width = "64")]
+const _: () = {
+    assert!(size_of::<Option<CarrierError>>() == 8);
+    assert!(size_of::<Option<PipeFailure>>() == 16);
+    assert!(size_of::<Option<SessionError>>() == 80);
+};
+
+impl CarrierError {
+    /// The kind of the failure.
+    #[must_use]
+    pub fn kind(&self) -> io::ErrorKind {
+        self.0.kind()
+    }
+
+    /// The error the carrier's I/O returned; `None` when it says no more
+    /// than the kind.
+    #[must_use]
+    pub fn io_error(&self) -> Option<&io::Error> {
+        let e = &*self.0;
+        (e.get_ref().is_some() || e.raw_os_error().is_some()).then_some(e)
+    }
+}
+
+impl From<io::ErrorKind> for CarrierError {
+    fn from(kind: io::ErrorKind) -> Self {
+        Self(Arc::new(kind.into()))
+    }
+}
+
+impl From<io::Error> for CarrierError {
+    /// Shares the error; one made from a [`CarrierError`] gives that back.
+    fn from(e: io::Error) -> Self {
+        Self(shared(&e).unwrap_or_else(|| Arc::new(e)))
+    }
+}
+
+impl From<Arc<io::Error>> for CarrierError {
+    fn from(e: Arc<io::Error>) -> Self {
+        Self(shared(&e).unwrap_or(e))
+    }
+}
+
+impl From<CarrierError> for io::Error {
+    /// The carrier's error, with its kind, message and source, or its code
+    /// when it is one of the operating system.
+    fn from(e: CarrierError) -> Self {
+        match e.io_error().map(Self::raw_os_error) {
+            None => e.kind().into(),
+            Some(Some(code)) => Self::from_raw_os_error(code),
+            Some(None) => Self::new(e.kind(), SharedError(e.0)),
+        }
+    }
+}
+
+/// The error that `e` shares, if it was made from a [`CarrierError`].
+fn shared(e: &io::Error) -> Option<Arc<io::Error>> {
+    let inner = e.get_ref()?.downcast_ref::<SharedError>()?;
+    Some(inner.0.clone())
+}
+
+/// A shared [`io::Error`] as the payload of another one.
+struct SharedError(Arc<io::Error>);
+
+impl fmt::Debug for SharedError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        fmt::Debug::fmt(&self.0, f)
+    }
+}
+
+impl fmt::Display for SharedError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        fmt::Display::fmt(&self.0, f)
+    }
+}
+
+impl std::error::Error for SharedError {
+    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+        Some(io_cause(&self.0))
+    }
+}
+
+impl PartialEq for CarrierError {
+    fn eq(&self, other: &Self) -> bool {
+        self.kind() == other.kind()
+    }
+}
+
+impl Eq for CarrierError {}
+
+impl fmt::Debug for CarrierError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        self.kind().fmt(f)
+    }
+}
+
+impl fmt::Display for CarrierError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        fmt::Display::fmt(&self.kind(), f)
+    }
+}
+
+impl std::error::Error for CarrierError {
+    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+        self.io_error().map(io_cause)
+    }
+}
+
+/// The error inside `e` and any [`io::Error`] nested in it, or the innermost
+/// [`io::Error`] when it wraps none. The standard `source` of an
+/// [`io::Error`] passes over the error it wraps.
+pub(crate) fn io_cause(mut e: &io::Error) -> &(dyn std::error::Error + 'static) {
+    loop {
+        let Some(inner) = e.get_ref() else { return e };
+        let nested = inner
+            .downcast_ref::<io::Error>()
+            .or_else(|| inner.downcast_ref::<Arc<io::Error>>().map(|e| &**e))
+            .or_else(|| inner.downcast_ref::<SharedError>().map(|e| &*e.0));
+        match nested {
+            Some(nested) => e = nested,
+            None => return inner,
+        }
+    }
+}
+
 /// Why a session ended. The first failure wins through termination.
 ///
 /// A session ending due to an idle, handshake or resume timeout maps to
@@ -181,8 +329,9 @@ pub enum SessionError {
     HandshakeTimeout,
     /// The carrier's own handshake (TLS, QUIC, an Establish) failed before
     /// it completed: no session existed, nothing of the peer's early input
-    /// was processed, and no `CONNECTION_CLOSE` was sent.
-    HandshakeFailed,
+    /// was processed, and no `CONNECTION_CLOSE` was sent. It holds what the
+    /// carrier's read reported.
+    HandshakeFailed(CarrierError),
     /// The resume grace period expired while the session was suspended, or a listener limit ended
     /// the suspended session: `CONNECTION_CLOSE(ZMUX_RESUME_TIMEOUT)` when a pipe remains.
     /// A peer's `ZMUX_RESUME_TIMEOUT` is [`SessionError::TransportClosed`].
@@ -211,13 +360,13 @@ pub enum SessionError {
 /// Why a pipe failed: reported with the session's
 /// end ([`SessionError::PipesLost`], [`SessionError::ResumeTimeout`]) and
 /// by a pipe's statistics.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 #[non_exhaustive]
 pub enum PipeFailure {
-    /// The carrier failed: a read or write error of this kind, or
+    /// The carrier failed: its read or write error, or
     /// [`io::ErrorKind::UnexpectedEof`] for an end where the pipe may not
     /// end (inside a record, or without its removal).
-    Carrier(io::ErrorKind),
+    Carrier(CarrierError),
     /// No acknowledgement, write progress or input in time, or a drain
     /// that did not complete.
     Stalled,
@@ -251,7 +400,7 @@ pub enum PipeFailure {
 impl fmt::Display for PipeFailure {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
-            Self::Carrier(kind) => write!(f, "carrier failed: {kind}"),
+            Self::Carrier(e) => write!(f, "carrier failed: {e}"),
             Self::Stalled => f.write_str("pipe stalled"),
             Self::JoinTimedOut => f.write_str("join not confirmed in time"),
             Self::CallerDeadline => f.write_str("caller deadline elapsed"),
@@ -285,7 +434,7 @@ impl SessionError {
             Self::WithDrainIncomplete(cause) => cause.is_remote(),
             Self::DrainIncomplete
             | Self::HandshakeTimeout
-            | Self::HandshakeFailed
+            | Self::HandshakeFailed(_)
             | Self::ResumeTimeout { .. }
             | Self::PipesLost { .. } => false,
         }
@@ -339,7 +488,7 @@ impl SessionError {
             | Self::TransportClosed { .. }
             | Self::IdleTimeout { .. }
             | Self::HandshakeTimeout
-            | Self::HandshakeFailed
+            | Self::HandshakeFailed(_)
             | Self::ResumeTimeout { .. } => io::ErrorKind::ConnectionAborted,
             Self::PipesLost { .. } | Self::ResumeFailed { .. } => io::ErrorKind::ConnectionReset,
         }
@@ -382,14 +531,16 @@ impl fmt::Display for SessionError {
             Self::WithDrainIncomplete(cause) => write!(f, "{cause} ({})", Self::DrainIncomplete),
             Self::DrainIncomplete => f.write_str("session drain incomplete"),
             Self::HandshakeTimeout => f.write_str("handshake timeout"),
-            Self::HandshakeFailed => f.write_str("carrier handshake failed"),
+            Self::HandshakeFailed(_) => f.write_str("carrier handshake failed"),
             Self::ResumeTimeout { last } => {
                 f.write_str("resume timeout")?;
-                last.map_or(Ok(()), |l| write!(f, " (last pipe: {l})"))
+                last.as_ref()
+                    .map_or(Ok(()), |l| write!(f, " (last pipe: {l})"))
             }
             Self::PipesLost { last } => {
                 f.write_str("pipes lost")?;
-                last.map_or(Ok(()), |l| write!(f, " (last pipe: {l})"))
+                last.as_ref()
+                    .map_or(Ok(()), |l| write!(f, " (last pipe: {l})"))
             }
             Self::ResumeFailed { reason, remote } => write!(
                 f,
@@ -403,17 +554,27 @@ impl fmt::Display for SessionError {
 
 impl std::error::Error for SessionError {
     /// The last pipe failure of [`SessionError::ResumeTimeout`] and
-    /// [`SessionError::PipesLost`].
+    /// [`SessionError::PipesLost`], and the carrier's error of
+    /// [`SessionError::HandshakeFailed`].
     fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
         match self {
             Self::WithDrainIncomplete(cause) => Some(cause.as_ref()),
             Self::ResumeTimeout { last: Some(l) } | Self::PipesLost { last: Some(l) } => Some(l),
+            Self::HandshakeFailed(e) => e.source(),
             _ => None,
         }
     }
 }
 
-impl std::error::Error for PipeFailure {}
+impl std::error::Error for PipeFailure {
+    /// The carrier's own error of [`PipeFailure::Carrier`].
+    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+        match self {
+            Self::Carrier(e) => e.source(),
+            _ => None,
+        }
+    }
+}
 
 /// The most `key=value` pairs kept from a received diagnostic line: one
 /// of each key, whatever the peer sends.
@@ -786,7 +947,7 @@ impl fmt::Display for JoinMissing {
 #[non_exhaustive]
 pub enum PipeError {
     /// The join was withdrawn. A caller that supplies its own error retains it.
-    CallerCancelled(Option<std::sync::Arc<io::Error>>),
+    CallerCancelled(Option<Arc<io::Error>>),
     /// Every wire pipe ID of the local endpoint's parity has been used.
     IdExhausted,
     /// The feature required by this operation is not in use in this session.
@@ -833,7 +994,7 @@ pub enum PipeError {
     SessionLost(SessionError),
     /// Dialling or starting the pipe's I/O failed (drivers only): the
     /// carrier's dial, or the std driver's threads; the pipe failed.
-    Io(std::sync::Arc<io::Error>),
+    Io(Arc<io::Error>),
     /// The carrier is a stream of a session that runs, directly or through
     /// other sessions of the process, over a pipe of this session
     /// (drivers only).
@@ -895,7 +1056,8 @@ impl std::error::Error for PipeError {
         match self {
             Self::SessionLost(e) => Some(e),
             Self::InvalidOptions(e) => Some(e),
-            Self::Io(e) | Self::CallerCancelled(Some(e)) => Some(&**e),
+            Self::Failed(e) => Some(e),
+            Self::Io(e) | Self::CallerCancelled(Some(e)) => Some(io_cause(e)),
             _ => None,
         }
     }

@@ -440,12 +440,22 @@ impl Ending {
         Self::Closed(Close::REFUSED, HandleError::Rejected)
     }
 
-    /// The host refused the new session.
+    /// The host refused the new session. Its own code and reason reach the
+    /// peer in any case; any other refusal only follows parameters.
     pub(crate) fn host_refused(refusal: RefusalError) -> Self {
-        Self::Closed(
-            Close::of(&refusal),
-            HandleError::HostRefused(Box::new(refusal)),
-        )
+        let close = Close::of(&refusal);
+        let told = matches!(refusal, RefusalError::Application { .. });
+        let why = HandleError::HostRefused(Box::new(refusal));
+        if told {
+            Self::Refused(close, why)
+        } else {
+            Self::Closed(close, why)
+        }
+    }
+
+    /// Whether a close may be written.
+    pub(crate) const fn closes(&self) -> bool {
+        matches!(self, Self::Refused(..) | Self::Closed(..))
     }
 
     /// The host's own code failed, as `why` says.

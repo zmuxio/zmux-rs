@@ -18,6 +18,8 @@ use super::stream::StreamKey;
 use super::{Chunk, DatagramDrop, DatagramError, SessionCore, StreamError};
 #[cfg(all(feature = "tokio", not(loom)))]
 use crate::proto::capsule;
+use crate::proto::memory::Funds;
+use crate::util::usize_sat;
 
 /// A queued capsule: its header and payload in one backing.
 #[derive(Debug)]
@@ -543,26 +545,44 @@ impl SessionCore {
     // The packet already pays for the root. Only the next segment and
     // the logical prefix need admission. The suffix stays irrevocable.
     fn stage_capsule(&mut self, key: StreamKey, data: &mut Chunk, room: u64) -> bool {
-        let n = crate::util::usize_sat(room).min(data.len());
-        if n == 0 {
+        let room = usize_sat(room).min(data.len());
+        if room == 0 {
             self.wait_writable(key);
             return false;
         }
         let epoch = self.current_budget_epoch();
-        let need = self
+        let mut need = self
             .streams
             .send(key)
             .expect("live sender")
             .buf
             .push_peak(0);
-        let mut prefix = data.slice(..n);
-        if self.streams.write_bytes(key, &mut prefix) != Some(true) {
-            self.wait_for_write_memory(key, epoch, need, true);
-            return false;
+        let (mut settled, mut drawn) = (true, 0);
+        if let Some(domain) = self.write_domain() {
+            settled = domain.own_settled();
+            drawn = domain.own_drawn();
         }
-        bytes::Buf::advance(data, n);
-        self.wrote(key, n, !data.is_empty());
-        true
+        let within = usize_sat(self.stream_credit(key)).min(room);
+        let ahead = if settled { room } else { 0 };
+        for (n, source) in [(ahead, Funds::Shared), (within, Funds::Own)] {
+            if n == 0 {
+                continue;
+            }
+            let mut prefix = data.slice(..n);
+            if self.streams.write_bytes(key, &mut prefix, source) == Some(true) {
+                bytes::Buf::advance(data, n);
+                self.wrote(key, n, !data.is_empty());
+                return true;
+            }
+        }
+        let source = if within == 0 {
+            need += drawn;
+            Funds::Shared
+        } else {
+            Funds::Own
+        };
+        self.wait_for_write_memory(key, epoch, (need, source), true);
+        false
     }
 
     fn stage_suffix(&mut self, key: StreamKey) -> bool {

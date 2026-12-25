@@ -365,6 +365,7 @@ impl SessionCore {
         if let Some(mp) = self.mp.as_deref_mut() {
             mp.tiers_mut().view_generation += 1;
         }
+        self.look_again();
         self.prune_datagram_replicas();
         if self.datagrams_pending() {
             self.channel_kick();

@@ -112,37 +112,44 @@ fn carrier(listener: &Listener) -> (PipeIo, tokio::task::JoinHandle<Result<(), H
 
 /// The close a peer is told: a transport code, or an application's code and
 /// reason.
-#[derive(Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 enum Told {
     Transport(TransportErrorCode),
     Application(zmux::VarInt, Vec<u8>),
 }
 
 impl Told {
-    fn by(error: SessionError) -> Self {
+    /// What the peer closed with, if it told anything.
+    fn remote(error: SessionError) -> Option<Self> {
         match error {
             SessionError::TransportClosed {
                 code, remote: true, ..
-            } => Self::Transport(code),
+            } => Some(Self::Transport(code)),
             SessionError::ApplicationClosed {
                 code,
                 reason,
                 remote: true,
-            } => Self::Application(code, reason.to_vec()),
-            error => panic!("not told: {error:?}"),
+            } => Some(Self::Application(code, reason.to_vec())),
+            _ => None,
         }
     }
 }
 
-/// The close a client on `listener` is told, and the handler's result.
-async fn refused(listener: &Listener) -> (Told, HandleError) {
+/// What a client on `listener` is told, if it is, and the handler's result.
+async fn outcome(listener: &Listener) -> (Option<Told>, Result<(), HandleError>) {
     let (pipe, handled) = carrier(listener);
     let error = match Session::start(pipe, zmux::Role::Client, config()).await {
         Ok(session) => session.closing().await,
         Err(ConnectError::SessionLost(e)) => e,
-        Err(e) => panic!("not told: {e:?}"),
+        Err(e) => panic!("{e:?}"),
     };
-    (Told::by(error), handled.await.unwrap().unwrap_err())
+    (Told::remote(error), handled.await.unwrap())
+}
+
+/// The same of a client that is told.
+async fn refused(listener: &Listener) -> (Told, HandleError) {
+    let (told, result) = outcome(listener).await;
+    (told.expect("told"), result.unwrap_err())
 }
 
 /// One offer a carrier, one selection and one budget a session, none of
@@ -323,6 +330,166 @@ async fn an_unselected_session_is_told_why_and_abandoned_once() {
     }
 }
 
+/// What the client of a carrier is told on threads, if it is, and the
+/// handler's result.
+fn refused_on_threads(
+    listener: &zmux::blocking::Listener,
+) -> (Option<Told>, Result<(), HandleError>) {
+    use zmux::blocking;
+    let tcp = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let near = std::net::TcpStream::connect(tcp.local_addr().unwrap()).unwrap();
+    let (far, _) = tcp.accept().unwrap();
+    for side in [&near, &far] {
+        side.set_read_timeout(Some(LIMIT)).unwrap();
+    }
+    let l = listener.clone();
+    let handled = std::thread::spawn(move || {
+        l.handle_pipe(
+            blocking::PipeIo::from_tcp(far),
+            blocking::adapter::PipeHint::default(),
+        )
+    });
+    let connected = blocking::Session::start(
+        blocking::PipeIo::from_tcp(near),
+        zmux::Role::Client,
+        config(),
+    );
+    let error = match connected {
+        Ok(session) => session.closed().unwrap(),
+        Err(blocking::WaitError::Failed(ConnectError::SessionLost(e))) => e,
+        Err(e) => panic!("{e:?}"),
+    };
+    (Told::remote(error), handled.join().unwrap())
+}
+
+/// Too little for a session, so that no parameters go out early.
+const NO_OFFER: u64 = 64 << 10;
+
+/// Without parameters on the carrier, only the host's own code and reason
+/// reach the peer, behind parameters that take nothing from the budget.
+#[tokio::test]
+async fn an_application_refusal_needs_no_offer() {
+    for (case, answer, close, why) in unselected() {
+        if matches!(why, HandleError::InvalidConfig(_) | HandleError::Rejected) {
+            continue; // Those answers change an offer.
+        }
+        let told = matches!(close, Told::Application(..)).then_some(close);
+        let limited = || {
+            let (config, mut limits, calls) =
+                counting(ClockDomain::default(), move |request: &SessionRequest| {
+                    assert!(request.offered.is_none());
+                    answer(request)
+                });
+            let budget = zmux::MemoryBudget::new(Some(NO_OFFER));
+            limits.memory_budget = Some(budget.clone());
+            (config, limits, calls, budget)
+        };
+        let (config_, limits, calls, budget) = limited();
+        let listener = Listener::new(config_, limits).unwrap();
+        tokio::time::timeout(LIMIT, async {
+            let ended = outcome(&listener).await;
+            assert_eq!(ended, (told.clone(), Err(why.clone())), "{case}");
+        })
+        .await
+        .expect(case);
+        assert_eq!(calls.abandoned(), std::slice::from_ref(&why), "{case}");
+        assert_eq!(budget.used(), 0, "{case}");
+
+        let (config_, limits, calls, budget) = limited();
+        let listener = zmux::blocking::Listener::new(config_, limits, None).unwrap();
+        let result = std::thread::spawn(move || {
+            let result = refused_on_threads(&listener);
+            listener.close();
+            result
+        });
+        assert_eq!(result.join().unwrap(), (told, Err(why.clone())), "{case}");
+        assert_eq!(calls.abandoned(), [why], "{case}");
+        assert_eq!(budget.used(), 0, "{case}");
+    }
+}
+
+/// Holds the first record back.
+struct Late;
+
+impl Shaper for Late {
+    fn capabilities(&self) -> Caps {
+        Caps::PLAN
+    }
+    fn sample_record(&mut self, record: &RecordView) -> RecordPlan {
+        let mut plan = RecordPlan::default();
+        if record.seq == 0 {
+            plan.delay = Duration::from_millis(50);
+        }
+        plan
+    }
+}
+
+/// Parameters that still wait for their turn go out before the refusal.
+#[tokio::test]
+async fn an_application_refusal_follows_a_delayed_offer() {
+    let code = zmux::VarInt::from_u32(42);
+    let delayed = || {
+        let (mut config, limits, calls) = counting(ClockDomain::default(), move |request| {
+            assert!(request.offered.is_some());
+            Err(RefusalError::application(code, "full"))
+        });
+        let late: Arc<dyn Factory> =
+            Arc::new(|_: &ShapedPipe| Some(Box::new(Late) as Box<dyn Shaper>));
+        config.shaping.shaper = Some(late);
+        (config, limits, calls)
+    };
+    let told = Told::Application(code, b"full".to_vec());
+    let (config_, limits, calls) = delayed();
+    let listener = Listener::new(config_, limits).unwrap();
+    let (got, _) = tokio::time::timeout(LIMIT, refused(&listener))
+        .await
+        .expect("in time");
+    assert_eq!(got, told);
+    assert_eq!(calls.counts().0, 1);
+
+    let (config_, limits, calls) = delayed();
+    let listener = zmux::blocking::Listener::new(config_, limits, None).unwrap();
+    let (got, _) = std::thread::spawn(move || refused_on_threads(&listener))
+        .join()
+        .unwrap();
+    assert_eq!(got, Some(told));
+    assert_eq!(calls.counts().0, 1);
+}
+
+/// Parameters a transform planned and never sent hold nothing once the
+/// session it authenticated is refused, told or not.
+#[tokio::test]
+async fn a_refusal_returns_what_an_unsent_offer_holds() {
+    for (case, answer, close, why) in unselected() {
+        let (config_, mut limits, calls) = counting(ClockDomain::default(), answer);
+        let budget = zmux::MemoryBudget::default();
+        limits.memory_budget = Some(budget.clone());
+        let held = budget.clone();
+        limits.inbound_transform = Some(zmux::InboundTransform::new(move |pipe, hint| {
+            let setup = hint.setup().expect("a listener's carrier");
+            let held = held.clone();
+            async move {
+                let units = pipe.offer_parameters(&setup, None).unwrap();
+                assert!(units.is_some() && held.used() > 0);
+                assert!(setup.begin_commit());
+                let value: zmux::AdmittedValue = Arc::new("client 1");
+                setup.authenticated(&value);
+                Ok(pipe)
+            }
+        }));
+        let listener = Listener::new(config_, limits).unwrap();
+        let told = matches!(close, Told::Application(..)).then_some(close);
+        tokio::time::timeout(LIMIT, async {
+            let ended = outcome(&listener).await;
+            assert_eq!(ended, (told.clone(), Err(why.clone())), "{case}");
+        })
+        .await
+        .expect(case);
+        assert_eq!(calls.abandoned(), [why], "{case}");
+        assert_eq!(budget.used(), 0, "{case}");
+    }
+}
+
 /// The same on threads.
 #[test]
 fn an_unselected_session_on_threads_is_told_why_and_abandoned_once() {
@@ -330,41 +497,19 @@ fn an_unselected_session_on_threads_is_told_why_and_abandoned_once() {
     for (case, answer, close, why) in unselected() {
         let (config_, limits, calls) = counting(ClockDomain::default(), answer);
         let listener = blocking::Listener::new(config_, limits, None).expect("valid configuration");
-        let tcp = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
-        let near = std::net::TcpStream::connect(tcp.local_addr().unwrap()).unwrap();
-        let (far, _) = tcp.accept().unwrap();
-        for side in [&near, &far] {
-            side.set_read_timeout(Some(LIMIT)).unwrap();
-        }
-        let l = listener.clone();
-        let handled = std::thread::spawn(move || {
-            l.handle_pipe(
-                blocking::PipeIo::from_tcp(far),
-                blocking::adapter::PipeHint::default(),
-            )
-        });
-        let connected = blocking::Session::start(
-            blocking::PipeIo::from_tcp(near),
-            zmux::Role::Client,
-            config(),
-        );
-        let error = match connected {
-            Ok(session) => session.closed().unwrap(),
-            Err(blocking::WaitError::Failed(ConnectError::SessionLost(e))) => e,
-            Err(e) => panic!("{case}: not told: {e:?}"),
-        };
-        assert_eq!(Told::by(error), close, "{case}");
-        assert_eq!(handled.join().unwrap(), Err(why.clone()), "{case}");
+        let result = refused_on_threads(&listener);
+        assert_eq!(result, (Some(close), Err(why.clone())), "{case}");
         assert_eq!(calls.abandoned(), [why], "{case}");
         assert_eq!(listener.stats().rejected, 1, "{case}");
         listener.close();
     }
 }
 
-/// A refusal of either hook before any parameters went out writes nothing.
+/// A refusal before any parameters went out writes nothing, but for the
+/// host's own code and reason about a session.
 #[tokio::test]
-async fn a_refusal_before_the_parameters_is_silent() {
-    use tokio::io::AsyncReadExt;
+async fn a_refusal_before_the_parameters_tells_only_the_hosts_code() {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
     let refusals = [
         RefusalError::application(zmux::VarInt::from_u32(42), "full"),
         RefusalError::refused("no"),
@@ -396,10 +541,12 @@ async fn a_refusal_before_the_parameters_is_silent() {
                 let (mut near, far) = tokio::io::duplex(1 << 16);
                 let handled = listener.handle_pipe(PipeIo::new(far), PipeHint::default());
                 let why = HandleError::HostRefused(Box::new(refusal.clone()));
+                near.shutdown().await.unwrap();
                 assert_eq!(handled.await, Err(why.clone()));
                 let mut read = Vec::new();
                 near.read_to_end(&mut read).await.unwrap();
-                assert_eq!(read, b"");
+                let application = matches!(refusal, RefusalError::Application { .. });
+                assert_eq!(!read.is_empty(), application && !offering);
                 let told = if offering { vec![] } else { vec![why] };
                 assert_eq!(calls.abandoned(), told);
                 assert_eq!(listener.stats().rejected, 1);

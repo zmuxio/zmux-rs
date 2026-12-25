@@ -25,7 +25,7 @@ fn memory_pressure_honours_reserved_streams() {
     let budget = zmux::MemoryBudget::new(Some(24 << 20));
     cfg.memory_budget = Some(budget.clone());
     let mut p = Pair::with_events(Config::default(), cfg);
-    budget.set_limit(Some(budget.used())).unwrap();
+    budget.set_limit(Some(budget.used()));
     for _ in 0..4 {
         let k = p.a.open(Dir::Bidi).unwrap();
         p.a.write(k, b"request").unwrap();
@@ -35,7 +35,7 @@ fn memory_pressure_honours_reserved_streams() {
     for _ in 0..4 {
         assert!(p.b.accept(Dir::Bidi).unwrap().is_some());
     }
-    budget.set_limit(None).unwrap();
+    budget.set_limit(None);
     p.b.handle_timeout(p.now);
     assert!(!p.b.memory_pressure());
 }

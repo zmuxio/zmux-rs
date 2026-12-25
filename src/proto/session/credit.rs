@@ -570,7 +570,7 @@ mod tests {
             funded - before,
             super::super::recv_store::ReceiveStore::cost(initial)
         );
-        budget.set_limit(Some(funded)).unwrap();
+        budget.set_limit(Some(funded));
         assert_eq!(core.reserve_receive_credit(initial * 2), initial * 2);
         assert_eq!(budget.used(), funded);
     }

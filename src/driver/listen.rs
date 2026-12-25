@@ -41,7 +41,7 @@ use crate::proto::listener::{
 };
 use crate::proto::oob::PAIRING_TOKEN_LEN;
 use crate::proto::record::Framing;
-use crate::proto::session::{Config, PipeId, Role};
+use crate::proto::session::{CarrierError, Config, PipeId, Role};
 use crate::proto::setup::{Close, Ending, SetupClock};
 use crate::util::{HmacSha256, random_u64};
 
@@ -3664,7 +3664,7 @@ impl Listener {
         };
         let info = RejectInfo::from_error(refusal.clone(), source);
         match (carrier.refused(), held) {
-            (ending @ Ending::Closed(..), Some(mut held)) => {
+            (ending, Some(mut held)) if ending.closes() => {
                 // Told by a close already; the policy only learns of it.
                 let _ = self.reject_response(&info, None).await;
                 self.close_behind(&mut held, carrier, ending).await
@@ -4232,7 +4232,7 @@ impl Listener {
             let mut input = Vec::new();
             loop {
                 match acc.confirm(&mut input) {
-                    Ok(true) => return Ok::<_, io::Error>(input),
+                    Ok(true) => return Ok::<_, CarrierError>(input),
                     Ok(false) => {}
                     Err(()) => return Err(io::ErrorKind::InvalidData.into()),
                 }
@@ -4251,7 +4251,7 @@ impl Listener {
             .ok_or(HandleError::TimedOut)?;
         let rest = match confirmed {
             Some(Ok(rest)) => rest,
-            Some(Err(e)) => return Err(acc.carrier_failed(e.kind())),
+            Some(Err(e)) => return Err(acc.carrier_failed(e)),
             // Nothing the peer did: no authentication failure.
             None => return Err(acc.stopped(pending.entry.setup.checkpoint())),
         };

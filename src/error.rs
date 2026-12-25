@@ -8,7 +8,7 @@ use std::fmt;
 use std::io;
 use std::sync::Arc;
 
-use crate::proto::session::{InvalidConfig, SessionError, StreamError};
+use crate::proto::session::{InvalidConfig, SessionError, StreamError, io_cause};
 
 /// Why establishing a session failed.
 #[derive(Debug, Clone)]
@@ -49,7 +49,7 @@ impl std::error::Error for ConnectError {
     fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
         match self {
             Self::SessionLost(e) => Some(e),
-            Self::Io(e) => Some(&**e),
+            Self::Io(e) => Some(io_cause(e)),
             Self::InvalidConfig(e) => Some(e),
             Self::MemoryBudget => None,
         }

@@ -8,6 +8,7 @@ use std::time::Duration;
 
 use zmux::{Config, ListenerConfig};
 
+#[cfg(feature = "blocking")]
 #[path = "common/patient.rs"]
 mod patient;
 

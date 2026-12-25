@@ -705,7 +705,6 @@ mod session {
 
     use super::{MAD, MS, times};
     use crate::proto::session::delivery::{Limits, Marks};
-    use crate::proto::session::policy::Binding;
     use crate::proto::session::sched::tests::two_pipes;
     use crate::proto::session::{DeliveryLoad, Scheduler, SessionCore};
     use crate::util::f64_of;
@@ -754,12 +753,12 @@ mod session {
         assert_eq!(s.delivery_load(0, Limits::NONE, true), CreditLimited);
         s.streams.send_flow_mut().used = 0;
         // The pipe's own rate bound is a local limit, so is pacing.
-        s.out_mut(0).unwrap().est_mut().rate_lo = Some(1000);
+        s.out_mut(0).unwrap().est_mut().set_rate_lo(Some(1000));
         assert_eq!(
             s.delivery_load(0, Limits::NONE, true),
             DeliveryLoad::LocallyLimited
         );
-        s.out_mut(0).unwrap().est_mut().rate_lo = None;
+        s.out_mut(0).unwrap().est_mut().set_rate_lo(None);
         Arc::make_mut(&mut s.config).test_hooks.unpaced = false;
         assert!(s.paced(s.out_ref(0).unwrap()));
         assert_eq!(
@@ -863,12 +862,7 @@ mod session {
         s.streams.send_flow_mut().buffered = 0;
         let send = s.streams.send_mut(key).unwrap();
         send.max_data = 0;
-        send.mp_mut().bound = Some(Binding {
-            pipe: 0,
-            provisional: false,
-            epoch: 0,
-            move_to: None,
-        });
+        send.mp_mut().bound = Some(0);
         s.sync_credit(key);
         assert!(s.credit_holds(0));
         play(&mut s, 80, |s, _| {
@@ -944,11 +938,13 @@ fn bubbles_keep_the_last_moment_of_each_kind() {
         let mut bubbles = Bubbles::default();
         let (mut app, mut credit) = (None, None);
         let (mut sent, mut left) = (0_u64, run);
+        let (mut last, mut acked) = (0, 0);
         for _ in 0..STEPS {
             match left % 4 {
                 kind @ (0 | 1) => {
                     *if kind == 1 { &mut credit } else { &mut app } = Some(sent);
                     bubbles.end(sent, kind == 1);
+                    last = sent;
                     sent += 10;
                 }
                 behind => {
@@ -957,6 +953,7 @@ fn bubbles_keep_the_last_moment_of_each_kind() {
                     app = app.filter(|&at| pos < at);
                     credit = credit.filter(|&at| pos < at);
                     bubbles.acked(pos);
+                    acked = pos;
                 }
             }
             left /= 4;
@@ -968,7 +965,7 @@ fn bubbles_keep_the_last_moment_of_each_kind() {
                 limits |= Limits::CREDIT;
             }
             assert_eq!(bubbles.limits(), limits, "run {run}");
-            assert_eq!(bubbles.any(), !limits.is_none());
+            assert_eq!(bubbles.hold(acked), acked <= last, "run {run}");
         }
     }
 }

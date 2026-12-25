@@ -276,11 +276,11 @@ impl Net {
                 self.a.set_pipe_unsent(id, unsent as u64, now);
                 if unsent >= LOWAT.max(self.pipes[i].fwd.rate) {
                     self.a
-                        .pipe_write(id, PipeWrite::returned(now, now, 0, 0, true), now);
+                        .pipe_write(id, PipeWrite::returned(now, now, 0, true), now);
                     continue;
                 }
                 self.a
-                    .pipe_write(id, PipeWrite::returned(now, now, 0, 0, false), now);
+                    .pipe_write(id, PipeWrite::returned(now, now, 0, false), now);
                 let t = cpu(MEASURE_CPU);
                 let wants = self.a.wants_write(id);
                 if wants {

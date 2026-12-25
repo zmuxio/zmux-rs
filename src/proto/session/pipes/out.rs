@@ -16,7 +16,9 @@ use super::{
 use crate::proto::record::Framing;
 use crate::proto::session::Period;
 use crate::proto::session::delivery::{Bubbles, Limits, Marks, Reached};
+use crate::proto::session::estimator::initial_pto;
 use crate::proto::session::limiter::{Held, Limiter};
+use crate::proto::session::service::Service;
 use crate::proto::session::stream::StreamKey;
 use crate::util::{drain_time, f64_of, u64_sat};
 
@@ -106,6 +108,14 @@ pub(crate) struct PipeQuality {
     pub(crate) pings_answered: u64,
 }
 
+/// A write stall: a carrier takes no bytes while some wait for it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct WriteStall {
+    pub(crate) from: Instant,
+    /// The bytes of the write call in progress: they may take their time.
+    pub(crate) bytes: u64,
+}
+
 /// What an advance of the acknowledged position brought.
 #[derive(Debug, Clone, Copy)]
 pub(crate) struct Acked {
@@ -137,8 +147,8 @@ enum Hold {
     /// its size.
     Call { start: Instant, bytes: u64 },
     /// The carrier refused bytes (a non-blocking driver's): when the call
-    /// that found it full ended, and U, what it held unsent then.
-    Refused { end: Instant, unsent: u64 },
+    /// that found it full ended.
+    Refused { end: Instant },
 }
 
 /// The outbound pipe of an attachment.
@@ -286,8 +296,6 @@ struct OutMp {
     /// Loss processed through this position since the last recovery.
     reinjected_upto: u64,
     controls_upto: u64,
-    /// Stream data up to this position was re-sent for a penalty already.
-    penalty_resent_upto: u64,
     /// When the last ack-eliciting byte was sent.
     last_eliciting: Option<Instant>,
     /// The current idle-probe wait is a bootstrap pipe's first, drawn from
@@ -370,6 +378,12 @@ struct OutMp {
     /// Awaiting revalidation.
     revalidating: Option<Revalidation>,
     delivery_proof: DeliveryProof,
+    /// How long the pipe takes for its bytes, and when the peer received
+    /// the bytes of the last advance.
+    service: Service,
+    arrived_at: Instant,
+    /// When peer data last arrived on the attachment.
+    data_at: Option<Instant>,
     /// Redundant copies queued for the pipe's next write opportunity, and
     /// the bytes of new data still to be copied after an idle period.
     copies: VecDeque<QueuedCopy>,
@@ -428,7 +442,6 @@ impl OutMp {
             waiting_since: None,
             reinjected_upto: 0,
             controls_upto: 0,
-            penalty_resent_upto: 0,
             last_eliciting: None,
             boot_wait: false,
             ping_wanted: None,
@@ -467,6 +480,9 @@ impl OutMp {
             answer_ping: false,
             revalidating: None,
             delivery_proof: DeliveryProof::default(),
+            service: Service::default(),
+            arrived_at: now,
+            data_at: None,
             copies: VecDeque::new(),
             idle_copy: 0,
         };
@@ -1523,8 +1539,11 @@ impl OutPipe {
         if let Samples::Omitted(at) = self.batches {
             return at;
         }
+        self.oldest_watched_batch().map(|b| b.time)
+    }
+
+    fn oldest_watched_batch(&self) -> Option<&Batch> {
         self.oldest_unacked(&self.watched_from, |b| b.watched)
-            .map(|b| b.time)
     }
 
     /// Batches are in send order, but lane ACKs can retire them out of
@@ -1545,8 +1564,15 @@ impl OutPipe {
             .map_or(Duration::ZERO, |b| now.saturating_duration_since(b.time))
     }
 
+    /// The frames retained since position `pos` was reached.
+    #[cfg(test)]
+    pub(crate) fn frames_after(&self, pos: u64) -> impl Iterator<Item = SentFrame> + '_ {
+        let from = self.mp().log.partition_point(|&(end, _)| end <= pos);
+        self.mp().log.range(from..).map(|&(_, frame)| frame)
+    }
+
     /// The oldest unacknowledged ack-eliciting batch.
-    pub(crate) fn oldest_eliciting_batch(&self) -> Option<&Batch> {
+    fn oldest_eliciting_batch(&self) -> Option<&Batch> {
         self.oldest_unacked(&self.eliciting_from, |b| b.eliciting)
     }
 
@@ -1711,6 +1737,10 @@ impl OutPipe {
             // them soon, and one left unacknowledged across an idle period
             // would stretch the first samples of the next burst over that
             // period.
+            if let Some(limiter) = &mut self.limiter {
+                let idle = now.saturating_duration_since(self.est.delivered_time);
+                limiter.idle(now, idle);
+            }
             self.est.delivered_time = now;
             self.est.first_sent_time = now;
             if eliciting {
@@ -1732,7 +1762,6 @@ impl OutPipe {
         // of it excludes it.
         let queued = self.queued();
         let unsent_ahead = queued.saturating_sub(self.last_batch);
-        let queue = drain_time(unsent_ahead, self.est.rate).min(Duration::from_secs(1));
         let start = self.sent - self.last_batch.min(self.sent);
         self.batches.push_back(Batch {
             start,
@@ -1745,19 +1774,17 @@ impl OutPipe {
             delivered: self.acked,
             delivered_time: self.est.delivered_time,
             first_sent_time: self.est.first_sent_time,
-            before_first_ack: self.acked == 0,
             bottleneck_epoch: self.bottleneck_epoch,
             // The limiter holds data but lets control pass. Bytes in flight
             // that are all control take up none of the path's rate, and over
             // the peer's ACK Delay they would read as a rate of a few bytes
             // a millisecond: they are application-limited however much data
             // waits.
-            in_bubble: self.bubbles.any() || self.paced_end <= self.acked,
+            in_bubble: self.bubbles.hold(self.acked) || self.paced_end <= self.acked,
             limits,
             stream: eliciting && marks.stream,
             coarse: false,
             unsent_ahead,
-            queue_ns: u32::try_from(queue.as_nanos()).expect("queue is capped at one second"),
             lane: u32::try_from(lane).unwrap_or(u32::MAX),
             confirmation,
         });
@@ -1932,15 +1959,17 @@ impl OutPipe {
         self.est.expire_rates(now);
         let min_rtt = self.est.min_rtt.get().filter(|m| !m.is_zero());
         let rate = self.est.rate;
+        // How long the path held the newest byte.
+        let held = |b: &Batch| {
+            now.saturating_duration_since(b.time)
+                .saturating_sub(ack_delay.min(peer_mad))
+        };
         let proven = |b: &Batch| {
             // ACK delay is for the entry's newest byte. A merged tail or
             // a different write cannot prove that this batch queued.
             timed.is_some_and(|last| last.timed == b.timed)
                 && min_rtt.is_some_and(|m| {
-                    now.saturating_duration_since(b.time)
-                        .saturating_sub(ack_delay.min(peer_mad))
-                        .saturating_sub(m)
-                        >= m.saturating_mul(4)
+                    held(b).saturating_sub(m) >= m.saturating_mul(4)
                         && drain_time(b.start.saturating_sub(b.delivered), rate)
                             >= m.saturating_mul(4)
                 })
@@ -1978,22 +2007,30 @@ impl OutPipe {
             .map(u64_sat)
             .filter(|&r| r > 0);
             if let Some(rate) = rate {
-                let app_limited = (b.before_first_ack
-                    || b.in_bubble
-                    || self.bottleneck_epoch == b.bottleneck_epoch)
-                    && !proven(&b);
-                let data_delay = s
+                let limited = b.in_bubble || self.bottleneck_epoch == b.bottleneck_epoch;
+                let queued = proven(&b);
+                let app_limited = limited && !queued;
+                // The queue kept the pipe busy while it held the batch. Where
+                // that is less than half of the interval, the sample measures
+                // a pause of the sender or an acknowledgement that the peer
+                // held back: the pipe is at least as fast.
+                let paused = queued
+                    && limited
+                    && rate <= self.est.rate
+                    && held(&b).saturating_mul(2) < send.max(ack);
+                let data = s
                     .rtt
                     .as_ref()
                     .filter(|r| {
                         b.confirmation.is_some() && ack_delay <= peer_mad && r.sent_at == b.time
                     })
                     .map(|r| {
-                        r.adjusted
-                            .saturating_sub(drain_time(b.unsent_ahead, self.est.rate))
+                        let ahead = drain_time(b.unsent_ahead, self.est.rate);
+                        (r.adjusted, r.adjusted.saturating_sub(ahead))
                     });
-                if !(app_limited && self.mp.is_some() && self.est.reject_inflated(rate, data_delay))
-                {
+                let inflated =
+                    app_limited && self.mp.is_some() && self.est.reject_inflated(rate, data);
+                if !paused && !inflated {
                     self.est.rate_sample(rate, app_limited, now);
                     s.rate = Some((rate, app_limited));
                 }
@@ -2032,7 +2069,9 @@ impl OutPipe {
     /// the batches in flight: the limits and stream data of every batch it
     /// covers, a partly covered one included. A batch that absorbed others
     /// keeps where the first began, so it counts as reached; an omitted
-    /// record or a coarse batch hides what the advance covers.
+    /// record or a coarse batch hides what the advance covers. One past all
+    /// that asked for an acknowledgement holds the time the pipe ran dry,
+    /// an application-limited moment.
     fn reached(&self, pos: u64) -> Reached {
         let mut reached = Reached::default();
         if matches!(self.batches, Samples::Omitted(_)) {
@@ -2043,6 +2082,9 @@ impl OutPipe {
             reached.limits |= b.limits;
             reached.carried |= b.stream;
             reached.coarse |= b.coarse;
+        }
+        if pos > self.eliciting_end {
+            reached.limits |= Limits::BUBBLE;
         }
         reached
     }
@@ -2098,13 +2140,16 @@ impl OutPipe {
         } else {
             self.mp().suspect_pos
         };
-        // Except the PIPE_PING of a suspicion that the path delivered at its
-        // own pace: on a path whose round trip exceeds T_suspect it is
-        // acknowledged after the next suspicion, and discarding it kept
-        // the estimate, and so the suspicions, from ever catching up.
+        // The PIPE_PING of a suspicion was sent into it: its sample counts
+        // only when the path delivered it at its own pace. It then counts
+        // after another suspicion as well: on a path whose round trip
+        // exceeds T_suspect, discarding it kept the estimate, and so the
+        // suspicions, from ever catching up.
         let paced = self.probe_paced(pos, now);
+        let probe = |b: &Batch| self.mp().probe_ends.contains(&b.end);
+        let held = self.batch_reaching(pos).is_some_and(probe);
         // probe_paced checked that the batch is the probe's.
-        let usable = |b: &Batch| (b.end > outage || paced) && heard(b);
+        let usable = |b: &Batch| (paced || !held && b.end > outage) && heard(b);
         let rtt_ok = self.state != OutState::Failed;
         // Bytes sent before SUSPECT (or acknowledged while suspect) still give a
         // queue-proven rate sample; a failed pipe and a suspension give none.
@@ -2119,11 +2164,12 @@ impl OutPipe {
                 .range(self.batches.partition_point(|b| b.end <= floor)..)
                 .take_while(|b| b.start < pos)
                 .any(|b| b.watched && heard(b));
+        self.observe_service(pos, ack_delay, peer_mad, now);
         let current_rtt = delivered && self.batch_reaching(pos).is_some_and(|b| b.start >= fence);
         let sample = self.sample_ack(
             pos, ack_delay, peer_mad, rtt_ok, quiet, usable, proven_ok, now,
         );
-        let cost = self.stall_cost(peer_mad);
+        let cost = self.proven_cost(peer_mad);
         let suspect = self.state == OutState::Suspect;
         let m = self.mp_mut();
         m.recovery_acked |= suspect;
@@ -2299,7 +2345,7 @@ impl OutPipe {
     }
 
     pub(crate) fn lost_at(&self, end: u64) -> bool {
-        end <= self.mp().reinjected_upto.max(self.mp().penalty_resent_upto)
+        end <= self.mp().reinjected_upto
     }
 
     pub(crate) fn count_reinjected(&mut self, bytes: u64) {
@@ -2329,32 +2375,6 @@ impl OutPipe {
             }
         }
         None
-    }
-
-    /// The STREAM frames of the directions `moves` names that the pipe sent
-    /// and has not had acknowledged, for the re-send on a penalty: each once,
-    /// what an earlier penalty or a reinjection re-sent excluded.
-    pub(crate) fn take_penalty_resend(
-        &mut self,
-        moves: impl Fn(StreamKey) -> bool,
-        frames: &mut Vec<SentFrame>,
-    ) {
-        let sent = self.sent;
-        let upto = self.mp().reinjected_upto.max(self.mp().penalty_resent_upto);
-        let mut beyond = |floor: u64, log: &FrameLog| {
-            let from = floor.max(upto);
-            frames.extend(log.iter().filter_map(|&(end, f)| match f {
-                SentFrame::Stream { key, .. } if end > from && moves(key) => Some(f),
-                _ => None,
-            }));
-        };
-        beyond(self.lane_floor(0), &self.mp().log);
-        if let Some(l) = self.lanes.as_deref() {
-            for (n, log) in l.logs() {
-                beyond(l.floor_of(n).unwrap_or(u64::MAX), log);
-            }
-        }
-        self.mp_mut().penalty_resent_upto = sent;
     }
 
     // ---- lanes ----------------------------------------------------------------------
@@ -2694,10 +2714,7 @@ impl OutPipe {
                 start: w.start,
                 bytes: w.bytes,
             },
-            Some(end) if w.refused => Hold::Refused {
-                end,
-                unsent: w.unsent,
-            },
+            Some(end) if w.refused => Hold::Refused { end },
             Some(end) => {
                 if w.bytes > 0
                     && let Some(l) = self.lanes.as_deref_mut()
@@ -2757,49 +2774,59 @@ impl OutPipe {
         !self.is_writable() && self.is_live() && self.mp().waiting_since.is_none()
     }
 
-    /// The reference time of a write stall, if the pipe has one: a write
-    /// call in progress from its start plus its expected duration, its
-    /// size / `R_p`; a refusing carrier, while bytes wait (since
-    /// `waits_since` when none were recorded), from when its unsent count
-    /// last decreased, or from the end of the call that found it full plus
-    /// the time to drain U, what it held then.
+    /// The write stall of the pipe, if it has one: since a write call in
+    /// progress started, or since a refusing carrier, while bytes wait (since
+    /// `waits_since` when none were recorded), last took some: when its
+    /// unsent count last decreased, or the end of the call that found it
+    /// full.
     ///
-    /// With lanes, each lane with bytes waiting is a carrier of its own:
-    /// the shortest of their stalls, and none longer than the time since
-    /// any lane progressed.
-    pub(crate) fn write_stall_from(
+    /// With lanes, the oldest of their stalls, but not before any lane last
+    /// took bytes. None starts before the pipe became usable.
+    pub(crate) fn write_stall(
         &self,
         waits_since: impl FnOnce() -> Option<Instant>,
-    ) -> Option<Instant> {
-        let zero = self.lane_zero_stall_from(waits_since);
-        match self.lanes.as_deref() {
-            Some(l) => l.stall_from(zero),
+    ) -> Option<WriteStall> {
+        let zero = self.lane_zero_stall(waits_since);
+        let stall = match self.lanes.as_deref() {
+            Some(l) => l.stall(zero),
             None => zero,
+        }?;
+        Some(WriteStall {
+            from: stall.from.max(self.mp().usable_at),
+            ..stall
+        })
+    }
+
+    /// The write stall of the pipe's own carrier (lane 0).
+    fn lane_zero_stall(&self, waits_since: impl FnOnce() -> Option<Instant>) -> Option<WriteStall> {
+        match self.hold? {
+            Hold::Call { start, bytes } => Some(WriteStall { from: start, bytes }),
+            Hold::Refused { end } => {
+                let m = self.mp();
+                let since = m.waiting_since.or_else(waits_since)?;
+                Some(WriteStall {
+                    from: since.max(if self.unsent_reported {
+                        m.unsent_progress
+                    } else {
+                        end
+                    }),
+                    bytes: 0,
+                })
+            }
         }
     }
 
-    /// The write stall reference of the pipe's own carrier (lane 0).
-    fn lane_zero_stall_from(
-        &self,
-        waits_since: impl FnOnce() -> Option<Instant>,
-    ) -> Option<Instant> {
-        let rate = self.est.rate;
-        match self.hold? {
-            Hold::Call { start, bytes } => start.checked_add(drain_time(bytes, rate)),
-            Hold::Refused { end, unsent } => {
-                let m = self.mp();
-                let since = m.waiting_since.or_else(waits_since)?;
-                if self.unsent_reported {
-                    // Since the carrier's unsent count last decreased.
-                    return Some(since.max(m.unsent_progress));
-                }
-                // Minus the time the carrier needs to drain what it held
-                // when the call ended: a slow carrier still taking bytes at
-                // its rate never looks stalled.
-                let drain = drain_time(unsent, rate);
-                since.max(end).checked_add(drain)
-            }
+    /// Peer data arrived on the attachment: its acknowledgements may wait
+    /// behind that data.
+    pub(crate) fn data_arrived(&mut self, now: Instant) {
+        if let Some(m) = self.mp.as_deref_mut() {
+            m.data_at = Some(now);
         }
+    }
+
+    /// When peer data last arrived on the attachment.
+    pub(crate) fn data_at(&self) -> Option<Instant> {
+        self.mp().data_at
     }
 
     /// The start of a new outbound health evidence generation.
@@ -2811,9 +2838,131 @@ impl OutPipe {
         };
     }
 
-    /// PTO including the queue snapshot of the oldest outstanding batch.
+    /// The bytes whose arrival lets the peer advance the pipe's
+    /// acknowledged position: the rest of the oldest unacknowledged write up
+    /// to the end of its first ack-eliciting record.
+    pub(in crate::proto::session) fn next_ack_bytes(&self) -> u64 {
+        if self.acked >= self.eliciting_end {
+            return 0;
+        }
+        self.oldest_eliciting_batch().map_or(0, |b| {
+            let end = self.prefix_ends.front().map_or(b.end, |&e| e.min(b.end));
+            end.saturating_sub(self.acked.max(b.start))
+        })
+    }
+
+    /// How long `bytes` may take on the pipe. For many more than its pace
+    /// comes from, the initial estimate still holds, whatever small frames
+    /// measured.
+    fn transmit_time(&self, bytes: u64, peer_mad: Duration) -> Duration {
+        let unproven = initial_pto(peer_mad).saturating_sub(self.est.pto(peer_mad));
+        self.mp().service.transmit(bytes, unproven)
+    }
+
+    /// The longest healthy acknowledgement stall of the pipe.
     pub(in crate::proto::session) fn stall_cost(&self, peer_mad: Duration) -> Duration {
-        self.est.pto(peer_mad).saturating_add(self.queue_term())
+        self.est
+            .pto(peer_mad)
+            .saturating_add(self.transmit_time(self.next_ack_bytes(), peer_mad))
+    }
+
+    /// [`Self::stall_cost`] with only the transmission time the pipe has
+    /// shown: the measure for comparing pipes.
+    pub(in crate::proto::session) fn proven_cost(&self, peer_mad: Duration) -> Duration {
+        self.est.pto(peer_mad).saturating_add(self.proven_time())
+    }
+
+    /// The time the bytes the next acknowledgement waits for are known to
+    /// take.
+    pub(in crate::proto::session) fn proven_time(&self) -> Duration {
+        self.mp().service.proven(self.next_ack_bytes())
+    }
+
+    /// The longest healthy write of `bytes`.
+    pub(in crate::proto::session) fn write_cost(&self, bytes: u64, peer_mad: Duration) -> Duration {
+        self.est
+            .pto(peer_mad)
+            .saturating_add(self.transmit_time(bytes, peer_mad))
+    }
+
+    /// `rate` limited to what the pipe has shown. A rate is a maximum, which
+    /// hides a drop. The pace tells, and so does the oldest unacknowledged
+    /// write, watched `from` an instant on: neither it nor what was ahead of
+    /// it has arrived.
+    pub(in crate::proto::session) fn shown_rate(
+        &self,
+        rate: f64,
+        peer_mad: Duration,
+        from: Instant,
+        now: Instant,
+    ) -> f64 {
+        let late = self.oldest_watched_batch().and_then(|b| {
+            let waited = now.saturating_duration_since(b.time.max(from));
+            let late = waited.saturating_sub(self.est.pto(peer_mad));
+            (!late.is_zero()).then(|| f64_of(b.end - b.delivered) / late.as_secs_f64())
+        });
+        rate.min(self.mp().service.rate().unwrap_or(f64::INFINITY))
+            .min(late.unwrap_or(f64::INFINITY))
+            .max(1.0)
+    }
+
+    /// The pipe showed that `bytes` take `time` (tests).
+    #[cfg(any(
+        test,
+        all(
+            feature = "test-hooks",
+            any(feature = "tokio", feature = "blocking"),
+            not(loom)
+        )
+    ))]
+    pub(in crate::proto::session) fn show_pace(&mut self, bytes: u64, time: Duration) {
+        self.mp_mut().service = Service::shown(bytes, time);
+    }
+
+    /// Records the gap that an advance of the acknowledged position to `pos`
+    /// ends, before it changes the stall clock or the RTT estimate.
+    ///
+    /// The pipe moved nothing but these bytes since the previous advance or,
+    /// had it been idle by then, since they can have reached the bottleneck:
+    /// no earlier than the oldest and no later than the newest of the writes
+    /// the advance reaches.
+    fn observe_service(&mut self, pos: u64, ack_delay: Duration, peer_mad: Duration, now: Instant) {
+        // The ACK Delay counts from the newest byte of the entry's own lane.
+        let timed = self
+            .lanes
+            .as_ref()
+            .and_then(|l| l.entry_top)
+            .is_none_or(|top| top == pos);
+        let held = if timed {
+            ack_delay.min(peer_mad)
+        } else {
+            Duration::ZERO
+        };
+        let arrived = now.checked_sub(held).unwrap_or(now);
+        let previous = std::mem::replace(&mut self.mp_mut().arrived_at, arrived);
+        if !self.est.sampled || self.oldest_unacked_watched().is_none() {
+            return;
+        }
+        let min_rtt = self.est.min_rtt.get().unwrap_or_default();
+        let Some(oldest) = self.oldest_eliciting_batch() else {
+            return;
+        };
+        let from = self.acked.max(oldest.start);
+        let reached = self
+            .batches
+            .range(self.batches.partition_point(|b| b.end <= from)..)
+            .take_while(|b| b.start < pos)
+            .filter(|b| b.eliciting)
+            .last();
+        let Some(newest) = reached.filter(|b| !b.coarse && b.timed == (b.start, b.end)) else {
+            // The times of its writes are not known.
+            return;
+        };
+        let since = |sent: Instant| arrived.saturating_duration_since(previous.max(sent + min_rtt));
+        let (least, most) = (since(newest.time), since(oldest.time));
+        self.mp_mut()
+            .service
+            .observe(pos.saturating_sub(from), least, most, peer_mad);
     }
 
     /// The most recent eligible proof at this cut.
@@ -2858,14 +3007,6 @@ impl OutPipe {
             proof.rtt_at = Some(now);
             proof.advance = Some((now, cost));
         }
-    }
-
-    /// `queue_p` of the oldest unacknowledged ack-eliciting batch: min(1 s,
-    /// `unsent_ahead` / `R_p`), both as of when it was handed to the carrier.
-    pub(crate) fn queue_term(&self) -> Duration {
-        self.oldest_eliciting_batch().map_or(Duration::ZERO, |b| {
-            Duration::from_nanos(u64::from(b.queue_ns))
-        })
     }
 
     /// The time the carrier's unsent bytes need to be transmitted,
@@ -3282,6 +3423,8 @@ impl OutPipe {
 
 #[cfg(test)]
 mod tests {
+    use super::super::super::limiter::{AckEvent, Params};
+    use super::super::super::transmit::RecordWrite;
     use super::*;
     use crate::proto::session::PipeWrite;
 
@@ -3333,7 +3476,7 @@ mod tests {
         let budget = crate::MemoryBudget::new(None);
         let ledger = budget.0.session();
         let admitted = ledger.reserve(OutPipe::CONTROL as u64).unwrap();
-        budget.set_limit(Some(budget.used())).unwrap();
+        budget.set_limit(Some(budget.used()));
         for _ in 0..4 {
             o.mp_mut().suspect_ping = true;
             assert!(o.prepare_ping(&ledger));
@@ -3345,7 +3488,7 @@ mod tests {
         assert!(!o.prepare_ping(&ledger));
         assert_eq!(o.mp().probe_ends, [100, 200, 300, 400]);
         assert_eq!(o.mp().probes.len(), 4);
-        budget.set_limit(None).unwrap();
+        budget.set_limit(None);
         assert!(o.prepare_ping(&ledger));
         assert_eq!(
             budget.used() - admitted.bytes(),
@@ -3448,47 +3591,38 @@ mod tests {
     fn both_driver_styles_feed_one_write_stall_clock() {
         let t0 = Instant::now();
         let mut o = pipe(t0);
-        // A blocking call of 100 kB in progress is expected to take 100 ms
-        // at 1 MB/s: its stall is measured from then.
+        let stall = |from: Instant, bytes: u64| Some(WriteStall { from, bytes });
+        // A blocking call of 100 kB in progress stalls from its start: how
+        // long so many bytes may take is the limit's business.
         o.write_progress(&PipeWrite::started(t0, 100_000), true, false, t0);
         assert!(o.is_writable() && !o.open());
         assert_eq!(o.queued(), 0, "a call reports no queue of its own");
-        assert_eq!(o.write_stall_from(|| None), Some(t0 + MS * 100));
+        assert_eq!(o.write_stall(|| None), stall(t0, 100_000));
         // Its return while data waits makes the pipe the bottleneck.
         let t1 = t0 + MS * 30;
         o.write_progress(
-            &PipeWrite::returned(t0, t1, 100_000, 0, false),
+            &PipeWrite::returned(t0, t1, 100_000, false),
             false,
             false,
             t1,
         );
         assert!(o.open() && o.bottleneck_epoch == 1);
-        assert_eq!(o.write_stall_from(|| Some(t1)), None);
+        assert_eq!(o.write_stall(|| Some(t1)), None);
 
         // A non-blocking carrier that refuses bytes while bytes wait: from
-        // when they waited, less the time to drain the 50 kB it held.
+        // when they waited.
         let t2 = t0 + MS * 40;
-        o.write_progress(
-            &PipeWrite::returned(t2, t2, 0, 50_000, true),
-            false,
-            true,
-            t2,
-        );
+        o.write_progress(&PipeWrite::returned(t2, t2, 0, true), false, true, t2);
         assert!(!o.is_writable() && !o.open());
-        assert_eq!(o.write_stall_from(|| None), Some(t2 + MS * 50));
+        assert_eq!(o.write_stall(|| None), stall(t2, 0));
         // A refusal again changes nothing; the carrier taking bytes ends
         // the hold, without a bottleneck when no data waited.
         let t3 = t0 + MS * 60;
-        o.write_progress(&PipeWrite::returned(t3, t3, 0, 0, true), false, true, t3);
-        assert_eq!(o.write_stall_from(|| None), Some(t2 + MS * 50));
-        o.write_progress(
-            &PipeWrite::returned(t3, t3, 1000, 0, false),
-            false,
-            false,
-            t3,
-        );
+        o.write_progress(&PipeWrite::returned(t3, t3, 0, true), false, true, t3);
+        assert_eq!(o.write_stall(|| None), stall(t2, 0));
+        o.write_progress(&PipeWrite::returned(t3, t3, 1000, false), false, false, t3);
         assert!(o.is_writable() && o.open() && o.bottleneck_epoch == 1);
-        assert_eq!(o.write_stall_from(|| Some(t3)), None);
+        assert_eq!(o.write_stall(|| Some(t3)), None);
     }
 
     /// A batch of `len` bytes of the send order on lane `lane`, with its
@@ -3561,10 +3695,10 @@ mod tests {
                 o.activity_at(o.sent());
                 if i == 3 {
                     let paid = budget.used();
-                    budget.set_limit(Some(paid)).unwrap();
+                    budget.set_limit(Some(paid));
                     o.release_idle();
                     assert_eq!(budget.used(), paid, "no overlap room to move active pages");
-                    budget.set_limit(Some(1 << 20)).unwrap();
+                    budget.set_limit(Some(1 << 20));
                     o.release_idle();
                     assert!(budget.used() < paid);
                 }
@@ -3628,13 +3762,11 @@ mod tests {
         assert_eq!(o.batches.allocated() + o.mp().activity_ends.allocated(), 0);
         assert_eq!(ack(&mut o, 0, 1, now), Some(1));
         assert_eq!(o.oldest_unacked_watched(), None);
-        budget
-            .set_limit(Some(
-                (size_of::<super::super::fifo::SampleStore<Batch>>()
-                    + size_of::<super::super::fifo::SampleStore<u64>>()
-                    + 1) as u64,
-            ))
-            .unwrap();
+        budget.set_limit(Some(
+            (size_of::<super::super::fifo::SampleStore<Batch>>()
+                + size_of::<super::super::fifo::SampleStore<u64>>()
+                + 1) as u64,
+        ));
         o.fund_batches(&domain, true);
         assert_eq!(o.request_lane(), 1);
         assert!(o.lane_attached(1, Framing::ByteStream));
@@ -3885,6 +4017,27 @@ mod tests {
         assert!(app_limited);
     }
 
+    /// The first bytes after an idle time are application limited, though
+    /// data waits by then: the pipe had run dry. Those sent once some of them
+    /// were acknowledged are not.
+    #[test]
+    fn the_first_bytes_after_idle_are_application_limited() {
+        let t0 = Instant::now();
+        let mut o = OutPipe::new(Framing::ByteStream, OutState::Active, MS * 100, t0);
+        let entries = crate::proto::session::pipe_ack::SAMPLE_ENTRIES;
+        let mut sample = |pos: u64, waiting: bool| {
+            let sent = t0 + MS * 10 * u32::try_from(pos / 1000).unwrap();
+            o.mark_batch(STREAM);
+            o.batch_sent(0, 1000, 1, Some(1000), 0);
+            o.record_single_batch(0, true, entries, sent);
+            o.opportunity_ended(waiting, false);
+            single_ack(&mut o, pos, sent + MS * 10).rate.unwrap().1
+        };
+        assert!(sample(1000, false), "a new pipe");
+        assert!(sample(2000, true), "after an idle time");
+        assert!(!sample(3000, true), "within a burst");
+    }
+
     /// A slow path of 20 kB/s and 20 ms behind a deep carrier buffer: a
     /// small batch gives `min_rtt`, then 2 s of batches handed over at once,
     /// which the carrier takes whole (never a bottleneck by refusal), are
@@ -3928,6 +4081,57 @@ mod tests {
     fn a_deep_buffer_slow_pipe_converges() {
         let r = deep_buffer_rate(false);
         assert!((10_000..=40_000).contains(&r), "R_p {r}");
+    }
+
+    /// The rate sample of `len` bytes sent behind an unacknowledged 1000,
+    /// 101 ms after these, on a pipe of 20 kB/s and 10 ms: a queue proves
+    /// it. The peer has them `after` ms later and holds its acknowledgement
+    /// for another `held`. In `busy` the pipe was the bottleneck meanwhile.
+    fn sample_after_a_pause(len: u64, after: u64, held: u64, busy: bool) -> Option<(u64, bool)> {
+        let ms = Duration::from_millis;
+        let t0 = Instant::now();
+        let mut o = pipe(t0);
+        batch(&mut o, 0, 20, t0);
+        single_ack(&mut o, 20, t0 + ms(10));
+        o.est_mut().rate_sample(20_000, false, t0 + ms(10));
+        let burst = t0 + ms(20);
+        for _ in 0..2 {
+            o.marks.paced = true;
+            batch(&mut o, 0, 1000, burst);
+        }
+        single_ack(&mut o, 1020, burst + ms(100));
+        assert_eq!(o.est().rate, 20_000);
+        let sent = burst + ms(101);
+        o.marks.paced = true;
+        batch(&mut o, 0, len, sent);
+        if busy {
+            o.opportunity_ended(true, false);
+        }
+        let (pos, at) = (2020 + len, sent + ms(after + held));
+        assert_eq!(o.ack_lane(0, pos, at), (true, Some(pos)));
+        let sample = o.sample_ack(pos, ms(held), MS * 25, true, false, |_| true, |_| true, at);
+        let est = o.est();
+        assert_eq!((est.first_sent_time, est.delivered_time), (sent, at));
+        sample.rate
+    }
+
+    /// A queue that was there for less than half of the time a sample
+    /// measures proves no rate below the one known.
+    #[test]
+    fn a_pause_lowers_no_rate() {
+        assert_eq!(sample_after_a_pause(200, 50, 0, false), None);
+        let slow = 1200 * 1000 / 101;
+        assert_eq!(sample_after_a_pause(200, 51, 0, false), Some((slow, false)));
+        // Nor does the time in which the peer held its acknowledgement.
+        assert_eq!(sample_after_a_pause(200, 50, 25, false), None);
+        // The pipe refused bytes meanwhile.
+        assert_eq!(sample_after_a_pause(200, 50, 0, true), Some((slow, false)));
+        // Faster than the rate.
+        let fast = 6000 * 1000 / 101;
+        assert_eq!(
+            sample_after_a_pause(5000, 50, 0, false),
+            Some((fast, false))
+        );
     }
 
     /// Bytes sent before SUSPECT give no RTT sample but a queue-proven rate
@@ -3992,8 +4196,6 @@ mod tests {
         batch(&mut o, 1, 1000, t0);
         let b = o.oldest_eliciting_batch().expect("the batch on lane 1");
         assert_eq!(b.unsent_ahead, 50_000);
-        // queue_p: 50 kB at 1 MB/s.
-        assert_eq!(o.queue_term(), MS * 50);
         o.written(0, 20_000);
         assert_eq!(o.queued(), 31_000);
         o.set_lane_unsent(1, 400, t0);
@@ -4001,11 +4203,57 @@ mod tests {
         o.written(1, 1000);
         o.written(0, 30_000);
         assert_eq!(o.queued(), 400);
-        // The snapshot does not grow or shrink afterwards, nor follow
-        // R_p: a rate sample taken since leaves it as it was.
-        assert_eq!(o.queue_term(), MS * 50);
-        o.est.rate = 10_000_000;
-        assert_eq!(o.queue_term(), MS * 50);
+    }
+
+    /// The gap of an advance that reaches writes of different times: the
+    /// pipe was busy at least since the newest can have reached it, at most
+    /// since the oldest. What the next acknowledgement waits for is the rest
+    /// of the oldest write up to its first ack-eliciting record.
+    #[test]
+    fn an_advance_shows_what_its_bytes_took() {
+        let t0 = Instant::now();
+        let mad = MS * 25;
+        let mut o = pipe(t0);
+        let feed = |o: &mut OutPipe, pos: u64, delay: Duration, now: Instant| {
+            o.mp_acked(pos, delay, mad, false, |_| true, now);
+        };
+        // The first RTT sample itself shows no pace: there was no minimum.
+        batch(&mut o, 0, 2000, t0);
+        assert_eq!(o.next_ack_bytes(), 2000);
+        feed(&mut o, 2000, Duration::ZERO, t0 + MS * 10);
+        assert_eq!((o.proven_time(), o.next_ack_bytes()), (Duration::ZERO, 0));
+        assert_eq!(o.mp().service, Service::default());
+        let (t1, t2) = (t0 + MS * 1000, t0 + MS * 1500);
+        batch(&mut o, 0, 8000, t1);
+        batch(&mut o, 0, 8000, t2);
+        // Held back for 5 ms: arrived 90 ms after the newest can have.
+        feed(&mut o, 18_000, MS * 5, t2 + MS * 105);
+        let mut want = Service::default();
+        want.observe(16_000, MS * 90, MS * 590, mad);
+        assert_eq!(o.mp().service, want);
+        // Part of a write: only its own bytes count, and the rest of it is
+        // what the next acknowledgement waits for.
+        let t3 = t0 + MS * 3000;
+        o.batch_sent(0, 16_000, 2, Some(16_000), 0);
+        o.mp_batch_sent(0, true, None, t3);
+        let records = [4000, 16_000].map(|end| {
+            let mut record = RecordWrite::default();
+            record.end = end;
+            record.flags.eliciting = true;
+            record
+        });
+        o.record_prefixes(&records, None);
+        assert_eq!(o.next_ack_bytes(), 4000);
+        assert_eq!(o.proven_time(), Duration::from_micros(22_500));
+        feed(&mut o, 22_000, Duration::ZERO, t3 + MS * 40);
+        assert_eq!(o.next_ack_bytes(), 12_000);
+        want.observe(4000, MS * 30, MS * 30, mad);
+        assert_eq!(o.mp().service, want);
+        // A merged record has no known times: it shows nothing.
+        o.batches.back_mut().unwrap().coarse = true;
+        feed(&mut o, 34_000, Duration::ZERO, t3 + MS * 900);
+        assert_eq!(o.mp().service, want);
+        assert_eq!(o.mp().arrived_at, t3 + MS * 900);
     }
 
     /// The cumulative acknowledgement point: a lane acknowledged ahead of another moves no
@@ -4163,6 +4411,52 @@ mod tests {
         assert_eq!(o.limiter_in_flight(t7), 0);
     }
 
+    /// A time with nothing in flight took no sample, so it does not show
+    /// that the base rose: the first data after it is not held to a probe.
+    /// The same time with bytes in flight is.
+    #[test]
+    fn idle_time_leaves_the_base_measured() {
+        let t0 = Instant::now();
+        let base = MS * 100;
+        let probing_after = |idle: bool| {
+            let mut o = pipe(t0);
+            o.set_paced(true, t0);
+            batch(&mut o, 0, 10_000, t0);
+            let p = Params {
+                budget: MS * 5,
+                threshold: 64 << 10,
+                max_ack_delay: MS * 25,
+                chunk: 16 << 10,
+            };
+            let feed = |o: &mut OutPipe, pos: u64, now: Instant| {
+                let sample = o
+                    .mp_acked(pos, Duration::ZERO, MS * 25, false, |_| true, now)
+                    .sample;
+                let ev = AckEvent {
+                    sample: &sample,
+                    acked: o.acked(),
+                    sent: o.eliciting_end(),
+                    held: o.held_out(now),
+                };
+                let (limiter, est) = o.limiter_parts().unwrap();
+                limiter.on_ack(now, &ev, est, &p);
+            };
+            o.limiter.as_deref_mut().unwrap().cruise(base, t0);
+            if !idle {
+                batch(&mut o, 0, 10_000, t0);
+            }
+            feed(&mut o, 10_000, t0 + base);
+            let resumed = t0 + Duration::from_secs(20);
+            if idle {
+                batch(&mut o, 0, 10_000, resumed);
+            }
+            feed(&mut o, 20_000, resumed + base * 2);
+            o.limiter().unwrap().probing()
+        };
+        assert!(probing_after(false), "in flight");
+        assert!(!probing_after(true), "idle");
+    }
+
     /// The answer to a `PIPE_PING` carries a `PIPE_PING` of its own only when
     /// the pipe has gone unproven for `R_p`: an advance of its acknowledged
     /// position proves it as a sent ack-eliciting byte does, so an answer
@@ -4287,6 +4581,25 @@ mod tests {
             *o.batches.back_mut().unwrap()
         };
         assert!(ack_only.limits.is_none() && !ack_only.stream);
+    }
+
+    /// An advance past everything that asked for an acknowledgement holds
+    /// the time the pipe ran dry: it proves no backlog.
+    #[test]
+    fn an_advance_past_the_data_is_application_limited() {
+        let now = Instant::now();
+        let mut o = pipe(now);
+        marked(&mut o, 100, STREAM, now);
+        o.opportunity_ended(true, false);
+        assert!(o.reached(100).limits.is_none());
+        o.mark_batch(Marks::default());
+        o.batch_sent(0, 20, 1, None, 0);
+        o.mp_batch_sent(0, false, None, now);
+        assert!(o.reached(100).limits.is_none());
+        assert_eq!(o.reached(120).limits, Limits::BUBBLE);
+        // Data after it is in flight again.
+        marked(&mut o, 100, STREAM, now);
+        assert!(o.reached(120).limits.is_none());
     }
 
     /// A batch that joins the newest sample, past the bound of the single

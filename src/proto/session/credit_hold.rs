@@ -65,9 +65,9 @@ impl SessionCore {
     fn credit_place(&self, key: StreamKey) -> Place {
         if self.mp.is_some()
             && matches!(self.policy_for(key), Scheduler::Affinity)
-            && let Some(binding) = self.streams.send(key).and_then(|send| send.mp().bound)
+            && let Some(pipe) = self.streams.send(key).and_then(|send| send.mp().bound)
         {
-            return Place::Pipe(binding.move_to.unwrap_or(binding.pipe));
+            return Place::Pipe(pipe);
         }
         Place::Session
     }

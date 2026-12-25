@@ -384,7 +384,7 @@ impl<X: Observe, S> MpNet<X, S> {
                 if f.queued >= cap {
                     if f.writable {
                         f.writable = false;
-                        core.pipe_write(pipe, PipeWrite::returned(now, now, 0, 0, true), now);
+                        core.pipe_write(pipe, PipeWrite::returned(now, now, 0, true), now);
                     }
                     break;
                 }
@@ -448,7 +448,11 @@ impl<X: Observe, S> MpNet<X, S> {
         if f.reset {
             f.clear();
             f.end_reported = true;
-            self.end_of(id, r, PipeEnd::Error(std::io::ErrorKind::ConnectionReset));
+            self.end_of(
+                id,
+                r,
+                PipeEnd::Error(std::io::ErrorKind::ConnectionReset.into()),
+            );
             return;
         }
         if f.stalled {
@@ -581,7 +585,7 @@ impl<X: Observe, S> MpNet<X, S> {
                 f.writable = writable;
                 self.ends[w].pipe_write(
                     PipeId::new(id),
-                    PipeWrite::returned(now, now, 0, 0, !writable),
+                    PipeWrite::returned(now, now, 0, !writable),
                     now,
                 );
             }
@@ -669,7 +673,7 @@ impl<X: Observe, S> MpNet<X, S> {
             if !std::mem::replace(&mut inbound.end_reported, true) {
                 self.ends[side].pipe_ended(
                     PipeId::new(id),
-                    PipeEnd::Error(std::io::ErrorKind::ConnectionReset),
+                    PipeEnd::Error(std::io::ErrorKind::ConnectionReset.into()),
                     now,
                 );
             }

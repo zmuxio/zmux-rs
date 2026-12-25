@@ -16,7 +16,7 @@ use super::recv_store::{ReceiveQueue, ReceiveStore, Source};
 use super::tuner::LazyTuner;
 use super::{Backing, Chunk};
 use crate::proto::frame::{Dir, Priority};
-use crate::proto::memory::{Ledger, Reservation, Storage, WritePlan, WriteRoot};
+use crate::proto::memory::{Funds, Ledger, Reservation, Storage, WritePlan, WriteRoot};
 use crate::proto::meter::{Count, Meter};
 use crate::util::{CapacityPool, usize_sat};
 
@@ -73,6 +73,11 @@ impl RecvState {
 const CHUNK: usize = 64 * 1024;
 /// The smallest first chunk of a stream.
 const SMALL_CHUNK: usize = 1024;
+/// What a session pays for in advance, so that writes proceed while the
+/// budget has no room: two half-size blocks or one twice that size, each
+/// with a first segment directory.
+pub(super) const SEND_SPACE: u64 =
+    (CHUNK / 2) as u64 + 2 * (Ledger::ROOT_COST + 4 * size_of::<Seg>() as u64);
 /// Chunks a batch being written may still reference, and one more.
 const IN_FLIGHT: usize = super::DEFAULT_BATCH / CHUNK + 1;
 
@@ -182,7 +187,7 @@ impl ChunkPool {
         self.anchors.push(tail);
     }
 
-    fn take(&mut self) -> Option<SendTail> {
+    fn take(&mut self, source: Funds) -> Option<SendTail> {
         let Some(domain) = &self.domain else {
             return self.anchors.pop();
         };
@@ -197,14 +202,14 @@ impl ChunkPool {
         }
         let mut tail = self.anchors.pop()?;
         domain.usage(|u| u.idle -= CHUNK as u64);
-        tail.write = Some(domain.write_funding().fund_root(tail.backing, 0).ok()?);
+        tail.write = Some(domain.funding(source).fund_root(tail.backing, 0).ok()?);
         Some(tail)
     }
 
-    fn allocate(&mut self, size: usize) -> Option<SendTail> {
+    fn allocate(&mut self, size: usize, source: Funds) -> Option<SendTail> {
         let backing = Backing::new(size);
         let write = match &self.domain {
-            Some(domain) => Some(domain.write_funding().fund_root(backing, 0).ok()?),
+            Some(domain) => Some(domain.funding(source).fund_root(backing, 0).ok()?),
             None => None,
         };
         let bytes = BytesMut::with_capacity(size);
@@ -503,22 +508,35 @@ impl SendBuf {
         true
     }
 
-    /// Select the longest prefix against one registry snapshot. If no
-    /// directory replacement is needed, bind a fresh root in that same
-    /// critical section. A repeated view reuses the last segment directly.
+    /// Whether a copy of `n` bytes fits the storage the buffer already has.
+    #[inline]
+    pub(super) fn fits(&self, n: u64) -> bool {
+        n <= (self.tail.bytes.capacity() - self.tail.bytes.len()) as u64
+            && (!self.tail.bytes.is_empty()
+                || self.segs.len() + self.leased() < self.funded_slots())
+    }
+
+    /// Select the longest prefix `source` covers against one registry
+    /// snapshot. If no directory replacement is needed, bind a fresh root in
+    /// that same critical section. A repeated view reuses the last segment
+    /// directly.
     pub(super) fn plan(
         &self,
         logical: u64,
         domain: &Arc<Ledger>,
         view: Option<&mut Chunk>,
         receipt: bool,
+        source: Funds,
     ) -> WritePlan {
         let tail = (self.tail.bytes.capacity() - self.tail.bytes.len()) as u64;
         let mut slots = self.segs.len() + self.leased();
         let mut capacity = self.funded_slots();
         let new_slot = self.tail.bytes.is_empty() && tail != 0;
-        let mut plan = WritePlan::default();
-        if view.is_none() && logical <= tail && (!new_slot || slots < capacity) {
+        let mut plan = WritePlan {
+            source,
+            ..WritePlan::default()
+        };
+        if view.is_none() && self.fits(logical) {
             plan.consider(logical, 0, Storage::Blocks);
             return plan;
         }
@@ -535,7 +553,7 @@ impl SendBuf {
             plan.consider(logical, 0, Storage::Shared);
             return plan;
         }
-        let funding = domain.write_funding();
+        let funding = domain.funding(source);
         let (mut room, mut cached) = (funding.room(), funding.cached());
         let overhead = if cached == 0 { Ledger::ROOT_COST } else { 0 };
         let mut compact = false;
@@ -555,6 +573,8 @@ impl SendBuf {
                 plan.consider(0, need, Storage::Shared);
             }
         }
+        // Short of a full block, the session's own space pays for less.
+        let small = self.block_size(1) == SMALL_CHUNK || funding.owns(CHUNK as u64 + overhead);
         drop(funding);
         // A foreign alias or delivery receipt can require a separately
         // owned exact copy. Ordinary copies use the existing tail first.
@@ -576,7 +596,8 @@ impl SendBuf {
         let need = if tail > 0 {
             if new_slot { directory } else { 0 }
         } else {
-            self.push_peak(self.block_size(1) as u64 + overhead)
+            let block = if small { SMALL_CHUNK } else { CHUNK };
+            self.push_peak(block as u64 + overhead)
         };
         plan.consider(0, need, Storage::Blocks);
         if new_slot && slots == capacity && !Self::quote_growth(&mut capacity, &mut room) {
@@ -604,8 +625,8 @@ impl SendBuf {
                 cached -= count;
             }
             if count == 0 {
-                // A first tail can be smaller than one full chunk.
-                if available == 0 && self.block_size(1) == SMALL_CHUNK {
+                // A lone tail can be smaller than one full chunk.
+                if available == 0 && small {
                     let bytes = room.saturating_sub(overhead);
                     if bytes >= SMALL_CHUNK as u64 {
                         available += 1u64 << bytes.ilog2();
@@ -623,15 +644,21 @@ impl SendBuf {
 
     /// Owner copies pay for both the overlapping directory replacement
     /// and the new backing before allocating the payload.
-    pub(super) fn exact_copy(&mut self, data: &Chunk, n: usize, pool: &ChunkPool) -> Option<Chunk> {
-        if !self.reserve_segments(1 + usize::from(!self.tail.bytes.is_empty()), pool) {
+    pub(super) fn exact_copy(
+        &mut self,
+        data: &Chunk,
+        n: usize,
+        pool: &ChunkPool,
+        source: Funds,
+    ) -> Option<Chunk> {
+        if !self.reserve_segments(1 + usize::from(!self.tail.bytes.is_empty()), pool, source) {
             return None;
         }
         let backing = Backing::new(n);
         let write = pool
             .domain
             .as_ref()?
-            .write_funding()
+            .funding(source)
             .fund_root(backing, 0)
             .ok()?;
         let mut copy = Chunk::backed(Bytes::copy_from_slice(&data[..n]), backing);
@@ -641,17 +668,22 @@ impl SendBuf {
         Some(copy)
     }
 
-    pub(crate) fn push_slice(&mut self, mut data: &[u8], pool: &mut ChunkPool) -> usize {
+    pub(crate) fn push_slice(
+        &mut self,
+        mut data: &[u8],
+        pool: &mut ChunkPool,
+        source: Funds,
+    ) -> usize {
         let original = data.len();
         while !data.is_empty() {
             let room = self.tail.bytes.capacity() - self.tail.bytes.len();
             if room == 0 {
-                if !self.next_chunk(data.len(), pool) {
+                if !self.next_chunk(data.len(), pool, source) {
                     break;
                 }
                 continue;
             }
-            if self.tail.bytes.is_empty() && !self.reserve_segments(1, pool) {
+            if self.tail.bytes.is_empty() && !self.reserve_segments(1, pool, source) {
                 break;
             }
             let k = room.min(data.len());
@@ -664,10 +696,10 @@ impl SendBuf {
     }
 
     /// Starts a new charged tail when the current one is full.
-    fn next_chunk(&mut self, want: usize, pool: &mut ChunkPool) -> bool {
+    fn next_chunk(&mut self, want: usize, pool: &mut ChunkPool, source: Funds) -> bool {
         // Every new tail has a slot reserved for when it is frozen.
         self.freeze_tail();
-        if !self.reserve_segments(1, pool) {
+        if !self.reserve_segments(1, pool, source) {
             return false;
         }
         let size = self.block_size(want);
@@ -681,18 +713,26 @@ impl SendBuf {
             return true;
         }
         pool.put(std::mem::take(&mut self.tail));
-        let Some(tail) = pool.take().or_else(|| pool.allocate(size)) else {
+        let Some(tail) = pool
+            .take(source)
+            .or_else(|| pool.allocate(size, source))
+            .or_else(|| {
+                // The session's own space may still cover a smaller block.
+                let small = want.clamp(SMALL_CHUNK, CHUNK).next_power_of_two();
+                (source == Funds::Own && small < size).then(|| pool.allocate(small, source))?
+            })
+        else {
             return false;
         };
         self.tail = tail;
         true
     }
 
-    pub(crate) fn push_bytes(&mut self, data: &mut Chunk, pool: &ChunkPool) -> bool {
+    pub(crate) fn push_bytes(&mut self, data: &mut Chunk, pool: &ChunkPool, source: Funds) -> bool {
         if data.is_empty() {
             return true;
         }
-        if !self.reserve_segments(1 + usize::from(!self.tail.bytes.is_empty()), pool)
+        if !self.reserve_segments(1 + usize::from(!self.tail.bytes.is_empty()), pool, source)
             || pool
                 .domain
                 .as_ref()
@@ -856,13 +896,19 @@ impl SendBuf {
         }
     }
 
-    pub(super) fn reserve_segments(&mut self, additional: usize, pool: &ChunkPool) -> bool {
+    pub(super) fn reserve_segments(
+        &mut self,
+        additional: usize,
+        pool: &ChunkPool,
+        source: Funds,
+    ) -> bool {
         let Some(new) = self.segment_growth(additional) else {
             self.materialize_slots();
             return true;
         };
         let mut payment = if let Some(domain) = &pool.domain {
-            let Some(grant) = domain.reserve_growth((new * size_of::<Seg>()) as u64) else {
+            let bytes = (new * size_of::<Seg>()) as u64;
+            let Some(grant) = domain.reserve_from(bytes, source) else {
                 return false;
             };
             Some(grant)
@@ -1036,7 +1082,16 @@ impl SendBuf {
     }
 
     /// Drops `n` sent bytes from the front (acknowledged, or not needed).
+    /// Under pressure an empty buffer keeps no storage: other streams may
+    /// need it.
     pub(crate) fn release(&mut self, n: u64, pool: &mut ChunkPool) {
+        self.release_prefix(n, pool);
+        if self.len == 0 && self.kept == 0 && pool.domain.as_ref().is_some_and(|d| d.pressure()) {
+            self.release_idle();
+        }
+    }
+
+    fn release_prefix(&mut self, n: u64, pool: &mut ChunkPool) {
         let mut left = usize_sat(n.min(self.kept));
         self.kept -= left as u64;
         while left > 0 {
@@ -1405,6 +1460,8 @@ pub(crate) struct SendCold {
     /// The `min` of a capacity wait, while the part is listed in
     /// `SessionCore::capacity_waiters`.
     pub(crate) capacity_wait: Option<u64>,
+    /// A writer needs stream credit before it can use the send space.
+    pub(crate) credit_wait: bool,
 }
 
 impl SendCold {
@@ -1416,6 +1473,7 @@ impl SendCold {
         peer_priority_seq: None,
         send_limit: None,
         capacity_wait: None,
+        credit_wait: false,
     };
 }
 
@@ -1444,11 +1502,15 @@ pub(crate) struct SendMp {
     pub(crate) reset_lost: bool,
     /// The smallest Reliable Size sent in a `RESET_STREAM_AT` (multipath).
     pub(crate) reliable_sent: Option<u64>,
-    /// Bytes sent opportunistically up to this offset.
-    pub(crate) opportunistic_to: u64,
-    /// The pipe the direction is bound to (`affinity`), with whether the
-    /// binding is provisional.
-    pub(crate) bound: Option<super::policy::Binding>,
+    /// The bytes sent a second time, for whatever reason, above the bytes
+    /// released: a slow pipe is no reason to send one again.
+    pub(crate) repeated: RangeSet,
+    /// The pipe the direction is bound to (`affinity`).
+    pub(crate) bound: Option<u64>,
+    /// The copies queued to leave a slow pipe.
+    pub(crate) leaving: Option<super::binding::Leaving>,
+    /// Listed among the directions with data in flight.
+    pub(crate) flying: bool,
     /// Per-direction scheduler override.
     pub(crate) scheduler: Option<super::policy::Scheduler>,
     /// The current values of the direction's own `spread-round-robin`
@@ -1481,9 +1543,6 @@ pub(crate) struct SendMp {
     /// The longest copy logged: a copy that carried byte `x` ends within
     /// it after `x`.
     copy_span: u64,
-    /// The direction's place in the list of those held back by stream
-    /// credit, while listed (`Mp::credit_blocked`).
-    pub(crate) listed: Option<u64>,
     /// Application bytes sent again as copies (reinjected, opportunistic,
     /// redundant).
     pub(crate) resent: u64,
@@ -1501,7 +1560,7 @@ pub(crate) struct Carry {
 
 impl SendMp {
     pub(super) fn range_bytes(&self) -> usize {
-        self.acked.memory() + self.lost.memory() + self.copied.memory()
+        self.acked.memory() + self.lost.memory() + self.copied.memory() + self.repeated.memory()
     }
 
     /// Logs a STREAM frame sent on a pipe.
@@ -1513,7 +1572,8 @@ impl SendMp {
         if first {
             self.logged_to = c.end;
         }
-        // This reverse index is only a shortcut for opportunistic copies.
+        // This reverse index is only a shortcut for copies sent while the pipe
+        // still works.
         // ACK, loss and reinjection always use the complete pipe log.
         let q = if first {
             &mut self.carried
@@ -1605,6 +1665,8 @@ impl SendMp {
         self.lost.trim_spare();
         self.copied.remove_below(floor);
         self.copied.trim_spare();
+        self.repeated.remove_below(floor);
+        self.repeated.trim_spare();
         self.drop_carried(floor);
     }
 
@@ -1615,6 +1677,8 @@ impl SendMp {
         self.lost.trim_spare();
         self.copied.clear();
         self.copied.trim_spare();
+        self.repeated.clear();
+        self.repeated.trim_spare();
         self.copies_unacked = 0;
     }
 
@@ -1647,8 +1711,10 @@ impl SendMp {
         reset_acked: false,
         reset_lost: false,
         reliable_sent: None,
-        opportunistic_to: 0,
+        repeated: RangeSet::new(),
         bound: None,
+        leaving: None,
+        flying: false,
         scheduler: None,
         rr: Vec::new(),
         rr_fill: (0, 0),
@@ -1664,7 +1730,6 @@ impl SendMp {
         copies: VecDeque::new(),
         logged_to: 0,
         copy_span: 0,
-        listed: None,
         resent: 0,
     };
 }
@@ -1971,17 +2036,6 @@ impl SendPart {
     /// Whether stream credit holds the part back.
     pub(crate) fn credit_blocked(&self) -> bool {
         self.offset >= self.max_data && (self.preamble_left > 0 || !self.buf.is_empty())
-    }
-
-    /// Whether new data of a direction listed for opportunistic reinjection is held
-    /// back: by its stream credit, or by a binding that moves and so takes no new data
-    /// until its data on the old pipe is acknowledged. A small credit that arrives
-    /// during the move (a blocked direction gets any credit at once) leaves it as held
-    /// as before: the data that blocks it still sits on the old pipe.
-    pub(crate) fn held_back(&self) -> bool {
-        self.credit_blocked()
-            || ((self.preamble_left > 0 || !self.buf.is_empty())
-                && self.mp().bound.is_some_and(|b| b.move_to.is_some()))
     }
 }
 
@@ -2615,8 +2669,8 @@ impl Slab {
         + 4 * (size_of::<(u64, StreamKey)>() + 1)
         + 3 * (size_of::<u32>() + size_of::<StreamKey>());
     pub(super) const MULTIPATH: usize = size_of::<SendMp>() + size_of::<Age>() + super::ledger::Ledger::SLOT
-        // ACK, loss and copies can outlive the source log pages.
-        + 3 * RangeSet::WARM_BYTES;
+        // ACK, loss, copies and repeats can outlive the source log pages.
+        + 4 * RangeSet::WARM_BYTES;
     pub(super) const SLOT: usize = Self::SEND + size_of::<super::tuner::Tuner>();
     pub(super) const FIRST_PAGE: usize = PAGE
         * (size_of::<Entry>() + size_of::<u32>() + size_of::<StreamKey>())
@@ -2880,7 +2934,7 @@ mod tests {
             assert_eq!(buf.segs.capacity(), 0);
             assert_eq!(budget.snapshot().metadata_reserve, 3 * bytes);
             assert_eq!(budget.snapshot().live_unique_backing, 0);
-            assert_eq!(buf.plan(1, &domain, None, false).len, 0);
+            assert_eq!(buf.plan(1, &domain, None, false, Funds::Shared).len, 0);
             buf.return_segments(1, false);
             assert_eq!(budget.used(), 3 * bytes);
             assert_eq!(buf.lease_peak(0, 1, true), (0, 0));
@@ -2903,10 +2957,13 @@ mod tests {
         let budget = crate::MemoryBudget::new(None);
         let domain = budget.0.session();
         let buf = SendBuf::default();
-        let min = buf.plan(4096, &domain, None, false).need;
+        let min = buf.plan(4096, &domain, None, false, Funds::Shared).need;
         for (extra, expected) in [(0, 1024), (1023, 1024), (1024, 2048)] {
-            budget.set_limit(Some(min + extra)).unwrap();
-            assert_eq!(buf.plan(4096, &domain, None, false).len, expected);
+            budget.set_limit(Some(min + extra));
+            assert_eq!(
+                buf.plan(4096, &domain, None, false, Funds::Shared).len,
+                expected
+            );
         }
     }
 
@@ -2930,22 +2987,30 @@ mod tests {
         // from a 64 KiB buffer while multipath keeps the unacked segments.
         // Force four distinct sends before any ACK, independent of timing.
         for _ in 0..4 {
-            assert_eq!(buf.push_slice(&[1], &mut pool), 1);
+            assert_eq!(buf.push_slice(&[1], &mut pool, Funds::Shared), 1);
             drop(buf.take_shared(1, true, &mut pool));
         }
         assert_eq!(buf.segs.len(), buf.segs.capacity());
         assert!(buf.tail.bytes.is_empty() && buf.tail.bytes.capacity() > 0);
-        assert_eq!(buf.plan(64 << 10, &domain, None, false).len, 64 << 10);
-        budget.set_limit(Some(budget.used())).unwrap();
-        assert_eq!(buf.plan(1, &domain, None, false).len, 0);
-        assert_eq!(buf.plan(CHUNK as u64, &domain, None, false).len, 0);
-        assert_eq!(buf.push_slice(&[2], &mut pool), 0);
-        budget.set_limit(None).unwrap();
         assert_eq!(
-            buf.plan(CHUNK as u64, &domain, None, false).len,
+            buf.plan(64 << 10, &domain, None, false, Funds::Shared).len,
+            64 << 10
+        );
+        budget.set_limit(Some(budget.used()));
+        assert_eq!(buf.plan(1, &domain, None, false, Funds::Shared).len, 0);
+        assert_eq!(
+            buf.plan(CHUNK as u64, &domain, None, false, Funds::Shared)
+                .len,
+            0
+        );
+        assert_eq!(buf.push_slice(&[2], &mut pool, Funds::Shared), 0);
+        budget.set_limit(None);
+        assert_eq!(
+            buf.plan(CHUNK as u64, &domain, None, false, Funds::Shared)
+                .len,
             CHUNK as u64
         );
-        assert_eq!(buf.push_slice(&[2], &mut pool), 1);
+        assert_eq!(buf.push_slice(&[2], &mut pool, Funds::Shared), 1);
         assert_eq!(&buf.take_shared(1, true, &mut pool)[..], &[2]);
         assert_eq!(buf.segs.len(), 5);
         drop(buf);
@@ -2959,7 +3024,10 @@ mod tests {
         pool.domain = Some(budget.0.session());
         pool.set_limit(CHUNK as u64);
         let mut buf = SendBuf::default();
-        assert_eq!(buf.push_slice(&vec![8; CHUNK * 2], &mut pool), CHUNK * 2);
+        assert_eq!(
+            buf.push_slice(&vec![8; CHUNK * 2], &mut pool, Funds::Shared),
+            CHUNK * 2
+        );
         for _ in 0..2 {
             drop(buf.take_shared(CHUNK, true, &mut pool));
         }
@@ -2988,7 +3056,7 @@ mod tests {
         let mut pool = ChunkPool::default();
         pool.domain = Some(ledger.clone());
         pool.set_limit(CHUNK as u64);
-        let mut tail = pool.allocate(CHUNK).unwrap();
+        let mut tail = pool.allocate(CHUNK, Funds::Shared).unwrap();
         tail.bytes.resize(CHUNK, 1);
         let view = tail.bytes.split().freeze();
         pool.put(tail);
@@ -2997,9 +3065,9 @@ mod tests {
             committed
                 >= CHUNK as u64 + Ledger::ROOT_COST + pool.directory.as_ref().unwrap().bytes()
         );
-        assert!(pool.take().is_none());
+        assert!(pool.take(Funds::Shared).is_none());
         drop(view);
-        let mut reused = pool.take().unwrap();
+        let mut reused = pool.take(Funds::Shared).unwrap();
         assert_eq!(ledger.session_cut().0, generation);
         assert_eq!(ledger.session_cut().1, committed);
         reused.bytes.resize(CHUNK, 2);
@@ -3018,25 +3086,25 @@ mod tests {
         let block = vec![7; CHUNK];
         let mut held = Vec::new();
         for _ in 0..pool.cap {
-            assert_eq!(buf.push_slice(&block, &mut pool), CHUNK);
+            assert_eq!(buf.push_slice(&block, &mut pool, Funds::Shared), CHUNK);
             held.push(buf.take_shared(CHUNK, false, &mut pool));
         }
         assert_eq!(pool.anchors.len(), pool.cap);
         assert!(pool.anchors.iter().all(|t| t.write.is_some()));
-        assert!(pool.take().is_none());
+        assert!(pool.take(Funds::Shared).is_none());
         let last = held.pop().unwrap();
         let id = last.backing;
         let alias = last.slice(1..);
         drop(last);
-        assert!(pool.take().is_none());
+        assert!(pool.take(Funds::Shared).is_none());
         std::thread::spawn(move || drop(alias)).join().unwrap();
-        let tail = pool.take().unwrap();
+        let tail = pool.take(Funds::Shared).unwrap();
         assert_eq!(tail.backing, id);
         assert_eq!(tail.bytes.capacity(), CHUNK);
-        assert!(pool.take().is_none());
+        assert!(pool.take(Funds::Shared).is_none());
         pool.clear_idle();
         drop(held);
-        assert!(pool.take().is_none());
+        assert!(pool.take(Funds::Shared).is_none());
     }
 
     #[test]
@@ -3046,7 +3114,7 @@ mod tests {
         pool.domain = Some(budget.0.session());
         let mut buf = SendBuf::default();
         let push = |buf: &mut SendBuf, byte| {
-            assert!(buf.push_bytes(&mut Chunk::from(vec![byte; 3]), &pool));
+            assert!(buf.push_bytes(&mut Chunk::from(vec![byte; 3]), &pool, Funds::Shared));
         };
         for byte in 0..4 {
             push(&mut buf, byte);
@@ -3055,13 +3123,13 @@ mod tests {
         assert_eq!(buf.copy_to(&mut data, true, &mut pool), 12);
         buf.release(7, &mut pool);
         for byte in 4..6 {
-            assert!(buf.push_bytes(&mut Chunk::from(vec![byte; 3]), &pool));
+            assert!(buf.push_bytes(&mut Chunk::from(vec![byte; 3]), &pool, Funds::Shared));
         }
-        assert_eq!(buf.push_slice(&[6; 3], &mut pool), 3);
+        assert_eq!(buf.push_slice(&[6; 3], &mut pool, Funds::Shared), 3);
         assert!(buf.peek_unsent(5, &mut data[..4]));
         assert_eq!(&data[..4], &[5, 6, 6, 6]);
         buf.truncate(5);
-        assert!(buf.push_bytes(&mut Chunk::from(vec![7; 2]), &pool));
+        assert!(buf.push_bytes(&mut Chunk::from(vec![7; 2]), &pool, Funds::Shared));
         buf.rewind();
         assert_eq!(buf.copy_to(&mut data, true, &mut pool), 12);
         assert_eq!(data, [2, 2, 3, 3, 3, 4, 4, 4, 5, 5, 7, 7]);
@@ -3084,14 +3152,14 @@ mod tests {
         let mut buf = SendBuf::default();
         let block = vec![7; CHUNK];
         for _ in 0..2 * pool.cap {
-            assert_eq!(buf.push_slice(&block, &mut pool), CHUNK);
+            assert_eq!(buf.push_slice(&block, &mut pool, Funds::Shared), CHUNK);
             assert_eq!(buf.take_shared(CHUNK, true, &mut pool).len(), CHUNK);
         }
         assert!(pool.anchors.is_empty());
         let first = buf.segs.front().unwrap().bytes.backing;
         buf.release(CHUNK as u64, &mut pool);
         assert_eq!(pool.anchors.len(), 1);
-        assert_eq!(buf.push_slice(&block, &mut pool), CHUNK);
+        assert_eq!(buf.push_slice(&block, &mut pool, Funds::Shared), CHUNK);
         assert_eq!(buf.tail.backing, first);
         assert!(pool.anchors.is_empty());
     }
@@ -3128,7 +3196,7 @@ mod tests {
     fn batch_sent_stops_at_the_buffer() {
         let mut pool = ChunkPool::default();
         let mut buf = SendBuf::default();
-        buf.push_slice(&[7; 10], &mut pool);
+        buf.push_slice(&[7; 10], &mut pool, Funds::Shared);
         let mut part = SendPart::with_buf(1000, buf);
         assert_eq!(part.batch_sent(20, &mut pool), (10, 10));
         assert_eq!(part.offset, 10);
