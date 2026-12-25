@@ -1114,77 +1114,6 @@ use zmux::{ClockDomain, MonotonicClock};
 #[path = "../../../tests/common/clock.rs"]
 mod test_clock;
 
-#[cfg(test)]
-mod delivery_tests {
-    use super::*;
-    use std::time::Duration;
-
-    #[tokio::test]
-    async fn early_uni_record_waits_for_the_connection_handshake() {
-        let (clock, domain) = test_clock::ManualClock::domain(Duration::ZERO);
-        let mut timers = clock.registrations();
-        let mut config = zmux::Config::default();
-        config.runtime.clock_domain = domain.clone();
-        let limits = zmux::ListenerConfig::default();
-        let record = limits.limits.first_record_timeout;
-        let handshake = limits.limits.handshake_timeout.unwrap();
-        let listener = Listener::new(config, limits).unwrap();
-        let (send, recv) = tokio::sync::watch::channel(None);
-        let (_peer, lane) = tokio::io::duplex(64);
-        let io = gated(PipeIo::reader(lane), recv);
-        let mut setup = pin!(listener.handle_pipe(io, PipeHint::default()));
-        let mut cx = Context::from_waker(std::task::Waker::noop());
-        assert!(setup.as_mut().poll(&mut cx).is_pending());
-        assert_eq!(timers.try_recv().unwrap(), domain.now() + handshake);
-        clock.advance(record * 2);
-        assert!(setup.as_mut().poll(&mut cx).is_pending());
-        let completed = domain.now();
-        send.send_replace(Some(completed));
-        clock.advance(record / 2);
-        assert!(setup.as_mut().poll(&mut cx).is_pending());
-        assert_eq!(timers.try_recv().unwrap(), completed + record);
-        clock.advance(record / 2);
-        assert_eq!(setup.await, Err(zmux::HandleError::TimedOut));
-    }
-
-    #[tokio::test]
-    async fn stopping_before_the_first_stream_releases_the_entry() {
-        use tokio::sync::oneshot;
-
-        tokio::time::timeout(Duration::from_secs(60), async {
-            let mut limits = zmux::ListenerConfig::default();
-            limits.limits.max_pending_per_source = 2;
-            let listener = Listener::new(zmux::Config::default(), limits).unwrap();
-            let peer = "127.0.0.1:0".parse().unwrap();
-            let entry = listener.adapter().enter(peer, None).unwrap();
-            let _other_entry = listener.adapter().enter(peer, None).unwrap();
-            let (entered, pending) = oneshot::channel();
-            let (close, closed) = oneshot::channel();
-            let owner = listener.clone();
-            let mut service = ConnService::start(|delivery| {
-                delivery.admit::<QuinnStreams, Inner, _>(
-                    owner,
-                    entry,
-                    |_| async {
-                        entered.send(()).unwrap();
-                        std::future::pending().await
-                    },
-                    || close.send(()).unwrap(),
-                )
-            });
-            pending.await.unwrap();
-            assert!(listener.adapter().enter(peer, None).is_none());
-            service.stop_admission();
-            service.admission_stopped().await;
-            closed.await.unwrap();
-            service.wait().await.unwrap();
-            assert!(listener.adapter().enter(peer, None).is_some());
-        })
-        .await
-        .expect("admission did not stop");
-    }
-}
-
 /// The QUIC connection of a stream the listener's fallback took over
 /// ([`zmux::ListenerConfig::fallback`]) from [`serve`] or
 /// [`serve_connection`]: its first bidirectional stream, as
@@ -2238,4 +2167,75 @@ pub fn candidate(
             async move { dial(&endpoint, addr, &name, &options).await }
         }),
     )
+}
+
+#[cfg(test)]
+mod delivery_tests {
+    use super::*;
+    use std::time::Duration;
+
+    #[tokio::test]
+    async fn early_uni_record_waits_for_the_connection_handshake() {
+        let (clock, domain) = test_clock::ManualClock::domain(Duration::ZERO);
+        let mut timers = clock.registrations();
+        let mut config = zmux::Config::default();
+        config.runtime.clock_domain = domain.clone();
+        let limits = zmux::ListenerConfig::default();
+        let record = limits.limits.first_record_timeout;
+        let handshake = limits.limits.handshake_timeout.unwrap();
+        let listener = Listener::new(config, limits).unwrap();
+        let (send, recv) = tokio::sync::watch::channel(None);
+        let (_peer, lane) = tokio::io::duplex(64);
+        let io = gated(PipeIo::reader(lane), recv);
+        let mut setup = pin!(listener.handle_pipe(io, PipeHint::default()));
+        let mut cx = Context::from_waker(std::task::Waker::noop());
+        assert!(setup.as_mut().poll(&mut cx).is_pending());
+        assert_eq!(timers.try_recv().unwrap(), domain.now() + handshake);
+        clock.advance(record * 2);
+        assert!(setup.as_mut().poll(&mut cx).is_pending());
+        let completed = domain.now();
+        send.send_replace(Some(completed));
+        clock.advance(record / 2);
+        assert!(setup.as_mut().poll(&mut cx).is_pending());
+        assert_eq!(timers.try_recv().unwrap(), completed + record);
+        clock.advance(record / 2);
+        assert_eq!(setup.await, Err(zmux::HandleError::TimedOut));
+    }
+
+    #[tokio::test]
+    async fn stopping_before_the_first_stream_releases_the_entry() {
+        use tokio::sync::oneshot;
+
+        tokio::time::timeout(Duration::from_secs(60), async {
+            let mut limits = zmux::ListenerConfig::default();
+            limits.limits.max_pending_per_source = 2;
+            let listener = Listener::new(zmux::Config::default(), limits).unwrap();
+            let peer = "127.0.0.1:0".parse().unwrap();
+            let entry = listener.adapter().enter(peer, None).unwrap();
+            let _other_entry = listener.adapter().enter(peer, None).unwrap();
+            let (entered, pending) = oneshot::channel();
+            let (close, closed) = oneshot::channel();
+            let owner = listener.clone();
+            let mut service = ConnService::start(|delivery| {
+                delivery.admit::<QuinnStreams, Inner, _>(
+                    owner,
+                    entry,
+                    |_| async {
+                        entered.send(()).unwrap();
+                        std::future::pending().await
+                    },
+                    || close.send(()).unwrap(),
+                )
+            });
+            pending.await.unwrap();
+            assert!(listener.adapter().enter(peer, None).is_none());
+            service.stop_admission();
+            service.admission_stopped().await;
+            closed.await.unwrap();
+            service.wait().await.unwrap();
+            assert!(listener.adapter().enter(peer, None).is_some());
+        })
+        .await
+        .expect("admission did not stop");
+    }
 }

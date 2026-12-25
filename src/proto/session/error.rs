@@ -1092,51 +1092,6 @@ impl From<PipeError> for io::Error {
     }
 }
 
-#[cfg(test)]
-mod tests {
-    use super::*;
-    use crate::proto::Error;
-
-    /// A Reason Phrase's diagnostic line is split off when it parses;
-    /// unknown keys are ignored, and a last line that does not parse leaves
-    /// the phrase plain text.
-    #[test]
-    fn reason_phrase_details() {
-        let split = |s: &'static str| split_reason(Bytes::from_static(s.as_bytes()));
-        let (reason, details) =
-            split("data beyond the limit\nstream=4 offset=0x800 x_y=7 limit=2048");
-        assert_eq!(&reason[..], b"data beyond the limit");
-        assert_eq!(
-            details,
-            [
-                (DetailKey::Stream, 4),
-                (DetailKey::Offset, 2048),
-                (DetailKey::Limit, 2048)
-            ]
-        );
-        for plain in [
-            "no line",
-            "text\nstream=0 offset=2048 x=",
-            "text\nStream=1",
-            "text\nstream=0x",
-            "text\nstream=1  pos=2",
-            "text\n",
-        ] {
-            let (reason, details) = split(plain);
-            assert_eq!(&reason[..], plain.as_bytes());
-            assert!(details.is_empty(), "{plain:?}");
-        }
-        // The sender's side: the reason, a line feed and the pairs.
-        let e = Error::protocol_violation(0x08, "out of order")
-            .detail(DetailKey::Stream, 4)
-            .detail(DetailKey::Offset, 7);
-        assert_eq!(e.reason_phrase(), "out of order\nstream=4 offset=7");
-        let (reason, details) = split_reason(Bytes::from(e.reason_phrase()));
-        assert_eq!(&reason[..], b"out of order");
-        assert_eq!(details, e.details().collect::<Vec<_>>());
-    }
-}
-
 /// Why a packet operation failed.
 #[derive(Debug, Clone, PartialEq, Eq)]
 #[non_exhaustive]
@@ -1224,5 +1179,50 @@ impl From<DatagramError> for PacketError {
             DatagramError::NotNegotiated => Self::NotNegotiated,
             other => Self::Datagram(other),
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::proto::Error;
+
+    /// A Reason Phrase's diagnostic line is split off when it parses;
+    /// unknown keys are ignored, and a last line that does not parse leaves
+    /// the phrase plain text.
+    #[test]
+    fn reason_phrase_details() {
+        let split = |s: &'static str| split_reason(Bytes::from_static(s.as_bytes()));
+        let (reason, details) =
+            split("data beyond the limit\nstream=4 offset=0x800 x_y=7 limit=2048");
+        assert_eq!(&reason[..], b"data beyond the limit");
+        assert_eq!(
+            details,
+            [
+                (DetailKey::Stream, 4),
+                (DetailKey::Offset, 2048),
+                (DetailKey::Limit, 2048)
+            ]
+        );
+        for plain in [
+            "no line",
+            "text\nstream=0 offset=2048 x=",
+            "text\nStream=1",
+            "text\nstream=0x",
+            "text\nstream=1  pos=2",
+            "text\n",
+        ] {
+            let (reason, details) = split(plain);
+            assert_eq!(&reason[..], plain.as_bytes());
+            assert!(details.is_empty(), "{plain:?}");
+        }
+        // The sender's side: the reason, a line feed and the pairs.
+        let e = Error::protocol_violation(0x08, "out of order")
+            .detail(DetailKey::Stream, 4)
+            .detail(DetailKey::Offset, 7);
+        assert_eq!(e.reason_phrase(), "out of order\nstream=4 offset=7");
+        let (reason, details) = split_reason(Bytes::from(e.reason_phrase()));
+        assert_eq!(&reason[..], b"out of order");
+        assert_eq!(details, e.details().collect::<Vec<_>>());
     }
 }

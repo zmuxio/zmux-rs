@@ -155,7 +155,7 @@ async fn split_drain_owns_token_until_cleanup() {
         );
         release.send(()).unwrap();
         done.await.unwrap();
-        let mut next = Box::pin(l.handle_pipe(PipeIo::writer(tokio::io::sink()), hint()));
+        let mut next = std::pin::pin!(l.handle_pipe(PipeIo::writer(tokio::io::sink()), hint()));
         assert!(next.as_mut().poll(&mut cx).is_pending());
     })
     .await
@@ -307,7 +307,7 @@ async fn refused_split_join_retains_token_through_reply_drain() {
     );
     release.send(()).unwrap();
     done.await.unwrap();
-    let mut next = Box::pin(listener.handle_pipe(PipeIo::writer(tokio::io::sink()), hint()));
+    let mut next = std::pin::pin!(listener.handle_pipe(PipeIo::writer(tokio::io::sink()), hint()));
     assert!(
         next.as_mut()
             .poll(&mut Context::from_waker(Waker::noop()))
@@ -421,7 +421,7 @@ async fn unmatched_token_stays_reserved_while_worker_is_alive() {
     assert!(first_setup.as_mut().poll(&mut cx).is_pending());
     drop(first_setup);
     let mut replacement =
-        Box::pin(listener.handle_pipe(PipeIo::reader(tokio::io::empty()), hint()));
+        std::pin::pin!(listener.handle_pipe(PipeIo::reader(tokio::io::empty()), hint()));
     assert!(matches!(
         replacement.as_mut().poll(&mut cx),
         std::task::Poll::Ready(Err(HandleError::Rejected))
@@ -452,7 +452,7 @@ async fn expired_split_half_releases_token_after_worker() {
         Err(HandleError::Rejected)
     );
     drop(guard);
-    let mut next = Box::pin(listener.handle_pipe(make(), hint()));
+    let mut next = std::pin::pin!(listener.handle_pipe(make(), hint()));
     assert!(
         next.as_mut()
             .poll(&mut Context::from_waker(Waker::noop()))

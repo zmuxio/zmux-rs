@@ -1070,8 +1070,8 @@ pub(super) fn bounded_delay(limits: Rules, asked: Duration, prior: Duration) -> 
 
 /// The switches and delay bound in force; a disabled direction takes no plans.
 pub(super) fn rules_in_force(budget: Option<&Budget>, local: &Limits) -> Rules {
-    budget.map_or_else(
-        || Rules {
+    budget.map_or(
+        Rules {
             no_padding: true,
             no_injection: true,
             no_pause: true,

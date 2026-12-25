@@ -51,11 +51,11 @@
 //!   with the `wss` feature also `wss://`, through [`dial_tls`] with
 #![cfg_attr(
     feature = "wss",
-    doc = "   [`tls_connector`] of the Mozilla roots (webpki-roots) and the ring"
+    doc = "  [`tls_connector`] of the Mozilla roots (webpki-roots) and the ring"
 )]
 #![cfg_attr(
     not(feature = "wss"),
-    doc = "   `tls_connector` of the Mozilla roots (webpki-roots) and the ring"
+    doc = "  `tls_connector` of the Mozilla roots (webpki-roots) and the ring"
 )]
 //!   provider; without the feature a `wss://` URL is refused as invalid input.
 //!   Over TLS 1.3 a carrier of [`dial_tls`] or [`serve_tls`] has the

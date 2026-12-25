@@ -1721,7 +1721,7 @@ async fn z19_concurrent_writer_cancel_before_claim() {
     let options = zmux::WriteOptions::default();
     let mut first = Box::pin(send.reserve(65536, 0, Core, &options));
     let options = zmux::WriteOptions::default();
-    let mut next = Box::pin(send.reserve(65536, 0, Core, &options));
+    let mut next = std::pin::pin!(send.reserve(65536, 0, Core, &options));
     let mut cx = std::task::Context::from_waker(std::task::Waker::noop());
     assert!(first.as_mut().poll(&mut cx).is_pending());
     assert!(next.as_mut().poll(&mut cx).is_pending());
@@ -1868,7 +1868,7 @@ async fn z19_reservation_cannot_wait_for_its_own_handoff() {
     let (send, _) = client.open_bi(None).await.unwrap();
     send.set_send_buffer(16384).unwrap();
     let options = zmux::WriteOptions::default();
-    let mut f = Box::pin(send.reserve(16385, 0, zmux::Attribution::Core, &options));
+    let mut f = std::pin::pin!(send.reserve(16385, 0, zmux::Attribution::Core, &options));
     let mut cx = std::task::Context::from_waker(std::task::Waker::noop());
     assert!(matches!(
         f.as_mut().poll(&mut cx),
@@ -1907,13 +1907,13 @@ async fn z19_open_offer_is_exclusive_and_cancel_safe() {
     let limit = budget.used();
     budget.set_limit(Some(limit));
     let mut first = Box::pin(client.open_bi(None));
-    let mut next = Box::pin(client.open_bi(None));
+    let mut next = std::pin::pin!(client.open_bi(None));
     let mut cx = Context::from_waker(Waker::noop());
     assert!(first.as_mut().poll(&mut cx).is_pending());
     assert!(next.as_mut().poll(&mut cx).is_pending());
     drop(hold);
     // The first opener holds the released direction metadata.
-    let mut late = Box::pin(client.open_bi(None));
+    let mut late = std::pin::pin!(client.open_bi(None));
     assert!(late.as_mut().poll(&mut cx).is_pending());
     drop(first);
     assert!(matches!(
@@ -2409,7 +2409,7 @@ async fn packet_grants_replace_only_on_commit() {
         .try_send_datagram(old.clone(), zmux::DatagramSendOptions::default())
         .unwrap();
     {
-        let mut waiting = Box::pin(send.reserve_datagram_chunk(
+        let mut waiting = std::pin::pin!(send.reserve_datagram_chunk(
             3,
             &chunk,
             zmux::DatagramSendOptions::default(),
@@ -2417,8 +2417,9 @@ async fn packet_grants_replace_only_on_commit() {
         ));
         let mut cx = std::task::Context::from_waker(std::task::Waker::noop());
         assert!(waiting.as_mut().poll(&mut cx).is_pending());
-        let mut sending =
-            Box::pin(client.send_datagram_wait(old.clone(), zmux::DatagramSendOptions::default()));
+        let mut sending = std::pin::pin!(
+            client.send_datagram_wait(old.clone(), zmux::DatagramSendOptions::default())
+        );
         assert!(sending.as_mut().poll(&mut cx).is_pending());
     }
     let grant = client

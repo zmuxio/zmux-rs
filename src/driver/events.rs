@@ -412,6 +412,46 @@ impl EventQueue {
     }
 }
 
+/// The production health notification queue, fed by a deterministic carrier.
+#[cfg(all(feature = "test-hooks", feature = "tokio"))]
+#[derive(Debug)]
+pub struct HealthObserver(EventQueue);
+
+#[cfg(all(feature = "test-hooks", feature = "tokio"))]
+impl Default for HealthObserver {
+    fn default() -> Self {
+        let mut queue = EventQueue::new();
+        queue.observe_health();
+        Self(queue)
+    }
+}
+
+#[cfg(all(feature = "test-hooks", feature = "tokio"))]
+impl HealthObserver {
+    /// Offers a committed core event using the driver's coalescing queue.
+    pub fn observe(&mut self, event: &crate::proto::session::CoreEvent) {
+        match event {
+            crate::proto::session::CoreEvent::PipeHealthChanged(change) => {
+                self.0.push(SessionEvent::PipeHealthChanged(change.clone()));
+            }
+            crate::proto::session::CoreEvent::PipeRetired { pipe, failed, .. } => {
+                self.0.retire(pipe.get(), *failed);
+            }
+            _ => {}
+        }
+    }
+
+    /// Takes the pending directional health notifications.
+    pub fn read(&mut self) -> Vec<crate::PipeHealthChange> {
+        std::iter::from_fn(|| self.0.pop())
+            .filter_map(|event| match event {
+                SessionEvent::PipeHealthChanged(change) => Some(*change),
+                _ => None,
+            })
+            .collect()
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -820,45 +860,5 @@ mod tests {
         assert_eq!(q.len(), 1);
         assert!(q.nodes.capacity() < 64, "{}", q.nodes.capacity());
         assert!(q.index.capacity() < 64, "{}", q.index.capacity());
-    }
-}
-
-/// The production health notification queue, fed by a deterministic carrier.
-#[cfg(all(feature = "test-hooks", feature = "tokio"))]
-#[derive(Debug)]
-pub struct HealthObserver(EventQueue);
-
-#[cfg(all(feature = "test-hooks", feature = "tokio"))]
-impl Default for HealthObserver {
-    fn default() -> Self {
-        let mut queue = EventQueue::new();
-        queue.observe_health();
-        Self(queue)
-    }
-}
-
-#[cfg(all(feature = "test-hooks", feature = "tokio"))]
-impl HealthObserver {
-    /// Offers a committed core event using the driver's coalescing queue.
-    pub fn observe(&mut self, event: &crate::proto::session::CoreEvent) {
-        match event {
-            crate::proto::session::CoreEvent::PipeHealthChanged(change) => {
-                self.0.push(SessionEvent::PipeHealthChanged(change.clone()));
-            }
-            crate::proto::session::CoreEvent::PipeRetired { pipe, failed, .. } => {
-                self.0.retire(pipe.get(), *failed);
-            }
-            _ => {}
-        }
-    }
-
-    /// Takes the pending directional health notifications.
-    pub fn read(&mut self) -> Vec<crate::PipeHealthChange> {
-        std::iter::from_fn(|| self.0.pop())
-            .filter_map(|event| match event {
-                SessionEvent::PipeHealthChanged(change) => Some(*change),
-                _ => None,
-            })
-            .collect()
     }
 }

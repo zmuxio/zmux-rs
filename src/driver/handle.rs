@@ -1141,10 +1141,10 @@ impl<D: Driver> State<D> {
         self.snapshot(())
     }
     fn snapshot<M>(&self, members: M) -> crate::CapacitySnapshot<M> {
-        let (authorizing, joined_carriers) = self.join_resources.as_ref().map_or_else(
-            || (0, 0),
-            |resources| (resources.authorizing.used(), resources.carriers.used()),
-        );
+        let (authorizing, joined_carriers) =
+            self.join_resources.as_ref().map_or((0, 0), |resources| {
+                (resources.authorizing.used(), resources.carriers.used())
+            });
         let bootstrap = usize::from(self.bootstrap.strong_count() != 0);
         let mut snapshot =
             self.core
@@ -7037,38 +7037,6 @@ impl<D: Driver> std::fmt::Debug for WeakSession<D> {
     }
 }
 
-#[cfg(test)]
-mod record_limit_tests {
-    use super::{
-        SEALED_MAX_RECORD, check_pipe_record_limit, checked_max_record, sealed_max_record,
-    };
-
-    #[test]
-    fn the_record_limit_rule() {
-        assert_eq!(checked_max_record(None, 0), Ok(None));
-        assert_eq!(checked_max_record(Some(9000), 0), Ok(Some(9000)));
-        assert_eq!(checked_max_record(None, 8192), Ok(Some(8192)));
-        assert_eq!(checked_max_record(None, 65535), Ok(Some(65535)));
-        assert_eq!(checked_max_record(None, 1 << 20), Ok(Some(1 << 20)));
-        assert_eq!(checked_max_record(None, usize::MAX), Ok(Some(usize::MAX)));
-        assert_eq!(checked_max_record(Some(9000), 12000), Ok(Some(9000)));
-        assert_eq!(checked_max_record(Some(12000), 9000), Ok(Some(9000)));
-        for bad in [1, 512, 4096, 8191] {
-            assert!(checked_max_record(None, bad).is_err(), "{bad}");
-        }
-        assert_eq!(sealed_max_record(None, 18), SEALED_MAX_RECORD);
-        assert_eq!(sealed_max_record(Some(65535), 16), SEALED_MAX_RECORD);
-        assert_eq!(sealed_max_record(Some(usize::MAX), 16), SEALED_MAX_RECORD);
-        assert_eq!(sealed_max_record(Some(9000), 18), 8982);
-        // The limit after a transform's overhead is what the floor holds.
-        assert!(check_pipe_record_limit(None).is_ok());
-        assert!(check_pipe_record_limit(Some(8192)).is_ok());
-        assert!(check_pipe_record_limit(Some(8191)).is_err());
-        assert!(check_pipe_record_limit(Some(sealed_max_record(Some(8192), 18))).is_err());
-        assert!(check_pipe_record_limit(Some(sealed_max_record(Some(8210), 18))).is_ok());
-    }
-}
-
 #[cfg(all(
     test,
     zmux_dev_checkout,
@@ -7541,5 +7509,37 @@ impl<D: Driver> PipeAdapter<'_, D> {
             let now = state.now();
             state.core.report_carrier_failure(self.0.id, report, now)
         })
+    }
+}
+
+#[cfg(test)]
+mod record_limit_tests {
+    use super::{
+        SEALED_MAX_RECORD, check_pipe_record_limit, checked_max_record, sealed_max_record,
+    };
+
+    #[test]
+    fn the_record_limit_rule() {
+        assert_eq!(checked_max_record(None, 0), Ok(None));
+        assert_eq!(checked_max_record(Some(9000), 0), Ok(Some(9000)));
+        assert_eq!(checked_max_record(None, 8192), Ok(Some(8192)));
+        assert_eq!(checked_max_record(None, 65535), Ok(Some(65535)));
+        assert_eq!(checked_max_record(None, 1 << 20), Ok(Some(1 << 20)));
+        assert_eq!(checked_max_record(None, usize::MAX), Ok(Some(usize::MAX)));
+        assert_eq!(checked_max_record(Some(9000), 12000), Ok(Some(9000)));
+        assert_eq!(checked_max_record(Some(12000), 9000), Ok(Some(9000)));
+        for bad in [1, 512, 4096, 8191] {
+            assert!(checked_max_record(None, bad).is_err(), "{bad}");
+        }
+        assert_eq!(sealed_max_record(None, 18), SEALED_MAX_RECORD);
+        assert_eq!(sealed_max_record(Some(65535), 16), SEALED_MAX_RECORD);
+        assert_eq!(sealed_max_record(Some(usize::MAX), 16), SEALED_MAX_RECORD);
+        assert_eq!(sealed_max_record(Some(9000), 18), 8982);
+        // The limit after a transform's overhead is what the floor holds.
+        assert!(check_pipe_record_limit(None).is_ok());
+        assert!(check_pipe_record_limit(Some(8192)).is_ok());
+        assert!(check_pipe_record_limit(Some(8191)).is_err());
+        assert!(check_pipe_record_limit(Some(sealed_max_record(Some(8192), 18))).is_err());
+        assert!(check_pipe_record_limit(Some(sealed_max_record(Some(8210), 18))).is_ok());
     }
 }

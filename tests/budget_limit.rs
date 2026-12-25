@@ -2,15 +2,13 @@
 
 #![cfg(feature = "tokio")]
 
-use std::sync::{
-    Arc,
-    atomic::{AtomicU64, Ordering},
-};
+use std::sync::{Arc, atomic::Ordering};
 use std::time::Duration;
 
 #[cfg(feature = "test-hooks")]
 mod common;
 
+use zmux::__private::atomic::AtomicU64;
 use zmux::{Config, MemoryBudget, PipeIo, RecvStream, Role, SendStream, Session, WriteOptions};
 
 const LEN: usize = 8 << 20;

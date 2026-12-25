@@ -662,7 +662,7 @@ async fn both_requests_withdraw_from_a_matched_pair() {
     );
     // Waits as a first half: not refused for a pairing nobody is in.
     let (r3, _w3) = duplex(1024);
-    let mut third = Box::pin(l.handle_pipe(PipeIo::reader(r3), hint()));
+    let mut third = std::pin::pin!(l.handle_pipe(PipeIo::reader(r3), hint()));
     assert!(!poll(third.as_mut()));
 }
 
@@ -678,12 +678,12 @@ async fn a_lone_first_half_dropped_frees_the_token() {
     };
     for _ in 0..2 {
         let (r, _w) = duplex(1024);
-        let mut first = Box::pin(l.handle_pipe(PipeIo::reader(r), hint()));
+        let mut first = std::pin::pin!(l.handle_pipe(PipeIo::reader(r), hint()));
         assert!(!poll(first.as_mut()));
     }
     // The other direction now is a first half again, no pair with what went away.
     let (_r, w) = duplex(1024);
-    let mut down = Box::pin(l.handle_pipe(PipeIo::writer(w), hint()));
+    let mut down = std::pin::pin!(l.handle_pipe(PipeIo::writer(w), hint()));
     assert!(!poll(down.as_mut()));
 }
 
