@@ -120,6 +120,9 @@ async fn open_streams_transfer_with_the_limit_below_use() {
 const WINDOW: u64 = 64 << 10;
 /// What is left of it after an empty preamble and a first byte.
 const CREDIT: u64 = WINDOW - 2;
+/// The largest block of the send space.
+#[cfg(feature = "blocking")]
+const BLOCK: u64 = 32 << 10;
 
 /// How a writer hands its pieces over.
 #[derive(Clone, Copy, Debug)]
@@ -719,9 +722,10 @@ fn threads_leave_the_send_space_of_unread_streams() {
         // The first preamble of a session has a random length.
         let (mut busy, mut reader) = streams.remove(0);
         budget.set_limit(Some(0));
+        let before = budget.snapshot();
 
-        // Each writer reports the piece that uses up the credit. Whatever is
-        // taken after that is counted, and must be nothing.
+        // Each writer reports the piece that uses up the credit, and counts
+        // what is taken after that too.
         let (full, filled) = std::sync::mpsc::channel();
         let mut writers = Vec::new();
         let mut unread = Vec::new();
@@ -766,9 +770,14 @@ fn threads_leave_the_send_space_of_unread_streams() {
         }
         sender.join().unwrap();
         receiver.join().unwrap();
+        let after = budget.snapshot();
+        assert!(after.committed <= before.committed, "{before:?} {after:?}");
         a.abort(0u32.into(), b"");
         for writer in writers {
-            assert_eq!(writer.join().unwrap(), CREDIT);
+            // While nothing of the send space is drawn, a writer may fill
+            // the block it already holds, but gets no other.
+            let beyond = writer.join().unwrap() - CREDIT;
+            assert!(beyond < BLOCK, "{count} of {piece}: {beyond}");
         }
         drop(unread);
     }

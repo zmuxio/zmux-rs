@@ -39,12 +39,15 @@ struct Counting;
 /// The tests of this program one at a time: process-wide pools (small
 /// transmit storages, read buffers) pass memory between threads, so a test
 /// running beside another would count what it takes from or gives to them
-/// in its thread's live bytes and allocations.
-fn serial() -> std::sync::MutexGuard<'static, ()> {
+/// in its thread's live bytes and allocations. No timed trim runs either:
+/// once it has emptied the read buffers, the next one returned starts its
+/// thread again. It goes back on before the next test's turn.
+fn serial() -> (impl Drop, std::sync::MutexGuard<'static, ()>) {
     static SERIAL: std::sync::Mutex<()> = std::sync::Mutex::new(());
-    SERIAL
+    let turn = SERIAL
         .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    (zmux::__private::test_hooks::manual_receive_trim(), turn)
 }
 
 thread_local! {
