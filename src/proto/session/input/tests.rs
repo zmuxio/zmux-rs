@@ -1319,6 +1319,38 @@ fn resume_grace_uses_the_configured_duration_before_the_peer_cap() {
 
 #[cfg(all(feature = "test-hooks", feature = "tokio", not(loom)))]
 #[test]
+fn a_reset_before_the_commit_consumes_what_is_left_of_a_pinned_range() {
+    for (first, second) in [(None, 0), (None, 2), (Some(5), 2)] {
+        let (_, mut b, now) = pair();
+        let mut data = preamble();
+        let base = data.len() as u64;
+        data.extend_from_slice(b"hello");
+        b.on_stream(stream(0, &data), TY, now, None).unwrap();
+        let recv = key(&b, UNI);
+        let reset = |b: &mut SessionCore, reliable: u64| {
+            b.on_reset(UNI, 42, base + 5, Some(base + reliable), TY, now)
+                .unwrap();
+        };
+        if let Some(reliable) = first {
+            reset(&mut b, reliable);
+        }
+        let plan = b.prepare_chunk_or_copy(recv, 5).unwrap().unwrap();
+        assert_eq!(plan.len, 5);
+
+        // The target accepted all five bytes before the source was cut.
+        reset(&mut b, second);
+        assert!(!b.commit_pinned(recv, plan.offset, plan.len));
+        assert_eq!(b.stream_stats(recv).unwrap().bytes_read, second);
+        // Nothing is offered a second time: the reset follows at once.
+        assert!(matches!(
+            b.prepare_chunk_or_copy(recv, 5),
+            Err(crate::StreamError::Reset { code, .. }) if code == crate::VarInt::from_u32(42)
+        ));
+    }
+}
+
+#[cfg(all(feature = "test-hooks", feature = "tokio", not(loom)))]
+#[test]
 fn refused_splice_read_preserves_reliable_offset_and_credit() {
     let (mut sender, mut receiver, now) = pair();
     let open = sender.open(Dir::Bidi).unwrap();

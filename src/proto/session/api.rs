@@ -1927,6 +1927,20 @@ impl SessionCore {
         .is_ok()
     }
 
+    /// Consumes the `n` bytes pinned at `offset` that the target of a relay
+    /// accepted; `false` when the source changed since. A reset may have cut
+    /// the range: what is left of it is consumed all the same, so that no
+    /// byte is offered twice, and the reset follows.
+    #[cfg(all(feature = "tokio", not(loom)))]
+    pub(crate) fn commit_pinned(&mut self, key: StreamKey, offset: u64, n: usize) -> bool {
+        let left = self
+            .streams
+            .recv(key)
+            .filter(|recv| recv.cold().reset.is_some())
+            .map_or(n, |recv| recv.buf.len().min(n));
+        self.commit_read(key, offset, left, None) && left == n
+    }
+
     #[cfg(all(feature = "test-hooks", feature = "tokio", not(loom)))]
     pub(crate) fn test_read_loan_slots(&mut self, slots: usize) -> bool {
         self.init_loans(super::recv_buf::ReadLoans::with_slots(slots))

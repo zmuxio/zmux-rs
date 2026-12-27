@@ -549,7 +549,7 @@ impl SessionCore {
             return false;
         }
         let now = self.now;
-        if a.abandon_owed(true) || self.wants_pipe_ack(id, now) || self.ping_due(id, now) {
+        if a.abandon_owed(true) || self.wants_pipe_ack(id, now) || self.ping_due(id, now, None) {
             return true;
         }
         let control = self.control_pipe(None) == Some(id);

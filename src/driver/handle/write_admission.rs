@@ -472,10 +472,10 @@ async fn admission_writer_turn_survives_reverse_poll_and_cancellation() {
     domain.set_own_size(0);
     let hold = domain.reserve(65536).unwrap();
     budget.set_limit(Some(budget.used()));
-    let mut first = Box::pin(send.write(b"a"));
+    let mut first = std::pin::pin!(send.write(b"a"));
     let mut middle = Box::pin(send.write(b"b"));
-    let mut last = Box::pin(send.write(b"c"));
-    let mut observer = Box::pin(send.wait_writable());
+    let mut last = std::pin::pin!(send.write(b"c"));
+    let mut observer = std::pin::pin!(send.wait_writable());
     let signal = Arc::<Signal>::default();
     let waker = Waker::from(signal.clone());
     let mut cx = Context::from_waker(&waker);
@@ -578,7 +578,7 @@ async fn admission_logical_share_allows_one_bypass_and_independent_floors() {
         .try_reserve(320 * K, 0, Core, &WriteOptions::default())
         .unwrap();
     let options = WriteOptions::default();
-    let mut oldest = Box::pin(first.reserve(256 * K, 0, Core, &options));
+    let mut oldest = std::pin::pin!(first.reserve(256 * K, 0, Core, &options));
     let signal = Arc::<Signal>::default();
     let waker = Waker::from(signal.clone());
     let mut cx = std::task::Context::from_waker(&waker);

@@ -568,7 +568,25 @@ impl SessionCore {
         {
             return result;
         }
-        self.build_transmit(at, now, out)
+        let contender = self.shape.is_some()
+            && self.mp.is_some()
+            && self
+                .att(at.pipe.0)
+                .is_some_and(|a| self.ping_contender(a, self.shape.as_deref()));
+        let result = self.build_transmit(at, now, out);
+        if contender
+            && result == Transmit::Idle
+            && self.shape_delayed(at.pipe.0)
+            && self.atts.iter().any(|a| {
+                a.id() != at.pipe.0
+                    && self.ping_contender(a, self.shape.as_deref())
+                    && self.ping_due(a.id(), now, None)
+            })
+        {
+            // A writer already polled this turn can now use the delayed writer's slot.
+            self.mp_mut().ping_recheck = Some(now);
+        }
+        result
     }
 
     fn history_room(&mut self, pipe: u64, lane: u64) -> usize {
@@ -1151,7 +1169,7 @@ impl SessionCore {
 
     /// Writes the `PIPE_PING` pipe `id` wants, when the rate limits allow.
     pub(super) fn write_pipe_ping(&mut self, id: u64, w: &mut Records<'_>, now: Instant) {
-        if self.ping_due(id, now)
+        if self.ping_due(id, now, Some(w))
             && self
                 .write_domain()
                 .cloned()

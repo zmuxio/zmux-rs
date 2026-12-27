@@ -112,7 +112,9 @@ impl AckState {
 
     /// The redundant copy goes at once (the primary pipe became suspect).
     pub(in crate::proto::session) fn copy_now(&mut self, now: Instant) {
-        self.copy_due = Some(now);
+        if self.copy_due.is_some() {
+            self.copy_due = Some(now);
+        }
     }
 
     /// The session is closing: no copy is due any more.
@@ -473,8 +475,8 @@ impl SessionCore {
                 p.complete_sent();
             }
         }
-        let live_out = self.atts.iter().filter(|a| a.out_live()).count();
         if primary {
+            let alternate = self.control_pipe(Some(pipe)).is_some();
             for p in self.atts.inps_mut() {
                 p.ack_sent(now);
             }
@@ -483,7 +485,9 @@ impl SessionCore {
             acks.ack_now = false;
             acks.primary_owed = false;
             acks.primary = Some(pipe);
-            if dirty && live_out >= 2 {
+            if !alternate {
+                acks.copy_due = None;
+            } else if dirty {
                 acks.copy_by(now + crate::proto::session::mpath::ACK_COPY_INTERVAL);
             }
         } else {
@@ -1435,6 +1439,64 @@ mod snapshot_tests {
     use crate::proto::record::Framing;
     use crate::proto::session::pipes::{Attachment, InPipe, InState};
     use crate::proto::session::{Scheduler, sched::tests::two_pipes};
+
+    #[test]
+    fn snapshot_copy_keeps_its_deadline_and_follows_the_last_sender() {
+        use crate::proto::session::{Change, PipeId, PipeUpdate, TransmitBuf};
+        let (mut core, _) = two_pipes(Scheduler::Affinity, None, 0);
+        let mut out = TransmitBuf::default();
+        let start = core.now;
+        let mut primary = |core: &mut crate::proto::session::SessionCore, id, now| {
+            core.mp_mut().acks_mut().snapshot_dirty = true;
+            core.mp_mut().acks_mut().owe_now();
+            core.poll_transmit(PipeId(id), now, &mut out);
+            assert!(!out.is_empty());
+            core.pipe_written(PipeId(id), out.len() as u64, now);
+            assert_eq!(core.mp().acks().primary(), Some(id));
+        };
+        primary(&mut core, 0, start);
+        let due = start + Duration::from_millis(50);
+        assert_eq!(core.mp().acks().copy_due(), Some(due));
+        core.update_pipe(
+            PipeId(0),
+            &PipeUpdate {
+                send_priority: Change::Set(1),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        let later = start + Duration::from_millis(20);
+        primary(&mut core, 2, later);
+        assert_eq!(core.mp().acks().copy_due(), Some(due));
+        core.suspect(0, later);
+        assert_eq!(core.mp().acks().copy_due(), Some(due));
+        core.suspect(2, later);
+        assert_eq!(core.mp().acks().copy_due(), Some(later));
+        assert_eq!(core.copy_pipe(), Some(0));
+        assert!(core.wants_pipe_ack(0, later));
+        assert!(!core.wants_pipe_ack(2, later));
+    }
+
+    #[test]
+    fn a_held_alternative_does_not_schedule_a_snapshot_copy() {
+        use crate::proto::session::{Change, PipeId, PipeUpdate, TransmitBuf};
+        let (mut core, _) = two_pipes(Scheduler::Affinity, None, 0);
+        core.update_pipe(
+            PipeId(2),
+            &PipeUpdate {
+                hold: Change::Set(true),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        core.mp_mut().acks_mut().snapshot_dirty = true;
+        core.mp_mut().acks_mut().owe_now();
+        core.poll_transmit(PipeId(0), core.now, &mut TransmitBuf::default());
+        assert_eq!(core.mp().acks().primary(), Some(0));
+        assert_eq!(core.mp().acks().copy_due(), None);
+        core.suspect(0, core.now);
+        assert_eq!(core.mp().acks().copy_due(), None);
+    }
 
     /// The first snapshot is complete; a later
     /// one may list only what changed since the last complete one, until

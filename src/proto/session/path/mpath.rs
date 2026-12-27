@@ -1126,6 +1126,7 @@ pub(crate) struct Mp {
     releasing: bool,
     seq: u64,
     pings: crate::proto::session::pipes::RateLimiter<8>,
+    pub(in crate::proto::session) ping_recheck: Option<Instant>,
     /// Retained, unacknowledged stream bytes.
     retained: u64,
     pub(in crate::proto::session) preamble_in_flight: u64,
@@ -1723,6 +1724,7 @@ impl SessionCore {
             releasing: false,
             seq: 1,
             pings: crate::proto::session::pipes::RateLimiter::default(),
+            ping_recheck: None,
             retained: 0,
             preamble_in_flight: 0,
             ledger: std::cell::RefCell::default(),
@@ -4330,18 +4332,21 @@ impl SessionCore {
             }
             // Probes of idle pipes; an owed PIPE_PING waits only for the
             // rate limit (writing it is the transmit path's business).
-            if o.ping_wanted().is_none() {
-                if o.state() != OutState::Draining {
-                    at(self.probe_due(a, o, now));
+            if let Some(since) = o.ping_wanted() {
+                let slots = self.mp().ping_slots(now).min(self.requests.available(now));
+                if slots < self.atts.len() && self.ping_contender(a, self.shape.as_deref()) {
+                    let rank = self.ping_rank(a.id(), since, self.shape.as_deref());
+                    if rank > slots {
+                        at(self
+                            .mp()
+                            .pings
+                            .slots_at(now, rank)
+                            .zip(self.requests.slots_at(now, rank))
+                            .map(|(a, b)| a.max(b)));
+                    }
                 }
-            } else if let Some(slot) = self
-                .mp()
-                .pings
-                .next_slot(now)
-                .max(self.requests.next_slot(now))
-                .filter(|&t| t > now)
-            {
-                at(Some(slot));
+            } else if o.state() != OutState::Draining {
+                at(self.probe_due(a, o, now));
             }
             // Probation: its end changes the tier gate, and its probes.
             // The end of the reinjection hold lets reinjected data go.
@@ -4622,7 +4627,11 @@ impl SessionCore {
         if self.state >= State::Closing {
             // The close wait keeps acknowledging, reinjecting and detecting
             // failed pipes; nothing else of the multipath layer runs.
-            let mut next = self.close_wait_deadline();
+            let mut next = self
+                .close_wait_deadline()
+                .into_iter()
+                .chain(mp.ping_recheck)
+                .min();
             if self.close_waiting() {
                 let (inbound_live, now) = (self.atts.any_in_live(), self.now);
                 for a in &self.atts {
@@ -4636,6 +4645,7 @@ impl SessionCore {
         let now = self.now;
         let inbound_live = self.atts.any_in_live();
         let mut next = [
+            mp.ping_recheck,
             mp.acks().copy_due().filter(|&t| t > now),
             mp.suspension().deadline(),
             mp.join_backoff.filter(|_| !mp.deferred.is_empty()),
@@ -4667,6 +4677,7 @@ impl SessionCore {
     /// due together, a failure that makes another pipe the last of its
     /// direction): the pass repeats until it changes no pipe's state.
     pub(in crate::proto::session) fn mp_timeout(&mut self, now: Instant) {
+        self.mp_mut().ping_recheck = None;
         if self.state >= State::Closing {
             if self.close_waiting() {
                 // Failure detection and probes go on during the close wait:
@@ -4908,6 +4919,129 @@ pub(in crate::proto::session) fn dead_timeout_of(
 mod tests {
     use super::displacement_rank;
     use std::time::{Duration, Instant};
+
+    #[cfg(any(feature = "tokio", feature = "blocking"))]
+    mod probe_progress {
+        use super::Duration;
+        use crate::proto::session::sched::tests::two_pipes;
+        use crate::proto::session::{PipeId, PipeWrite, Scheduler, SessionCore, TransmitBuf};
+
+        fn waiters(spent: usize) -> SessionCore {
+            let (mut core, _) = two_pipes(Scheduler::Affinity, None, 0);
+            let now = core.now + Duration::from_secs(2);
+            core.tick(now);
+            for _ in 0..spent {
+                core.mp_mut().ping_sent(now);
+                core.requests.record(now);
+            }
+            core.out_mut(2).unwrap().want_ping(now);
+            core.tick(now + Duration::from_millis(1));
+            let later = core.now;
+            core.out_mut(0).unwrap().want_ping(later);
+            core
+        }
+
+        fn transmit_probe(core: &mut SessionCore, id: u64) {
+            let sent = core.out_ref(id).unwrap().pings_sent();
+            let mut batch = TransmitBuf::default();
+            core.poll_transmit(PipeId(id), core.now, &mut batch);
+            assert!(!batch.is_empty());
+            assert_eq!(core.out_ref(id).unwrap().pings_sent(), sent + 1);
+            core.pipe_written(PipeId(id), batch.len() as u64, core.now);
+        }
+
+        #[test]
+        fn two_free_slots_allow_reverse_poll_order() {
+            let mut core = waiters(6);
+            assert!(core.wants_write(PipeId(0)));
+            transmit_probe(&mut core, 0);
+            assert!(core.wants_write(PipeId(2)));
+            transmit_probe(&mut core, 2);
+        }
+
+        #[test]
+        fn an_unused_slot_does_not_hide_the_next_rate_limit_deadline() {
+            let mut core = waiters(7);
+            let due = core.now + Duration::from_millis(999);
+            let a = core.att(0).unwrap();
+            assert_eq!(core.pipe_deadline(a, true, core.now), Some(due));
+            core.tick(due);
+            transmit_probe(&mut core, 0);
+        }
+
+        #[test]
+        fn a_pending_or_refusing_write_releases_the_last_probe_slot() {
+            for refused in [false, true] {
+                let mut core = waiters(7);
+                let now = core.now;
+                assert!(!core.wants_write(PipeId(0)));
+                let write = if refused {
+                    PipeWrite::returned(now, now, 0, true)
+                } else {
+                    PipeWrite::started(now, 128)
+                };
+                core.pipe_write(PipeId(2), write, now);
+                assert!(core.wants_write_any());
+                assert!(core.wants_write(PipeId(0)));
+                transmit_probe(&mut core, 0);
+                assert!(!core.wants_write_any());
+            }
+        }
+
+        #[test]
+        fn pending_probes_on_blocked_carriers_do_not_wake_idle_writers() {
+            let mut core = waiters(6);
+            let now = core.now;
+            for id in [0, 2] {
+                core.pipe_write(PipeId(id), PipeWrite::returned(now, now, 0, true), now);
+            }
+            assert!(!core.wants_write_any());
+            core.pipe_write(PipeId(0), PipeWrite::returned(now, now, 0, false), now);
+            assert!(core.wants_write_any());
+            transmit_probe(&mut core, 0);
+            assert!(!core.wants_write_any());
+        }
+
+        #[test]
+        fn a_planned_delay_releases_the_last_probe_slot() {
+            use crate::shaping::{Budget, Caps, RecordPlan, RecordView, ShapedPipe, Shaper};
+            struct Plan(Duration);
+            impl Shaper for Plan {
+                fn capabilities(&self) -> Caps {
+                    Caps::PLAN
+                }
+                fn sample_record(&mut self, _: &RecordView) -> RecordPlan {
+                    RecordPlan {
+                        delay: self.0,
+                        ..Default::default()
+                    }
+                }
+            }
+            let mut core = waiters(7);
+            core.set_shaper_budgeted(
+                Some(std::sync::Arc::new(|pipe: &ShapedPipe| {
+                    Some(Box::new(Plan(if pipe.id == PipeId(2) {
+                        Duration::from_millis(1)
+                    } else {
+                        Duration::ZERO
+                    })) as Box<dyn Shaper>)
+                })),
+                Budget::lightweight(),
+            )
+            .unwrap();
+            assert!(!core.wants_write(PipeId(0)));
+            let mut batch = TransmitBuf::default();
+            core.poll_transmit(PipeId(2), core.now, &mut batch);
+            assert!(batch.is_empty());
+            assert!(core.shape_delayed(2));
+            assert_eq!(core.poll_timeout(), Some(core.now));
+            core.handle_timeout(core.now);
+            assert!(core.poll_timeout().is_none_or(|due| due > core.now));
+            assert!(core.wants_write(PipeId(0)));
+            transmit_probe(&mut core, 0);
+            assert!(!core.wants_write_any());
+        }
+    }
 
     #[test]
     fn multipath_replica_burst_requires_the_sequenced_family() {

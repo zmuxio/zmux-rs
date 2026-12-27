@@ -6289,7 +6289,7 @@ impl<D: Driver> RecvStream<D> {
 
     pub(crate) fn commit_pinned(&self, offset: u64, n: usize) -> bool {
         self.conn
-            .command(|st| st.core.commit_read(self.key, offset, n, None))
+            .command(|st| st.core.commit_pinned(self.key, offset, n))
     }
 
     pub(crate) fn poll_take_splice_chunk(

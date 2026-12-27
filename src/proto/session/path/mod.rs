@@ -165,9 +165,35 @@ impl SessionCore {
                 .any(|a| a.abandon_owed(false) || (a.tier().status_owed() && !a.status_held()))
     }
 
-    /// A `PIPE_PING` is owed on `id` and the limit of 8 per second lets it go
-    /// now: pipes that have waited longest first.
-    pub(super) fn ping_due(&self, id: u64, now: Instant) -> bool {
+    /// Whether lane zero can start a record carrying its queued probe.
+    pub(super) fn ping_contender(&self, a: &Attachment, shape: Option<&shape::Shaping>) -> bool {
+        let id = a.id();
+        a.out().is_some_and(|o| {
+            o.ping_wanted().is_some()
+                && o.is_live()
+                && o.open()
+                && o.write_idle()
+                && !o.shutdown_pending()
+                && !o.in_handshake()
+        }) && !self.holds_active(id)
+            && !shape.is_some_and(|s| s.blocks_probe(self, id))
+    }
+
+    /// Earlier requests reserve only the slots their writers can use.
+    fn ping_rank(&self, id: u64, since: Instant, shape: Option<&shape::Shaping>) -> usize {
+        1 + self
+            .atts
+            .iter()
+            .filter(|a| {
+                a.out()
+                    .and_then(OutPipe::ping_wanted)
+                    .is_some_and(|t| (t, a.id()) < (since, id))
+                    && self.ping_contender(a, shape)
+            })
+            .count()
+    }
+
+    pub(super) fn ping_due(&self, id: u64, now: Instant, record: Option<&Records<'_>>) -> bool {
         let Some(mp) = self.mp.as_deref() else {
             return false;
         };
@@ -180,25 +206,15 @@ impl SessionCore {
         if !o.is_live() || o.shutdown_pending() {
             return false;
         }
-        let slots = mp.ping_slots(now).min(self.requests.available(now));
-        if slots == 0 {
+        // An encoder already has a write opportunity. A sleeping writer still needs one.
+        if record.is_none() && !(o.open() && o.write_idle()) {
             return false;
         }
-        let ahead = self
-            .atts
-            .iter()
-            .filter(|a| a.id() != id)
-            .filter_map(|a| {
-                let x = a.out()?;
-                let t = x.ping_wanted()?;
-                (x.is_live()
-                    && x.is_writable()
-                    && !x.shutdown_pending()
-                    && (t, a.id()) < (since, id))
-                    .then_some(())
-            })
-            .count();
-        ahead < slots
+        let shape = record
+            .and_then(|w| w.shape.as_ref().map(|tx| tx.s.as_ref()))
+            .or(self.shape.as_deref());
+        let slots = mp.ping_slots(now).min(self.requests.available(now));
+        slots != 0 && (slots >= self.atts.len() || self.ping_rank(id, since, shape) <= slots)
     }
 
     /// Owes a copy of a credit frame just written, when the window is the
@@ -210,10 +226,7 @@ impl SessionCore {
         }
         let tx = self.tx;
         let now = self.now;
-        let second = self
-            .atts
-            .iter()
-            .any(|a| a.id() != tx && a.out().and_then(OutPipe::control_rank).is_some());
+        let second = self.control_pipe(Some(tx)).is_some();
         let Some(mp) = self.mp.as_deref_mut().filter(|_| second) else {
             return;
         };
@@ -420,7 +433,7 @@ impl SessionCore {
         if self.deferred_controls(id)
             || a.abandon_owed(true)
             || self.wants_pipe_ack(id, now)
-            || self.ping_due(id, now)
+            || self.ping_due(id, now, None)
             || self.epoch_owed(id, now)
         {
             return true;

@@ -345,7 +345,7 @@ impl SessionCore {
         now: Instant,
     ) -> bool {
         let id = a.id();
-        if a.abandon_owed(true) || o.answers_ping() || self.ping_due(id, now) {
+        if a.abandon_owed(true) || o.answers_ping() || self.ping_due(id, now, None) {
             return true;
         }
         self.control_pipe(None).is_none()

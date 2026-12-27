@@ -2335,13 +2335,13 @@ impl<'a> Relay<'a> {
         let status = self.commit_piece(cx, &mut direct.data, allowed, None, None);
         if let Poll::Ready(Write::Progress(n)) = status {
             self.permit = None;
+            self.progress.add_bytes(n as u64);
             if !self.r.commit_pinned(direct.pinned, n) {
                 self.observe_source(cx);
                 return true;
             }
             direct.pinned += n as u64;
             direct.offset += n as u64;
-            self.progress.add_bytes(n as u64);
         }
         if self.end.is_none() && !direct.data.is_empty() {
             self.direct = Some(direct);

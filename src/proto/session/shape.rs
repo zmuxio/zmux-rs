@@ -826,6 +826,15 @@ impl Shaping {
             .is_some_and(|i| self.pipes[i].delayed(now, ack))
     }
 
+    pub(super) fn blocks_probe(&self, core: &SessionCore, pipe: u64) -> bool {
+        self.held_records.contains_key(&pipe) || self.record_delayed(core, pipe)
+    }
+
+    fn record_delayed(&self, core: &SessionCore, pipe: u64) -> bool {
+        self.delayed(pipe, core.now, core.ack_release(pipe))
+            && !core.record_flow_budget(pipe).is_zero()
+    }
+
     /// Whether `pipe` has an injection due.
     pub(super) fn inject_due(&self, pipe: u64, now: Instant) -> bool {
         self.index(pipe).is_some_and(|i| {
@@ -1007,7 +1016,7 @@ fn end_attachment(accounts: &mut Accounts, pipe: u64, kind: EventKind, at: At) {
 
 /// The shaping state lent to a batch.
 pub(super) struct ShapeTx {
-    s: Box<Shaping>,
+    pub(super) s: Box<Shaping>,
     /// The increments the batch reserved, in dispatch order.
     payment: Payment,
     /// The last unit of `payment` is the plan increment of the record or split group still
@@ -2332,8 +2341,7 @@ impl SessionCore {
     pub(super) fn shape_delayed(&self, id: u64) -> bool {
         self.shape
             .as_deref()
-            .is_some_and(|s| s.delayed(id, self.now, self.ack_release(id)))
-            && !self.record_flow_budget(id).is_zero()
+            .is_some_and(|s| s.record_delayed(self, id))
     }
 
     /// Whether the gate of pipe `id` holds stream data now.

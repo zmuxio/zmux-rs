@@ -53,14 +53,17 @@ impl<const N: usize> RateLimiter<N> {
             .count()
     }
 
-    /// When the next slot frees up.
-    pub(crate) fn next_slot(&self, now: Instant) -> Option<Instant> {
-        if self.available(now) > 0 {
+    /// When enough of the rolling window is free for the requested slots.
+    pub(crate) fn slots_at(&self, now: Instant, count: usize) -> Option<Instant> {
+        if count > N {
+            return None;
+        }
+        if self.available(now) >= count {
             return Some(now);
         }
-        let oldest = self.ages.iter().max()?;
-        (self.latest? + Duration::from_secs(1))
-            .checked_sub(Duration::from_nanos(u64::from(*oldest)))
+        let mut ages = self.ages;
+        let (_, age, _) = ages.select_nth_unstable(N - count);
+        (self.latest? + Duration::from_secs(1)).checked_sub(Duration::from_nanos(u64::from(*age)))
     }
 
     /// Records a frame sent at `now` (replacing the oldest entry).
@@ -109,15 +112,16 @@ impl<const N: usize> TokenBucket<N> {
         Self::BURST.saturating_sub(owed.as_nanos().div_ceil(Self::REFILL.as_nanos()) as usize)
     }
 
-    /// When the next token is there.
-    #[allow(clippy::cast_possible_truncation, reason = "BURST is a small constant")]
-    pub(crate) fn next_slot(&self, now: Instant) -> Option<Instant> {
-        if self.available(now) > 0 {
+    /// When the requested number of tokens is available.
+    pub(crate) fn slots_at(&self, now: Instant, count: usize) -> Option<Instant> {
+        if count > Self::BURST {
+            return None;
+        }
+        if self.available(now) >= count {
             return Some(now);
         }
-        // Full at `full_at`: one token is there BURST - 1 refills earlier.
         self.full_at?
-            .checked_sub(Self::REFILL * (Self::BURST as u32 - 1))
+            .checked_sub(Self::REFILL * u32::try_from(Self::BURST - count).ok()?)
     }
 
     /// Records a frame sent at `now`.
@@ -149,7 +153,7 @@ mod tests {
             r.record(ms(300));
         }
         assert_eq!(r.available(ms(300)), 0);
-        assert_eq!(r.next_slot(ms(500)), Some(ms(1000)));
+        assert_eq!(r.slots_at(ms(500), 1), Some(ms(1000)));
         assert_eq!(r.available(ms(999)), 0);
         assert_eq!(r.available(ms(1000)), 10);
         // One more at 1000 ms: the slots of 0 ms stay free beside it.
@@ -170,7 +174,7 @@ mod tests {
                 r.record(t);
                 sent.push(t);
             }
-            t = r.next_slot(t).unwrap();
+            t = r.slots_at(t, 1).unwrap();
         }
         for (i, &s) in sent.iter().enumerate() {
             let within = sent[i..]
@@ -194,7 +198,7 @@ mod tests {
             b.record(t0);
         }
         assert_eq!(b.available(t0), 0);
-        assert_eq!(b.next_slot(t0), Some(ms(125)));
+        assert_eq!(b.slots_at(t0, 1), Some(ms(125)));
         assert_eq!(b.available(ms(124)), 0);
         assert_eq!(b.available(ms(125)), 1);
         assert_eq!(b.available(ms(1000)), 8);
@@ -206,7 +210,7 @@ mod tests {
                 b.record(t);
                 sent.push(t);
             }
-            t = b.next_slot(t).unwrap();
+            t = b.slots_at(t, 1).unwrap();
         }
         for (i, &s) in sent.iter().enumerate() {
             let within = sent[i..]

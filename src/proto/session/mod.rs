@@ -2638,7 +2638,7 @@ impl SessionCore {
                 // An owed request waits for the rate limit.
                 self.ping
                     .request_pending
-                    .then(|| self.requests.next_slot(self.now))
+                    .then(|| self.requests.slots_at(self.now, 1))
                     .flatten()
                     .filter(|&t| t > self.now)
             });
