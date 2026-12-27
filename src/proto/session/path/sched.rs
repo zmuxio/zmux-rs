@@ -173,7 +173,7 @@ impl Decision {
         reason = "names follow the scheduler's notation: p the decision's pipe, f the fastest, d the decision"
     )]
     pub(in crate::proto::session) fn check_renewed(&self, s: &SessionCore) {
-        let fresh = s.decision(self.id, self.gate);
+        let fresh = s.decision(self.id, Some(s.tx_lane), self.gate);
         let core = |d: &Self| (d.id, d.gate, d.open, d.tier, d.usable, d.takes, d.fastest);
         debug_assert_eq!(core(self), core(&fresh), "renewed decision out of date");
         if let Some(&(p, f)) = self.etas.get() {
@@ -286,7 +286,7 @@ impl SessionCore {
     /// Only visible wait and binding costs use this estimate. Tier backlog,
     /// carrier room and counters always read the actual queue from the pipe.
     pub(super) fn placement_queue(o: &OutPipe) -> u64 {
-        if o.is_writable() {
+        if o.stream_writable() {
             o.queued()
         } else {
             o.queued().max(NOTSENT_LOWAT)
@@ -413,10 +413,18 @@ impl SessionCore {
             .unwrap_or(&self.config.scheduling.scheduler)
     }
 
-    /// The decision at a write opportunity of pipe `id` under `gate`.
-    pub(in crate::proto::session) fn decision(&self, id: u64, gate: Option<Gate>) -> Decision {
+    /// A lane write opportunity, or an unpaced probe of the whole pipe.
+    pub(in crate::proto::session) fn decision(
+        &self,
+        id: u64,
+        lane: Option<u64>,
+        gate: Option<Gate>,
+    ) -> Decision {
         let a = self.att(id);
-        let o = a.and_then(Attachment::out).filter(|o| o.is_writable());
+        let open = a.and_then(Attachment::out).is_some_and(|o| match lane {
+            Some(n) => Self::lane_open(o, n) && !o.limiter_held(),
+            None => o.stream_writable(),
+        });
         let tier = a.map_or(0, Attachment::send_tier);
         let usable = a.is_some_and(|a| gate.is_some_and(|g| g.usable(a)));
         let takes = match (a, &gate) {
@@ -427,7 +435,7 @@ impl SessionCore {
         Decision {
             id,
             gate,
-            open: o.is_some(),
+            open,
             tier,
             usable,
             takes,
@@ -1285,7 +1293,7 @@ impl SessionCore {
                 rate: o.est().rate,
                 unsent: o.queued(),
                 in_flight: o.in_flight(),
-                writable: o.is_writable(),
+                writable: o.stream_open(),
                 priority: a.send_tier(),
                 standby: a.standby(),
                 saturated: gate.saturated(a.send_tier()).unwrap_or(false),

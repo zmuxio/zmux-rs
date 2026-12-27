@@ -457,9 +457,7 @@ impl SessionCore {
                     || self.opp_due(id, now)))
     }
 
-    /// Whether a scheduled stream has data for lane `lane` of pipe `id`,
-    /// whatever the limiter holds back: one that goes on the pipe (in a
-    /// multipath session) and on that lane.
+    /// Whether a scheduled stream has data for this pipe and lane.
     pub(super) fn data_for_lane(&self, o: &OutPipe, id: u64, lane: u64) -> bool {
         if self.streams.queue().is_empty() {
             return false;
@@ -472,11 +470,11 @@ impl SessionCore {
                 .keys()
                 .any(|key| (!stalled || self.fin_only(key)) && self.writes_on_lane(o, key, lane));
         }
-        if !o.takes_new_data() || !o.is_writable() {
+        if !o.takes_new_data() {
             return false;
         }
         let budget_left = self.mp().retained() < self.retransmit_budget();
-        let d = self.decision(id, self.gate());
+        let d = self.decision(id, Some(lane), self.gate());
         let fresh = !self.streams.session_stalled() && budget_left;
         self.streams.queue().keys().any(|key| {
             (self
@@ -1504,7 +1502,7 @@ impl SessionCore {
         if self.mp.is_some()
             && self
                 .out_ref(id)
-                .is_some_and(|o| o.is_writable() && o.is_live())
+                .is_some_and(|o| o.stream_writable() && o.is_live())
         {
             let waiting = self.data_for_pipe_unpaced(id);
             let credit = !waiting && self.credit_holds(id);

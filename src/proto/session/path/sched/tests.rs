@@ -233,7 +233,7 @@ fn setup_paths(
 /// Whether the next chunk of `k` goes on pipe `id` at a write
 /// opportunity there.
 fn takes(a: &SessionCore, id: u64, k: StreamKey) -> bool {
-    let d = a.decision(id, a.gate());
+    let d = a.decision(id, Some(0), a.gate());
     a.stream_on_pipe(&d, k)
 }
 
@@ -1058,7 +1058,7 @@ fn z19_s5_auto() {
                 if i == 2
                     && let Some(k) = key
                 {
-                    let d = src.decision(id, src.gate());
+                    let d = src.decision(id, Some(0), src.gate());
                     let send = src.streams.send(k).unwrap();
                     if let (Some(p), Some(f)) = src.decision_etas(&d) {
                         let chunk = src.config.scheduling.spread_chunk as u64;
@@ -1166,10 +1166,10 @@ fn common_residual_paths(third: bool) -> (SessionCore, StreamKey) {
 }
 
 fn check_blest(core: &SessionCore, key: StreamKey, expected: bool, case: &str) {
-    let decision = core.decision(2, core.gate());
+    let decision = core.decision(2, Some(0), core.gate());
     assert_eq!(core.stream_on_pipe(&decision, key), expected, "{case}");
     assert!(decision.reorder.get().is_some(), "ECF rejected {case}");
-    let probe = core.decision(2, core.gate());
+    let probe = core.decision(2, Some(0), core.gate());
     assert_eq!(core.any_stream_on(&probe, true), expected, "probe {case}");
 }
 
@@ -1265,7 +1265,7 @@ fn spread_eta_refresh_after_rejection() {
         core.streams.send_flow_mut().max = 8 << 20;
         core.streams.send_mut(key).unwrap().max_data = 4 << 20;
         let allowed = |core: &SessionCore| {
-            let decision = core.decision(2, core.gate());
+            let decision = core.decision(2, Some(0), core.gate());
             if probe {
                 core.any_stream_on(&decision, true)
             } else {
@@ -1284,6 +1284,94 @@ fn spread_eta_refresh_after_rejection() {
         core.reset(other, crate::VarInt::ZERO).unwrap();
         assert!(!allowed(&core), "BLEST, departed sharer");
     }
+}
+
+fn confirm_data_lane(core: &mut SessionCore, id: u64) {
+    let out = core.out_mut(id).unwrap();
+    assert_eq!(out.request_lane(), 1);
+    assert!(out.lane_attached(1, BS));
+    let lanes = out.lanes_mut().unwrap();
+    lanes.wrote_first(1, 8);
+    assert!(lanes.ack(1, 8));
+}
+
+#[test]
+fn data_lane_writes_while_lane_zero_acknowledges() {
+    let (mut core, key) = two_pipes(Scheduler::SpreadRoundRobin, Some(FAST), 128);
+    let now = core.now;
+    let pipe = PipeId(0);
+    core.pipe_write(PipeId(2), PipeWrite::returned(now, now, 0, true), now);
+    confirm_data_lane(&mut core, 0);
+    core.out_mut(0).unwrap().answer_ping();
+    let mut ack = TransmitBuf::default();
+    core.poll_transmit(pipe, now, &mut ack);
+    assert!(!ack.is_empty());
+    assert_eq!(ack.eliciting_end(), None);
+    core.pipe_write(pipe, PipeWrite::started(now, ack.stream_len()), now);
+    assert!(
+        core.wants_write(pipe.lane(1)),
+        "the data lane needs a write opportunity"
+    );
+    let mut data = TransmitBuf::default();
+    core.poll_transmit(pipe.lane(1), now, &mut data);
+    assert!(!data.is_empty());
+    assert_eq!(core.lane_bindings(pipe), [(1, key)]);
+}
+
+#[test]
+fn a_refused_lane_zero_leaves_the_data_writer_ready() {
+    let (mut core, key) = two_pipes(Scheduler::SpreadEta, Some(FAST), 128);
+    let now = core.now;
+    let pipe = PipeId(0);
+    confirm_data_lane(&mut core, 0);
+    for id in [pipe, PipeId(2)] {
+        core.pipe_write(id, PipeWrite::returned(now, now, 0, true), now);
+        assert!(!core.wants_write(id));
+    }
+    assert!(core.wants_write_any());
+    assert!(core.wants_write(pipe.lane(1)));
+    let mut data = TransmitBuf::default();
+    core.poll_transmit(pipe.lane(1), now, &mut data);
+    assert!(!data.is_empty());
+    assert_eq!(core.lane_bindings(pipe), [(1, key)]);
+    let out = core.out_ref(0).unwrap();
+    assert_eq!(SessionCore::placement_queue(out), out.queued());
+    core.pipe_write(pipe.lane(1), PipeWrite::returned(now, now, 0, true), now);
+    assert_eq!(
+        SessionCore::placement_queue(core.out_ref(0).unwrap()),
+        super::NOTSENT_LOWAT
+    );
+}
+
+#[test]
+fn aged_tier_waits_until_the_preferred_data_lane_is_busy() {
+    let (mut core, _) = two_pipes(Scheduler::SpreadRoundRobin, Some(FAST), 128);
+    core.update_pipe(
+        PipeId(2),
+        &crate::PipeUpdate {
+            send_priority: crate::Change::Set(1),
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    confirm_data_lane(&mut core, 0);
+    let now = core.now + core.config.scheduling.overflow_delay;
+    core.pipe_write(PipeId(0), PipeWrite::returned(now, now, 0, true), now);
+    let gate = core.gate().unwrap();
+    let lower_takes = |core: &SessionCore| core.takes(&gate, core.att(2).unwrap());
+    assert!(gate.admits(core.att(2).unwrap()));
+    assert!(!lower_takes(&core), "the preferred data lane is idle");
+    let high = core.out_mut(0).unwrap();
+    high.batch_sent(1, 16, 1, None, 0);
+    assert!(lower_takes(&core), "the preferred data lane is writing");
+    core.pipe_written(PipeId(0).lane(1), 16, now);
+    assert!(!lower_takes(&core));
+    core.pipe_write(
+        PipeId(0).lane(1),
+        PipeWrite::returned(now, now, 0, true),
+        now,
+    );
+    assert!(lower_takes(&core), "both lanes refused");
 }
 
 #[test]

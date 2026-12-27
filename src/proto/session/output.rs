@@ -443,7 +443,7 @@ impl SessionCore {
         if o.lanes().is_some() {
             return self.data_for_lane(o, id, 0);
         }
-        self.data_for_pipe_unpaced(id)
+        Self::lane_open(o, 0) && self.data_for_pipe_unpaced(id)
     }
 
     /// Whether the driver should write to lane `n` (not 0) of pipe `id`:
@@ -469,7 +469,7 @@ impl SessionCore {
         if l.first_owed() {
             return true;
         }
-        if !self.peer_ready() || !Self::lane_open(o, n) || !l.is_writable() {
+        if !self.peer_ready() || !Self::lane_open(o, n) {
             return false;
         }
         !o.limiter_held() && (self.copies_queued(id, n) || self.data_for_lane(o, id, n))
@@ -490,11 +490,11 @@ impl SessionCore {
         let Some(o) = self.out_ref(id) else {
             return false;
         };
-        if !o.takes_new_data() || !o.is_writable() {
+        if !o.takes_new_data() {
             return false;
         }
         let budget_left = self.mp().retained() < self.retransmit_budget();
-        let d = self.decision(id, self.gate());
+        let d = self.decision(id, None, self.gate());
         // New data waits for session credit or the retransmit budget;
         // reinjected information does not.
         let fresh = !self.streams.session_stalled() && budget_left;
@@ -948,7 +948,7 @@ impl SessionCore {
             }
             return Transmit::Shutdown;
         }
-        if !self.peer_ready() || !Self::lane_open(o, n) || !l.is_writable() {
+        if !self.peer_ready() || !Self::lane_open(o, n) {
             return Transmit::Idle;
         }
         let mut w = Records::new(out, max_record);
@@ -2006,7 +2006,7 @@ impl SessionCore {
                 }
                 _ => {
                     p.at = (0, 0);
-                    self.decision(pipe, gate)
+                    self.decision(pipe, Some(self.tx_lane), gate)
                 }
             };
             // Opportunistic copies of the data that blocks the window.
@@ -2017,7 +2017,7 @@ impl SessionCore {
             if self.mp().counters.bytes_opportunistic != copied {
                 // The copies penalized a pipe: the new data goes by the
                 // pipes as they are now, under the same gate.
-                d = self.decision(pipe, d.gate);
+                d = self.decision(pipe, Some(self.tx_lane), d.gate);
                 p.at = (0, 0);
             }
             // Copies for directions that leave a slow pipe for this one go

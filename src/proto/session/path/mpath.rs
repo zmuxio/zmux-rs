@@ -3882,7 +3882,7 @@ impl SessionCore {
             delivery_rate: acked.map(|o| o.est().rate),
             queued_bytes: o.and_then(OutPipe::reported_unsent),
             queue_delay: acked.and_then(OutPipe::queue_delay),
-            writable: o.is_some_and(OutPipe::is_writable),
+            writable: o.is_some_and(OutPipe::stream_open),
             saturated: !single && o.is_some() && self.tier_saturated(a),
             bytes_in_flight: acked.map(OutPipe::in_flight),
             bytes_sent: o.map_or(0, OutPipe::bytes_written),

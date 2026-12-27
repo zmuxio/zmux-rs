@@ -8,7 +8,7 @@ use std::cell::Cell;
 use std::collections::VecDeque;
 use std::time::{Duration, Instant};
 
-use super::lanes::{LaneTx, OutLanes};
+use super::lanes::{LaneTx, OutLane, OutLanes};
 use super::probation::{History, Probation};
 use super::{
     AckSample, Batch, Estimator, OutState, OutboundState, Revalidation, RttSample, SentFrame,
@@ -2606,17 +2606,33 @@ impl OutPipe {
 
     // ---- write progress -------------------------------------------------------------
 
-    /// The carrier takes bytes: it did not refuse the last ones.
+    /// Lane zero did not refuse the last bytes.
     #[inline]
     pub(crate) fn is_writable(&self) -> bool {
         !matches!(self.hold, Some(Hold::Refused { .. }))
     }
 
-    /// The carrier takes bytes now: writable, and no write call in
-    /// progress.
+    /// Lane zero is writable with no write call in progress.
     #[inline]
     pub(crate) fn open(&self) -> bool {
         self.hold.is_none()
+    }
+
+    /// Some stream lane can start a write and pacing allows it.
+    pub(crate) fn stream_open(&self) -> bool {
+        !self.limiter_held()
+            && (self.open() && self.write_idle()
+                || self
+                    .lanes()
+                    .is_some_and(|lanes| lanes.data_lanes().any(OutLane::open)))
+    }
+
+    /// A stream lane accepts bytes, including during its current write.
+    pub(crate) fn stream_writable(&self) -> bool {
+        self.is_writable()
+            || self
+                .lanes()
+                .is_some_and(|lanes| lanes.data_lanes().any(OutLane::is_writable))
     }
 
     pub(crate) fn write_idle(&self) -> bool {

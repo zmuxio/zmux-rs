@@ -467,13 +467,15 @@ impl SessionCore {
         }
     }
 
-    /// Whether the session's state lets lane `n` of `o` write data: it is
-    /// confirmed, attached and not shut.
+    /// Whether this lane can start a data write before pacing.
     pub(super) fn lane_open(o: &OutPipe, n: u64) -> bool {
-        n == 0
-            || o.lanes()
+        if n == 0 {
+            o.open() && o.write_idle()
+        } else {
+            o.lanes()
                 .and_then(|l| l.get(n))
-                .is_some_and(|l| l.state() == LaneState::Confirmed && !l.writes_ended())
+                .is_some_and(|l| l.state() == LaneState::Confirmed && !l.writes_ended() && l.open())
+        }
     }
 
     // ---- the orderly close ---------------------------------

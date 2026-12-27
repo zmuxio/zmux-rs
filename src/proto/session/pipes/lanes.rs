@@ -780,6 +780,11 @@ impl OutLanes {
         }
     }
 
+    pub(super) fn data_lanes(&self) -> impl Iterator<Item = &OutLane> {
+        self.iter()
+            .filter_map(|(n, lane)| self.data_lane(n).then_some(lane))
+    }
+
     /// Whether lane `n` is a data lane: confirmed, open, and not the copy
     /// lane.
     pub(crate) fn data_lane(&self, n: u64) -> bool {
@@ -940,6 +945,10 @@ impl OutLane {
     #[inline]
     pub(crate) fn is_writable(&self) -> bool {
         self.writable
+    }
+
+    pub(crate) fn open(&self) -> bool {
+        self.writable && self.writing == 0
     }
 
     /// The driver writes no more on it.

@@ -684,7 +684,7 @@ impl SessionCore {
             return true;
         }
         let sa = matches!(self.config.scheduling.scheduler, Scheduler::SessionAffinity);
-        let open = |b: &Attachment| b.out().is_some_and(|o| o.open() && !o.limiter_held());
+        let open = |b: &Attachment| b.out().is_some_and(OutPipe::stream_open);
         let views = self.views();
         if views.class() != Some(gate.class()) {
             // A gate of an earlier moment of the same decision.
@@ -1538,9 +1538,7 @@ impl SessionCore {
     /// `spread-rate-weighted` at an opportunity in `tier`: eligible, in
     /// the tier, and writable.
     fn rr_candidate(gate: &Gate, tier: u64, a: &Attachment) -> bool {
-        gate.admits(a)
-            && a.send_tier() == tier
-            && a.out().is_some_and(|o| o.open() && !o.limiter_held())
+        gate.admits(a) && a.send_tier() == tier && a.out().is_some_and(OutPipe::stream_open)
     }
 
     /// Every candidate of the tier has weight 0: then all count as 1.
