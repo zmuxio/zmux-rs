@@ -58,15 +58,15 @@ pub struct CarrierCacheConfig {
     wall_clock: Option<WallClock>,
     /// Uniform fraction in [0, 1] for each recovery advance.
     pub recovery_sample: fn() -> f64,
-    /// Half-life of the scoring history.
+    /// Half-life of the scoring history, 6 h by default.
     pub half_life: Duration,
-    /// A failure before this age counts as an early drop.
+    /// Initial observation window for early drops, 60 s by default.
     pub drop_window: Duration,
-    /// Lifetime of performance evidence that carries no estimator expiry.
+    /// Lifetime of performance evidence without an estimator expiry, 60 s by default.
     pub performance_window: Duration,
-    /// Required continuous healthy time to reset backoff.
+    /// Continuous full-direction health needed to clear cooldown, 10 min by default.
     pub health_reset: Duration,
-    /// Retry settings, shared by all users of the cache.
+    /// Retry delay, doubling from 1 s to 6 h with up to 20% downward jitter by default.
     pub backoff: Backoff,
     short_drop_resilient: bool,
     /// Optional positive multiplicative priors by carrier kind.
@@ -127,9 +127,8 @@ impl CarrierCacheConfig {
         if mapped > 0.0 { mapped } else { seconds }
     }
 
-    /// Selects the deployment profile for repeated short drops.
-    ///
-    /// Its backoff and ten-minute floor are resolved together.
+    /// Enables the short-drop profile, off by default. Uses 30 s to 30 min
+    /// with ±20% jitter and a 10 min floor after three short drops in 10 min.
     #[must_use]
     pub fn with_short_drop_resilience(mut self) -> Self {
         self.backoff = Self::short_drop_backoff();
@@ -206,7 +205,7 @@ impl Default for CarrierCacheConfig {
             drop_window: DROP_WINDOW,
             performance_window: Duration::from_mins(1),
             health_reset: HEALTH_RESET,
-            backoff: Backoff::new(Duration::from_mins(1), Duration::from_hours(6)),
+            backoff: Backoff::new(crate::DEFAULT_MIN_BACKOFF, Duration::from_hours(6)),
             short_drop_resilient: false,
             kind_priors: HashMap::new(),
             import_limit: Some(DEFAULT_CARRIER_CACHE_IMPORT_ENTRIES),
@@ -244,7 +243,7 @@ pub struct CarrierScore {
     pub rtt: Option<CarrierMeasurement>,
     /// Latest ACK delivery rate measurement, in bytes per second; `None` once expired.
     pub rate: Option<CarrierMeasurement>,
-    /// Committed cooldown rounds since the last health reset, including after expiry.
+    /// Committed cooldown rounds since the last reset, including after expiry.
     pub cooldown_level: u64,
     /// Current retry cooldown.
     pub cooldown: Option<Cooldown>,
@@ -370,7 +369,8 @@ pub enum CooldownEvent {
         /// Retry deadline before removal, if not yet reached.
         retry_at: Option<Instant>,
     },
-    /// Continuous health cleared the cooldown sequence.
+    /// A host reset, continuous full-direction health or survival of a member
+    /// that joined at or after the last fault cleared the cooldown.
     Reset {
         /// Shared candidate key.
         key: CarrierCacheKey,
@@ -423,7 +423,8 @@ pub enum CacheOutcome {
     Failed,
     /// Definitive path rejection.
     Rejected,
-    /// Completed the initial observation window.
+    /// Completed the initial observation window. The observation time (now
+    /// by default) is the end of the window, one `drop_window` after joining.
     Survived,
     /// First service failure inside the observation window.
     ShortDrop,
@@ -1487,22 +1488,22 @@ impl CarrierCache {
         entry: &mut Entry,
         reason: CooldownReason,
         now: Clock,
-        at: Instant,
         journal: Option<&mut OutageJournal>,
     ) {
         match journal {
             Some(journal) => {
                 if !journal.defers(key, entry.id, reason) {
                     journal.before_cool(key, entry);
-                    self.cool(key, entry, reason, now, at);
+                    self.cool(key, entry, reason, now);
                     journal.after_cool(key, entry, reason);
                 }
             }
-            None => self.cool(key, entry, reason, now, at),
+            None => self.cool(key, entry, reason, now),
         }
     }
 
-    fn cool(&self, key: &Key, entry: &mut Entry, reason: CooldownReason, now: Clock, at: Instant) {
+    fn cool(&self, key: &Key, entry: &mut Entry, reason: CooldownReason, now: Clock) {
+        let at = now.mono;
         let config = &self.0.config;
         let sampled_wait = entry.cooling.escalate(
             config.backoff,
@@ -1600,7 +1601,7 @@ impl CarrierCache {
         }
         let mut cool = |entry: &mut Entry, reason| {
             if start_cooling {
-                self.cool_journaled(key, entry, reason, now, at, journal.as_deref_mut());
+                self.cool_journaled(key, entry, reason, now, journal.as_deref_mut());
             }
         };
         match outcome {
@@ -1624,7 +1625,20 @@ impl CarrierCache {
                 );
                 entry.url = None;
             }
-            CacheOutcome::Survived => h.survived += weight,
+            CacheOutcome::Survived => {
+                h.survived += weight;
+                // A takeover preserves the original window even across caches.
+                let window = if observation.duration.is_zero()
+                    || observation.source == CarrierMeasurementSource::HostReport
+                {
+                    config.drop_window
+                } else {
+                    observation.duration
+                };
+                if entry.cooling.point.age(now.mono) >= age.saturating_add(window) {
+                    self.reset_cooling(key, entry, now);
+                }
+            }
             CacheOutcome::ShortDrop | CacheOutcome::LateDrop => {
                 if outcome == CacheOutcome::ShortDrop {
                     h.short_drop += weight;
@@ -1761,23 +1775,28 @@ impl CarrierCache {
     }
 
     fn reset_cooling(&self, key: &Key, entry: &mut Entry, now: Clock) -> bool {
+        if entry.cooling.level == 0 && entry.cooling.nominal().is_zero() {
+            return false;
+        }
         let previous = std::mem::take(&mut entry.cooling);
         entry.cooling.point = Point::new(now, now.mono);
-        let committed = previous.level != 0 || !previous.nominal().is_zero();
-        if committed && self.0.cooldown_events.receiver_count() != 0 {
+        entry.cooling.short = previous.short;
+        if self.0.cooldown_events.receiver_count() != 0 {
             let _ = self.0.cooldown_events.send(CooldownEvent::Reset {
                 key: key.into(),
                 episode: previous.local.map(|local| local.episode),
                 reset_at: now.mono,
             });
         }
-        committed
+        true
     }
 
     fn clear_cooldown(&self, key: &Key, entry: &mut Entry, now: Clock) -> bool {
-        let mut cleared = false;
-        if entry.cooling.level != 0 || !entry.cooling.nominal().is_zero() {
-            cleared = self.reset_cooling(key, entry, now);
+        let mut cleared = self.reset_cooling(key, entry, now);
+        if !entry.cooling.short.is_empty() {
+            entry.cooling.short.clear();
+            entry.cooling.point = Point::new(now, now.mono);
+            cleared = true;
         }
         if entry.recovery != RecoveryCadence::default() {
             entry.recovery = RecoveryCadence::default();
@@ -1787,7 +1806,7 @@ impl CarrierCache {
     }
 
     /// Clears one key's ordinary cooldown (level, backoff, retry time and
-    /// short-drop marks) and recovery cadence at once, as a health reset does.
+    /// short-drop marks) and recovery cadence at once.
     /// Scoring history, peer retry deadlines and an in-flight attempt are
     /// kept. Hosts call it when the network changes. Returns whether any state
     /// was cleared.
@@ -2472,7 +2491,6 @@ impl AttemptPermit {
                         entry,
                         CooldownReason::Attempt,
                         now,
-                        at,
                         journal,
                     );
                 }

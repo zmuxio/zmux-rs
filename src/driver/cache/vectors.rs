@@ -1249,3 +1249,39 @@ fn suppressions_use_the_controller_reason_names() {
         .collect();
     assert_eq!(names, [("in_flight", 1)]);
 }
+
+#[test]
+fn outage_retraction_after_survival() {
+    let (cache, clock, candidate) = outage_cache();
+    let log = OutageLog::new(cache.clone());
+    let key = candidate_key("a", &candidate);
+    let drop_member = || {
+        log.with(true, |journal| {
+            cache.report_journaled(
+                &key,
+                CacheOutcome::ShortDrop,
+                CarrierObservation::default(),
+                journal,
+            );
+        });
+    };
+    cache.report_journaled(
+        &key,
+        CacheOutcome::Failed,
+        CarrierObservation::default(),
+        None,
+    );
+    drop_member();
+    clock.advance(Duration::from_mins(1));
+    cache.report_journaled(
+        &key,
+        CacheOutcome::Survived,
+        CarrierObservation::default(),
+        None,
+    );
+    assert_eq!(cache.score("a", candidate.kind(), "").cooldown_level, 0);
+    drop_member();
+    log.observe(false);
+    log.observe(true);
+    assert_eq!(cache.score("a", candidate.kind(), "").cooldown_level, 0);
+}

@@ -96,7 +96,14 @@ impl OutageJournal {
     /// Captures the cooling state before the first provisional round.
     pub(super) fn before_cool(&mut self, key: &Key, entry: &Entry) {
         let undo = self.undo(key, entry.id);
-        if undo.cooling.is_none() {
+        // A reset or another commit supersedes the earlier provisional rounds.
+        let current = entry.cooling.local.map(|local| local.episode);
+        if undo
+            .cooling
+            .as_ref()
+            .is_none_or(|(_, episode)| *episode != current)
+        {
+            undo.rounds.clear();
             undo.cooling = Some((entry.cooling.clone(), None));
         }
     }
@@ -140,7 +147,7 @@ impl OutageJournal {
             if let Some(entry) = entries.get_mut(&key).filter(|entry| entry.id == undo.id)
                 && let Some(reason) = undo.deferred
             {
-                cache.cool(&key, entry, reason, now, now.mono);
+                cache.cool(&key, entry, reason, now);
             }
         }
         drop(entries);

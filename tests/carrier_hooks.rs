@@ -477,10 +477,12 @@ async fn the_cache_takes_reports_per_variant() {
     use zmux::control::{CarrierCacheConfig, CooldownReason};
 
     let wall = Arc::new(AtomicU64::new(1_700_000_000));
-    let config = CarrierCacheConfig::default().with_wall_clock({
+    let mut config = CarrierCacheConfig::default().with_wall_clock({
         let wall = wall.clone();
         move || SystemTime::UNIX_EPOCH + Duration::from_secs(wall.load(Ordering::Relaxed))
     });
+    // Keep a live wait after the one-second snapshot transfer, even at maximum downward jitter.
+    config.backoff.min = Duration::from_secs(2);
     let cache = CarrierCache::new(config.clone()).unwrap();
     let candidate = zmux::control::Candidate::new(
         "candidate-x",

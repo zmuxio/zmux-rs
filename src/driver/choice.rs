@@ -1022,6 +1022,7 @@ impl MemberFaults {
                     CacheOutcome::Survived,
                     CarrierObservation {
                         at: Some(boundary),
+                        duration: boundary.duration_since(self.joined),
                         ..CarrierObservation::default()
                     },
                 );
