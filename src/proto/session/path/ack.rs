@@ -738,7 +738,14 @@ impl SessionCore {
             revalidated,
         );
         // The close may stop waiting for acknowledgements.
-        self.recheck_close_wait();
+        if self.close_waiting() {
+            if self.out_ref(id).is_some_and(OutPipe::is_live) {
+                self.close_progress(now);
+            } else {
+                // A late ACK can cover a copy already sent on another pipe.
+                self.recheck_close_wait();
+            }
+        }
         self.check_drained(id, now);
         self.check_hold_settled(id);
         self.try_retire(now);
@@ -1171,12 +1178,17 @@ impl SessionCore {
             self.mp_mut().acks_mut().frames = frames;
             return;
         }
+        let repair =
+            self.close_waiting() && frames.iter().any(|f| matches!(f, SentFrame::Stream { .. }));
         self.mp_mut().counters.reinjections += 1;
         for f in frames.drain(..) {
             self.reinject_frame(f, now);
         }
         self.subtract_live(Some(id), &mut frames);
         self.return_frames(frames);
+        if repair {
+            self.close_progress(now);
+        }
         self.check_hold_settled(id);
     }
 

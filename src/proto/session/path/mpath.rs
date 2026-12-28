@@ -4034,6 +4034,7 @@ impl SessionCore {
         if self.state == State::Closing && self.close_handed_off() {
             if !self.linger_from_delivery {
                 self.linger_from_delivery = true;
+                self.start_read_wait(self.now);
                 self.linger_deadline = Some(self.now + self.linger_timeout());
             }
             // The peer may already have ended its input while the final
@@ -4303,6 +4304,26 @@ impl SessionCore {
             a.id() != id
                 && a.out()
                     .is_some_and(|o| o.state() == OutState::Active && !o.out_closed())
+        })
+    }
+
+    /// The pipe timers already drive suspicion and reinjection. Leave them
+    /// running only for retained data that has somewhere else to go.
+    pub(in crate::proto::session) fn close_recovery_pending(&self, now: Instant) -> bool {
+        if self.mp.is_none() || !self.atts.any_in_live() {
+            return false;
+        }
+        self.atts.iter().any(|a| {
+            a.out().is_some_and(|o| {
+                o.is_live()
+                    && matches!(o.state(), OutState::Active | OutState::Draining)
+                    && !o.suspect_mark()
+                    && o.stream_pending()
+                    && self.suspect_deadline(a.id(), o, true, now).is_some()
+            }) && self
+                .atts
+                .iter()
+                .any(|other| other.id() != a.id() && self.repair_destination(other.id()))
         })
     }
 

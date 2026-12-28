@@ -1260,3 +1260,25 @@ fn lane_zero_write_failure_times_out_with_the_original_error() {
         }) if e.kind() == std::io::ErrorKind::BrokenPipe
     ));
 }
+
+#[test]
+fn read_progress_survives_carrier_linger() {
+    let mut p = Pair::new(Config::default(), Config::default());
+    let k = p.a.open(Dir::Bidi).unwrap();
+    p.a.write(k, b"x").unwrap();
+    p.pump();
+    let s = p.b.accept(Dir::Bidi).unwrap().unwrap();
+    p.b.write(s, b"unread").unwrap();
+    p.pump();
+    p.b.close(VarInt::from_u32(16), b"", p.now);
+    p.pump();
+    p.a.pipe_ended(P0, zmux::__private::session::PipeEnd::Eof, p.now);
+    for &b in b"unread" {
+        p.now += Duration::from_millis(1100);
+        p.a.handle_timeout(p.now);
+        let mut buf = [0];
+        assert_eq!(p.a.read(k, &mut buf).unwrap(), Some((1, false)));
+        assert_eq!(buf, [b]);
+    }
+    assert_eq!(p.a.state(), State::Closed);
+}

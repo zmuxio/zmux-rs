@@ -873,3 +873,40 @@ fn a_graceful_close_flush_opens_no_lane() {
     p.run(Duration::from_millis(200));
     assert_eq!(p.lanes_a, Vec::<u64>::new(), "lanes opened");
 }
+
+/// The control lane stays fast while four batches arrive on a slow lane.
+#[test]
+fn slow_lane_delivers_every_batch_before_close() {
+    let mut cfg = Config::default();
+    cfg.multipath.max_lanes = 2u64.try_into().unwrap();
+    let mut p = LanePair::new(cfg.clone(), cfg);
+    let key = p.a.open(Dir::Uni).unwrap();
+    let data = pattern(7, 20 * 1024);
+    assert_eq!(p.a.write(key, &data[..16384]).unwrap(), 16384);
+    p.run(Duration::from_millis(200));
+    let peer = p.b.accept(Dir::Uni).unwrap().unwrap();
+    let mut got = Vec::new();
+    assert!(!LanePair::read_all(&mut p.b, peer, &mut got));
+    assert_eq!(p.lanes_a, [1]);
+    let lane = P0.lane(1);
+    let mut batches = Vec::new();
+    for chunk in data[16384..].chunks(1024) {
+        assert_eq!(p.a.write(key, chunk).unwrap(), chunk.len());
+        p.a.poll_transmit(lane, p.now, &mut p.out);
+        assert!(!p.out.is_empty());
+        let mut wire = Vec::new();
+        p.out.copy_to_vec(&mut wire);
+        p.a.pipe_written(lane, p.out.stream_len(), p.now);
+        batches.push(wire);
+    }
+    p.a.close(zmux::VarInt::from_u32(16), b"", p.now);
+    for (delay, wire) in [600, 1500, 1500, 1500].into_iter().zip(batches) {
+        p.run(Duration::from_millis(delay));
+        assert_eq!(p.shut[0], None);
+        assert_eq!(p.b.receive_in_place(lane, &wire, p.now), wire.len());
+        assert!(!LanePair::read_all(&mut p.b, peer, &mut got));
+    }
+    p.run(Duration::from_millis(100));
+    assert!(p.shut[0].is_some());
+    assert_eq!(got, data);
+}

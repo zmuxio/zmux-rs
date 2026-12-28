@@ -1959,7 +1959,13 @@ impl<D: Driver> Shared<D> {
 
     /// Locks the core.
     pub(crate) fn lock(&self) -> Lock<'_, D> {
-        Locked::lock(&self.inner)
+        let mut state = Locked::lock(&self.inner);
+        // Reads can advance the drain even if no carrier or timer ran.
+        if state.core.draining_peer_close() {
+            let now = state.now();
+            state.core.tick(now);
+        }
+        state
     }
 
     /// Runs one command and ends it.
@@ -3124,7 +3130,7 @@ impl<D: Driver> Session<D> {
 
     /// Starts a graceful close (the core's `close`) without waiting.
     pub(crate) fn begin_close(&self, code: VarInt, reason: &[u8]) {
-        self.command(|st| st.core.close(code, reason, st.now()));
+        self.command(|st| st.core.close_bounded(code, reason, st.now()));
     }
 
     /// Aborts (the core's `abort`); never waits.

@@ -2004,7 +2004,7 @@
       ],
       "findings": [],
       "profile": "zmux-small",
-      "steps": 24
+      "steps": 25
     },
     {
       "id": "core.lanes.close_wait_ends_without_inbound",
@@ -2019,9 +2019,9 @@
       "steps": 23
     },
     {
-      "id": "core.lanes.close_after_linger_without_lane_ack",
-      "file": "fixtures/traces/core/lanes/close_after_linger_without_lane_ack.ndjson",
-      "title": "Without multipath, a close waiting for the acknowledgement of the other lanes goes on lane 0 when the linger timeout (250 ms) has passed",
+      "id": "core.lanes.close_without_lane_ack_progress",
+      "file": "fixtures/traces/core/lanes/close_without_lane_ack_progress.ndjson",
+      "title": "Without multipath, a close waiting for the acknowledgement of the other lanes goes on lane 0 after 2 s without progress",
       "refs": [
         "SPEC.md#6.5",
         "MULTIPATH.md#5.8"

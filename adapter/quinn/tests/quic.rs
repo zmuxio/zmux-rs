@@ -5,6 +5,8 @@
 #![cfg(any(feature = "rustls-ring", feature = "rustls-aws-lc-rs"))]
 
 mod common;
+#[path = "../../test-support/short_timers.rs"]
+mod short_timers;
 
 use std::sync::Arc;
 use std::time::Duration;
@@ -367,14 +369,16 @@ async fn a_pipe_dropped_unfinished_resets_its_stream() {
 async fn graceful_ends_finish_their_streams() {
     let quic = Quic::new();
     let (cc, sc) = quic.connect().await;
-    let listener = Listener::new(
-        config(PipeAuth {
-            exporter: true,
-            ..Default::default()
-        }),
-        ListenerConfig::default(),
-    )
-    .expect("valid listener configuration");
+    let mut settings = config(PipeAuth {
+        exporter: true,
+        ..Default::default()
+    });
+    // The simulated clock only drives ACKs. Leave pacing to QUIC so a
+    // bandwidth estimate cannot require a longer token refill timer.
+    settings.test_hooks().unpaced = true;
+    settings.runtime.clock_domain = short_timers::domain();
+    let listener = Listener::new(settings.clone(), ListenerConfig::default())
+        .expect("valid listener configuration");
     let _server_carrier =
         Carrier::with_listener(sc, &listener, &common::adopted_options(Options::default()))
             .unwrap();
@@ -382,10 +386,7 @@ async fn graceful_ends_finish_their_streams() {
     let client = Session::start(
         carrier.open_pipe(&[]).await.unwrap(),
         zmux::Role::Client,
-        config(PipeAuth {
-            exporter: true,
-            ..Default::default()
-        }),
+        settings,
     )
     .await
     .unwrap();

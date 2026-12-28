@@ -17,9 +17,10 @@
 {"step": 16, "op": "expect_frames", "pipe": 0, "lane": 1, "match": "contains", "frames": [{"type": "STREAM_DATA", "id": 1, "data": "7468697264", "off": 14}]}
 {"step": 17, "op": "expect_no_frames", "pipe": 0, "types": ["STREAM"]}
 {"step": 18, "op": "api", "call": "close", "args": {"code": 0, "reason": "", "app": true}, "expect": {"ok": true}}
-{"step": 19, "op": "expect_no_frames", "pipe": "*", "types": ["CONNECTION_CLOSE"]}
-{"step": 20, "op": "peer_send", "pipe": 0, "records": [[{"type": "PIPE_ACK", "entries": [{"pipe": 0, "lane": 0, "position": {"$sent": 0}, "delay": 0}, {"pipe": 0, "lane": 1, "position": {"$sent": 0, "lane": 1}, "delay": 0}]}]]}
-{"step": 21, "op": "expect_frames", "pipe": 0, "match": "contains", "frames": [{"type": "CONNECTION_CLOSE", "app": true, "code": 0, "reason": ""}]}
-{"step": 22, "op": "expect_no_frames", "pipe": 0, "lane": 1, "types": ["CONNECTION_CLOSE"]}
-{"step": 23, "op": "expect_pipe_closed", "pipe": 0, "dir": "out", "how": "graceful"}
-{"step": 24, "op": "expect_close", "error": {"space": "application", "code": 0, "remote": false}, "wire": true}
+{"step": 19, "op": "advance", "ms": 600}
+{"step": 20, "op": "expect_no_frames", "pipe": "*", "types": ["CONNECTION_CLOSE"]}
+{"step": 21, "op": "peer_send", "pipe": 0, "records": [[{"type": "PIPE_ACK", "entries": [{"pipe": 0, "lane": 0, "position": {"$sent": 0}, "delay": 0}, {"pipe": 0, "lane": 1, "position": {"$sent": 0, "lane": 1}, "delay": 0}]}]]}
+{"step": 22, "op": "expect_frames", "pipe": 0, "match": "contains", "frames": [{"type": "CONNECTION_CLOSE", "app": true, "code": 0, "reason": ""}]}
+{"step": 23, "op": "expect_no_frames", "pipe": 0, "lane": 1, "types": ["CONNECTION_CLOSE"]}
+{"step": 24, "op": "expect_pipe_closed", "pipe": 0, "dir": "out", "how": "graceful"}
+{"step": 25, "op": "expect_close", "error": {"space": "application", "code": 0, "remote": false}, "wire": true}

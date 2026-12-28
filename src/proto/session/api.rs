@@ -1992,6 +1992,12 @@ impl SessionCore {
     ) -> Result<Option<(usize, bool, T)>, StreamError> {
         let counted = self.draining_peer_close() && self.holds_unread(key);
         let r = self.read_inner(key, max, ready, take);
+        if counted
+            && (matches!(&r, Ok(Some((1.., _, _)))) || !self.holds_unread(key))
+            && let Some(w) = self.close.as_mut().and_then(|c| c.reads.as_mut())
+        {
+            w.advance(self.now);
+        }
         if counted && !self.holds_unread(key) {
             // The last unread data or end after the peer's close may hold CLOSED.
             self.unread_drained();

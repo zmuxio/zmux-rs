@@ -5,6 +5,9 @@
 //!
 //! The resource counts are process-wide: the tests run one at a time.
 
+#[path = "../../test-support/short_timers.rs"]
+mod short_timers;
+
 mod exchange_proxy;
 mod support;
 
@@ -72,7 +75,15 @@ async fn server(options: ExchangeOptions) -> Server {
 }
 
 async fn server_with(options: ExchangeOptions, limits: ListenerConfig) -> Server {
-    let listener = Listener::new(Config::default(), limits).expect("valid listener configuration");
+    server_with_config(options, limits, Config::default()).await
+}
+
+async fn server_with_config(
+    options: ExchangeOptions,
+    limits: ListenerConfig,
+    config: Config,
+) -> Server {
+    let listener = Listener::new(config, limits).expect("valid listener configuration");
     let exchange = ExchangeServer::new(&listener, options).unwrap();
     let tcp = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let addr = tcp.local_addr().unwrap().to_string();
@@ -224,7 +235,9 @@ fn sessions_over_the_carrier() {
             let mut server_options = options.clone();
             server_options.idle_timeout = Duration::from_secs(2);
             server_options.hold = Duration::from_millis(500);
-            let srv = server(server_options).await;
+            let mut config = Config::default();
+            config.runtime.clock_domain = short_timers::domain();
+            let srv = server_with_config(server_options, ListenerConfig::default(), config).await;
             let ready = snapshot();
             let client = async {
                 let pipe = zmux_http::dial_exchange(&srv.addr, &options)

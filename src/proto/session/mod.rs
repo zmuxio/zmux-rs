@@ -1176,12 +1176,12 @@ struct WaitingDatagram {
     channel: bool,
 }
 
+const MAX_LINGER: Duration = Duration::from_secs(2);
+
 /// How long an endpoint reads on once its `CONNECTION_CLOSE` is out, at the
 /// smoothed RTT `rtt`.
 pub(crate) fn linger_after(rtt: Duration) -> Duration {
-    (rtt * 3)
-        .max(Duration::from_millis(250))
-        .min(Duration::from_secs(2))
+    (rtt * 3).clamp(Duration::from_millis(250), MAX_LINGER)
 }
 
 /// How long an application close waits for the carriers to take
@@ -1432,9 +1432,46 @@ enum CloseFrame {
 }
 
 #[derive(Debug)]
+struct CloseFlush {
+    code: VarInt,
+    reason: Bytes,
+    caller_deadline: Option<Instant>,
+}
+
+#[derive(Debug)]
 struct ClosingFrame {
     frame: CloseFrame,
-    wait: Option<Instant>,
+    wait: Option<ProgressWait>,
+    reads: Option<ProgressWait>,
+}
+
+/// Only the inactivity deadline moves when another lane advances or
+/// the application consumes more of the peer's buffered data.
+#[derive(Debug)]
+struct ProgressWait {
+    deadline: Instant,
+    limit: Instant,
+}
+
+impl ProgressWait {
+    fn new(now: Instant, idle: Option<Duration>, caller: Option<Instant>) -> Self {
+        let total = idle
+            .unwrap_or(DEFAULT_MAX_IDLE_TIMEOUT)
+            .clamp(MAX_LINGER, DEFAULT_MAX_IDLE_TIMEOUT);
+        let limit = now + total;
+        let mut wait = Self {
+            deadline: limit,
+            limit: caller.map_or(limit, |at| at.min(limit)),
+        };
+        wait.advance(now);
+        wait
+    }
+
+    fn advance(&mut self, now: Instant) {
+        if now < self.deadline {
+            self.deadline = (now + MAX_LINGER).min(self.limit);
+        }
+    }
 }
 
 /// The sans-IO state machine of one session.
@@ -1650,7 +1687,7 @@ pub struct SessionCore {
     untimed_shutdown_close: bool,
     /// A graceful close sends what the streams wrote before its
     /// `CONNECTION_CLOSE`: its code and reason while it does.
-    close_flush: Option<Box<(VarInt, Bytes)>>,
+    close_flush: Option<Box<CloseFlush>>,
     /// An abort was called: a close returns at once.
     close_aborted: bool,
     stats: SessionCounters,
@@ -2649,7 +2686,12 @@ impl SessionCore {
             self.idle_deadline,
             self.keep_alive_deadline,
             self.linger_deadline,
+            self.close
+                .as_ref()
+                .and_then(|c| c.wait.as_ref().or(c.reads.as_ref()))
+                .map(|w| w.deadline),
             self.handoff_deadline,
+            self.flush_deadline(),
             self.lanes_deadline(),
             ping,
             mp,
@@ -2678,6 +2720,10 @@ impl SessionCore {
             self.idle_deadline,
             self.keep_alive_deadline,
             self.linger_deadline,
+            self.close
+                .as_ref()
+                .and_then(|c| c.wait.as_ref().or(c.reads.as_ref()))
+                .map(|w| w.deadline),
             self.lanes_deadline(),
             self.waiting_deadline(),
             self.ping
@@ -2725,16 +2771,29 @@ impl SessionCore {
         if self
             .close
             .as_ref()
-            .and_then(|c| c.wait)
-            .is_some_and(|d| now >= d)
+            .and_then(|c| c.wait.as_ref())
+            .is_some_and(|w| now >= w.deadline)
         {
-            // The close waited for the acknowledgements long enough.
-            self.end_close_wait();
+            // The next stall transition queues a repair and restarts the
+            // inactivity interval. Never suspend the absolute deadline.
+            if self.close_recovery_pending(now)
+                && let Some(wait) = self.close.as_mut().and_then(|c| c.wait.as_mut())
+                && now < wait.limit
+            {
+                wait.deadline = wait.limit;
+            } else {
+                self.end_close_wait();
+            }
         }
         let untimed_shutdown_close = std::mem::take(&mut self.untimed_shutdown_close);
         let stale_linger = untimed_shutdown_close
             && self.linger_deadline.is_some_and(|d| now >= d)
             && self.atts.outs().any(OutPipe::unwritten);
+        if self.flush_deadline().is_some_and(|d| now >= d)
+            && self.handoff_deadline.is_some_and(|d| now < d)
+        {
+            self.check_close_flush(now);
+        }
         if self.handoff_deadline.is_some_and(|d| now >= d) {
             self.handoff_deadline = None;
             self.handoff_expired = true;
@@ -2747,7 +2806,7 @@ impl SessionCore {
                 // The flush took the whole bound: what is left is
                 // discarded, and CONNECTION_CLOSE goes out in the background
                 // within one more limit, as an abort's.
-                self.close_with(f.0, &f.1, now);
+                self.close_with(f.code, &f.reason, now);
                 self.handoff_deadline = Some(now + self.handoff_limit());
                 return;
             }
@@ -2757,9 +2816,9 @@ impl SessionCore {
             if !stale_linger && !self.close_handed_off() {
                 if self.peer_close_unread > 0 {
                     // The application still reads what arrived before the
-                    // peer's close: the linger deadline bounds it.
-                    self.linger_deadline
-                        .get_or_insert(now + self.linger_timeout());
+                    // peer's close. Carrier linger and read drain start here.
+                    self.linger_deadline = Some(now + self.linger_timeout());
+                    self.start_read_wait(now);
                     return;
                 }
                 // A carrier did not take CONNECTION_CLOSE in time: the
@@ -2767,6 +2826,15 @@ impl SessionCore {
                 self.closed_now();
                 return;
             }
+        }
+        if self
+            .close
+            .as_ref()
+            .and_then(|c| c.reads.as_ref())
+            .is_some_and(|w| now >= w.deadline)
+        {
+            self.closed_now();
+            return;
         }
         if self.linger_deadline.is_some_and(|d| now >= d) {
             // The linger runs from the delivery of CONNECTION_CLOSE: while
@@ -2787,6 +2855,29 @@ impl SessionCore {
                 return;
             }
             self.linger_deadline = None;
+            if self.peer_close_unread > 0 {
+                // The read drain keeps only the application data. Any open
+                // carrier halves still end at the physical linger deadline.
+                self.start_read_wait(now);
+                for a in &self.atts {
+                    let pipe = PipeId(a.id());
+                    if a.inp().is_some_and(InPipe::close_unreported) {
+                        self.events.push_back(CoreEvent::ClosePipe {
+                            pipe,
+                            half: PipeHalf::Inbound,
+                            abort: true,
+                        });
+                    }
+                    if a.out().is_some_and(OutPipe::close_unreported) {
+                        self.events.push_back(CoreEvent::ClosePipe {
+                            pipe,
+                            half: PipeHalf::Outbound,
+                            abort: true,
+                        });
+                    }
+                }
+                return;
+            }
             self.closed_now();
             return;
         }
@@ -3086,20 +3177,29 @@ impl SessionCore {
         if self.state >= State::Closing {
             return;
         }
-        self.close_flush = None;
+        let caller = self.close_flush.take().and_then(|f| f.caller_deadline);
         self.state = State::Closing;
         self.clear_timing();
         self.sync_all_pipe_health();
         self.write_failure = None;
         self.wipe_exporter();
-        self.close = frame.map(|frame| Box::new(ClosingFrame { frame, wait: None }));
+        self.close = frame.map(|frame| {
+            Box::new(ClosingFrame {
+                frame,
+                wait: None,
+                reads: None,
+            })
+        });
         self.handshake_deadline = None;
         self.idle_deadline = None;
         self.keep_alive_deadline = None;
         self.ping.outstanding = None;
         self.linger_deadline = Some(now + self.linger_timeout());
         self.lane_open_timers = None;
-        self.start_close_wait(now + self.linger_timeout());
+        self.start_close_wait(now, caller);
+        if !self.atts.outs().any(OutPipe::is_live) {
+            self.start_read_wait(now);
+        }
         // Deferred joins never went: their carriers are closed now.
         while let Some(i) = self.atts.iter().position(Attachment::deferred) {
             self.drop_deferred(i);
@@ -3122,7 +3222,6 @@ impl SessionCore {
     /// CLOSING ends when the write side is shut down and the inbound side
     /// ended (or at the linger deadline).
     fn maybe_closed(&mut self, now: Instant) {
-        let _ = now;
         if self.state != State::Closing {
             return;
         }
@@ -3148,11 +3247,7 @@ impl SessionCore {
             return;
         }
         if self.peer_close_unread > 0 {
-            // The application still reads what arrived before the peer's
-            // close: CLOSED once it has, or at the linger deadline.
-            if self.linger_deadline.is_none() {
-                self.linger_deadline = Some(self.now + self.linger_timeout());
-            }
+            self.start_read_wait(now);
             return;
         }
         self.closed_now();
@@ -3200,10 +3295,20 @@ impl SessionCore {
         self.maybe_closed(now);
     }
 
+    fn start_read_wait(&mut self, now: Instant) {
+        if self.peer_close_unread > 0 {
+            let idle = self.idle_timeout();
+            if let Some(close) = &mut self.close {
+                close
+                    .reads
+                    .get_or_insert_with(|| ProgressWait::new(now, idle, None));
+            }
+        }
+    }
+
     /// The peer's `CONNECTION_CLOSE` was processed: counts the streams the
     /// application holds (opened or accepted) with received data or an end
-    /// (finish or reset) unread, which stays readable until read, or until the linger deadline ends
-    /// the session as for every close. Nothing arrives after it, so the
+    /// (finish or reset) unread, which stays readable during the read drain. Nothing arrives after it, so the
     /// count only falls ([`Self::unread_drained`]).
     pub(super) fn peer_close_received(&mut self) {
         self.peer_close_processed = true;
@@ -3236,13 +3341,17 @@ impl SessionCore {
     pub(super) fn unread_drained(&mut self) {
         if self.peer_close_unread > 0 {
             self.peer_close_unread -= 1;
+            if self.peer_close_unread == 0 && self.linger_deadline.is_none() {
+                self.closed_now();
+                return;
+            }
             self.maybe_closed(self.now);
         }
     }
 
     /// Whether the session is closing for the peer's `CONNECTION_CLOSE`, while
     /// what arrived before it stays readable.
-    pub(super) fn draining_peer_close(&self) -> bool {
+    pub(crate) fn draining_peer_close(&self) -> bool {
         self.state == State::Closing && self.peer_close_processed
     }
 
@@ -3350,16 +3459,36 @@ impl SessionCore {
         }
     }
 
+    /// The blocking and asynchronous drivers share a single caller budget
+    /// across flushing, waiting for coverage and handing off the close.
+    #[cfg(all(any(feature = "blocking", feature = "tokio"), not(loom)))]
+    pub(crate) fn close_bounded(&mut self, code: VarInt, reason: &[u8], now: Instant) {
+        let limit = self.handoff_limit();
+        let deadline = now.max(self.now) + limit.saturating_sub(limit / 10);
+        self.begin_flush(code, reason, now, Some(deadline));
+    }
+
     /// Closes the session gracefully with an application `CONNECTION_CLOSE`:
     /// the stream data written and not yet sent goes out first, as far as
     /// flow control and the carriers allow within the hand-off limit (data
     /// waiting for the peer's credit waits for it), then `CONNECTION_CLOSE`. The
-    /// whole close, the flush included, is bounded by the hand-off limit
-    /// (1 s) from this call: what has not left by then is discarded and the
+    /// hand-off limit bounds the flush and the hand-off. A separate
+    /// wait for earlier records can precede hand-off across lanes or pipes.
+    /// What has not left by the limit is discarded and the
     /// close goes on in the background as an abort's
     /// ([`SessionCore::close_returned`]). The first close or abort decides
     /// what is sent; a later call sends nothing more.
     pub fn close(&mut self, code: VarInt, reason: &[u8], now: Instant) {
+        self.begin_flush(code, reason, now, None);
+    }
+
+    fn begin_flush(
+        &mut self,
+        code: VarInt,
+        reason: &[u8],
+        now: Instant,
+        caller_deadline: Option<Instant>,
+    ) {
         self.tick(now);
         if self.close_flush.is_some() {
             return;
@@ -3375,10 +3504,11 @@ impl SessionCore {
             return;
         }
         self.handoff_deadline = Some(now.max(self.now) + self.handoff_limit());
-        self.close_flush = Some(Box::new((
+        self.close_flush = Some(Box::new(CloseFlush {
             code,
-            Bytes::copy_from_slice(clip_reason(reason)),
-        )));
+            reason: Bytes::copy_from_slice(clip_reason(reason)),
+            caller_deadline,
+        }));
         self.check_close_flush(now);
     }
 
@@ -3397,7 +3527,7 @@ impl SessionCore {
             self.close_aborted = true;
         }
         if let Some(f) = self.close_flush.take() {
-            self.close_with(f.0, &f.1, now);
+            self.close_with(f.code, &f.reason, now);
             return;
         }
         if self.state <= State::Closing && self.handoff_deadline.is_none() && !self.handoff_expired
@@ -3419,15 +3549,26 @@ impl SessionCore {
         self.views_changed();
     }
 
+    /// Reserve the end of the caller's budget for hand-off. If every
+    /// writer is busy, the next transmit poll checks the cutoff before
+    /// taking any more data. The hand-off timer still bounds the caller.
+    fn flush_deadline(&self) -> Option<Instant> {
+        let at = self.close_flush.as_ref()?.caller_deadline?;
+        self.atts
+            .outs()
+            .any(|out| out.is_live() && !out.reliable_pending())
+            .then_some(at)
+    }
+
     /// Ends the flush of a graceful close once every stream has sent what
     /// it was given ([`Self::close_flushed`]); the hand-off limit ends it
     /// otherwise.
     pub(super) fn check_close_flush(&mut self, now: Instant) {
-        if self.close_flush.is_none() || !self.close_flushed() {
-            return;
-        }
-        if let Some(f) = self.close_flush.take() {
-            self.close_with(f.0, &f.1, now);
+        if let Some(f) = self.close_flush.as_ref()
+            && (f.caller_deadline.is_some_and(|d| now >= d) || self.close_flushed())
+        {
+            let (code, reason) = (f.code, f.reason.clone());
+            self.close_with(code, &reason, now);
         }
     }
 

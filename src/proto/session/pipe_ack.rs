@@ -278,7 +278,7 @@ impl SessionCore {
                 if e.lane != 0 {
                     self.cancel_lane_open(super::PipeId(PIPE).lane(e.lane));
                 }
-                self.single_lane_acked(now);
+                self.single_lane_acked(e.lane, now);
             }
         }
         Ok(())

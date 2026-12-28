@@ -2,7 +2,7 @@
   "protocol": "zmux",
   "counts": {
     "traces": 438,
-    "trace_steps": 7657,
+    "trace_steps": 7658,
     "traces_by_group": {
       "compat": 19,
       "core": 165,
@@ -19,9 +19,9 @@
     "fixtures/profiles.json": "d5d5d327b0cdba1f97d053a9102efbf2dce3db8d3a8b726bad311b0faf426972",
     "fixtures/wire/valid.ndjson": "8a36e8fd20de1a53965cff898652166ab319fb1c164e7b961cde9dcd60e3b3be",
     "fixtures/wire/invalid.ndjson": "7056573b3a86b33624839a491bb7df22fda1061c3b10cd96b3ee6ecfea7efbb2",
-    "fixtures/traces/index.json": "f4b1ed0008a40fb318d8d241ce44cc231fc29e464323c6f9de3b93fa1b59bf27",
+    "fixtures/traces/index.json": "1a449fd73e2c6965753978e31b954b6acb49f79d90401aac3e8f411bbdb7ac94",
     "fixtures/capsules.json": "eb1e8eae3c52ce610344cb440c4eaf6c6cda74671c72f1edcc682ea92d3a5fa6",
     "WIRE_EXAMPLES.md": "27a7ef5748902bd58026f053808c64503372b5b96dbacdfa8916865d1c1e8784"
   },
-  "traces_sha256": "ae3b72abba3f9720779f67d96460429d928a2803a476af27ce82f3ed13036925"
+  "traces_sha256": "c358d0df4dc6caa7cfc4f9789ebcb127032ecc1f7fb0618609d6b9d751e642bd"
 }

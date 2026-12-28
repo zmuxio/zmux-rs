@@ -12,7 +12,9 @@
 
 use std::time::Instant;
 
-use super::pipes::{Attachment, LaneEnd, LaneState, OutLane, OutLanes, OutPipe, OutState};
+use super::pipes::{
+    Attachment, LaneEnd, LaneState, OutLane, OutLanes, OutPipe, OutState, SentFrame,
+};
 use super::tp::TpValues;
 use super::{
     CarrierError, CoreEvent, LaneId, PipeEnd, SessionCore, SessionError, State, StreamKey,
@@ -515,7 +517,40 @@ impl SessionCore {
             .filter(|a| !a.failed())
             .filter_map(Attachment::out)
             .filter(|o| o.state() != OutState::Failed)
-            .all(|o| o.zero_covered() && o.lanes().is_none_or(OutLanes::others_covered))
+            .all(|o| {
+                (o.zero_covered() && o.lanes().is_none_or(OutLanes::others_covered))
+                    || self.replaced_stream_copies(o)
+            })
+    }
+
+    /// An ACK of an earlier record can restore a suspect pipe. Check the
+    /// stream ranges and FIN independently of the pipe's current state.
+    fn replaced_stream_copies(&self, out: &OutPipe) -> bool {
+        let mut replaced = false;
+        for (_, frame) in out.retained_frames() {
+            if let SentFrame::Stream {
+                key, off, len, fin, ..
+            } = frame
+            {
+                replaced = true;
+                if let Some(send) = self.streams.send(key)
+                    && !send.state.is_terminal()
+                    && (send.first_unacked(off) < off + len || fin && !send.mp().fin_acked)
+                {
+                    return false;
+                }
+            } else if let SentFrame::Reset { key } = frame {
+                replaced = true;
+                if self
+                    .streams
+                    .send(key)
+                    .is_some_and(|send| !send.state.is_terminal())
+                {
+                    return false;
+                }
+            }
+        }
+        replaced
     }
 
     /// Whether every inbound pipe has ended (also when there is none).
@@ -610,9 +645,8 @@ impl SessionCore {
     }
 
     /// The close starts: an orderly one (no error, or the application's)
-    /// waits until the records it must not overtake are covered, at most
-    /// `until`.
-    pub(super) fn start_close_wait(&mut self, until: Instant) {
+    /// waits for progress on the records it must not overtake.
+    pub(super) fn start_close_wait(&mut self, now: Instant, caller: Option<Instant>) {
         let remote = self.error.as_deref().is_some_and(SessionError::is_remote);
         let orderly = match self.close.as_ref().map(|c| &c.frame) {
             Some(super::CloseFrame::Application { .. }) => true,
@@ -622,11 +656,14 @@ impl SessionCore {
         if remote || !orderly || self.close_covered() {
             return;
         }
-        self.close.as_mut().expect("orderly close has a frame").wait = Some(until);
-        // The hand-off limit of CONNECTION_CLOSE counts from the end of the
-        // wait, which lasts up to the linger timeout of its own.
-        if self.handoff_deadline.is_some() {
-            self.handoff_deadline = Some(until + self.handoff_limit());
+        if self.handoff_expired || caller.is_some_and(|at| at <= now) {
+            return;
+        }
+        let wait = super::ProgressWait::new(now, self.idle_timeout(), caller);
+        self.close.as_mut().expect("orderly close has a frame").wait = Some(wait);
+        self.linger_deadline = None;
+        if caller.is_none() {
+            self.handoff_deadline = None;
         }
     }
 
@@ -635,12 +672,19 @@ impl SessionCore {
     pub(super) fn end_close_wait(&mut self) {
         if self.close.as_mut().and_then(|c| c.wait.take()).is_some() && self.state == State::Closing
         {
-            // The write sides the wait kept open shut down after
-            // CONNECTION_CLOSE, which gets its whole hand-off limit from now.
+            // A driver keeps its original hand-off deadline through the wait.
             self.shut_down_outs();
-            if self.handoff_deadline.is_some() {
+            self.linger_deadline = Some(self.now + self.linger_timeout());
+            if self.handoff_deadline.is_none() {
                 self.handoff_deadline = Some(self.now + self.handoff_limit());
             }
+        }
+    }
+
+    pub(super) fn close_progress(&mut self, now: Instant) {
+        if let Some(wait) = self.close.as_mut().and_then(|c| c.wait.as_mut()) {
+            wait.advance(now);
+            self.recheck_close_wait();
         }
     }
 
@@ -655,7 +699,7 @@ impl SessionCore {
     /// A lane's position moved on the single pipe: the directions it
     /// released send the control frames of their sending parts that waited
     /// for it, on lane 0 now; the close may stop waiting.
-    pub(super) fn single_lane_acked(&mut self, _now: Instant) {
+    pub(super) fn single_lane_acked(&mut self, lane: u64, now: Instant) {
         let released = self
             .out_mut(0)
             .and_then(OutPipe::lanes_mut)
@@ -666,7 +710,9 @@ impl SessionCore {
                 self.streams.queue_ctrl(key);
             }
         }
-        self.recheck_close_wait();
+        if lane != 0 {
+            self.close_progress(now);
+        }
     }
 
     /// Outside multipath, whether the control frames of `key`'s sending
@@ -746,4 +792,84 @@ pub(super) enum LanePlace {
     Lane(u64),
     /// Nowhere yet: it waits for a lane; `open` when the writer asks for one now.
     Wait { open: bool },
+}
+
+#[cfg(all(test, any(feature = "blocking", feature = "tokio"), not(loom)))]
+mod close_tests {
+    use super::super::{Scheduler, State, sched::tests::two_pipes};
+    use crate::VarInt;
+    use std::time::Duration;
+
+    #[test]
+    fn late_ack() {
+        check_wait(10, false, 600, true, &[600]);
+    }
+
+    #[test]
+    fn progressing_ack() {
+        check_wait(10, false, 6000, true, &[1500, 3000, 4500, 6000]);
+    }
+
+    #[test]
+    fn stalled_ack() {
+        check_wait(10, false, 2000, false, &[]);
+    }
+
+    #[test]
+    fn partial_then_stalled() {
+        check_wait(10, false, 3200, false, &[1200]);
+    }
+
+    #[test]
+    fn slow_ack_hits_idle_limit() {
+        check_wait(5, false, 5000, false, &[1500, 3000, 4500]);
+    }
+
+    #[test]
+    fn caller_limit() {
+        check_wait(10, true, 900, false, &[600]);
+    }
+
+    #[test]
+    fn a_blocked_flush_reserves_time_for_handoff() {
+        let (mut s, _) = two_pipes(Scheduler::Affinity, None, 1);
+        let start = s.now;
+        s.close_bounded(VarInt::ZERO, b"", start);
+        s.handle_timeout(start + Duration::from_millis(899));
+        assert!(s.close_flush.is_some());
+        s.handle_timeout(start + Duration::from_millis(900));
+        assert_eq!(s.state, State::Closing);
+        assert!(!s.close_waiting());
+        assert_eq!(s.handoff_deadline, Some(start + Duration::from_secs(1)));
+    }
+
+    fn check_wait(idle: u64, bounded: bool, end: u64, covered: bool, advances: &[u64]) {
+        let (mut s, _) = two_pipes(Scheduler::Affinity, None, 0);
+        s.peer_tp.as_mut().unwrap().max_idle_timeout = Some(Duration::from_secs(idle));
+        let start = s.now;
+        let out = s.out_mut(2).unwrap();
+        out.batch_sent(0, 10, 1, Some(10), 0);
+        out.mp_batch_sent(0, true, None, start);
+        let last = out.sent_on(0);
+        let at = |ms| start + Duration::from_millis(ms);
+        if bounded {
+            s.close_bounded(VarInt::ZERO, b"", start);
+        } else {
+            s.close(VarInt::ZERO, b"", start);
+        }
+        let mut pos = last - 10;
+        for &ms in advances {
+            s.handle_timeout(at(ms));
+            assert!(s.close_waiting(), "early close at {ms}");
+            pos = if covered && ms == end { last } else { pos + 1 };
+            s.process_ack(2, 0, pos, Duration::ZERO, None, at(ms));
+        }
+        if !covered {
+            s.handle_timeout(at(end).checked_sub(Duration::from_nanos(1)).unwrap());
+            assert!(s.close_waiting());
+        }
+        s.handle_timeout(at(end));
+        assert_eq!(s.state, State::Closing);
+        assert!(!s.close_waiting());
+    }
 }

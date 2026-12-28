@@ -1559,13 +1559,28 @@ fn a_simultaneous_close_ends_both_waits_within_a_round_trip() {
 }
 
 /// A pipe that only stalls during the close wait (no carrier error) is
-/// detected as failed by the timers that keep running in the wait: what it
+/// detected by the timers that keep running in the wait: what it
 /// carried is reinjected and the close completes before the linger bound.
 #[test]
 fn a_pipe_stalling_during_the_close_wait_fails_and_is_reinjected() {
     let mut a_cfg = config(Scheduler::SpreadEta, false);
     a_cfg.test_hooks().linger_timeout = Some(Duration::from_secs(30));
     a_cfg.test_hooks().close_handoff_limit = Some(Duration::from_secs(30));
+    stalled_close(a_cfg);
+}
+
+#[test]
+fn close_waits_for_suspicion_and_ack_of_the_new_copy() {
+    let mut cfg = config(Scheduler::SpreadEta, false);
+    cfg.scheduling.liveness.suspect_floor = Duration::from_secs(3);
+    let elapsed = stalled_close(cfg);
+    assert!(
+        (Duration::from_secs(3)..Duration::from_secs(5)).contains(&elapsed),
+        "{elapsed:?}"
+    );
+}
+
+fn stalled_close(a_cfg: Config) -> Duration {
     let mut b_cfg = config(Scheduler::SpreadEta, false);
     b_cfg.test_hooks().locator = b"server".to_vec();
     let mut n = Net::new(a_cfg, b_cfg, Book::default());
@@ -1600,15 +1615,16 @@ fn a_pipe_stalling_during_the_close_wait_fails_and_is_reinjected() {
         "{:?}",
         n.now - start
     );
+    n.now - start
 }
 
-/// The close wait lasts up to the linger timeout of its own, longer than
-/// the hand-off limit of `CONNECTION_CLOSE` (1 s), which counts from the
-/// end of the wait: a pipe that stalls is detected as failed after more
-/// than 1 s, its data reinjected, and the close still goes out.
+/// The close wait can outlast the one-second hand-off limit. On a warm
+/// pipe, make suspicion itself take longer than that limit. Once a repair
+/// is acknowledged, the original copy no longer delays the close.
 #[test]
 fn the_close_wait_may_outlast_the_hand_off_limit() {
     let mut a_cfg = config(Scheduler::SpreadEta, false);
+    a_cfg.scheduling.liveness.suspect_floor = Duration::from_millis(1200);
     a_cfg.test_hooks().linger_timeout = Some(Duration::from_secs(2));
     let mut b_cfg = config(Scheduler::SpreadEta, false);
     b_cfg.test_hooks().locator = b"server".to_vec();
@@ -1617,17 +1633,30 @@ fn the_close_wait_may_outlast_the_hand_off_limit() {
     let id = n.add_pipe(&PipeOptions::default()).unwrap();
     n.pump(10);
     assert!(n.links[&id].attached());
-    // Both pipes show how fast they are, so that the stall is no slow
-    // first write.
+    // Drive the warm-up through acknowledgement before cutting a pipe.
     for _ in 0..2 {
         n.open_and_write(64 << 10, true);
     }
-    n.pump(10);
+    for _ in 0..100 {
+        n.pump(1);
+        n.advance(10);
+        if delivered(&n) {
+            break;
+        }
+    }
+    assert!(delivered(&n));
+    // Give the silent pipe the only copy of the tail. With both writers
+    // ready, redundant copies can already be covered before detection.
+    let cap = std::mem::take(&mut n.links.get_mut(&0).unwrap().cap);
+    n.step(usize::MAX);
     n.links.get_mut(&id).unwrap().flows[A].blackhole = true;
     for _ in 0..2 {
         n.open_and_write(64 << 10, true);
     }
     n.step(usize::MAX);
+    n.links.get_mut(&0).unwrap().cap = cap;
+    n.read_b();
+    assert!(!delivered(&n));
     let start = n.now;
     n.ends[A].close(zmux::VarInt::from_u32(0x10), b"", start);
     while n.ends[B].state() != State::Closed && n.now - start < Duration::from_secs(4) {
