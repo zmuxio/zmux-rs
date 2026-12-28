@@ -1515,6 +1515,73 @@ fn a_pipe_failing_during_the_close_wait_ends_its_wait() {
     }
 }
 
+/// A peer can hit its hand-off limit before writing its close. Its EOF
+/// reaches the other end before that end processes timers at the same instant.
+#[test]
+fn losing_the_last_pipe_during_abort_ends_the_session_without_linger() {
+    let mut n = net(Scheduler::SpreadEta, false);
+    n.advance(100);
+    n.pump(10);
+    n.open_and_write(32, true);
+    n.step(0);
+    assert!(n.links[&0].flows[A].queued > 0);
+
+    n.ends[A].abort(zmux::VarInt::ZERO, b"", n.now);
+    n.step(0);
+    assert!(
+        !n.links[&0].flows[A].writer_closed,
+        "still awaiting coverage"
+    );
+    n.ends[B].abort(zmux::VarInt::ZERO, b"", n.now);
+    let now = n.now + Duration::from_secs(60);
+    n.ends[B].handle_timeout(now);
+    assert_eq!(n.ends[B].state(), State::Closed);
+
+    n.ends[A].pipe_ended(PipeId::new(0), PipeEnd::Eof, now);
+    assert_eq!(n.ends[A].state(), State::Closed);
+}
+
+/// The peer sends nothing after its close, whether a FIN follows later
+/// or the carrier has no visible half-close.
+#[test]
+fn a_failed_reply_to_a_peer_close_ends_the_session_without_linger() {
+    check_failed_reply(false);
+}
+
+#[test]
+fn a_failed_reply_before_peer_fin_ends_the_session_without_linger() {
+    check_failed_reply(true);
+}
+
+fn check_failed_reply(half_close: bool) {
+    use zmux::__private::session::{Transmit, TransmitBuf};
+
+    let mut n = net(Scheduler::SpreadEta, false);
+    n.advance(100);
+    n.pump(10);
+    let pipe = PipeId::new(0);
+    n.links.get_mut(&0).unwrap().flows[B].hold_shutdown = true;
+    n.ends[B].abort(zmux::VarInt::ZERO, b"", n.now);
+    n.step(usize::MAX);
+    assert_eq!(n.ends[A].state(), State::Closing);
+    let mut reply = TransmitBuf::default();
+    assert_eq!(
+        n.ends[A].poll_transmit(pipe, n.now, &mut reply),
+        Transmit::Shutdown
+    );
+    assert!(reply.stream_len() > 0);
+    assert!(!n.ends[A].close_handed_off());
+
+    n.ends[A].write_failed(pipe, std::io::ErrorKind::BrokenPipe, n.now);
+    assert_eq!(n.ends[A].state(), State::Closed);
+    if half_close {
+        n.links.get_mut(&0).unwrap().flows[B].hold_shutdown = false;
+        n.step(usize::MAX);
+        assert!(n.links[&0].flows[B].writer_closed);
+        assert_eq!(n.ends[A].state(), State::Closed);
+    }
+}
+
 /// Both ends close at once with data of their own unacknowledged: each
 /// keeps acknowledging what it receives during its close wait, so both
 /// waits end after about one round trip, not at the linger timeout.

@@ -3013,8 +3013,6 @@ impl SessionCore {
                 self.shape_pipe_failed(id);
             }
             self.unsettle(id);
-            // The close waits for this pipe no longer.
-            self.recheck_close_wait();
             self.pipe_event(id, PipeHalf::Outbound);
             if report {
                 self.push_event(CoreEvent::ClosePipe {
@@ -3397,8 +3395,15 @@ impl SessionCore {
     /// After pipes changed: the last pipe in a direction, suspension
     /// and resumption.
     pub(in crate::proto::session) fn after_pipe_change(&mut self, now: Instant) {
+        // Recheck after both halves have changed. A failure can end the
+        // ACK wait and leave no carrier to report another read or write.
+        if self.state == State::Closing {
+            self.recheck_close_wait();
+            self.maybe_closed(now);
+            return;
+        }
         self.epoch_progress(now);
-        if self.state >= State::Closing || self.mp.is_none() {
+        if self.state == State::Closed || self.mp.is_none() {
             return;
         }
         self.check_standby_takeover();

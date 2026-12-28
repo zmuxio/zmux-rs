@@ -1293,6 +1293,8 @@ impl SessionCore {
             return;
         }
         if self.state == State::Closing {
+            // A failed write also releases a previously read peer close.
+            self.settle_pipe(pipe, now);
             self.maybe_closed(now);
             return;
         }
