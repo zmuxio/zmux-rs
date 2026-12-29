@@ -3457,6 +3457,9 @@ impl Session {
     }
 
     /// Accepts the next bidirectional stream the peer opened.
+    /// During a peer close, queued streams remain available until the read
+    /// drain expires. Each acceptance counts as progress. A local close or
+    /// abort discards pending streams.
     pub fn accept_bi(&self) -> Result<(SendStream, RecvStream), WaitError> {
         call(self.accept_bi_wait())
     }
@@ -3471,6 +3474,9 @@ impl Session {
     }
 
     /// Accepts the next unidirectional stream the peer opened.
+    /// During a peer close, queued streams remain available until the read
+    /// drain expires. Each acceptance counts as progress. A local close or
+    /// abort discards pending streams.
     pub fn accept_uni(&self) -> Result<RecvStream, WaitError> {
         call(self.accept_uni_wait())
     }

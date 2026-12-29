@@ -23,6 +23,7 @@
 
 mod client;
 mod server;
+mod sizing;
 mod wire;
 
 use std::io;
@@ -140,8 +141,8 @@ pub struct ExchangeOptions {
     /// Server: a held DOWN request is answered within this (default 20 s);
     /// below every intermediary's response timeout on the path.
     pub hold: Duration,
-    /// Server: a DOWN piece is closed this long after its first byte
-    /// (default 2 ms).
+    /// Maximum time from the first byte to combine small writes (default 2 ms).
+    /// With multiple slots, an idle direction sends its first write immediately.
     pub coalesce: Duration,
     /// Server: the largest DOWN piece ([`Cap::Auto`], the default:
     /// [`default_piece_size`] of the encoding); also the bytes zmux may

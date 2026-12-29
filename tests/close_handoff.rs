@@ -716,10 +716,8 @@ async fn close_after_a_shutdown_is_bounded() {
     tokio::time::timeout(GUARD, client.close(VarInt::ZERO, b""))
         .await
         .expect("close waited past its hand-off limit");
-    // Ordinary close has returned, but shutdown still waits for termination.
-    assert!(!shut.is_finished());
-    stall.set(false);
-    // The stalled close reply carries no reliable stream output.
+    // No pipe accepted the close. Shutdown finishes without a linger
+    // or any help from the stalled writer.
     tokio::time::timeout(GUARD, shut)
         .await
         .unwrap()
@@ -1315,4 +1313,23 @@ async fn reply_without_confirmation_releases_the_attachment() {
         client.close(VarInt::ZERO, b"").await;
         listener.close();
     }
+}
+
+#[tokio::test]
+async fn pending_accept_drains_the_queue_before_reporting_close() {
+    let (client, server, listener, _stall) = setup_client(config(), config()).await;
+    let mut pending = pin!(server.accept_uni());
+    assert!(is_pending(pending.as_mut()).await);
+    let mut send = client.open_uni(None).await.unwrap();
+    send.write_all(b"tail").await.unwrap();
+    send.finish().unwrap();
+    client.close(VarInt::from_u32(42), b"bye").await;
+    let peer = tokio::time::timeout(GUARD, server.closing()).await.unwrap();
+    assert!(closed_by_peer(&peer, 42));
+    let mut recv = pending.await.unwrap();
+    assert_eq!(&recv.read_chunk(4).await.unwrap().unwrap()[..], b"tail");
+    assert!(recv.read_chunk(4).await.unwrap().is_none());
+    assert!(matches!(server.accept_uni().await, Err(e) if e == peer));
+    tokio::time::timeout(GUARD, server.closed()).await.unwrap();
+    listener.close();
 }

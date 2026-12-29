@@ -901,6 +901,10 @@ impl SessionCore {
         if discard {
             self.clear_stream_datagrams(key);
         }
+        self.retire_stream(key);
+    }
+
+    pub(super) fn retire_stream(&mut self, key: StreamKey) {
         self.release_credit(key);
         let Some(mut s) = self.streams.remove(key) else {
             return;
@@ -935,6 +939,7 @@ impl SessionCore {
         }
         let local = s.local.then_some(s.dir);
         let peer_direction = (!s.local).then(|| di(s.dir));
+        let held = s.drain_wait.take();
         self.streams.recycle(s);
         if let Some(dir) = local {
             self.release_local_slot(dir);
@@ -945,6 +950,9 @@ impl SessionCore {
         self.settle_receive();
         if self.streams.memory_pressure() {
             self.reclaim_receive_space(false);
+        }
+        if held && self.draining_peer_close() {
+            self.complete_read();
         }
         self.check_shutdown_done(None);
     }
@@ -1031,7 +1039,9 @@ impl SessionCore {
             s.scheduler_fallbacks = fallbacks;
             s.scheduler_answers = applied;
         }
-        s.streams_active = self.streams.len() as u64;
+        if self.state != State::Closed {
+            s.streams_active = self.streams.len() as u64;
+        }
         s.smoothed_rtt = self.srtt;
         s.send_buffered = self.streams.send_flow().buffered;
         s.recv_buffered = self.streams.recv_flow().buffered;

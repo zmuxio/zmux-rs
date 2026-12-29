@@ -3010,6 +3010,9 @@ impl<D: Driver> Session<D> {
             &self.conn.inner,
             List::Accept(di(dir)),
             move |st: &mut State<D>| {
+                if st.core.draining_peer_close() {
+                    st.core.tick(st.now());
+                }
                 let r = st.core.accept(dir).transpose();
                 // The first accept may grant lazy stream credit.
                 st.after_command();
@@ -3130,7 +3133,13 @@ impl<D: Driver> Session<D> {
 
     /// Starts a graceful close (the core's `close`) without waiting.
     pub(crate) fn begin_close(&self, code: VarInt, reason: &[u8]) {
-        self.command(|st| st.core.close_bounded(code, reason, st.now()));
+        self.command(|st| {
+            st.core.close_bounded(code, reason, st.now());
+            // A flow-controlled flush may still be waiting for credit.
+            for d in 0..2 {
+                st.waiters.wake_list(List::Accept(d), &mut st.wakes);
+            }
+        });
     }
 
     /// Aborts (the core's `abort`); never waits.

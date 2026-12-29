@@ -564,6 +564,30 @@ fn round_robin_turns_are_whole_chunks_however_short_the_writes() {
 /// back keeps the claim it had, and a pipe that is full never builds up one
 /// it would redeem in a burst later.
 #[test]
+fn round_robin_shares_only_the_chunks_for_which_both_pipes_are_writable() {
+    let (mut a, k) = two_pipes(Scheduler::SpreadRoundRobin, Some(FAST), 1 << 20);
+    let chunk = a.config.scheduling.spread_chunk as u64;
+    let burst = |a: &mut SessionCore| {
+        let mut carried = [0; 2];
+        for _ in 0..512 {
+            let gate = a.gate().unwrap();
+            let pipe = a.round_robin_pick(k, &gate, 0).unwrap();
+            carried[usize::from(pipe == 2)] += chunk;
+            a.round_robin_sent(pipe, k, &gate, chunk);
+        }
+        carried
+    };
+    assert_eq!(burst(&mut a), [256 * chunk; 2]);
+
+    // Delay the carrier's completion of one write across a whole burst.
+    // Before and after, both pipes are writable and have equal weight.
+    a.out_mut(2).unwrap().batch_sent(0, chunk, 1, None, chunk);
+    assert_eq!(burst(&mut a), [512 * chunk, 0]);
+    a.out_mut(2).unwrap().written(0, chunk);
+    assert_eq!(burst(&mut a), [256 * chunk; 2]);
+}
+
+#[test]
 fn round_robin_keeps_the_current_value_of_a_pipe_that_is_not_writable() {
     let (mut a, k) = two_pipes(Scheduler::SpreadRoundRobin, Some(FAST), 1 << 20);
     let chunk = a.config.scheduling.spread_chunk as u64;

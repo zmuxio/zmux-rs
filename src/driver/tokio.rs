@@ -1579,7 +1579,12 @@ impl PipeIo {
             up.establish_receipts = down.establish_receipts;
             up.carrier_stats = down.carrier_stats.take().or(up.carrier_stats);
             up.unsent = down.unsent.take();
+            up.low_water = down.socket.is_none() && down.low_water;
             up.max_record = down.max_record;
+        } else if up.socket.is_some() {
+            // The pair cannot retune either socket. Keep the writer's
+            // unsent count and only a bound independent of the socket.
+            up.low_water = false;
         }
         up.reader = up.reader.take().or(down.reader.take());
         up.writer = up.writer.take().or(down.writer.take());
@@ -1629,7 +1634,6 @@ impl PipeIo {
         // of them.
         up.lanes = None;
         up.socket = None;
-        up.low_water = false;
         up.partial_reads |= down.partial_reads;
         up
     }
@@ -4753,6 +4757,11 @@ impl PipeTask {
         } else {
             None
         };
+        let calls = if io.low_water && io.socket.is_none() {
+            Calls::Bounded
+        } else {
+            Calls::NonBlocking
+        };
         let queries = PipeQueries {
             probe: io.socket.map(|s| Probe::new(s, lowat, now())),
             unsent: io.unsent.map(|q| UnsentQuery::new(q, now())),
@@ -4784,7 +4793,7 @@ impl PipeTask {
                 writer: io.writer,
                 _lease: io.attachment.clone(),
                 restart: None,
-                out: Outbound::new(io.framing, Calls::NonBlocking).with_workspace(workspace),
+                out: Outbound::new(io.framing, calls).with_workspace(workspace),
                 needs_flush: false,
                 blocked: false,
             })),
@@ -6155,6 +6164,9 @@ impl Session {
 
     /// Accepts the next bidirectional stream the peer opened, in
     /// identifier order. Cancel-safe.
+    /// During a peer close, queued streams remain available until the read
+    /// drain expires. Each acceptance counts as progress. A local close or
+    /// abort discards pending streams.
     ///
     /// # Errors
     ///
@@ -6165,6 +6177,9 @@ impl Session {
     }
 
     /// Accepts the next unidirectional stream the peer opened. Cancel-safe.
+    /// During a peer close, queued streams remain available until the read
+    /// drain expires. Each acceptance counts as progress. A local close or
+    /// abort discards pending streams.
     ///
     /// # Errors
     ///
@@ -7273,6 +7288,30 @@ mod tests {
         assert_eq!(old.snapshot().used, 0);
     }
 
+    #[tokio::test]
+    async fn pairing_a_tcp_writer_drops_the_socket_watermark() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        for reverse in [true, false] {
+            let stream = tokio::net::TcpStream::connect(listener.local_addr().unwrap())
+                .await
+                .unwrap();
+            let (_peer, _) = listener.accept().await.unwrap();
+            let mut tx = PipeIo::from_tcp(stream);
+            let mut rx = PipeIo::new(tokio::io::empty());
+            tx.reader = None;
+            rx.writer = None;
+            let counted = tx.unsent.is_some();
+            let pair = if reverse {
+                PipeIo::paired(tx, rx)
+            } else {
+                PipeIo::paired(rx, tx)
+            };
+            assert!(pair.socket.is_none());
+            assert!(!pair.low_water);
+            assert_eq!(pair.unsent.is_some(), counted);
+        }
+    }
+
     #[test]
     fn a_pair_keeps_the_writing_halfs_fields() {
         let half = |overhead: u16, max: usize, read: bool| {
@@ -7295,8 +7334,9 @@ mod tests {
         // A listener's uplink is the half it reads.
         let p = PipeIo::paired(
             half(9, 12000, true).with_variant("up"),
-            half(5, 9000, false),
+            half(5, 9000, false).with_low_water(),
         );
+        assert!(p.low_water);
         assert_eq!((p.write_overhead, p.max_record), (5, Some(9000)));
         assert_eq!(p.variant().map(|v| &**v), Some("up"));
         // A joiner's uplink is the half it writes.

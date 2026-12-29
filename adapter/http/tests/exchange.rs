@@ -690,9 +690,8 @@ fn a_stalled_body_fails_at_its_watchdog() {
     support::run(1, 1, std::future::pending::<()>);
 }
 
-/// A pipe built on an exchange carrier reports its backlog, which declares
-/// the unsent-count capability: the pipe is backlog-bound (the core bounds
-/// it at the low-water mark and the limiter does not pace it).
+/// A pipe built on an exchange carrier bounds its own queue and still
+/// reports the backlog for path selection.
 #[test]
 fn an_exchange_pipe_reports_its_backlog() {
     run(60, || async {

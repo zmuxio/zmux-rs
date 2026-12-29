@@ -10,7 +10,7 @@ use crate::util::{f64_of, u64_sat};
 
 /// The span of the RTT minima: the credit-loop minimum and each pipe's
 /// `min_rtt`.
-pub(super) const LOOP_SPAN: Duration = Duration::from_secs(300);
+pub const LOOP_SPAN: Duration = Duration::from_secs(300);
 
 /// A windowed minimum (`MAX` false) or maximum (`MAX` true) over a span
 /// given with each sample: the best sample, and the best ones of later

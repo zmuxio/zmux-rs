@@ -910,3 +910,23 @@ fn slow_lane_delivers_every_batch_before_close() {
     assert!(p.shut[0].is_some());
     assert_eq!(got, data);
 }
+
+#[test]
+fn cut_lane_zero_handoff() {
+    let mut cfg = three_lane_config();
+    cfg.test_hooks().linger_timeout = Some(Duration::from_secs(2));
+    let mut pair = LanePair::new(cfg.clone(), cfg);
+    spread_run(&mut pair, 6, 256 * 1024);
+    pair.run(Duration::from_millis(200));
+    let what = "Rust lanes step=close pipe=0 outbound block";
+    assert_eq!(pair.a.pipe_info(P0).unwrap().lanes_out, 4, "{what}");
+    pair.a.abort(zmux::VarInt::from_u32(42), b"", pair.now);
+    let due = pair.now + Duration::from_secs(1);
+    pair.a
+        .handle_timeout(due.checked_sub(Duration::from_nanos(1)).unwrap());
+    assert_eq!(pair.a.state(), State::Closing, "{what}");
+    assert!(!pair.a.close_handed_off(), "{what}");
+    pair.a.handle_timeout(due);
+    assert_eq!(pair.a.state(), State::Closed, "{what}");
+    assert!(pair.a.poll_timeout().is_none(), "{what}");
+}

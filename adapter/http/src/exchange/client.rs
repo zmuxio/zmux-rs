@@ -157,6 +157,34 @@ pub fn dial_exchange_split(
     down: ExchangeEndpoint,
     options: &ExchangeOptions,
 ) -> io::Result<PipeIo> {
+    let driver = exchange_driver(up, down, options)?;
+    let shared = driver.halves.clone();
+    let abort = shared.clone();
+    let backlog = shared.clone();
+    let mut io = PipeIo::from_halves(
+        Reader(shared.clone()),
+        Writer(shared, options.up_piece_size()),
+    )
+    .with_abort(move || {
+        abort.lock().aborted = true;
+        abort.driver.notify_one();
+    })
+    .with_low_water()
+    .with_unsent(move || Some(backlog.lock().unsent()))
+    .with_carrier(zmux::CarrierKind::Exchange);
+    let worker = io.worker_guard();
+    tokio::spawn(async move {
+        let _worker = worker;
+        driver.run().await;
+    });
+    Ok(io)
+}
+
+fn exchange_driver(
+    up: ExchangeEndpoint,
+    down: ExchangeEndpoint,
+    options: &ExchangeOptions,
+) -> io::Result<Driver> {
     if options
         .credential
         .as_ref()
@@ -200,13 +228,14 @@ pub fn dial_exchange_split(
         options: o.clone(),
     });
     let shared = Arc::new(Halves::default());
-    let driver = Driver {
-        halves: shared.clone(),
+    Ok(Driver {
+        halves: shared,
         ctx,
         up_http,
         down_http,
         tasks: JoinSet::new(),
         up_next: 0,
+        seal_at: None,
         up: BTreeMap::new(),
         up_fin_sent: false,
         up_limit: o.up_requests.max(1),
@@ -215,22 +244,7 @@ pub fn dial_exchange_split(
         down_fin: None,
         down: HashMap::new(),
         down_limit: o.down_requests.max(1),
-    };
-    let abort = shared.clone();
-    let backlog = shared.clone();
-    let mut io = PipeIo::from_halves(Reader(shared.clone()), Writer(shared, o.up_piece_size()))
-        .with_abort(move || {
-            abort.lock().aborted = true;
-            abort.driver.notify_one();
-        })
-        .with_unsent(move || Some(backlog.lock().unsent()))
-        .with_carrier(zmux::CarrierKind::Exchange);
-    let worker = io.worker_guard();
-    tokio::spawn(async move {
-        let _worker = worker;
-        driver.run().await;
-    });
-    Ok(io)
+    })
 }
 
 // ---- the halves ------------------------------------------------------------------------
@@ -251,6 +265,10 @@ struct Halves {
 struct HalfState {
     /// Uplink bytes zmux wrote that no piece holds yet.
     up: BytesMut,
+    up_since: Option<Instant>,
+    sizing: super::sizing::Sizing,
+    open_limit: usize,
+    slots_full: bool,
     /// zmux shut the uplink down.
     up_closed: bool,
     writer: Option<Waker>,
@@ -364,12 +382,19 @@ impl AsyncWrite for Writer {
         if buf.is_empty() {
             return Poll::Ready(Ok(0));
         }
-        let room = self.1.saturating_sub(st.up.len());
-        if room == 0 {
+        if st.up.is_empty() {
+            st.open_limit = st.sizing.size(self.1, Instant::now().into_std());
+        }
+        st.sizing.largest_write = st.sizing.largest_write.max(buf.len());
+        let room = st.open_limit - st.up.len();
+        if room == 0 || st.slots_full {
             st.writer = Some(cx.waker().clone());
             return Poll::Pending;
         }
         let n = room.min(buf.len());
+        if st.up.is_empty() {
+            st.up_since = Some(Instant::now());
+        }
         st.up.extend_from_slice(&buf[..n]);
         drop(st);
         self.0.driver.notify_one();
@@ -721,6 +746,7 @@ struct Driver {
     tasks: JoinSet<(Kind, u64, Outcome)>,
     /// The next uplink number.
     up_next: u64,
+    seal_at: Option<Instant>,
     /// UP requests not yet processed.
     up: BTreeMap<u64, UpPiece>,
     up_fin_sent: bool,
@@ -742,7 +768,9 @@ impl Driver {
             if let Some(end) = self.pump() {
                 break end;
             }
+            let due = self.seal_at;
             tokio::select! {
+                () = async { if let Some(at) = due { tokio::time::sleep_until(at).await; } }, if due.is_some() => {}
                 () = self.halves.driver.notified() => {}
                 Some(done) = self.tasks.join_next() => {
                     let end = match done {
@@ -848,17 +876,29 @@ impl Driver {
             }
             let mut piece = None;
             let mut fin = false;
+            self.seal_at = None;
             if !self.up_fin_sent && self.up.len() < self.up_limit {
-                if !st.up.is_empty() {
-                    let n = st.up.len().min(o.up_piece_size());
-                    piece = Some(st.up.split_to(n).freeze());
-                    fin = st.up_closed && st.up.is_empty();
-                } else if st.up_closed {
-                    piece = Some(Bytes::new());
-                    fin = true;
+                let due = st.up_since.and_then(|at| at.checked_add(o.coalesce));
+                if st.up_closed
+                    || !st.up.is_empty()
+                        && (st.up.len() == st.open_limit || self.up_limit > 1 && self.up.is_empty())
+                    || due.is_some_and(|at| at <= Instant::now())
+                {
+                    piece = Some(st.up.split().freeze());
+                    st.up_since = None;
+                    fin = st.up_closed;
+                } else {
+                    self.seal_at = due;
                 }
             }
-            let writer = piece.as_ref().and_then(|_| st.writer.take());
+            // A full slot set stops the writer before the next piece.
+            // Return credit directly on the response, without a polling tick.
+            st.slots_full = self.up.len() + usize::from(piece.is_some()) >= self.up_limit;
+            let writer = if st.slots_full {
+                None
+            } else {
+                st.writer.take()
+            };
             let room = st.reader_gone || st.down.len() < o.down_requests.max(1);
             let r = (piece, fin, st.reader_gone, room);
             drop(st);
@@ -936,7 +976,17 @@ impl Driver {
         match kind {
             Kind::Close => {}
             Kind::Up => {
-                if self.up.remove(&seq).is_some() {
+                if let Some(piece) = self.up.remove(&seq) {
+                    let o = &self.ctx.options;
+                    if piece.req.attempts == 0 {
+                        self.halves.lock().sizing.delivered(
+                            piece.data.len(),
+                            self.up_limit,
+                            o.up_piece_size(),
+                            piece.req.since.into_std(),
+                            Instant::now().into_std(),
+                        );
+                    }
                     self.up_limit = (self.up_limit + 1).min(self.ctx.options.up_requests.max(1));
                     self.halves.driver.notify_one();
                 }
@@ -1080,6 +1130,42 @@ impl Driver {
 mod tests {
     use super::*;
     use std::task::Waker;
+
+    #[tokio::test(start_paused = true)]
+    async fn uplink_coalesces_until_full_or_due() {
+        use tokio::io::AsyncWriteExt;
+        let o = ExchangeOptions::new().with_psk(vec![7; 32]);
+        let mut d = exchange_driver(
+            ExchangeEndpoint::tcp("localhost:1"),
+            ExchangeEndpoint::tcp("localhost:1"),
+            &o,
+        )
+        .unwrap();
+        let mut w = Writer(d.halves.clone(), o.up_piece_size());
+        w.write_all(&vec![1; 32768]).await.unwrap();
+        d.pump();
+        assert_eq!(d.up[&0].data.len(), 32768);
+        w.write_all(&vec![2; o.up_piece_size()]).await.unwrap();
+        d.pump();
+        assert_eq!(d.up[&1].data.len(), o.up_piece_size());
+        d.up.remove(&0);
+        d.pump();
+        w.write_all(&[3; 3]).await.unwrap();
+        d.pump();
+        assert_eq!(d.up.len(), 1);
+        tokio::time::advance(o.coalesce).await;
+        d.pump();
+        assert_eq!(d.up[&2].data.len(), 3);
+        let mut cx = Context::from_waker(Waker::noop());
+        assert!(Pin::new(&mut w).poll_write(&mut cx, &[4]).is_pending());
+        assert_eq!(d.halves.lock().unsent(), 0);
+        d.up.remove(&1);
+        d.pump();
+        assert!(matches!(
+            Pin::new(&mut w).poll_write(&mut cx, &[4]),
+            Poll::Ready(Ok(1))
+        ));
+    }
 
     /// The count follows the bytes zmux wrote that no piece took: it grows
     /// with each write, falls when the driver cuts a piece from them (the

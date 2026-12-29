@@ -2180,3 +2180,86 @@ fn check_recovery(limit: usize, exclude: bool) {
     assert_eq!(n.ends[A].stats().retained, 0);
     assert_eq!(n.ends[A].stats().bytes_reinjected, 0);
 }
+
+#[test]
+fn cut_path_timers() {
+    let tick = Duration::from_nanos(1);
+    let sec = Duration::from_secs;
+    for mode in ["last", "spare", "remove", "silence"] {
+        let what = format!("Rust multi step={mode} pipe=0 outbound one-way");
+        let mut n = net(Scheduler::Affinity, false);
+        let mut l = n.ends[A].config().scheduling.liveness;
+        l.suspect_floor = sec(if mode == "remove" { 10 } else { 1 });
+        l.dead_timeout = zmux::DeadTimeout::After(sec(20));
+        l.probe_interval = None;
+        l.keep_alive_period = None;
+        n.ends[A].set_liveness(&l).unwrap();
+        let start = n.now;
+        let at = |n: &mut Net, delay: Duration| {
+            n.now = start + delay;
+            n.ends[A].handle_timeout(n.now);
+        };
+        if mode == "silence" {
+            let id = n
+                .add_pipe_directed(true, false, &PipeOptions::default())
+                .unwrap();
+            n.pump(10);
+            n.add_pipe_directed(false, true, &PipeOptions::default())
+                .unwrap();
+            n.pump(10);
+            n.fail(0);
+            let what = format!("Rust multi step=silence pipe={id} inbound one-way");
+            at(&mut n, sec(20).checked_sub(tick).unwrap());
+            assert!(n.ends[A].error().is_none(), "{what}");
+            at(&mut n, sec(20));
+            assert!(
+                matches!(
+                    n.ends[A].error(),
+                    Some(zmux::SessionError::PipesLost { .. })
+                ),
+                "{what} {:?}",
+                n.ends[A].error()
+            );
+            continue;
+        }
+        let state = |n: &Net| match n.ends[A].pipe_state(PipeId::new(0), PipeHalf::Outbound) {
+            Some(DirectionState::Outbound(s)) => Some(s),
+            _ => None,
+        };
+        if mode == "remove" {
+            n.add_pipe(&PipeOptions::default()).unwrap();
+            n.pump(10);
+            n.ends[A].remove_pipe(PipeId::new(0), true, n.now).unwrap();
+            at(&mut n, sec(10).checked_sub(tick).unwrap());
+            assert_eq!(state(&n), Some(OutboundState::Draining), "{what}");
+            at(&mut n, sec(10));
+            assert!(failed(state(&n)), "{what}");
+            continue;
+        }
+        n.links.get_mut(&0).unwrap().flows[A].blackhole = true;
+        n.open_and_write(100, true);
+        n.pump(2);
+        if mode == "spare" {
+            n.add_pipe(&PipeOptions::default()).unwrap();
+            n.pump(10);
+        }
+        at(&mut n, sec(1).checked_sub(tick).unwrap());
+        assert_eq!(state(&n), Some(OutboundState::Active), "{what}");
+        assert!(n.s.recv.is_empty(), "{what}");
+        at(&mut n, sec(1));
+        assert_eq!(state(&n), Some(OutboundState::Suspect), "{what}");
+        let end = if mode == "spare" {
+            n.pump(10);
+            assert_eq!(n.s.recv, n.s.sent, "{what}");
+            assert_eq!(n.s.received_fin, n.s.fin, "{what}");
+            sec(2)
+        } else {
+            sec(20)
+        };
+        at(&mut n, end.checked_sub(tick).unwrap());
+        assert_eq!(state(&n), Some(OutboundState::Suspect), "{what}");
+        at(&mut n, end);
+        assert!(failed(state(&n)), "{what} {:?}", state(&n));
+        assert_eq!(n.ends[A].error().is_none(), mode == "spare", "{what}");
+    }
+}

@@ -1232,12 +1232,19 @@ async fn a_member_suspect_at_the_binding_is_observed() {
             }
         }
     });
-    let options = PipeOptions::new().with_liveness(PipeLiveness {
+    // Neither end may give the stalled pipe up: the first probe of either can come first.
+    let liveness = PipeLiveness {
         dead_timeout: Inherit::Set(DeadTimeout::Off),
         ..PipeLiveness::default()
-    });
+    };
+    let options = PipeOptions::new().with_liveness(liveness);
     let near = PipeIo::new(near).with_carrier(CarrierKind::Streaming);
     let pipe = net.client.add_pipe(near, options).await.unwrap().id();
+    let update = PipeUpdate {
+        liveness: Change::Set(liveness),
+        ..PipeUpdate::default()
+    };
+    net.server.pipe(pipe).unwrap().update(&update).unwrap();
 
     let cache = CarrierCache::default();
     let mut options = ControllerOptions::new("suspect", net.candidates());

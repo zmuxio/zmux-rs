@@ -57,6 +57,10 @@ pub(crate) enum Calls {
     /// Non-blocking calls that may take part of a batch.
     #[cfg(feature = "tokio")]
     NonBlocking,
+    /// An adapter bounds its own queue. Limit each scheduling turn, not
+    /// the unit the adapter assembles over several turns.
+    #[cfg(feature = "tokio")]
+    Bounded,
     /// Blocking calls on a writer thread: a call's bytes are handed on
     /// when it returns.
     Blocking,
@@ -466,6 +470,14 @@ impl Outbound {
         let batch = match self.calls {
             #[cfg(feature = "tokio")]
             Calls::NonBlocking => core.batch_limit(id.pipe, DEFAULT_BATCH, input),
+            #[cfg(feature = "tokio")]
+            Calls::Bounded => {
+                // One batch across the slots and one outstanding turn
+                // share the mark.
+                let mark =
+                    usize::try_from(core.notsent_lowat(id.pipe) / 2).unwrap_or(DEFAULT_BATCH);
+                core.batch_limit(id.pipe, DEFAULT_BATCH.min(mark), input)
+            }
             Calls::Blocking => DEFAULT_BATCH,
         };
         let batch = self.fund_batch(core, batch);

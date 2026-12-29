@@ -204,12 +204,29 @@ impl SessionCore {
     }
 
     /// The next peer stream of a type, in identifier order, or `None` when
-    /// none is ready (wait for [`CoreEvent::StreamOpened`]).
+    /// none is ready (wait for [`CoreEvent::StreamOpened`]). During a peer
+    /// close, queued offers precede the session error until the read drain ends.
     pub fn accept(&mut self, dir: Dir) -> Result<Option<StreamKey>, SessionError> {
+        let d = di(dir);
+        if self.draining_peer_close()
+            && let Some(key) = self.streams.accept(d)
+        {
+            if let Some(w) = self.close.as_mut().and_then(|c| c.reads.as_mut()) {
+                w.advance(self.now);
+            }
+            self.update_read_drain(key);
+            return Ok(Some(key));
+        }
         if let Some(e) = self.lost() {
             return Err(e);
         }
-        let d = di(dir);
+        if let Some(f) = &self.close_flush {
+            return Err(SessionError::ApplicationClosed {
+                code: f.code,
+                reason: f.reason.clone(),
+                remote: false,
+            });
+        }
         if self.streams.remote_dir(d).staged() {
             let grant = !self.goaway_announced();
             self.streams.unstage(d, grant);
@@ -1990,17 +2007,17 @@ impl SessionCore {
         ready: Result<Readable, StreamError>,
         take: impl FnOnce(&mut ReceiveQueue, &mut ReceiveStore, usize) -> (usize, T),
     ) -> Result<Option<(usize, bool, T)>, StreamError> {
-        let counted = self.draining_peer_close() && self.holds_unread(key);
+        let counted =
+            self.draining_peer_close() && self.streams.get(key).is_some_and(|s| s.drain_wait.get());
         let r = self.read_inner(key, max, ready, take);
-        if counted
-            && (matches!(&r, Ok(Some((1.., _, _)))) || !self.holds_unread(key))
-            && let Some(w) = self.close.as_mut().and_then(|c| c.reads.as_mut())
-        {
-            w.advance(self.now);
-        }
-        if counted && !self.holds_unread(key) {
-            // The last unread data or end after the peer's close may hold CLOSED.
-            self.unread_drained();
+        if counted {
+            if (matches!(&r, Ok(Some((1.., _, _))))
+                || self.streams.get(key).is_none_or(|s| !s.holds_unread()))
+                && let Some(w) = self.close.as_mut().and_then(|c| c.reads.as_mut())
+            {
+                w.advance(self.now);
+            }
+            self.update_read_drain(key);
         }
         r
     }
@@ -2097,10 +2114,9 @@ impl SessionCore {
     /// or rejection). Data still buffered is discarded and counts as
     /// consumed.
     pub(super) fn local_stop(&mut self, key: StreamKey, code: u64) {
-        let counted = self.draining_peer_close() && self.holds_unread(key);
         self.stop_recv_part(key, code);
-        if counted {
-            self.unread_drained();
+        if self.draining_peer_close() {
+            self.update_read_drain(key);
         } else if self.state == super::State::Closing {
             self.maybe_closed(self.now);
         }

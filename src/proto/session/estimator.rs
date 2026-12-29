@@ -94,8 +94,10 @@ fn pto(srtt: Duration, rttvar: Duration, peer_max_ack_delay: Duration) -> Durati
 
 /// The initial delivery rate, 1 MB/s.
 pub(crate) const INITIAL_RATE: u64 = 1_000_000;
-pub(super) const RATE_WINDOW: Duration = Duration::from_secs(10);
-const RATE_ROUNDS: usize = 10;
+/// Maximum age of a delivery sample.
+pub const RATE_WINDOW: Duration = Duration::from_secs(10);
+/// Number of completed rounds retained alongside the current round.
+pub const RATE_ROUNDS: usize = 10;
 /// The first bottleneck samples come from a window that still grows: a rate
 /// is known once it has been measured for this many smoothed RTTs.
 const SETTLE_ROUNDS: u32 = 4;

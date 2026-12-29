@@ -441,8 +441,10 @@ fn stream_events_map_to_pipe_events() {
             // The server reads nothing more, so only the STOP_SENDING can
             // end the client's pipe.
             let (x, _y, recv, mute) = single_muted(&oc, &os).await;
-            // The client's early output (its first RTT probe) is out.
-            tokio::time::sleep(Duration::from_millis(200)).await;
+            // Wait for a full round trip before muting the reader.
+            watchdog(10, "initial probe", x.observation().ping())
+                .await
+                .unwrap();
             mute.store(true, Ordering::SeqCst);
             recv.with(|r| r.stop(code)).unwrap();
             let e = watchdog(2, "closed without a write", x.closing()).await;
@@ -658,7 +660,7 @@ fn the_listener_refuses_a_join_over_a_stream_of_its_own_session() {
 /// limits apply to them.
 #[test]
 fn streams_of_a_connection_without_our_pipes_are_held_to_the_pending_limits() {
-    multi_thread(async {
+    common::paused(async {
         let base = snapshot();
         {
             let (oc, os) = outer(Config::default(), Config::default()).await;
@@ -713,7 +715,7 @@ fn streams_of_a_connection_without_our_pipes_are_held_to_the_pending_limits() {
 /// takes one then, refused when its source has its share.
 #[test]
 fn a_connection_with_our_pipe_exempts_one_waiting_stream_per_pipe() {
-    multi_thread(async {
+    common::paused(async {
         let base = snapshot();
         {
             let (oc, os) = outer(Config::default(), Config::default()).await;
@@ -724,29 +726,25 @@ fn a_connection_with_our_pipe_exempts_one_waiting_stream_per_pipe() {
             let listener =
                 Listener::new(Config::default(), limits).expect("valid listener configuration");
             let handle = |send, recv| {
-                let l = listener.clone();
-                tokio::spawn(async move {
-                    l.handle_pipe(zmux::stream_pipe(send, recv), PipeHint::default())
-                        .await
-                })
+                listener.handle_pipe(zmux::stream_pipe(send, recv), PipeHint::default())
             };
             // A stream that never completes its first record.
-            let waiting = || async {
+            let waiting = async |hold: bool| {
                 let (mut send, recv) = oc.open_bi(None).await.unwrap();
                 send.write_all(&[0x40]).await.unwrap();
                 let (s, r) = watchdog(10, "accept", os.accept_bi()).await.unwrap();
-                ((send, recv), handle(s, r))
+                let mut setup = Box::pin(handle(s, r));
+                if hold {
+                    assert!(poll_once(setup.as_mut()).is_none());
+                }
+                ((send, recv), tokio::spawn(setup))
             };
-            let settle_ms = || tokio::time::sleep(Duration::from_millis(50));
-            // The pipe's one exempt stream, then the source's two slots.
-            let (b, b_handled) = waiting().await;
-            settle_ms().await;
-            let (c, c_handled) = waiting().await;
-            settle_ms().await;
-            let (c2, c2_handled) = waiting().await;
-            settle_ms().await;
+            // Poll each holder into its incomplete first read before offering the next.
+            let (b, b_handled) = waiting(true).await;
+            let (c, c_handled) = waiting(true).await;
+            let (c2, c2_handled) = waiting(true).await;
             // Neither left: refused.
-            let (d, d_handled) = waiting().await;
+            let (d, d_handled) = waiting(false).await;
             let r = watchdog(10, "the third refused", d_handled).await.unwrap();
             assert_eq!(r.err(), Some(zmux::HandleError::Refused));
             // The exempt stream goes: the next one is exempt until its
@@ -764,7 +762,7 @@ fn a_connection_with_our_pipe_exempts_one_waiting_stream_per_pipe() {
                 .await;
             });
             let (s, r) = watchdog(10, "accept", os.accept_bi()).await.unwrap();
-            let r = watchdog(10, "the new session refused", handle(s, r))
+            let r = watchdog(10, "the new session refused", tokio::spawn(handle(s, r)))
                 .await
                 .unwrap();
             assert_eq!(r.err(), Some(zmux::HandleError::Refused));
@@ -787,7 +785,7 @@ fn a_connection_with_our_pipe_exempts_one_waiting_stream_per_pipe() {
 /// the slot goes on.
 #[test]
 fn a_carrier_beyond_the_global_bound_is_closed_at_once() {
-    multi_thread(async {
+    common::paused(async {
         let base = snapshot();
         {
             let (oc, os) = outer(Config::default(), Config::default()).await;
@@ -803,12 +801,13 @@ fn a_carrier_beyond_the_global_bound_is_closed_at_once() {
                 send.write_all(&[0x40]).await.unwrap();
                 held.push((send, recv));
                 let (send, recv) = watchdog(10, "accept", os.accept_bi()).await.unwrap();
-                let l = listener.clone();
-                handled.push(tokio::spawn(async move {
-                    l.handle_pipe(zmux::stream_pipe(send, recv), PipeHint::default())
-                        .await
-                }));
-                tokio::time::sleep(Duration::from_millis(50)).await;
+                let mut setup = Box::pin(
+                    listener.handle_pipe(zmux::stream_pipe(send, recv), PipeHint::default()),
+                );
+                if handled.is_empty() {
+                    assert!(poll_once(setup.as_mut()).is_none());
+                }
+                handled.push(tokio::spawn(setup));
             }
             let second = handled.pop().unwrap();
             let r = watchdog(10, "the new one closed", second).await.unwrap();
@@ -867,7 +866,9 @@ fn an_unused_carrier_is_aborted_when_dropped() {
         // Dropped before the nested session wrote anything: the abort of a
         // stream that sent nothing is invisible, it never opened.
         drop(pipe);
-        tokio::time::sleep(Duration::from_millis(50)).await;
+        watchdog(10, "after drop", oc.observation().ping())
+            .await
+            .unwrap();
         assert_eq!(os.stats().streams_opened_remote, 0);
         oc.close(VarInt::ZERO, b"").await;
     });

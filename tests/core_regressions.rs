@@ -1282,3 +1282,143 @@ fn read_progress_survives_carrier_linger() {
     }
     assert_eq!(p.a.state(), State::Closed);
 }
+
+fn queued_before_close() -> Pair {
+    let mut cfg = Config::default();
+    cfg.timeouts.max_idle_timeout = Some(Duration::from_secs(3));
+    let mut p = Pair::new(Config::default(), cfg);
+    for n in 1..=3 {
+        let k = p.a.open(Dir::Bidi).unwrap();
+        p.a.write(k, &[n]).unwrap();
+        p.a.finish(k).unwrap();
+        p.pump();
+    }
+    let k = p.a.open(Dir::Uni).unwrap();
+    p.a.write(k, b"discard").unwrap();
+    p.pump();
+    p.a.reset(k, VarInt::from_u32(9)).unwrap();
+    p.pump();
+    p.a.close(VarInt::from_u32(42), b"bye", p.now);
+    p.pump();
+    p.b.pipe_ended(P0, zmux::__private::session::PipeEnd::Eof, p.now);
+    p
+}
+
+#[test]
+fn queued_close_delivers_streams_and_ends() {
+    let mut p = queued_before_close();
+    let err = p.b.error().unwrap().clone();
+    assert!(p.b.open(Dir::Uni).is_err());
+    for n in 1..=3 {
+        let k = p.b.accept(Dir::Bidi).unwrap().unwrap();
+        assert!(matches!(p.b.write(k, b"x"), Err(zmux::StreamError::SessionLost(e)) if e == err));
+        let mut buf = [0];
+        assert_eq!(p.b.read(k, &mut buf).unwrap(), Some((1, true)));
+        assert_eq!(buf, [n]);
+    }
+    assert_eq!(p.b.accept(Dir::Bidi), Err(err.clone()));
+    let k = p.b.accept(Dir::Uni).unwrap().unwrap();
+    assert!(matches!(
+        p.b.read(k, &mut [0]),
+        Err(zmux::StreamError::Reset { .. })
+    ));
+    assert_eq!(p.b.accept(Dir::Uni), Err(err));
+    assert_eq!(p.b.state(), State::Closed);
+}
+
+#[test]
+fn queued_close_deadlines_and_local_release() {
+    for mode in 0..4 {
+        let mut p = queued_before_close();
+        assert_eq!(p.b.state(), State::Closing);
+        assert_eq!(p.b.stats().recv_buffered, 3);
+        assert_eq!(p.b.stats().streams_active, 4);
+        let start = p.now;
+        match mode {
+            0 => {
+                let end = start + Duration::from_secs(2);
+                p.b.handle_timeout(end.checked_sub(Duration::from_nanos(1)).unwrap());
+                assert_eq!(p.b.state(), State::Closing);
+                assert_eq!(p.b.stats().streams_active, 4);
+                p.b.handle_timeout(end);
+            }
+            1 => {
+                for ms in [1500, 2500] {
+                    p.b.handle_timeout(start + Duration::from_millis(ms));
+                    p.b.accept(Dir::Bidi).unwrap().unwrap();
+                }
+                let end = start + Duration::from_secs(3);
+                p.b.handle_timeout(end.checked_sub(Duration::from_nanos(1)).unwrap());
+                assert_eq!(p.b.state(), State::Closing);
+                assert!(p.b.stats().streams_active > 0);
+                p.b.handle_timeout(end);
+            }
+            2 => p.b.close(VarInt::ZERO, b"", start),
+            _ => p.b.abort(VarInt::ZERO, b"", start),
+        }
+        assert_eq!(p.b.state(), State::Closed);
+        assert!(p.b.accept(Dir::Bidi).is_err());
+        assert_eq!(p.b.stats().recv_buffered, 0);
+        assert_eq!(p.b.stats().streams_active, 0);
+    }
+}
+
+#[test]
+fn local_abort_abandons_offers_but_preserves_an_accepted_read() {
+    let mut p = queued_before_close();
+    let k = p.b.accept(Dir::Bidi).unwrap().unwrap();
+    p.b.abort(VarInt::ZERO, b"", p.now);
+    assert!(p.b.accept(Dir::Bidi).is_err());
+    assert!(p.b.accept(Dir::Uni).is_err());
+    assert_eq!(p.b.stats().recv_buffered, 1);
+    assert_eq!(p.b.read(k, &mut [0]).unwrap(), Some((1, true)));
+    assert_eq!(p.b.state(), State::Closed);
+}
+
+#[test]
+fn stopping_a_queued_stream_does_not_consume_its_offer() {
+    let mut p = queued_before_close();
+    let key = p.b.stream_key(0).unwrap();
+    for _ in 0..4 {
+        assert!(p.b.stop(key, VarInt::ZERO).is_err());
+        assert_eq!(p.b.state(), State::Closing);
+    }
+    assert_eq!(p.b.accept(Dir::Bidi).unwrap(), Some(key));
+    p.b.release(key);
+    assert_eq!(p.b.stats().recv_buffered, 2);
+    for n in 2..=3 {
+        let next = p.b.accept(Dir::Bidi).unwrap().unwrap();
+        let mut buf = [0];
+        assert_eq!(p.b.read(next, &mut buf).unwrap(), Some((1, true)));
+        assert_eq!(buf, [n]);
+    }
+    assert_eq!(p.b.state(), State::Closing);
+    p.b.abort(VarInt::ZERO, b"", p.now);
+    assert_eq!(p.b.state(), State::Closed);
+}
+
+#[test]
+fn releasing_a_queued_stream_then_closing_counts_it_once() {
+    let mut p = queued_before_close();
+    let key = p.b.stream_key(0).unwrap();
+    p.b.release_recv(key);
+    p.b.release_recv(key);
+    p.b.abort(VarInt::ZERO, b"", p.now);
+    assert_eq!(p.b.state(), State::Closed);
+    assert_eq!(p.b.stats().recv_buffered, 0);
+}
+
+#[test]
+fn retiring_a_queued_reset_releases_its_hold_only_once() {
+    let mut p = queued_before_close();
+    let key = p.b.stream_key(2).unwrap();
+    p.b.release(key);
+    p.b.release(key);
+    assert!(p.b.stream_key(2).is_none());
+    assert!(p.b.accept(Dir::Uni).is_err());
+    for _ in 0..3 {
+        let next = p.b.accept(Dir::Bidi).unwrap().unwrap();
+        assert_eq!(p.b.read(next, &mut [0]).unwrap(), Some((1, true)));
+    }
+    assert_eq!(p.b.state(), State::Closed);
+}

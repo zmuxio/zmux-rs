@@ -83,9 +83,10 @@ fn quic_config(exporter: bool) -> Config {
             end_to_end: true,
             ..Default::default()
         };
-        c.security.allow_record_mode = Some(zmux::__private::session::AllowRecordMode::new(
-            |_, _, _| true,
-        ));
+        c.security.allow_record_mode =
+            Some(zmux::__private::session::AllowRecordMode::new(|_, _, _| {
+                true
+            }));
     }
     c
 }
@@ -302,9 +303,10 @@ fn tls_config() -> Config {
         end_to_end: true,
         ..Default::default()
     };
-    c.security.allow_record_mode = Some(zmux::__private::session::AllowRecordMode::new(
-        |_, _, _| true,
-    ));
+    c.security.allow_record_mode =
+        Some(zmux::__private::session::AllowRecordMode::new(|_, _, _| {
+            true
+        }));
     c
 }
 
@@ -826,6 +828,15 @@ async fn bidi(session: Session, mut send: SendStream, mut recv: RecvStream) {
                 let _ = s2.finish();
                 let _ = s2.stopped().await;
             }
+        }
+        "await-unheld" => {
+            // The release and this request can cross on different pipes.
+            while session.observation().pipe_stats().iter().any(|p| p.held) {
+                if session.next_event().await.is_none() {
+                    return;
+                }
+            }
+            reply(&mut send, "unheld").await;
         }
         "schedule" => {
             assert_eq!(arg, "round-robin", "unknown scheduler");

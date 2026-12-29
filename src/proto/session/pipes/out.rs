@@ -1238,6 +1238,11 @@ impl OutPipe {
                 .is_some_and(OutLanes::reliable_pending)
     }
 
+    /// Lane zero handed the complete close to the carrier.
+    pub(crate) fn close_accepted(&self) -> bool {
+        self.close_sent && self.writing == 0 && !self.out_closed
+    }
+
     /// The batch with `CONNECTION_CLOSE` was written, with the shutdown.
     pub(crate) fn close_written(&mut self) {
         self.close_sent = true;

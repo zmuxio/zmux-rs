@@ -318,9 +318,14 @@ async fn empty_messages_count_in_pipe_positions() {
     }
     .await
     .unwrap();
-    let e = tokio::time::timeout(Duration::from_secs(60), client.closing())
-        .await
-        .expect("closed");
+    let e = tokio::time::timeout(Duration::from_secs(60), async {
+        // Supply the record behind the empty messages without waiting for keep-alive.
+        // The invalid acknowledgement can end the session before the ping returns.
+        let _ = client.observation().ping().await;
+        client.closing().await
+    })
+    .await
+    .expect("closed");
     assert!(
         matches!(
             &e,

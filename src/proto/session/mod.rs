@@ -68,6 +68,8 @@ mod estimator;
 pub(crate) use estimator::INITIAL_RTT;
 mod event;
 mod filter;
+pub use estimator::{RATE_ROUNDS, RATE_WINDOW};
+pub use filter::LOOP_SPAN as MIN_RTT_WINDOW;
 mod health;
 mod input;
 mod lanes;
@@ -1701,9 +1703,7 @@ pub struct SessionCore {
     established: bool,
     /// When the input that established the session was applied.
     established_at: Option<Instant>,
-    /// After the peer's close: the streams the application holds (opened or
-    /// accepted) whose received data is not read yet; CLOSED waits for 0 or
-    /// the linger deadline.
+    /// Streams awaiting acceptance, a read or both during the read drain.
     peer_close_unread: usize,
     /// The linger was restarted when the carriers took `CONNECTION_CLOSE`.
     pub(in crate::proto::session) linger_from_delivery: bool,
@@ -2814,16 +2814,7 @@ impl SessionCore {
             // Release the hand-off waiter, then give the unwritten close its
             // one linger period before tearing down the carriers.
             if !stale_linger && !self.close_handed_off() {
-                if self.peer_close_unread > 0 {
-                    // The application still reads what arrived before the
-                    // peer's close. Carrier linger and read drain start here.
-                    self.linger_deadline = Some(now + self.linger_timeout());
-                    self.start_read_wait(now);
-                    return;
-                }
-                // A carrier did not take CONNECTION_CLOSE in time: the
-                // session ends locally, every carrier closed.
-                self.closed_now();
+                self.expire_handoff(now);
                 return;
             }
         }
@@ -3061,8 +3052,8 @@ impl SessionCore {
     }
 
     /// Closes a session the listener does not take: `CONNECTION_REFUSED`,
-    /// after the session's own parameters, so that the peer reads why. It does
-    /// nothing once the session is closing.
+    /// after the session's own parameters, so that the peer reads why. It
+    /// abandons pending offers if the peer has already closed.
     pub fn refuse(&mut self, reason: &'static str, now: Instant) {
         self.refuse_with_reason(Bytes::from_static(reason.as_bytes()), now);
     }
@@ -3070,6 +3061,7 @@ impl SessionCore {
     /// Refuses a bootstrap with the listener's opaque reason bytes.
     pub fn refuse_with_reason(&mut self, mut reason: Bytes, now: Instant) {
         if self.state >= State::Closing {
+            self.cancel_accepts();
             return;
         }
         reason.truncate(clip_reason(&reason).len());
@@ -3179,6 +3171,9 @@ impl SessionCore {
         }
         let caller = self.close_flush.take().and_then(|f| f.caller_deadline);
         self.state = State::Closing;
+        if !self.peer_close_processed {
+            self.discard_offers();
+        }
         self.clear_timing();
         self.sync_all_pipe_health();
         self.write_failure = None;
@@ -3196,6 +3191,9 @@ impl SessionCore {
         self.ping.outstanding = None;
         self.linger_deadline = Some(now + self.linger_timeout());
         self.lane_open_timers = None;
+        if self.close.is_some() && self.handoff_deadline.is_none() {
+            self.handoff_deadline = Some(now + self.handoff_limit());
+        }
         self.start_close_wait(now, caller);
         if !self.atts.outs().any(OutPipe::is_live) {
             self.start_read_wait(now);
@@ -3306,46 +3304,61 @@ impl SessionCore {
         }
     }
 
-    /// The peer's `CONNECTION_CLOSE` was processed: counts the streams the
-    /// application holds (opened or accepted) with received data or an end
-    /// (finish or reset) unread, which stays readable during the read drain. Nothing arrives after it, so the
-    /// count only falls ([`Self::unread_drained`]).
+    /// Count each queued offer or unread stream once. No more streams
+    /// or data arrive after the peer's close.
     pub(super) fn peer_close_received(&mut self) {
+        if self.close_flush.is_some() {
+            self.discard_offers();
+        }
         self.peer_close_processed = true;
         self.peer_close_unread = self
             .streams
             .keys()
-            .filter(|&k| self.holds_unread(k))
+            .filter_map(|k| self.streams.get(k))
+            .filter(|s| {
+                let held = s.holds_unread();
+                s.drain_wait.set(held);
+                held
+            })
             .count();
     }
 
-    /// Whether `key` counts in [`Self::peer_close_unread`]: the application
-    /// holds it and it has received data unread, or an end not yet reported
-    /// to it: a finish whose data all arrived, or a reset.
-    pub(super) fn holds_unread(&self, key: StreamKey) -> bool {
-        self.streams.get(key).is_some_and(|s| {
-            matches!(s.offer, stream::Offer::Local | stream::Offer::Accepted)
-                && s.recv.as_ref().is_some_and(|r| {
-                    r.cold().stopped.is_none()
-                        && (!r.buf.is_empty()
-                            || matches!(
-                                r.state,
-                                stream::RecvState::DataRecvd | stream::RecvState::ResetRecvd
-                            ))
-                })
-        })
+    fn discard_offers(&mut self) {
+        for d in 0..2 {
+            while let Some(key) = self.streams.accept(d) {
+                self.clear_stream_datagrams(key);
+                self.retire_stream(key);
+            }
+        }
     }
 
-    /// A counted stream's unread data or end was read or discarded after the
-    /// peer's close: the session may be CLOSED now.
-    pub(super) fn unread_drained(&mut self) {
-        if self.peer_close_unread > 0 {
-            self.peer_close_unread -= 1;
-            if self.peer_close_unread == 0 && self.linger_deadline.is_none() {
+    /// Closing locally abandons queued offers. Streams already handed
+    /// to the application keep their own unread bytes and ends.
+    fn cancel_accepts(&mut self) {
+        if self.draining_peer_close() {
+            self.discard_offers();
+        }
+    }
+
+    /// Recheck only the stream whose offer or receiving part changed.
+    fn update_read_drain(&mut self, key: StreamKey) {
+        if let Some(s) = self.streams.get(key)
+            && !s.holds_unread()
+            && s.drain_wait.take()
+        {
+            self.complete_read();
+        }
+    }
+
+    /// Called only by the owner of a read hold, after clearing its flag.
+    fn complete_read(&mut self) {
+        self.peer_close_unread -= 1;
+        if self.peer_close_unread == 0 {
+            if self.linger_deadline.is_none() {
                 self.closed_now();
-                return;
+            } else {
+                self.maybe_closed(self.now);
             }
-            self.maybe_closed(self.now);
         }
     }
 
@@ -3375,9 +3388,20 @@ impl SessionCore {
         }
         self.settle_drain(DrainOutcome::Unknown);
         self.state = State::Closed;
+        self.peer_close_unread = 0;
+        self.discard_offers();
         self.clear_timing();
         let keys: Vec<_> = self.streams.keys().collect();
         for key in keys {
+            if let Some(stream) = self.streams.get_mut(key) {
+                stream.drain_wait.set(false);
+                if let Some(recv) = stream.recv.as_mut() {
+                    let held = recv.drop_all(&mut self.receive);
+                    if held > 0 {
+                        self.credit_consumed(held);
+                    }
+                }
+            }
             if let Some(send) = self.streams.send_mut(key) {
                 let unsent = send.buf.len();
                 let retained = send.flight();
@@ -3490,6 +3514,7 @@ impl SessionCore {
         caller_deadline: Option<Instant>,
     ) {
         self.tick(now);
+        self.cancel_accepts();
         if self.close_flush.is_some() {
             return;
         }
@@ -3521,6 +3546,7 @@ impl SessionCore {
     /// at once. A session already closing keeps its close.
     pub fn abort(&mut self, code: VarInt, reason: &[u8], now: Instant) {
         self.tick(now);
+        self.cancel_accepts();
         // A close returns at once after an abort that came first or ended its
         // flush; one already handing over CONNECTION_CLOSE keeps its wait.
         if self.state < State::Closing {
@@ -3653,6 +3679,41 @@ impl SessionCore {
             }),
             now,
         );
+    }
+
+    /// The close on lane zero covers every lane. Cancel both halves of
+    /// each blocked carrier, leaving successful writes a full linger.
+    fn expire_handoff(&mut self, now: Instant) {
+        let mut accepted = false;
+        for a in self.atts.iter_mut() {
+            let pipe = PipeId(a.id());
+            let Some(out) = a.out_mut() else { continue };
+            if out.close_accepted() {
+                accepted = true;
+            } else if !out.close_handed_off() {
+                out.write_failed();
+                self.events.push_back(CoreEvent::ClosePipe {
+                    pipe,
+                    half: PipeHalf::Outbound,
+                    abort: true,
+                });
+                if a.inp_mut().and_then(InPipe::fail) == Some(true) {
+                    self.events.push_back(CoreEvent::ClosePipe {
+                        pipe,
+                        half: PipeHalf::Inbound,
+                        abort: true,
+                    });
+                }
+            }
+        }
+        self.linger_from_delivery = true;
+        self.linger_deadline = accepted.then(|| now + self.linger_timeout());
+        self.start_read_wait(now);
+        if accepted {
+            self.maybe_closed(now);
+        } else if self.peer_close_unread == 0 {
+            self.closed_now();
+        }
     }
 
     /// The hand-off limit of an application close.

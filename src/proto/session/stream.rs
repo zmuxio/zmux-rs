@@ -2407,6 +2407,8 @@ pub(crate) struct Stream {
     pub(crate) send: Option<SendPart>,
     pub(crate) recv: Option<RecvPart>,
     pub(crate) offer: Offer,
+    /// Owns one unit of the peer close read drain until delivery or retirement.
+    pub(super) drain_wait: Cell<bool>,
     /// The application released its handles.
     pub(crate) released: bool,
     /// The application dropped its sending handle.
@@ -2520,6 +2522,19 @@ pub(crate) struct DatagramCounts {
 }
 
 impl Stream {
+    /// A queued offer holds the drain independently of its receiving part.
+    pub(super) fn holds_unread(&self) -> bool {
+        match self.offer {
+            Offer::Queued => true,
+            Offer::Local | Offer::Accepted => self.recv.as_ref().is_some_and(|r| {
+                r.cold().stopped.is_none()
+                    && (!r.buf.is_empty()
+                        || matches!(r.state, RecvState::DataRecvd | RecvState::ResetRecvd))
+            }),
+            Offer::Pending | Offer::Rejected => false,
+        }
+    }
+
     /// Whether the opening frame of a pinned stream is still owed: not
     /// after a GOAWAY failed it or a reset, which carries the identifier,
     /// took its place.
@@ -2570,6 +2585,7 @@ impl Stream {
             send: None,
             recv: None,
             offer: if local { Offer::Local } else { Offer::Pending },
+            drain_wait: Cell::new(false),
             released: false,
             send_released: false,
             recv_released: false,

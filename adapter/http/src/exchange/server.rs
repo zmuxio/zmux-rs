@@ -743,6 +743,7 @@ impl Shared {
                 let c = carrier.clone();
                 move || c.fail()
             })
+            .with_low_water()
             .with_unsent({
                 let c = carrier.clone();
                 move || Some(c.lock().unsent())
@@ -822,6 +823,7 @@ struct Carrier {
 
 #[derive(Clone)]
 struct Piece {
+    sent: Option<Instant>,
     data: Bytes,
     fin: bool,
 }
@@ -857,6 +859,9 @@ struct State {
     // ---- downlink ----
     /// Bytes zmux wrote that no piece holds yet.
     pending: BytesMut,
+    pending_limit: usize,
+    slots: usize,
+    sizing: super::sizing::Sizing,
     /// When the bytes of `pending` started to wait for a piece.
     pending_since: Option<Instant>,
     write_closed: bool,
@@ -930,12 +935,18 @@ impl State {
     }
 
     /// Takes a Down Ack; an impossible one fails the carrier.
-    fn take_ack(&mut self, ack: u64) -> Result<(), ()> {
+    fn take_ack(&mut self, ack: u64, now: Instant, limit: usize) -> Result<(), ()> {
         if ack <= self.ack {
             return Ok(());
         }
         if ack > self.assigned_end {
             return Err(());
+        }
+        for (_, p) in self.pieces.range(..ack) {
+            if let Some(sent) = p.sent {
+                self.sizing
+                    .delivered(p.data.len(), self.slots.max(1), limit, sent, now);
+            }
         }
         self.ack = ack;
         self.pieces = self.pieces.split_off(&ack);
@@ -992,13 +1003,16 @@ impl State {
     }
 
     /// Whether held DOWN request `n` can be answered now.
-    fn ready(&self, n: u64, now: Instant, held_at: Instant, l: &Limits) -> bool {
+    fn ready(&self, n: u64, now: Instant, l: &Limits) -> bool {
         if self.down_fin.is_some() || (self.write_closed && self.pending.is_empty()) {
             return true;
         }
         n == self.contig
             && self.pending_since.is_some_and(|t| {
-                self.pending.len() >= l.down_piece || now >= t.max(held_at) + l.coalesce
+                self.write_closed
+                    || self.pending.len() >= self.pending_limit
+                    || self.slots > 1 && self.pieces.is_empty()
+                    || now.saturating_duration_since(t) >= l.coalesce
             })
     }
 
@@ -1020,45 +1034,48 @@ impl State {
             // A newer repetition holds it, or the client has it.
             return (Step::Answer(Answer::flags(BUSY)), none());
         }
-        if let Some(p) = self.pieces.get(&n) {
+        if let Some(p) = self.pieces.get_mut(&n) {
+            p.sent = None;
             return (Step::Answer(piece_answer(p)), none());
         }
-        // The coalescing delay runs only while a request is held.
-        let held_at = deadline.checked_sub(l.hold).expect("hold start");
-        if self.ready(n, now, held_at, l) || now >= deadline {
-            let (p, fx) = self.assign(n, now, l);
+        if self.ready(n, now, l) || now >= deadline {
+            let (p, fx) = self.assign(n, now);
             return (Step::Answer(piece_answer(&p)), fx);
         }
         let mut at = deadline;
         if n == self.contig
-            && let Some(t) = self.pending_since
+            && let Some(due) = self.pending_since.and_then(|t| t.checked_add(l.coalesce))
         {
-            at = at.min(t.max(held_at) + l.coalesce);
+            at = at.min(due);
         }
         (Step::Wait(at), none())
     }
 
     /// Assigns downlink piece `n`.
-    fn assign(&mut self, n: u64, now: Instant, l: &Limits) -> (Piece, Effects) {
+    fn assign(&mut self, n: u64, now: Instant) -> (Piece, Effects) {
         let mut fx = Effects {
             changed: true,
             ..Effects::default()
         };
         let piece = if let Some(f) = self.down_fin {
             Piece {
+                sent: None,
                 data: Bytes::new(),
                 fin: n > f,
             }
         } else if n == self.contig && !self.pending.is_empty() {
-            let take = self.pending.len().min(l.down_piece.max(1));
-            let data = self.pending.split_to(take).freeze();
-            // The rest goes to the next piece, which may take bytes from now.
-            self.pending_since = (!self.pending.is_empty()).then_some(now);
+            let data = self.pending.split().freeze();
+            self.pending_since = None;
             fx.writer = self.writer.take();
             let fin = self.write_closed && self.pending.is_empty();
-            Piece { data, fin }
+            Piece {
+                sent: Some(now),
+                data,
+                fin,
+            }
         } else {
             Piece {
+                sent: None,
                 data: Bytes::new(),
                 fin: self.write_closed && self.pending.is_empty(),
             }
@@ -1217,11 +1234,18 @@ impl Carrier {
             return Ok(Answer::flags(GONE));
         }
         st.last_request = Some(now);
-        if st.take_ack(req.ack).is_err() {
+        if st.take_ack(req.ack, now, self.limits.down_piece).is_err() {
             let fx = st.fail();
             self.apply(st, fx);
             return Ok(Answer::flags(GONE));
         }
+        // An ACK on either kind of request, or seeing a second slot,
+        // can make a held DOWN ready before its timer expires.
+        let apply = |st: MutexGuard<'_, State>, mut fx: Effects| {
+            fx.changed |=
+                st.held.contains_key(&st.contig) && st.ready(st.contig, now, &self.limits);
+            self.apply(st, fx);
+        };
         match kind {
             Kind::Close => {
                 // Complete when its Down Ack passed the downlink FIN and
@@ -1231,40 +1255,44 @@ impl Carrier {
                 } else {
                     st.fail()
                 };
-                self.apply(st, fx);
+                apply(st, fx);
                 Ok(Answer::flags(0))
             }
             Kind::Up => {
                 if let Ok((a, fx)) = st.up(req.seq, req.flags & REQ_FIN != 0, data, &self.limits) {
-                    self.apply(st, fx);
+                    apply(st, fx);
                     Ok(a)
                 } else {
                     let fx = st.fail();
-                    self.apply(st, fx);
+                    apply(st, fx);
                     Ok(Answer::flags(GONE))
                 }
             }
             Kind::Down => {
                 let n = req.seq;
                 if n < st.ack {
-                    self.apply(st, Effects::default());
+                    apply(st, Effects::default());
                     return Ok(Answer::flags(BUSY));
                 }
-                if let Some(p) = st.pieces.get(&n) {
+                if let Some(p) = st.pieces.get_mut(&n) {
+                    p.sent = None;
                     let a = piece_answer(p);
-                    self.apply(st, Effects::default());
+                    apply(st, Effects::default());
                     return Ok(a);
                 }
                 if n - st.ack >= self.limits.down_window {
-                    self.apply(st, Effects::default());
+                    apply(st, Effects::default());
                     return Ok(Answer::flags(BUSY));
                 }
+                st.slots = st
+                    .slots
+                    .max(usize::try_from(n - st.ack + 1).unwrap_or(usize::MAX));
                 st.tickets += 1;
                 let ticket = st.tickets;
                 // A newer repetition displaces the older one, which is
                 // answered BUSY.
                 let displaced = st.held.insert(n, ticket).is_some();
-                self.apply(
+                apply(
                     st,
                     Effects {
                         changed: displaced,
@@ -1414,15 +1442,19 @@ impl AsyncWrite for DownWriter {
         if buf.is_empty() {
             return Poll::Ready(Ok(0));
         }
-        let room = c.limits.down_piece.saturating_sub(st.pending.len());
+        st.sizing.largest_write = st.sizing.largest_write.max(buf.len());
+        if st.pending.is_empty() {
+            let now = c.clock.now();
+            st.pending_limit = st.sizing.size(c.limits.down_piece, now);
+            st.pending_since = Some(now);
+        }
+        let room = st.pending_limit - st.pending.len();
         if room == 0 {
             st.writer = Some(cx.waker().clone());
             return Poll::Pending;
         }
         let n = room.min(buf.len());
-        if st.pending.is_empty() {
-            st.pending_since = Some(c.clock.now());
-        }
+
         st.pending.extend_from_slice(&buf[..n]);
         let fx = Effects {
             changed: !st.held.is_empty(),
@@ -2573,7 +2605,7 @@ mod tests {
         // A request assigns piece 0: handed to the response.
         let (piece, _) = {
             let mut st = carrier.lock();
-            st.assign(0, carrier.clock.now(), &carrier.limits)
+            st.assign(0, carrier.clock.now())
         };
         assert_eq!(piece.data.len(), 64);
         assert_eq!(count(), 0);
@@ -2583,6 +2615,14 @@ mod tests {
             Poll::Ready(Ok(10))
         ));
         assert_eq!(count(), 10);
+        {
+            let mut st = carrier.lock();
+            let now = st.pending_since.unwrap();
+            st.slots = 2;
+            assert!(!st.ready(1, now, &carrier.limits));
+            st.take_ack(1, now, 64).unwrap();
+            assert!(st.ready(1, now, &carrier.limits));
+        }
         drop(carrier.lock().fail());
         assert_eq!(count(), 0);
         listener.close();
