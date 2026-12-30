@@ -10,23 +10,29 @@ use super::stream::StreamKey;
 /// (released bytes plus the window) encodable as a variable-length integer.
 const MAX_WINDOW: u64 = crate::proto::varint::MAX / 2;
 
-/// The `allow_connection_window_increase` proposal state: at most one proposal outstanding;
-/// growth meanwhile only raises the wanted window.
+#[derive(Debug, Clone, Copy)]
+pub(super) enum TrialOwner {
+    Session,
+    Stream(StreamKey),
+}
+
+#[derive(Debug, Clone, Copy)]
+struct Growth {
+    target: u64,
+    owner: Option<TrialOwner>,
+}
+
+#[derive(Debug, Clone, Copy)]
+enum Pending {
+    Predicate { offered: bool },
+    Memory { epoch: u64 },
+}
+
 #[derive(Debug, Default)]
 pub(super) struct IncreaseState {
-    /// The outstanding proposal: generation and increase.
-    pub(super) proposal: Option<(u64, u64)>,
-    evidence: (u64, u64),
-    class: u64,
-    base: Option<std::time::Duration>,
-    submitted: Option<Instant>,
-    /// Handed to the driver.
-    pub(super) offered: bool,
-    pub(super) generation: u64,
-    /// The window auto-tuning wants meanwhile.
-    pub(super) wanted: u64,
-    /// Refused proposals (refusals and panics).
-    pub(super) refused: u64,
+    // The public predicate token distinguishes replacements of equal size.
+    token: u64,
+    request: Option<(Growth, Pending)>,
 }
 
 impl SessionCore {
@@ -94,13 +100,26 @@ impl SessionCore {
 
     /// The `MAX_DATA` value to send now, after auto-tuning.
     pub(super) fn session_credit_value(&mut self, now: Instant) -> u64 {
-        let paused = self.streams.growth_paused();
+        self.refresh_pressure();
+        let path = self.tuning_path;
+        let old = self.streams.recv_flow().window;
+        let released = self.streams.recv_flow().released;
+        let tuner = self.streams.session_tuner();
+        tuner.refresh(path);
+        let w = tuner.revert(released, old);
+        if w != old {
+            self.cancel_growth();
+            self.streams.set_session_window(w);
+            self.return_surplus();
+        }
         let rtt = self.autotune_rtt(None);
-        if let Some(target) =
-            self.streams
-                .session_proposal(rtt, self.config.windows.latency_budget, paused)
-        {
-            self.grow_session_window(target);
+        let span = super::tuner::horizon(rtt, self.config.windows.latency_budget);
+        let ceiling = self.session_candidate(u64::MAX);
+        let tuner = &self.streams.recv_flow().tuner;
+        if !self.streams.growth_paused() && !tuner.is_empty() {
+            if let Some((target, trial)) = tuner.proposal(span, w, ceiling) {
+                self.grow_session_window(target, trial.then_some(TrialOwner::Session));
+            }
             if rtt.is_none() {
                 self.probe_rtt(now);
             }
@@ -120,138 +139,178 @@ impl SessionCore {
             Cap::Fixed(value) => value,
             Cap::Auto => MAX_WINDOW,
         };
-        growth_step(target, self.streams.recv_flow().window)
+        target
+            .min(self.streams.recv_flow().window.saturating_mul(2))
             .min(cap)
             .min(super::recv_store::ReceiveStore::MAX_POSITIONS)
     }
 
-    // Optional growth takes a whole step or waits for new evidence. Repeated
-    // partial steps can consume all the room needed for sends and ACKs.
-    fn can_propose(&mut self, target: u64) -> bool {
+    pub(super) fn cancel_growth(&mut self) {
+        if let Some(state) = &mut self.window_increase {
+            state.request = None;
+        }
+    }
+    fn pending_growth(&self) -> Option<(Growth, Pending)> {
+        self.window_increase.as_ref()?.request
+    }
+
+    fn current_growth(&self, growth: Growth) -> bool {
+        let (scope, tuner) = match growth.owner {
+            None => return true,
+            Some(TrialOwner::Session) => (None, &self.streams.recv_flow().tuner),
+            Some(TrialOwner::Stream(key)) => {
+                let Some(r) = self.streams.recv(key).filter(|r| r.can_receive_credit()) else {
+                    return false;
+                };
+                (Some(key), &r.tuner)
+            }
+        };
+        tuner.ready(super::tuner::horizon(
+            self.autotune_rtt(scope),
+            self.config.windows.latency_budget,
+        ))
+    }
+
+    pub(super) fn check_trial_request(&mut self) {
+        if self
+            .pending_growth()
+            .is_some_and(|(g, _)| !self.current_growth(g))
+        {
+            self.cancel_growth();
+        }
+    }
+
+    pub(super) fn end_tuning(&mut self, key: StreamKey) {
+        if matches!(self.pending_growth(),Some((Growth{owner:Some(TrialOwner::Stream(k)),..},_)) if k==key)
+        {
+            self.cancel_growth();
+        }
+        self.streams.drop_tuner(key);
+    }
+
+    fn growth_permitted(&mut self, growth: Growth) -> bool {
         self.settle_receive();
         !self.streams.growth_paused()
             && !self.memory_opener
-            && self.streams.recv_flow().held == 0
-            && target > self.streams.recv_flow().window
-            && target <= self.session_allowance()
+            && self.error.is_none()
+            && self.state < super::State::Closing
+            && self.current_growth(growth)
+            && growth.target > self.streams.recv_flow().window
+            && self.session_candidate(growth.target) == growth.target
     }
 
-    /// Raises the session window toward `target`, within its cap and the
-    /// memory allowance; through `allow_connection_window_increase` when
-    /// set (one proposal outstanding at a time).
-    pub(super) fn grow_session_window(&mut self, target: u64) {
+    /// Quote complete steps. A larger request supersedes an outstanding one.
+    pub(super) fn grow_session_window(&mut self, target: u64, owner: Option<TrialOwner>) {
+        self.refresh_pressure();
         let target = self.session_candidate(target);
-        if !self.can_propose(target) {
+        let growth = Growth { target, owner };
+        self.check_trial_request();
+        if target <= self.streams.recv_flow().window
+            || !self.growth_permitted(growth)
+            || self.streams.recv_flow().held != 0
+            || target > self.session_allowance()
+            || self
+                .pending_growth()
+                .is_some_and(|(g, _)| g.target >= target)
+        {
             return;
         }
+        self.cancel_growth();
         if self.config.hooks.allow_connection_window_increase.is_some() {
-            let class = self.inbound_generation();
-            let base = self.autotune_rtt(None);
             let w = self.window_increase.get_or_insert_with(Box::default);
-            w.wanted = w.wanted.max(target);
-            if w.proposal.is_none() {
-                let delta = target - self.streams.recv_flow().window;
-                w.class = class;
-                w.base = base;
-                w.evidence = self.streams.recv_flow().tuner.evidence();
-                w.submitted = Some(self.now);
-                w.generation += 1;
-                w.proposal = Some((w.generation, delta));
-                w.offered = false;
-                self.events.push_back(super::CoreEvent::WindowIncrease);
-            }
-            return;
+            w.token += 1;
+            w.request = Some((growth, Pending::Predicate { offered: false }));
+            self.events.push_back(super::CoreEvent::WindowIncrease);
+        } else {
+            self.fund_session_window(growth);
         }
-        self.fund_session_window(target);
     }
 
-    /// Reserve the actual unsettled positions before publishing a larger W.
-    /// Held data and outstanding holes compete for the same grant.
-    fn fund_session_window(&mut self, target: u64) {
-        if self.streams.growth_paused() || self.memory_opener {
+    /// Only a committed grant starts a measurement at the new window.
+    fn fund_session_window(&mut self, growth: Growth) {
+        if !self.growth_permitted(growth) {
             return;
         }
         let plan = self.window_plan();
-        if let Some(window) = self
-            .receive_credit
-            .as_mut()
-            .map_or(Some(target), |c| c.grow(plan, target))
+        let epoch = self.current_budget_epoch();
+        let target = growth.target;
+        let old = self.streams.recv_flow().window;
+        let funded = if self.streams.recv_flow().held != 0 {
+            old
+        } else {
+            self.receive_credit
+                .as_mut()
+                .map_or(target, |c| c.grow(plan, target).unwrap_or(old))
+        };
+        if funded > old {
+            let tuner = self.streams.session_tuner();
+            tuner.refresh(self.tuning_path);
+            tuner.grew(old, funded, growth.owner.is_some());
+            self.streams.set_session_window(funded);
+        }
+        if funded < target
+            && let Some(epoch) = epoch
+            && self.current_growth(growth)
         {
-            self.streams.set_session_window(window);
+            self.window_increase
+                .get_or_insert_with(Box::default)
+                .request = Some((growth, Pending::Memory { epoch }));
         }
     }
 
-    /// The proposed session window increase the driver should put to
-    /// `allow_connection_window_increase` (outside every lock): its
-    /// generation and the increase. Each proposal is handed out once.
+    #[cfg(any(test, all(any(feature = "tokio", feature = "blocking"), not(loom))))]
+    pub(super) fn growth_wait(&self) -> Option<u64> {
+        match self.pending_growth()? {
+            (_, Pending::Memory { epoch }) => Some(epoch),
+            _ => None,
+        }
+    }
+
+    pub(super) fn retry_growth(&mut self) -> bool {
+        if let Some((growth, Pending::Memory { epoch })) = self.pending_growth()
+            && Some(epoch) != self.current_budget_epoch()
+        {
+            let before = self.streams.recv_flow().window;
+            self.cancel_growth();
+            self.fund_session_window(growth);
+            return self.streams.recv_flow().window > before;
+        }
+        false
+    }
+
+    /// Returns the token and increase to put to the application, once.
     pub fn take_window_increase(&mut self) -> Option<(u64, u64)> {
-        let w = self.window_increase.as_deref()?;
-        let p = w.proposal.filter(|_| !w.offered)?;
-        let target = self.streams.recv_flow().window + p.1;
-        let eligible = self.can_propose(target);
-        let w = self.window_increase.as_deref_mut()?;
-        if !eligible {
-            w.proposal = None;
-            w.wanted = 0;
+        self.refresh_pressure();
+        let (g, Pending::Predicate { offered: false }) = self.pending_growth()? else {
+            return None;
+        };
+        if !self.growth_permitted(g)
+            || self.streams.recv_flow().held != 0
+            || g.target > self.session_allowance()
+        {
+            self.cancel_growth();
             return None;
         }
-        w.offered = true;
-        Some(p)
+        let w = self.window_increase.as_mut()?;
+        w.request = Some((g, Pending::Predicate { offered: true }));
+        Some((w.token, g.target - self.streams.recv_flow().window))
     }
 
-    /// Applies the predicate's answer for `generation`. An approval permits
-    /// growth only while the session is open, the tuning evidence is current
-    /// and the increase still fits the caps and memory allowance. Crossing a
-    /// previous credit limit can invalidate an approval even on the same tick.
-    /// A refusal leaves the window until the next growth decision.
+    /// Apply the answer only to the proposal the driver received.
     pub fn answer_window_increase(&mut self, generation: u64, approved: bool) {
-        let class = self.inbound_generation();
-        let base = self.autotune_rtt(None);
-        let Some(w) = self.window_increase.as_deref_mut() else {
+        self.refresh_pressure();
+        let Some(w) = &mut self.window_increase else {
             return;
         };
-        let Some((g, delta)) = w.proposal else {
+        if generation != w.token {
+            return;
+        }
+        let Some((growth, Pending::Predicate { offered: true })) = w.request else {
             return;
         };
-        if g != generation {
-            return;
-        }
-        w.proposal = None;
-        w.offered = false;
-        if !approved {
-            w.wanted = 0;
-            w.refused += 1;
-            return;
-        }
-        if self.error.is_some() {
-            return;
-        }
-        let wanted = std::mem::take(&mut w.wanted);
-        let (evidence, interval) = self.streams.recv_flow().tuner.evidence();
-        let lifetime = base
-            .unwrap_or_default()
-            .max(std::time::Duration::from_millis(1))
-            .saturating_mul(4);
-        if w.class != class
-            || w.base != base
-            || w.evidence.0 != evidence
-            || interval.wrapping_sub(w.evidence.1) >= 4
-            || w.submitted
-                .is_none_or(|at| self.now.saturating_duration_since(at) >= lifetime)
-            || self.streams.growth_paused()
-        {
-            return;
-        }
-        self.settle_receive();
-        if self.streams.recv_flow().held != 0 {
-            return;
-        }
-        let target = self.streams.recv_flow().window + delta;
-        if target == self.session_candidate(target) {
-            self.fund_session_window(target);
-        }
-        if wanted > self.streams.recv_flow().window {
-            self.grow_session_window(wanted);
+        w.request = None;
+        if approved {
+            self.fund_session_window(growth);
         }
     }
 
@@ -265,38 +324,45 @@ impl SessionCore {
     /// auto-tuning; a grown stream window raises the session
     /// window to 1.5 times it.
     pub(super) fn stream_credit_value(&mut self, key: StreamKey, now: Instant) -> Option<u64> {
+        self.refresh_pressure();
         self.settle_receive();
-        let paused = self.streams.growth_paused() || self.memory_opener;
+        let path = self.tuning_path;
         let rtt = self.autotune_rtt(Some(key));
-        let b = self.config.windows.latency_budget;
-        // Stream positions are shared within the already funded session.
-        // Only the accompanying session proposal can buy more positions.
-        let allowance = self.streams.recv_flow().window;
+        let span = super::tuner::horizon(rtt, self.config.windows.latency_budget);
+        let paused = self.streams.growth_paused() || self.memory_opener;
         let r = self.streams.recv_mut(key)?;
-        let mut grew = None;
-        let mut no_rtt = false;
-        if let Some(target) = r.tuner.proposal(rtt, b, r.window, paused) {
-            no_rtt = rtt.is_none();
-            if target > r.window {
-                // The stream uses already funded positions. Truncating
-                // its step to that allowance would manufacture a new
-                // session proposal of 1.5 times the current session window.
-                // Decline a partial step here as well as at session grant.
-                let w = growth_step(target, r.window).min(r.max_window);
-                if w > r.window && w <= allowance {
-                    grew = Some(w);
+        if !r.can_receive_credit() {
+            return None;
+        }
+        r.tuner.refresh(path);
+        let w = r.tuner.revert(r.read_offset, r.window);
+        if w != r.window {
+            self.streams.set_stream_window(key, w);
+        }
+        let r = self.streams.recv(key)?;
+        if !paused && !r.tuner.is_empty() {
+            if let Some((target, trial)) = r.tuner.proposal(span, w, r.max_window) {
+                self.streams.session_tuner().refresh(path);
+                if !trial || !self.streams.recv_flow().tuner.validating() {
+                    self.grow_session_window(
+                        target.saturating_add(target / 2),
+                        trial.then_some(TrialOwner::Stream(key)),
+                    );
+                }
+                self.settle_receive();
+                let funded = target.min(self.funded_window());
+                if funded > w {
+                    self.streams.recv_mut(key)?.tuner.grew(w, funded, trial);
+                    self.streams.set_stream_window(key, funded);
+                    self.check_trial_request();
                 }
             }
+            if rtt.is_none() {
+                self.probe_rtt(now);
+            }
         }
-        let value = r.read_offset + grew.unwrap_or(r.window);
-        if no_rtt {
-            self.probe_rtt(now);
-        }
-        if let Some(w) = grew {
-            self.streams.grow_stream_window(key, w);
-            self.grow_session_window(w.saturating_add(w / 2));
-        }
-        Some(value)
+        let r = self.streams.recv(key)?;
+        Some((r.read_offset + r.window).max(r.limit))
     }
 
     /// `MAX_STREAMS` for a discarded peer stream.
@@ -308,47 +374,10 @@ impl SessionCore {
     }
 }
 
-/// The window a target allows in one update: at most double the current
-/// one. One sample that is not a round trip of the path (a credit loop that
-/// waited on a stalled sender) then moves the window one step, not to the
-/// budget, while a path that grew longer still reaches its BDP in a few
-/// round trips.
-fn growth_step(target: u64, window: u64) -> u64 {
-    target.min(window.saturating_mul(2))
-}
-
 #[cfg(test)]
 mod tests {
-    use super::*;
-
-    /// A blocked credit loop that waited 30 s on a stalled sender is not a
-    /// round trip of the path: the window it targets is far beyond the
-    /// path's BDP, and a window moves only one doubling towards it per
-    /// update (a relay whose downstream stalled grew a session window from
-    /// 8 MB to nearly its whole 1 GiB budget in one step).
-    #[test]
-    fn a_stalled_loop_grows_a_window_one_step() {
-        use super::super::tuner::Tuner;
-        let ms = std::time::Duration::from_millis;
-        let t0 = Instant::now();
-        let mut t = Tuner::default();
-        let window = 8 << 20;
-        let base = Some(ms(10));
-        let b = std::time::Duration::from_micros(100);
-        t.window(window, 0, t0);
-        for i in 0..=10 {
-            t.on_data(i << 20, t0 + ms(i * 10), base, None);
-        }
-        t.sent(10 << 20, 10 << 20, None, t0 + ms(100));
-        let stalled = t0 + ms(30100);
-        assert!(t.on_data((10 << 20) + 1, stalled, base, None).is_some());
-        let target = t.proposal(base, b, window, false).unwrap();
-        assert!(target > 100 * window);
-        assert_eq!(growth_step(target, window), 2 * window);
-        assert!(t.proposal(base, b, window, false).unwrap() < window);
-        assert_eq!(growth_step(window + 1, window), window + 1);
-    }
     use super::super::stream::RecvPart;
+    use super::*;
     use crate::StreamError;
 
     /// Every reset releases the session credit of
@@ -513,7 +542,7 @@ mod tests {
     }
 
     #[test]
-    fn crossing_a_credit_limit_invalidates_an_approval_on_the_same_tick() {
+    fn path_change_replaces_an_equal_proposal() {
         let mut core = session(super::super::Config {
             hooks: crate::HooksConfig {
                 allow_connection_window_increase: Some(super::super::WindowIncrease::new(|_| true)),
@@ -521,29 +550,21 @@ mod tests {
             },
             ..Default::default()
         });
-        let key = core.open(super::super::Dir::Bidi).unwrap();
         let initial = core.streams.recv_flow().window;
-        let now = core.now;
-        core.streams.count_received(initial);
-        core.credit_received(0, 0, initial);
-        core.streams.max_data_written(2 * initial, now);
-        core.grow_session_window(2 * initial);
-        let (stale, _) = core.take_window_increase().unwrap();
-
-        // The first byte beyond the old MAX_DATA replaces the evidence.
-        core.streams.count_received(1);
-        core.autotune_data(key, 1, now);
-        core.answer_window_increase(stale, true);
+        core.set_carrier_rtt(Some(std::time::Duration::from_millis(1)));
+        core.grow_session_window(initial * 2, None);
+        let (old, _) = core.take_window_increase().unwrap();
+        core.set_carrier_rtt(Some(std::time::Duration::from_millis(2)));
+        core.grow_session_window(initial * 2, None);
+        core.answer_window_increase(old, true);
         assert_eq!(core.window_growth(), 0);
-
-        core.grow_session_window(2 * initial);
-        let (fresh, delta) = core.take_window_increase().unwrap();
-        core.answer_window_increase(fresh, true);
+        let (new, delta) = core.take_window_increase().unwrap();
+        core.answer_window_increase(new, true);
         assert_eq!(core.window_growth(), delta);
     }
 
     #[test]
-    fn z19_window_approval_expires_and_growth_spends_before_publication() {
+    fn delayed_approval_spends_before_publication() {
         let budget = crate::MemoryBudget::new(Some(24 << 20));
         let mut core = session(super::super::Config {
             hooks: crate::HooksConfig {
@@ -555,14 +576,10 @@ mod tests {
         });
         let initial = core.streams.recv_flow().window;
         let before = budget.used();
-        core.grow_session_window(initial * 2);
-        let (stale, _) = core.take_window_increase().unwrap();
-        core.tick(core.now + std::time::Duration::from_millis(5));
-        core.answer_window_increase(stale, true);
-        assert_eq!(core.window_growth(), 0);
-        assert_eq!(budget.used(), before);
-        core.grow_session_window(initial * 2);
+        core.grow_session_window(initial * 2, None);
         let (current, _) = core.take_window_increase().unwrap();
+        core.tick(core.now + std::time::Duration::from_millis(500));
+        assert_eq!(budget.used(), before);
         core.answer_window_increase(current, true);
         assert_eq!(core.window_growth(), initial);
         let funded = budget.used();
@@ -586,14 +603,14 @@ mod tests {
         let affordable = core.session_allowance();
         assert!(affordable >= 8 * MIB, "{affordable} bytes can be committed");
         let initial = core.streams.recv_flow().window;
-        core.grow_session_window(1 << 40);
+        core.grow_session_window(1 << 40, None);
         assert_eq!(core.streams.recv_flow().window, initial * 2);
         for _ in 0..8 {
-            core.grow_session_window(1 << 40);
+            core.grow_session_window(1 << 40, None);
         }
         let whole = core.streams.recv_flow().window;
         assert!(whole < affordable && 2 * whole > affordable);
-        core.grow_session_window(affordable);
+        core.grow_session_window(affordable, None);
         assert_eq!(core.streams.recv_flow().window, affordable);
         assert!(core.buffer_cap() >= affordable);
         config.memory_budget = Some(crate::MemoryBudget::new(None));
@@ -601,28 +618,24 @@ mod tests {
         config.windows.send_buffer = 2 * MIB;
         let mut core = session(config);
         for _ in 0..4 {
-            core.grow_session_window(1 << 40);
+            core.grow_session_window(1 << 40, None);
         }
         assert_eq!(core.streams.recv_flow().window, 8 * MIB);
     }
 
     #[test]
-    fn partial_stream_step_cannot_trigger_a_session_increase() {
+    fn stream_growth_first_funds_the_session() {
         let mut core = session(super::super::Config::default());
         let key = core.open(super::super::Dir::Bidi).unwrap();
         let window = core.streams.recv_flow().window;
         let initial = window * 3 / 4;
         core.set_receive_window(key, initial, 0).unwrap();
         let now = core.now;
-        core.autotune_data(key, 1, now);
+        core.autotune_data(key, window / 4, window / 4, true, now);
         let later = now + std::time::Duration::from_millis(2);
-        core.autotune_data(key, 1 << 30, later);
-        assert_eq!(core.stream_credit_value(key, later), Some(initial));
-        assert_eq!(core.window_growth(), 0);
-        // Once the session can fund the full step, apply both increases.
-        core.grow_session_window(2 * window);
+        core.autotune_data(key, 1 << 30, (1 << 30) - window / 4, true, later);
         assert_eq!(core.stream_credit_value(key, later), Some(2 * initial));
-        assert_eq!(core.streams.recv_flow().window, 3 * initial);
+        assert_eq!(core.streams.recv_flow().window, 2 * window);
     }
 
     #[test]
@@ -632,11 +645,11 @@ mod tests {
         let window = core.streams.recv_flow().window;
         core.set_receive_window(key, window, 0).unwrap();
         let now = core.now;
-        core.autotune_data(key, 1, now);
+        core.autotune_data(key, window / 4, window / 4, true, now);
         let later = now + std::time::Duration::from_millis(2);
-        core.autotune_data(key, 1 << 30, later);
-        assert_eq!(core.stream_credit_value(key, later), Some(window));
-        assert_eq!(core.window_growth(), 0);
+        core.autotune_data(key, 1 << 30, (1 << 30) - window / 4, true, later);
+        assert_eq!(core.stream_credit_value(key, later), Some(2 * window));
+        assert_eq!(core.window_growth(), window);
     }
 
     #[test]

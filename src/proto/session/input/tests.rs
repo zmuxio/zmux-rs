@@ -135,49 +135,37 @@ fn key(s: &SessionCore, id: u64) -> StreamKey {
     s.streams.key_of(id).expect("stream known")
 }
 
-/// A BLOCKED received after a credit update cannot qualify the old
-/// limit for a sample, or count as a block at the next limit.
 #[test]
-fn credit_loop_uses_only_matching_blocks_known_at_send_time() {
-    for (early, stale) in [(true, false), (false, false), (true, true)] {
-        let (mut sender, mut recv, now) = pair();
-        let send = sender.open(Dir::Uni).unwrap();
-        sender.write(send, b"x").unwrap();
-        pump(&mut sender, &mut recv, now);
-        let key = key(&recv, UNI);
-        let stream = recv.streams.recv(key).unwrap().limit;
-        let session = recv.streams.recv_flow().limit_sent;
-        let blocked = |core: &mut SessionCore| {
-            let gap = u64::from(stale);
-            core.on_stream_data_blocked(UNI, stream - gap, TY).unwrap();
-            core.streams.data_blocked_received(session - gap);
-        };
-        if early {
-            blocked(&mut recv);
-        }
-        recv.streams.recv_mut(key).unwrap().limit = stream + 1;
-        recv.streams.autotune_sent_stream(key, stream, now);
-        recv.streams.max_data_written(session + 1, now);
-        if !early {
-            blocked(&mut recv);
-        }
-        let delay = Duration::from_millis(5);
-        let used = recv.streams.recv_flow().used;
-        recv.streams.count_received(session + 1 - used);
-        let samples = recv
-            .streams
-            .autotune_data(key, stream + 1, now + delay, (None, None), None);
-        assert_eq!(samples, [(early && !stale).then_some(delay); 2]);
-    }
+fn blocked_reports_behind_newer_credit_count_for_trials() {
+    let (mut sender, mut recv, now) = pair();
+    let send = sender.open(Dir::Uni).unwrap();
+    sender.write(send, b"x").unwrap();
+    pump(&mut sender, &mut recv, now);
+    let key = key(&recv, UNI);
+    let stream = recv.streams.recv(key).unwrap().limit;
+    let session = recv.streams.recv_flow().limit_sent;
+    recv.streams.session_tuner().install(Box::default());
+    let r = recv.streams.recv_mut(key).unwrap();
+    r.tuner.install(Box::default());
+    r.limit = stream + 1;
+    r.tuner.sent(stream, stream + 1, false);
+    recv.streams.max_data_written(session + 1);
+    recv.on_stream_data_blocked(UNI, stream, TY).unwrap();
+    recv.streams.data_blocked_received(session);
+    assert!(recv.streams.recv(key).unwrap().tuner.blocked());
+    assert!(recv.streams.recv_flow().tuner.blocked());
 }
 
 #[test]
 fn gap_fill_contributes_pipe_rtt_without_advancing_the_rate_interval() {
-    let (_, mut recv, now) = pair();
+    let mut cfg = config();
+    cfg.windows.initial_connection_receive_window = 16384;
+    cfg.windows.initial_stream_receive_window = 16384;
+    let (_, mut recv, now) = pair_with_config(cfg, Framing::ByteStream, Instant::now());
     let ms = Duration::from_millis;
     // Model the RTT observed on each arrival using the test pipe.
     recv.set_pipe_carrier_rtt(PipeId(0), Some(ms(10)));
-    recv.on_stream(stream(100, &[1; 100]), TY, now, None)
+    recv.on_stream(stream(100, &[1; 4096]), TY, now, None)
         .unwrap();
     let key = key(&recv, UNI);
     let check = |core: &SessionCore, rtt| {
@@ -186,7 +174,6 @@ fn gap_fill_contributes_pipe_rtt_without_advancing_the_rate_interval() {
         for t in [stream, session] {
             assert_eq!(t.rtt_seen(), Some(rtt));
             assert_eq!(t.rate(), None);
-            assert_eq!(t.loop_rtt(), None);
         }
     };
     check(&recv, ms(10));
@@ -1188,7 +1175,7 @@ fn stop_and_reset_keep_advertised_max_data_backed() {
         let wanted = limit + 128;
         let granted = recv.reserve_receive_credit(wanted);
         assert_eq!(granted, wanted);
-        recv.streams.max_data_written(granted, now);
+        recv.streams.max_data_written(granted);
 
         recv.on_reset(UNI, 42, start + 64, Some(start + 16), TY, now)
             .unwrap();

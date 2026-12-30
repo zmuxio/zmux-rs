@@ -738,7 +738,7 @@ impl SessionCore {
                     .blocked_seen
                     .is_some_and(|b| f.limit <= b)
                 {
-                    return self.charge_dup();
+                    self.charge_dup()?;
                 }
                 self.streams.data_blocked_received(f.limit);
                 Ok(())
@@ -1177,17 +1177,10 @@ impl SessionCore {
         if trimmed > 0 {
             self.credit_consumed(trimmed);
         }
-        if increase > 0 && fresh > 0 {
-            self.autotune_data(key, received, now);
-        } else if mp
-            && fresh > 0
-            && let Some(rtt) = self.class_rtt(self.rx)
-        {
-            // Filling a hole identifies a carrying pipe even though the
-            // highest offset and the rate and credit-loop inputs did not move.
-            self.streams.activate_class(key, self.inbound_generation());
-            self.streams.autotune_gap(key, rtt, now);
+        if new_final {
+            self.end_tuning(key);
         }
+        self.autotune_data(key, received, fresh, increase > 0, now);
         if parsed || discard {
             self.streams.check_stream_credit(key);
         }
@@ -1331,6 +1324,7 @@ impl SessionCore {
         let protected_history = r.protected_history();
         self.streams
             .replace_protected_history(previous_history, protected_history);
+        self.end_tuning(key);
         self.credit_received(0, 0, lost);
         self.credit_consumed(dropped);
         self.notify_readable(key);
@@ -1441,9 +1435,11 @@ impl SessionCore {
         // A first report can cross a credit update in flight. Only the
         // peer's earlier reports determine whether this one is a duplicate.
         if r.cold().blocked_seen.is_some_and(|b| limit <= b) {
-            return self.charge_dup();
+            self.charge_dup()?;
         }
-        r.cold_mut().blocked_seen = Some(limit);
+        let r = self.streams.recv_mut(key).expect("receiving stream");
+        r.tuner.out_of_credit(limit);
+        r.cold_mut().blocked_seen = r.cold().blocked_seen.max(Some(limit));
         if limit == r.limit {
             self.streams.check_stream_credit(key);
         }
@@ -1541,9 +1537,7 @@ impl SessionCore {
             {
                 self.ping.outstanding = None;
                 let sample = now.saturating_duration_since(sent);
-                self.independent_min
-                    .sample(now, sample, super::filter::LOOP_SPAN);
-                self.loop_min.sample(now, sample, super::filter::LOOP_SPAN);
+                self.independent_sample(now, sample);
                 let (srtt, rttvar) =
                     super::filter::smooth_rtt(self.srtt, self.ping.rttvar, sample, sample);
                 self.ping.rttvar = Some(rttvar);

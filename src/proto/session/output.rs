@@ -1285,7 +1285,7 @@ impl SessionCore {
                     return;
                 }
                 self.log(w, pipes::SentFrame::MaxData(value));
-                if self.streams.max_data_written(value, now) {
+                if self.streams.max_data_written(value) {
                     self.copy_credit(mpath::CreditCopy::Session);
                 }
             }
@@ -1450,22 +1450,10 @@ impl SessionCore {
             .as_ref()
             .is_some_and(|r| r.update_pending || r.resend)
         {
-            let open = s
-                .recv
-                .as_ref()
-                .is_some_and(|r| r.state == RecvState::Recv && r.cold().stopped.is_none());
-            let update = s.recv.as_ref().is_some_and(|r| r.update_pending);
-            let value = if !open {
-                None
-            } else if update {
-                self.stream_credit_value(key, now)
-            } else {
-                Some(self.recv_mut(key).limit)
-            };
+            let value = self.stream_credit_value(key, now);
             if let Some(value) = value {
                 let r = self.recv_mut(key);
                 if value > r.limit || r.resend {
-                    let value = value.max(r.limit);
                     let f = Frame::MaxStreamData(MaxStreamData {
                         stream_id: id,
                         maximum: value,
@@ -1480,7 +1468,7 @@ impl SessionCore {
                     let old = r.limit;
                     r.limit = value;
                     if value > old {
-                        self.streams.autotune_sent_stream(key, old, now);
+                        r.tuner.sent(old, value, r.received == old);
                     }
                     self.log(w, pipes::SentFrame::MaxStreamData { key, value });
                     if bottleneck {
@@ -3519,3 +3507,6 @@ mod receive_credit_tests {
         assert!(!core.streams.recv_flow().update_pending);
     }
 }
+
+#[cfg(test)]
+mod trial_tests;

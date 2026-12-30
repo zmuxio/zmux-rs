@@ -242,7 +242,6 @@ pub(in crate::proto::session) struct Backlog {
 pub(crate) struct Tiers {
     /// The pipe views and the generation they stand for.
     view_generation: u64,
-    pub(in crate::proto::session) inbound_generation: u64,
     views: std::cell::RefCell<Views>,
     /// Since when data waits for each tier (by priority), and the tiers
     /// with their last evaluation.
@@ -1126,7 +1125,7 @@ impl SessionCore {
         let previous = class(self.atts.at(i).tier());
         f(self.atts.at_mut(i).tier_mut());
         if previous != class(self.atts.at(i).tier()) {
-            self.mp_mut().tiers_mut().inbound_generation += 1;
+            self.tuning_path_changed();
         }
         if self.atts.at(i).tier().hold_sources() != hold {
             self.views_changed();
@@ -1277,7 +1276,7 @@ impl SessionCore {
                 && class.is_some_and(|c| c.standby() && c.usable(a));
             if want != a.tier().takeover() {
                 self.atts.at_mut(i).tier_mut().set_takeover(want);
-                self.mp_mut().tiers_mut().inbound_generation += 1;
+                self.tuning_path_changed();
                 self.request_status(i);
             }
         }

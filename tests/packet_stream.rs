@@ -21,7 +21,7 @@ use std::task::{Context, Poll, Waker};
 use zmux::__private::atomic::AtomicU64;
 
 use bytes::Bytes;
-use common::{connect, duplex, multi_thread, watchdog};
+use common::{connect, duplex, multi_thread, single_thread, watchdog};
 use zmux::ApplicationErrorCode;
 use zmux::PacketError;
 use zmux::helpers::{
@@ -962,7 +962,8 @@ fn a_send_cancelled_while_queued_is_never_sent() {
 /// A packet relay towards a hop without datagrams, with A inside a capsule
 /// when 5 datagrams arrive and then ending its direction (a FIN, or a
 /// reset): the datagrams queued as capsules are never written, and are
-/// counted as dropped, not forwarded, and not as too large.
+/// counted as dropped, not forwarded, and not as too large. On one thread the
+/// relay takes all 5 before the end can follow the byte that B has read.
 async fn queued_capsules_dropped_by_the_end(reset: bool) {
     let hop = Hop::new(false, 0, true).await;
     let (mut s, mut r) = hop.a.open_bi(None).await.unwrap();
@@ -1014,12 +1015,12 @@ async fn queued_capsules_dropped_by_the_end(reset: bool) {
 
 #[test]
 fn a_packet_relay_counts_capsules_a_fin_left_unwritten_as_dropped() {
-    multi_thread(queued_capsules_dropped_by_the_end(false));
+    single_thread(queued_capsules_dropped_by_the_end(false));
 }
 
 #[test]
 fn a_packet_relay_counts_capsules_a_reset_left_unwritten_as_dropped() {
-    multi_thread(queued_capsules_dropped_by_the_end(true));
+    single_thread(queued_capsules_dropped_by_the_end(true));
 }
 
 /// A limiter that records every call. `acquire` grants at most `burst`

@@ -31,13 +31,22 @@ pub(crate) use basics::{Rng, open_fds, seeds, serial, small_windows, soak};
 /// [`serial`] until the runtime is gone: its own descriptors and threads
 /// are part of no other test's baseline.
 pub(crate) fn multi_thread<F: Future>(f: F) -> F::Output {
+    run(
+        tokio::runtime::Builder::new_multi_thread().worker_threads(4),
+        f,
+    )
+}
+
+/// As [`multi_thread`] on one thread: a task handles all that has arrived
+/// before the others go on, whatever the load of the machine.
+pub(crate) fn single_thread<F: Future>(f: F) -> F::Output {
+    run(&mut tokio::runtime::Builder::new_current_thread(), f)
+}
+
+fn run<F: Future>(builder: &mut tokio::runtime::Builder, f: F) -> F::Output {
     let _g = serial();
     let before = fds_before_runtime();
-    let rt = tokio::runtime::Builder::new_multi_thread()
-        .worker_threads(4)
-        .enable_all()
-        .build()
-        .unwrap();
+    let rt = builder.enable_all().build().unwrap();
     let r = rt.block_on(f);
     drop(rt);
     runtime_gone(before);

@@ -69,7 +69,7 @@ pub(crate) use estimator::INITIAL_RTT;
 mod event;
 mod filter;
 pub use estimator::{RATE_ROUNDS, RATE_WINDOW};
-pub use filter::LOOP_SPAN as MIN_RTT_WINDOW;
+pub use filter::MIN_RTT_WINDOW;
 mod health;
 mod input;
 mod lanes;
@@ -565,8 +565,7 @@ pub struct SessionStats {
     /// Current no-effect budget in tokens.
     pub no_effect_budget: u64,
     /// Smoothed RTT, when sampled: pipe 0's outside multipath (its
-    /// acknowledgements, the carrier's estimate, or `QX_PING` and credit-loop
-    /// samples), the primary pipe's in a multipath
+    /// acknowledgements, the carrier's estimate, or `QX_PING` samples), the primary pipe's in a multipath
     /// session.
     pub smoothed_rtt: Option<Duration>,
     /// Minimum RTT, when sampled (outside multipath, the minimum auto-tuning
@@ -1638,9 +1637,10 @@ pub struct SessionCore {
     srtt: Option<Duration>,
     /// The carrier's RTT estimate, from the driver.
     carrier_rtt: Option<Duration>,
-    /// The credit-loop minimum RTT over 300 s, `QX_PING` samples included.
-    independent_min: filter::MinFilter,
-    loop_min: filter::MinFilter,
+    /// The minimum RTT of independent ping and acknowledgement samples.
+    independent_min: Option<(Instant, Duration)>,
+    tuning_path: u64,
+    pressure_sequence: u64,
     /// `allow_connection_window_increase` proposals.
     window_increase: Option<Box<credit::IncreaseState>>,
     /// The rate bytes are handed to the carrier (single pipe).
@@ -1924,8 +1924,9 @@ impl SessionCore {
             grease_tlv_used: false,
             srtt,
             carrier_rtt: None,
-            independent_min: filter::MinFilter::default(),
-            loop_min: filter::MinFilter::default(),
+            independent_min: None,
+            tuning_path: 0,
+            pressure_sequence: 0,
             window_increase: None,
             send_rate: filter::IntervalRate::default(),
             requests: pipes::TokenBucket::default(),
@@ -2168,7 +2169,13 @@ impl SessionCore {
     }
 
     fn refresh_pressure(&mut self) -> bool {
-        let pressure = self.memory_pressure();
+        let sequence = self.write_domain().map_or(0, |d| d.pressure_sequence());
+        if self.pressure_sequence != sequence {
+            self.pressure_sequence = sequence;
+            self.cancel_growth();
+            self.streams.reset_trials();
+        }
+        let pressure = sequence & 1 != 0;
         if self.streams.memory_pressure() == pressure {
             return false;
         }
@@ -2182,11 +2189,6 @@ impl SessionCore {
             return;
         }
         if on {
-            if let Some(w) = &mut self.window_increase {
-                w.proposal = None;
-                w.offered = false;
-                w.wanted = 0;
-            }
             let floor = self.streams.recv_flow().initial_window;
             self.streams.set_session_window(floor);
             self.settle_receive();

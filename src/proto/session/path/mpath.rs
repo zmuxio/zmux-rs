@@ -1040,8 +1040,7 @@ pub enum RttSource {
     /// The carrier's own estimate (`TCP_INFO`), for adapters that report
     /// it.
     Kernel,
-    /// `QX_PING` requests and responses, with the early credit-loop RTT
-    /// samples: every session, plain QMux peers included.
+    /// `QX_PING` requests and responses.
     Ping,
 }
 
@@ -2695,8 +2694,8 @@ impl SessionCore {
     pub(in crate::proto::session) fn insert_attachment(&mut self, att: Attachment) -> usize {
         let pos = self.atts.insert(att);
         if let Some(mp) = &mut self.mp {
-            mp.tiers_mut().inbound_generation += 1;
             mp.topology += 1;
+            self.tuning_path_changed();
         }
         self.views_changed();
         pos
@@ -2971,8 +2970,8 @@ impl SessionCore {
             return;
         };
         self.cancel_pipe_lane_open(id);
-        if let Some(mp) = &mut self.mp {
-            mp.tiers_mut().inbound_generation += 1;
+        if self.mp.is_some() {
+            self.tuning_path_changed();
         }
         if self.atts.at(i).deferred() {
             let pending = self.atts.at_mut(i);
@@ -3712,7 +3711,7 @@ impl SessionCore {
             };
         }
         // A single pipe: its acknowledgements, the carrier, or the
-        // session's QX_PING and credit-loop samples.
+        // session's QX_PING samples.
         let min = self.session_rtt_min();
         if let Some(est) = o
             .map(OutPipe::est)
@@ -3733,7 +3732,7 @@ impl SessionCore {
                 min,
                 ..none
             }
-        } else if let Some(r) = self.srtt.or(self.loop_min.get()) {
+        } else if let Some(r) = self.srtt {
             RttView {
                 source: Some(RttSource::Ping),
                 srtt: Some(r),
@@ -3856,7 +3855,7 @@ impl SessionCore {
                         .config
                         .scheduling
                         .min_rtt_evidence_validity
-                        .unwrap_or(super::filter::LOOP_SPAN);
+                        .unwrap_or(super::filter::MIN_RTT_WINDOW);
                     Some((at, value, validity))
                 };
                 #[cfg(all(feature = "test-hooks", feature = "tokio", not(loom)))]

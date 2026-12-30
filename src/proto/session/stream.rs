@@ -2079,9 +2079,6 @@ pub(crate) struct RecvPart {
     /// `set_receive_window`), or no limit under an automatic cap, which the
     /// session's memory allowance bounds instead.
     pub(crate) max_window: u64,
-    /// A lone arrival (often just the opening preamble) starts the
-    /// first rate interval without needing the filters or credit FIFO.
-    pub(super) first_arrival: Option<(Instant, u64)>,
     /// Receive-window auto-tuning.
     pub(crate) tuner: LazyTuner,
     /// A `MAX_STREAM_DATA` update is owed.
@@ -2133,13 +2130,8 @@ impl RecvCold {
 }
 
 impl RecvPart {
-    pub(super) fn ensure_tuner(&mut self, spare: impl FnOnce() -> Box<super::tuner::Tuner>) {
-        if self.tuner.is_empty() {
-            self.tuner.install(spare());
-            if let Some((at, offset)) = self.first_arrival.take() {
-                self.tuner.on_data(offset, at, None, None);
-            }
-        }
+    pub(super) fn can_receive_credit(&self) -> bool {
+        self.state == RecvState::Recv && self.final_size.is_none() && self.cold().stopped.is_none()
     }
 
     pub(crate) fn preamble_size(&self) -> Option<u64> {
@@ -2175,7 +2167,6 @@ impl RecvPart {
             limit: window,
             window,
             initial_window: window,
-            first_arrival: None,
             tuner: LazyTuner::default(),
             update_pending: false,
             cold: None,

@@ -263,7 +263,8 @@ impl Estimator {
             fixture.fixture_rtt_validity = None;
         }
         if !quiet || self.min_rtt.get().is_none() {
-            self.min_rtt.sample(now, latest, super::filter::LOOP_SPAN);
+            self.min_rtt
+                .sample(now, latest, super::filter::MIN_RTT_WINDOW);
         }
         let min_rtt = self.min_rtt.get().unwrap_or(latest);
         let adjusted = if latest >= min_rtt.saturating_add(ack_delay) {

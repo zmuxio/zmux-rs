@@ -830,7 +830,7 @@ pub(crate) struct LedgerBook {
     state: Mutex<LedgerState>,
     transfer_done: std::sync::Condvar,
     cache: Option<Arc<IdleCounter>>,
-    pressure: AtomicBool,
+    pressure_sequence: AtomicU64,
     /// A registered request waits for bytes. Unlike pressure it has no
     /// threshold: the room left can be anything below the request.
     #[cfg(all(any(feature = "tokio", feature = "blocking"), not(loom)))]
@@ -1265,7 +1265,7 @@ impl Ledger {
                     policy: None,
                     write_roots: None,
                 }),
-                pressure: AtomicBool::new(false),
+                pressure_sequence: AtomicU64::new(0),
                 #[cfg(all(any(feature = "tokio", feature = "blocking"), not(loom)))]
                 starved: AtomicBool::new(false),
                 released: AtomicU64::new(0),
@@ -1873,7 +1873,10 @@ impl Ledger {
     }
 
     pub(crate) fn pressure(&self) -> bool {
-        self.pressure.load(Ordering::Acquire)
+        self.pressure_sequence() & 1 != 0
+    }
+    pub(crate) fn pressure_sequence(&self) -> u64 {
+        self.pressure_sequence.load(Ordering::Acquire)
     }
 
     /// Whether a request waits for more room than is left.
@@ -2380,8 +2383,9 @@ impl Ledger {
         let mut observers = Vec::new();
         if transition {
             state.snapshot.pressure = pressure;
-            self.pressure.store(pressure, Ordering::Release);
             state.sequence += 1;
+            self.pressure_sequence
+                .store(state.sequence, Ordering::Release);
             let event = state.snapshot;
             let edge = PressureEvent {
                 sequence: state.sequence,

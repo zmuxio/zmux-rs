@@ -683,6 +683,12 @@ mod core_multipath {
         c.scheduling.scheduler = policy.clone();
         c.timeouts.max_idle_timeout = Some(Duration::from_secs(600));
         c.max_incoming_uni_streams = zmux::UniCredit::Limit(4);
+        // A round takes 1 ms at any window, so tuning would rightly keep
+        // growing them. The gate is for the frames of settled windows.
+        let window = c.windows.initial_connection_receive_window;
+        c.windows.initial_stream_receive_window = window;
+        c.windows.max_stream_receive_window = zmux::Cap::Fixed(window);
+        c.windows.max_connection_receive_window = zmux::Cap::Fixed(window);
         c
     }
 
@@ -862,12 +868,8 @@ mod core_multipath {
                 );
             }
             Load::Saturated => {
-                // Default auto-tuning can advertise more credit than an
-                // idle pool can retain. Record actual pressure separately
-                // from the steady per-frame/per-ACK allocation gate.
-                let growth = p.b.window_growth();
                 assert_eq!(p.b.stats().recv_buffered, 0);
-                eprintln!("{policy:?}: {n}/{steady} allocations, receive-window growth {growth} B");
+                eprintln!("{policy:?}: {n}/{steady} allocations");
                 assert!(
                     steady <= 4,
                     "{policy:?}: {steady} allocations for the next saturated 128 MiB"

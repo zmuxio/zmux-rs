@@ -80,6 +80,12 @@ impl Offer {
                 writer.poll_transmit(PipeId(0), until, &mut record);
             }
         }
+        // Only the session adopting this record can receive its ACK.
+        // Its own dispatch records the sample, so an outstanding offer
+        // needs no batch history.
+        if let Some(out) = writer.out_mut(0) {
+            out.forget_batches();
+        }
         let carriage = if carried {
             record.plain_write = None;
             record.take_shape_write();

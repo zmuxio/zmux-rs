@@ -334,7 +334,7 @@ impl RecvFlow {
     fn refresh_cap(&mut self, cap: u64) {
         if self.buffered >= cap {
             self.at_cap = true;
-        } else if self.buffered < cap.div_ceil(2) {
+        } else if self.buffered < cap / 2 {
             self.at_cap = false;
         }
     }
@@ -363,23 +363,14 @@ impl RecvFlow {
         }
     }
 
-    /// `MAX_DATA` was written with `value`: the credit loop's entry when it
-    /// raised the limit, and whether the peer was (nearly) blocked at the
-    /// previous limit (a bottleneck, copied in a multipath session).
-    pub(super) fn update_written(
-        &mut self,
-        value: u64,
-        now: Instant,
-        domain: Option<&std::sync::Arc<crate::proto::memory::Ledger>>,
-    ) -> bool {
+    /// Record a new high and report whether the previous limit was a bottleneck.
+    pub(super) fn update_written(&mut self, value: u64) -> bool {
         let remaining = self.limit_sent.saturating_sub(self.used);
         let bottleneck = remaining < self.window / 4 || self.blocked_seen == Some(self.limit_sent);
         let old = self.limit_sent;
-        self.limit_sent = value;
         if value > old {
-            self.tuner.window(self.window, old, now);
-            self.tuner
-                .sent(old, self.used, self.blocked_seen, now, domain);
+            self.tuner.sent(old, value, self.used == old);
+            self.limit_sent = value;
         }
         bottleneck
     }
@@ -388,19 +379,6 @@ impl RecvFlow {
     pub(super) fn update_settled(&mut self, waiting: bool) {
         self.update_pending = waiting;
         self.resend = false;
-    }
-
-    /// The session data arrived up to `used`: the rate and credit-loop
-    /// sample of the session.
-    pub(super) fn on_data(
-        &mut self,
-        now: Instant,
-        rtt: Option<Duration>,
-        pipe_rtt: Option<Duration>,
-    ) -> Option<Duration> {
-        let used = self.used;
-        self.tuner.window(self.window, self.limit_sent, now);
-        self.tuner.on_data(used, now, rtt, pipe_rtt)
     }
 }
 
@@ -498,13 +476,11 @@ pub(in super::super) struct Stopped {
 impl Streams {
     // ---- credit frames -------------------------------------------------------
 
-    /// `MAX_DATA` was written with `value` at `now`: whether the limit it
+    /// `MAX_DATA` was written with `value`: whether the limit it
     /// raised was a bottleneck.
-    pub(in super::super) fn max_data_written(&mut self, value: u64, now: Instant) -> bool {
+    pub(in super::super) fn max_data_written(&mut self, value: u64) -> bool {
         let old = self.recv_flow.unbacked_credit();
-        let blocked = self
-            .recv_flow
-            .update_written(value, now, self.chunks.domain.as_ref());
+        let blocked = self.recv_flow.update_written(value);
         self.sync_received(old, 0, 0);
         blocked
     }
@@ -671,15 +647,8 @@ impl Streams {
         self.check_session_credit();
     }
 
-    pub(in super::super) fn session_proposal(
-        &mut self,
-        rtt: Option<Duration>,
-        b: Duration,
-        paused: bool,
-    ) -> Option<u64> {
-        self.recv_flow
-            .tuner
-            .proposal(rtt, b, self.recv_flow.window, paused)
+    pub(in super::super) fn session_tuner(&mut self) -> &mut LazyTuner {
+        &mut self.recv_flow.tuner
     }
 
     /// Whether auto-tuning is paused: at the buffer cap until the buffered
@@ -697,73 +666,39 @@ impl Streams {
 
     /// `DATA_BLOCKED` from the peer at `limit`, new: credit may be due.
     pub(in super::super) fn data_blocked_received(&mut self, limit: u64) {
-        self.recv_flow.blocked_seen = Some(limit);
+        self.recv_flow.tuner.out_of_credit(limit);
+        self.recv_flow.blocked_seen = self.recv_flow.blocked_seen.max(Some(limit));
         if limit == self.recv_flow.limit_sent {
             self.check_session_credit();
         }
     }
 
-    /// Stream data arrived on `key` (its highest received offset `off`):
-    /// the arrival rates and credit-loop samples of the stream and of the
-    /// session, with their RTT inputs and the receiving pipe's.
+    /// A stream and the session each start sampling at a quarter window.
     pub(in super::super) fn autotune_data(
         &mut self,
         key: StreamKey,
         off: u64,
-        now: Instant,
+        sample: super::super::tuner::Arrival,
+        path: u64,
         rtts: (Option<Duration>, Option<Duration>),
-        pipe_rtt: Option<Duration>,
-    ) -> [Option<Duration>; 2] {
-        let mut samples = [None, None];
-        if let Some(r) = self.slab.get_mut(key).and_then(|s| s.recv.as_mut()) {
-            if r.tuner.is_empty() && r.first_arrival.is_none() && pipe_rtt.is_none() {
-                r.first_arrival = Some((now, off));
-            } else {
-                r.ensure_tuner(|| self.index.get_or_insert_default().spare.tuner());
-                r.tuner.window(r.window, r.limit, now);
-                samples[0] = r.tuner.on_data(off, now, rtts.0, pipe_rtt);
-            }
-        }
-        samples[1] = self.recv_flow.on_data(now, rtts.1, pipe_rtt);
-        samples
-    }
-
-    /// New bytes below the high-water mark update only the RTT of the
-    /// carrying pipes, in both scopes. Duplicates supply no evidence.
-    pub(in super::super) fn activate_class(&mut self, key: StreamKey, generation: u64) {
-        if let Some(r) = self.slab.get_mut(key).and_then(|s| s.recv.as_mut()) {
-            r.ensure_tuner(|| self.index.get_or_insert_default().spare.tuner());
-            r.tuner.class_generation(generation);
-        }
-        self.recv_flow.tuner.class_generation(generation);
-    }
-
-    pub(in super::super) fn autotune_gap(&mut self, key: StreamKey, rtt: Duration, now: Instant) {
-        if let Some(r) = self.slab.get_mut(key).and_then(|s| s.recv.as_mut()) {
-            r.ensure_tuner(|| self.index.get_or_insert_default().spare.tuner());
-            r.tuner.observe_pipe(rtt, now);
-        }
-        self.recv_flow.tuner.observe_pipe(rtt, now);
-    }
-
-    /// A stream's credit-loop entry for an update that raised its limit.
-    pub(in super::super) fn autotune_sent_stream(
-        &mut self,
-        key: StreamKey,
-        old: u64,
-        now: Instant,
     ) {
-        if let Some(r) = self.slab.get_mut(key).and_then(|s| s.recv.as_mut()) {
-            r.ensure_tuner(|| self.index.get_or_insert_default().spare.tuner());
-            r.tuner.window(r.window, old, now);
-            r.tuner.sent(
-                old,
-                r.received,
-                r.cold().blocked_seen,
-                now,
-                self.chunks.domain.as_ref(),
-            );
+        if let Some(r) = self.slab.get_mut(key).and_then(|s| s.recv.as_mut())
+            && r.can_receive_credit()
+            && (!r.tuner.is_empty() || off >= r.window / 4)
+        {
+            if r.tuner.is_empty() {
+                r.tuner
+                    .install(self.index.get_or_insert_default().spare.tuner());
+            }
+            r.tuner.refresh(path);
+            r.tuner.on_data(sample, off, r.window, rtts.0);
         }
+        let c = &mut self.recv_flow;
+        if c.tuner.is_empty() && c.used >= c.window / 4 {
+            c.tuner.install(Box::default());
+        }
+        c.tuner.refresh(path);
+        c.tuner.on_data(sample, c.used, c.window, rtts.1);
     }
 
     /// Decides whether `MAX_STREAM_DATA` is due for a stream and queues it.
@@ -771,7 +706,7 @@ impl Streams {
         let Some(r) = self.recv_mut(key) else {
             return;
         };
-        if r.state != RecvState::Recv || r.cold().stopped.is_some() || r.update_pending {
+        if !r.can_receive_credit() || r.update_pending {
             return;
         }
         let c = r.read_offset + r.window;

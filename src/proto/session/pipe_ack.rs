@@ -10,7 +10,6 @@
 use std::time::{Duration, Instant};
 
 use super::SessionCore;
-use super::filter::LOOP_SPAN;
 use super::output::Records;
 use super::pipes::{AckSample, Attachment};
 use crate::proto::frame::{Frame, FrameType, PipeAck};
@@ -307,11 +306,6 @@ impl SessionCore {
         }
     }
 
-    /// What an acknowledgement of the single pipe measured: the estimators
-    /// of pipe 0 have taken it, and its RTT sample enters the credit-loop
-    /// minimum of auto-tuning. This is where
-    /// per-acknowledgement consumers of the samples, such as the carrier
-    /// queue limiter, take them.
     /// A batch that carried activity ended at send-order position `end`.
     pub(super) fn note_acked_activity(&mut self, end: u64) {
         if let Some(pa) = self.pipe_ack.as_mut() {
@@ -342,8 +336,7 @@ impl SessionCore {
 
     fn single_pipe_acked(&mut self, sample: AckSample, now: Instant) {
         if let Some(rtt) = sample.rtt {
-            self.independent_min.sample(now, rtt.latest, LOOP_SPAN);
-            self.loop_min.sample(now, rtt.latest, LOOP_SPAN);
+            self.independent_sample(now, rtt.latest);
         }
         self.sample_carrier(PIPE, now);
         self.pace_ack(PIPE, &sample, now);

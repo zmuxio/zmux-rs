@@ -293,11 +293,18 @@ impl Streams {
         })
     }
 
-    pub(super) fn grow_stream_window(&mut self, key: StreamKey, window: u64) {
+    pub(super) fn drop_tuner(&mut self, key: StreamKey) {
+        if let Some(t) = self.recv_mut(key).and_then(|r| r.tuner.take()) {
+            self.index.get_or_insert_default().spare.put_tuner(Some(t));
+        }
+    }
+
+    pub(super) fn set_stream_window(&mut self, key: StreamKey, window: u64) {
         let r = self.recv_mut(key).expect("receiving stream");
         let old = std::mem::replace(&mut r.window, window);
         if r.counts_open {
-            self.index.as_mut().expect("open stream").local_recv_window += u128::from(window - old);
+            let total = &mut self.index.as_mut().expect("open stream").local_recv_window;
+            *total = *total - u128::from(old) + u128::from(window);
         }
     }
 
@@ -306,11 +313,13 @@ impl Streams {
         self.memory_pressure
     }
 
-    /// Sets memory pressure; `false` when it was so already.
+    pub(super) fn reset_trials(&mut self) {
+        self.recv_flow.tuner.pressure();
+        self.slab.discard_growth_samples();
+    }
+
     pub(super) fn set_memory_pressure(&mut self, on: bool) -> bool {
         if on && !self.memory_pressure {
-            self.recv_flow.tuner.pressure();
-            self.slab.discard_growth_samples();
             self.slab.reclaim_pages();
             if let Some(index) = &mut self.index {
                 index.ids.shrink_to_fit();

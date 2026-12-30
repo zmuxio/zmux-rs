@@ -2131,6 +2131,7 @@ impl SessionCore {
         else {
             return;
         };
+        self.end_tuning(key);
         self.credit_consumed(dropped);
         if stop_pending {
             self.streams.queue_ctrl(key);
@@ -2569,7 +2570,7 @@ impl SessionCore {
             let update = r.state == RecvState::Recv
                 && r.cold().stopped.is_none()
                 && r.read_offset + initial > r.limit;
-            self.streams.grow_stream_window(key, initial);
+            self.streams.set_stream_window(key, initial);
             self.settle_receive();
             if update {
                 self.streams.mark_stream_update(key, true);

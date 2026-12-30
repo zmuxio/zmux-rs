@@ -774,7 +774,9 @@ fn z19_class_activates_both_scopes_on_fast_arrival() {
     a.rx = 0;
     slow_second(&mut a, FAST, 110 * MS);
     assert_eq!(a.autotune_rtt(Some(k)), None);
-    a.autotune_data(k, 1, a.now);
+    let high = a.streams.recv_flow().window / 4;
+    a.streams.count_received(high);
+    a.autotune_data(k, high, high, true, a.now);
     for scope in [None, Some(k)] {
         assert_eq!(a.autotune_rtt(scope), Some(110 * MS));
     }
@@ -787,8 +789,21 @@ fn z19_class_activates_both_scopes_on_fast_arrival() {
     )
     .unwrap();
     assert_eq!(a.autotune_rtt(None), None);
-    a.autotune_data(k, 2, a.now);
-    assert_eq!(a.autotune_rtt(Some(k)), Some(10 * MS));
+    // Only a gap fill has sampled the new class. A duplicate cannot
+    // renew it, even though no rate interval has started yet.
+    a.rx = 2;
+    a.autotune_data(k, high, 1, false, a.now);
+    for scope in [None, Some(k)] {
+        assert_eq!(a.autotune_rtt(scope), Some(110 * MS));
+    }
+    a.autotune_data(k, high, 0, false, a.now + 1000 * MS);
+    a.rx = 0;
+    a.streams.count_received(1);
+    a.autotune_data(k, high + 1, 1, true, a.now + 1001 * MS);
+    for scope in [None, Some(k)] {
+        assert_eq!(a.autotune_rtt(scope), Some(10 * MS));
+    }
+    a.now += 1001 * MS;
     a.update_pipe(
         PipeId(2),
         &crate::PipeUpdate {
@@ -799,7 +814,7 @@ fn z19_class_activates_both_scopes_on_fast_arrival() {
     )
     .unwrap();
     a.set_pipe_carrier_rtt(PipeId(0), Some(Duration::ZERO));
-    a.autotune_data(k, 3, a.now);
+    a.autotune_data(k, high, 1, false, a.now);
     assert_eq!(a.autotune_rtt(None), Some(Duration::ZERO));
     assert_eq!(a.class_rtt(2), Some(110 * MS));
     a.update_pipe(
@@ -811,7 +826,7 @@ fn z19_class_activates_both_scopes_on_fast_arrival() {
     )
     .unwrap();
     a.set_pipe_carrier_rtt(PipeId(2), Some(60 * MS));
-    a.autotune_data(k, 4, a.now);
+    a.autotune_data(k, high, 1, false, a.now);
     assert_eq!(a.autotune_rtt(None), Some(60 * MS));
     assert_eq!(a.autotune_rtt(Some(k)), Some(60 * MS));
 }
@@ -838,7 +853,9 @@ fn z19_s5_auto_reverse_probes_without_carrier_samples() {
     assert_eq!(receiver.autotune_rtt(None), None);
     assert_eq!(receiver.autotune_rtt(Some(key)), None);
     receiver.rx = 0;
-    receiver.autotune_data(key, 1, start + 111 * MS);
+    let high = receiver.streams.recv_flow().window / 4;
+    receiver.streams.count_received(high);
+    receiver.autotune_data(key, high, high, true, start + 111 * MS);
     for scope in [None, Some(key)] {
         assert_eq!(receiver.autotune_rtt(scope), Some(110 * MS));
     }

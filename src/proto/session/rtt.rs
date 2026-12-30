@@ -1,10 +1,4 @@
-//! The RTT that receive-window auto-tuning uses. On a single pipe the core
-//! takes no RTT samples of its own: it uses
-//! the carrier's estimate when the driver provides one (`TCP_INFO`), else the
-//! windowed minimum of `QX_PING` samples, never a smoothed mean (queueing
-//! behind bulk data would inflate it and grow windows without end). A
-//! window never grows before a real sample exists; auto-tuning asks for a
-//! `QX_PING` instead.
+//! Minimum RTT inputs for receive-window tuning and carrier scheduling.
 
 use std::time::Duration;
 
@@ -32,6 +26,9 @@ impl SessionCore {
     /// `QX_PING` samples; `None` when unknown. A reported zero is a sample:
     /// the adapter maps a platform's no-sample value to `None`.
     pub fn set_carrier_rtt(&mut self, rtt: Option<Duration>) {
+        if self.mp.is_none() && self.carrier_rtt.is_some() && self.carrier_rtt != rtt {
+            self.tuning_path_changed();
+        }
         self.carrier_rtt = rtt;
         self.session_rtt_sampled(self.now);
     }
@@ -89,10 +86,24 @@ impl SessionCore {
             .max(own)
     }
 
-    pub(super) fn inbound_generation(&self) -> u64 {
-        self.mp
-            .as_deref()
-            .map_or(0, |mp| mp.tiers().inbound_generation)
+    pub(super) fn independent_sample(&mut self, now: std::time::Instant, sample: Duration) {
+        let previous = self.independent_min;
+        if previous.is_none_or(|(at, best)| {
+            sample <= best || now.saturating_duration_since(at) > super::MIN_RTT_WINDOW
+        }) {
+            self.independent_min = Some((now, sample));
+            if self.mp.is_none()
+                && self.carrier_rtt.is_none()
+                && previous.is_some_and(|(_, r)| r != sample)
+            {
+                self.tuning_path_changed();
+            }
+        }
+    }
+
+    pub(super) fn tuning_path_changed(&mut self) {
+        self.tuning_path = self.tuning_path.wrapping_add(1);
+        self.cancel_growth();
     }
 }
 

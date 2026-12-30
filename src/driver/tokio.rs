@@ -2183,14 +2183,14 @@ const _: () = if option_env!("ZMUX_CHECK_LAYOUT").is_some() || cfg!(test) {
     type Inner = State<Tokio>;
     // Tokio's rt-multi-thread feature adds a discriminant to Handle.
     let runtime = size_of::<tokio::runtime::Handle>();
-    assert!(size_of::<crate::proto::session::SessionCore>() == 2856);
+    assert!(size_of::<crate::proto::session::SessionCore>() == 2824);
     assert!(size_of::<Io>() == 136 + runtime);
-    assert!(size_of::<State<Tokio>>() == 3928 + runtime);
+    assert!(size_of::<State<Tokio>>() == 3896 + runtime);
     // Shuttle replaces the mutex around State. Compare the rest of
     // Shared against the same production layout in every build.
     let production = size_of::<std::sync::Mutex<Inner>>();
     let actual = size_of::<super::sync::Mutex<Inner>>();
-    assert!(size_of::<Shared<Tokio>>() - actual == 4008 + runtime - production);
+    assert!(size_of::<Shared<Tokio>>() - actual == 3976 + runtime - production);
     assert!(size_of::<Session>() == 8);
     assert!(size_of::<StreamHandle>() == 24);
     assert!(size_of::<SendStream>() == 40);

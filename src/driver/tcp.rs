@@ -4,8 +4,7 @@
 //!   receive-window auto-tuning and the low-water mark: Linux `TCP_INFO`
 //!   `tcpi_min_rtt` (never `tcpi_rtt`, which
 //!   is smoothed and includes queueing), Windows `SIO_TCP_INFO` `MinRttUs`.
-//!   Darwin reports only a smoothed RTT in milliseconds, which the spec
-//!   forbids: none there, and the core measures the credit loop instead;
+//!   Darwin reports only a smoothed RTT, so the core uses independent samples.
 //! - the carrier's unsent bytes (Linux `tcpi_notsent_bytes`, from the same
 //!   query), reported through the carrier's unsent query
 //!   ([`TcpSocket::unsent_query`], [`super::unsent::UnsentQuery`]) like any

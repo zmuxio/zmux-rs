@@ -111,6 +111,7 @@ impl SessionCore {
         if let Some(t) = since {
             self.mp_mut().counters.suspended_time += now.saturating_duration_since(t);
         }
+        self.tuning_path_changed();
         self.restart_idle(now);
         self.push_event(CoreEvent::Resumed);
         self.hold_resumed();

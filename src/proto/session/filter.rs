@@ -8,9 +8,8 @@ use std::time::{Duration, Instant};
 
 use crate::util::{f64_of, u64_sat};
 
-/// The span of the RTT minima: the credit-loop minimum and each pipe's
-/// `min_rtt`.
-pub const LOOP_SPAN: Duration = Duration::from_secs(300);
+/// The lifetime of independent and per-pipe minimum RTT samples.
+pub const MIN_RTT_WINDOW: Duration = Duration::from_secs(300);
 
 /// A windowed minimum (`MAX` false) or maximum (`MAX` true) over a span
 /// given with each sample: the best sample, and the best ones of later
@@ -143,15 +142,19 @@ impl SlidingMax {
     }
 }
 
+pub(super) fn nanos(span: Duration) -> f64 {
+    f64_of(u64::try_from(span.as_nanos()).unwrap_or(u64::MAX))
+}
+
 /// The shortest rate interval.
-const RATE_INTERVAL_FLOOR: Duration = Duration::from_millis(1);
+pub(super) const RATE_INTERVAL_FLOOR: Duration = Duration::from_millis(1);
 
 /// A rate over intervals of max(RTT, 1 ms): the largest of the last 4
 /// (the send rate of the low-water mark,
 /// and the arrival rate of auto-tuning).
 #[derive(Debug, Clone, Copy, Default)]
 pub(crate) struct IntervalRate {
-    rates: [u64; 4],
+    rates: [f64; 4],
     /// Slots of `rates` filled.
     filled: u8,
     /// The slot of the current interval.
@@ -163,7 +166,11 @@ pub(crate) struct IntervalRate {
 impl IntervalRate {
     /// Per second; `None` before the first interval ended.
     pub(crate) fn get(&self) -> Option<u64> {
-        (self.filled > 0).then(|| self.rates.iter().copied().max().unwrap_or(0))
+        (self.filled > 0).then(|| u64_sat(self.maximum()))
+    }
+
+    pub(super) fn maximum(&self) -> f64 {
+        self.rates.iter().copied().fold(0., f64::max)
     }
 
     /// The slot of the current interval (0 to 3).
@@ -183,7 +190,7 @@ impl IntervalRate {
             return false;
         }
         let cur = usize::from(self.cur);
-        self.rates[cur] = u64_sat(f64_of(total.saturating_sub(n0)) / span.as_secs_f64());
+        self.rates[cur] = f64_of(total.saturating_sub(n0)) * 1e9 / nanos(span);
         self.filled = (self.filled + 1).min(4);
         self.cur = (self.cur + 1) % 4;
         self.start = Some((now, total));

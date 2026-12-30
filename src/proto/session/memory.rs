@@ -443,7 +443,9 @@ impl ReceiveCredit {
 
     pub(super) fn grow(&mut self, plan: WindowPlan, target: u64) -> Option<u64> {
         self.window.grow_optional(|limits| {
-            (target > plan.window && target <= plan.allowance(limits)).then(|| {
+            // The budget can change between quotation and commitment.
+            let target = target.min(plan.allowance(limits));
+            (target > plan.window).then(|| {
                 (
                     Store::cost(target + plan.extra),
                     plan.peak(target, 0),
@@ -671,7 +673,7 @@ impl SessionCore {
     }
 
     pub(super) fn retry_held(&mut self) -> bool {
-        let retired = self.retry_ended(false);
+        let retired = self.retry_ended(false) | self.retry_growth();
         let held = self.streams.recv_flow().held;
         if held != 0
             && self.receive_credit.as_ref().is_some_and(|c| {
@@ -866,9 +868,35 @@ impl SessionCore {
         }
     }
 
+    /// Unread bytes with replacement credit and protected gaps have their
+    /// own positions in the grant. Only the remainder can back a stream.
+    pub(super) fn funded_window(&self) -> u64 {
+        let f = self.streams.recv_flow();
+        self.receive_credit.as_ref().map_or(f.window, |credit| {
+            let extra = f.unsettled(f.credit()).saturating_sub(f.window);
+            let keep = f.window.max(f.limit_sent.saturating_sub(f.released));
+            keep.min(credit.positions().saturating_sub(extra))
+        })
+    }
+
+    /// Keep the working window and all outstanding promises. The grant
+    /// also pays for buffered replacements and protected receive history.
+    pub(super) fn return_surplus(&mut self) {
+        let f = self.streams.recv_flow();
+        let needed = f.unsettled(f.credit().max(f.limit_sent));
+        if let Some(credit) = &mut self.receive_credit
+            && needed < credit.positions()
+        {
+            credit.window.shrink(Store::cost(needed));
+        }
+    }
+
     /// A lower current window can shed allocations once no ranges still
     /// use their indices. Outstanding advertised credit continues to count.
     pub(super) fn reclaim_receive_space(&mut self, idle: bool) {
+        if idle || self.streams.memory_pressure() {
+            self.return_surplus();
+        }
         let flow = self.streams.recv_flow();
         if flow.buffered != 0 || flow.has_protected_history() {
             return;
@@ -933,6 +961,7 @@ impl SessionCore {
             && let Some(epoch) = credit
                 .blocked_at
                 .into_iter()
+                .chain(self.growth_wait())
                 .chain(self.memory_blocked_at)
                 .chain(self.streams.handles_blocked_at())
                 .chain((0..2).filter_map(|d| {
@@ -962,7 +991,7 @@ impl SessionCore {
                 };
                 need = need.min(next);
             }
-            if self.streams.handles_blocked_at().is_some() {
+            if self.streams.handles_blocked_at().is_some() || self.growth_wait().is_some() {
                 need = 0;
             }
             // The writers draw the send space themselves once woken.
@@ -1901,13 +1930,13 @@ mod tests {
         )
         .unwrap();
         let advertised = 2 * MIN_INITIAL;
-        core.grow_session_window(advertised);
+        core.grow_session_window(advertised, None);
         let (generation, _) = core.take_window_increase().unwrap();
         core.answer_window_increase(generation, true);
         let granted = core.reserve_receive_credit(advertised);
         assert_eq!(granted, advertised);
-        core.streams.max_data_written(granted, now);
-        core.grow_session_window(2 * advertised);
+        core.streams.max_data_written(granted);
+        core.grow_session_window(2 * advertised, None);
         let (stale, _) = core.take_window_increase().unwrap();
 
         ledger.set_limit(Some(ledger.snapshot().used));
@@ -1984,8 +2013,7 @@ mod tests {
         };
         let granted = credit.possible(plan);
         assert!(granted > advertised);
-        assert_eq!(credit.grow(plan, granted + 1), None);
-        assert_eq!(credit.grow(plan, granted), Some(granted));
+        assert_eq!(credit.grow(plan, granted + 1), Some(granted));
         let plan = WindowPlan {
             window: granted,
             ..plan
@@ -2113,9 +2141,9 @@ mod turnover {
             budget.set_limit(Some(limit));
             let origin = core.now;
             if !fixed {
-                core.grow_session_window(WINDOW);
+                core.grow_session_window(WINDOW, None);
                 assert_eq!(core.streams.recv_flow().window, WINDOW);
-                core.streams.max_data_written(WINDOW, origin);
+                core.streams.max_data_written(WINDOW);
                 core.streams.max_data_settled(false);
             }
             let turn = Store::cost(WINDOW + RECORD) - Store::cost(WINDOW);
@@ -2128,7 +2156,7 @@ mod turnover {
                 let now = origin + Duration::from_millis(100 * round);
                 core.tick(now);
                 if !fixed {
-                    core.grow_session_window(WINDOW + 1);
+                    core.grow_session_window(WINDOW + 1, None);
                 }
                 assert_eq!(core.streams.recv_flow().window, WINDOW);
                 let frame = crate::proto::frame::Stream {
@@ -2146,7 +2174,7 @@ mod turnover {
                 let credit = core.reserve_receive_credit(wanted);
                 assert_eq!(credit, WINDOW + round * RECORD);
                 assert_eq!(limit - budget.used(), 1);
-                core.streams.max_data_written(credit, now);
+                core.streams.max_data_written(credit);
                 core.streams.max_data_settled(false);
                 let key = core.streams.key_of(2).unwrap();
                 let (read, _) = core.read(key, &mut out).unwrap().unwrap();
@@ -2186,7 +2214,7 @@ mod turnover {
             + turn
             + 1;
         budget.set_limit(Some(limit));
-        small.grow_session_window(WINDOW);
+        small.grow_session_window(WINDOW, None);
         assert_eq!(small.streams.recv_flow().window, WINDOW);
         assert_eq!(limit - budget.used(), Store::DIRECTION_COST + turn + 1);
         large.credit_received(RECORD, RECORD, 0);
@@ -2203,10 +2231,10 @@ mod turnover {
             - Store::cost(WINDOW)
             + 1;
         budget.set_limit(Some(new_limit));
-        small.grow_session_window(WINDOW + 1);
+        small.grow_session_window(WINDOW + 1, None);
         assert_eq!(small.streams.recv_flow().window, WINDOW + 1);
         large.reclaim_receive_space(true);
-        small.grow_session_window(WINDOW + 1 + 16382);
+        small.grow_session_window(WINDOW + 1 + 16382, None);
         assert_eq!(small.streams.recv_flow().window, WINDOW + 1 + 16382);
         assert_eq!(budget.snapshot().sequence, 0);
     }
@@ -2232,9 +2260,9 @@ mod turnover {
         let target = INITIAL + 7;
         let allowance = Store::cost(target + cap) - Store::cost(INITIAL);
         limit.store(i64::try_from(allowance).unwrap(), Ordering::Relaxed);
-        core.grow_session_window(WINDOW);
+        core.grow_session_window(WINDOW, None);
         assert_eq!(core.window_growth(), 0);
-        core.grow_session_window(target);
+        core.grow_session_window(target, None);
         assert_eq!(core.streams.recv_flow().held, 0);
         assert_eq!(core.streams.recv_flow().released, paid);
         assert_eq!(core.streams.recv_flow().window, target);
@@ -2254,28 +2282,36 @@ mod turnover {
         let mut cfg = config();
         cfg.hooks.allow_connection_window_increase = Some(WindowIncrease::new(|_| true));
         let mut core = receiver(&budget, cfg, RECORD);
+        core.streams
+            .session_tuner()
+            .prepare_trial(INITIAL, core.now);
         let entry = budget.used();
         let limit =
             entry + Store::DIRECTION_COST + Store::cost(WINDOW + RECORD) - Store::cost(INITIAL) + 1;
         budget.set_limit(Some(limit));
-        core.grow_session_window(WINDOW + 1);
+        core.grow_session_window(WINDOW + 1, None);
         assert!(core.take_window_increase().is_none());
-        core.grow_session_window(WINDOW);
+        core.grow_session_window(WINDOW, Some(super::super::credit::TrialOwner::Session));
         budget.set_limit(Some(limit - 1));
         assert!(core.take_window_increase().is_none());
         budget.set_limit(Some(limit));
-        core.grow_session_window(WINDOW);
+        core.grow_session_window(WINDOW, Some(super::super::credit::TrialOwner::Session));
         let (generation, delta) = core.take_window_increase().unwrap();
         assert_eq!(delta, WINDOW - INITIAL);
-        budget.set_limit(Some(limit - 1));
+        // Leave room for turnover but no optional positions until retry.
+        budget.set_limit(Some(
+            entry + Store::DIRECTION_COST + Store::cost(INITIAL + RECORD) - Store::cost(INITIAL)
+                + 1,
+        ));
         core.answer_window_increase(generation, true);
         assert_eq!(core.window_growth(), 0);
         assert!(core.take_window_increase().is_none());
         assert_eq!(budget.used(), entry);
+        assert!(!core.streams.recv_flow().tuner.validating());
+        assert!(core.growth_wait().is_some());
         budget.set_limit(Some(limit));
-        core.grow_session_window(WINDOW);
-        let (generation, _) = core.take_window_increase().unwrap();
-        core.answer_window_increase(generation, true);
+        core.tick(core.now);
+        assert!(core.streams.recv_flow().tuner.validating());
         assert_eq!(core.window_growth(), delta);
         assert_eq!(budget.snapshot().sequence, 0);
     }

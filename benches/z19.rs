@@ -190,7 +190,6 @@ fn main() {
                             | "activity"
                             | "marks"
                             | "carry"
-                            | "pending"
                             | "payload"
                             | "segments"
                     ) {

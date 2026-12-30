@@ -59,8 +59,7 @@ impl SessionCore {
     }
 
     /// The minimum RTT that bounds pipe `id`'s work: the pipe's in a
-    /// multipath session, else the session's (the carrier's own, or the
-    /// credit loop's).
+    /// multipath session, else the session minimum.
     pub(super) fn rtt_min(&self, id: u64) -> Option<Duration> {
         if self.mp.is_some() {
             self.pipe_min_rtt(id)
@@ -69,10 +68,10 @@ impl SessionCore {
         }
     }
 
-    /// The single pipe's minimum RTT: the carrier's own, else the credit
-    /// loop's.
+    /// The carrier minimum takes precedence over independent samples.
     pub(super) fn session_rtt_min(&self) -> Option<Duration> {
-        self.carrier_rtt.or(self.loop_min.get())
+        self.carrier_rtt
+            .or_else(|| self.independent_min.map(|(_, r)| r))
     }
 
     /// The sending rate of a pipe in bytes per second: its delivery-rate
@@ -337,17 +336,14 @@ impl SessionCore {
             return Some(r);
         }
         if self.mp.is_none() {
-            self.carrier_rtt.or(self.independent_min.get())
+            self.session_rtt_min()
         } else if let Some(k) = key {
-            self.streams
-                .recv(k)?
-                .tuner
-                .current_class(self.inbound_generation())
+            self.streams.recv(k)?.tuner.current_class(self.tuning_path)
         } else {
             self.streams
                 .recv_flow()
                 .tuner
-                .current_class(self.inbound_generation())
+                .current_class(self.tuning_path)
         }
     }
 }
@@ -905,6 +901,7 @@ impl SessionCore {
     }
 
     pub(super) fn retire_stream(&mut self, key: StreamKey) {
+        self.end_tuning(key);
         self.release_credit(key);
         let Some(mut s) = self.streams.remove(key) else {
             return;
@@ -1128,7 +1125,7 @@ impl SessionCore {
 
     #[cfg(feature = "test-hooks")]
     #[doc(hidden)]
-    pub fn storage_breakdown(&self) -> [(&'static str, usize); 22] {
+    pub fn storage_breakdown(&self) -> [(&'static str, usize); 21] {
         let mut history = [0; 5];
         for o in self.atts.outs() {
             for (sum, n) in history.iter_mut().zip(o.history_bytes()) {
@@ -1153,7 +1150,6 @@ impl SessionCore {
         let idle = self.idle_send_storage();
         let mut ranges = 0;
         let mut marks = 0;
-        let mut pending = 0;
         for k in self.streams.keys() {
             if let Some(s) = self.streams.send(k) {
                 ranges += s.mp().range_bytes();
@@ -1161,17 +1157,13 @@ impl SessionCore {
                     marks += a.marks.capacity() * size_of::<(u64, Instant)>();
                 }
             }
-            if let Some(r) = self.streams.recv(k) {
-                pending += r.tuner.pending_bytes();
-            }
         }
-        let tuner = self.streams.recv_flow().tuner.pending_bytes();
         [
             (
                 "streams",
-                streams - payload - segments - carries - idle - tuner - ranges - marks,
+                streams - payload - segments - carries - idle - ranges - marks,
             ),
-            ("receive", recv - pending),
+            ("receive", recv),
             ("log", logs),
             ("delivery", delivery),
             ("activity", activity),
@@ -1194,7 +1186,6 @@ impl SessionCore {
             ("idle", idle),
             ("ranges", ranges),
             ("marks", marks),
-            ("pending", pending + tuner),
         ]
     }
 
@@ -1238,9 +1229,7 @@ impl SessionCore {
         let mut n =
             size_of::<Self>() + config + self.streams.heap_bytes() + self.received_data_memory();
         n += self.window_increase.as_deref().map_or(0, size_of_val);
-        n += self.recv_refs.heap_bytes()
-            + self.loop_min.heap_bytes()
-            + self.independent_min.heap_bytes();
+        n += self.recv_refs.heap_bytes();
         n += self
             .write_domain()
             .map_or(0, |ledger| ledger.state_heap_bytes());
@@ -1383,24 +1372,28 @@ impl SessionCore {
 }
 
 impl SessionCore {
-    /// Stream data arrived: the arrival rates and credit-loop samples of
-    /// the stream (whose highest received offset is `off`) and of the
-    /// session.
-    pub(super) fn autotune_data(&mut self, key: StreamKey, off: u64, now: Instant) {
-        let pipe_rtt = if self.mp.is_some() {
-            self.streams.activate_class(key, self.inbound_generation());
-            self.class_rtt(self.rx)
-        } else {
-            None
-        };
-        let rtt = self.autotune_rtt(Some(key));
-        let session_rtt = self.autotune_rtt(None);
-        let samples = self
-            .streams
-            .autotune_data(key, off, now, (rtt, session_rtt), pipe_rtt);
-        for s in samples.into_iter().flatten() {
-            self.loop_min.sample(now, s, filter::LOOP_SPAN);
+    /// Only new positions advance delivery. Gap fills still identify a carrying pipe.
+    pub(super) fn autotune_data(
+        &mut self,
+        key: StreamKey,
+        off: u64,
+        bytes: u64,
+        advances: bool,
+        now: Instant,
+    ) {
+        if bytes == 0 {
+            return;
         }
+        let sample = tuner::Arrival {
+            now,
+            bytes,
+            advances,
+            pipe_rtt: self.mp.as_ref().and_then(|_| self.class_rtt(self.rx)),
+        };
+        let bases = (self.autotune_rtt(Some(key)), self.autotune_rtt(None));
+        self.streams
+            .autotune_data(key, off, sample, self.tuning_path, bases);
+        self.check_trial_request();
     }
 }
 

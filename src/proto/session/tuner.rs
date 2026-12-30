@@ -1,705 +1,363 @@
-//! Receive-window auto-tuning state: a scope's arrival rate and its
-//! credit-loop samples.
-
-use std::collections::VecDeque;
-use std::num::NonZeroU32;
-use std::time::{Duration, Instant};
-
-use super::filter::IntervalRate;
+//! Receive-window auto-tuning for one stream or the session.
+use super::filter::{IntervalRate, RATE_INTERVAL_FLOOR, nanos};
 use crate::util::{f64_of, u64_sat};
+use std::time::{Duration, Instant};
+mod delivery;
+use delivery::Delivery;
+#[cfg(test)]
+mod path_tests;
 
-/// The single threshold used for both credit and loop trials.
 pub(super) fn regular_delta(w: u64) -> u64 {
     w.div_ceil(4).min(w.div_ceil(16).max(256 * 1024))
 }
-/// K of auto-tuning: windows target K x `RTT_min` of the arrival rate.
-const K: u32 = 4;
 
-/// An update sent at `sent_at` that raised the limit from `old_limit`;
-/// `blocked` records what was known at send time. Later arrivals can
-/// include bytes already queued ahead of the new credit.
-#[derive(Debug, Clone, Copy)]
-struct Loop {
-    old_limit: u64,
-    sent_at: Instant,
-    blocked: bool,
-    exhausted: bool,
-    slot: usize,
+pub(super) fn horizon(rtt: Option<Duration>, budget: Duration) -> Duration {
+    budget.max(rtt.unwrap_or_default().saturating_mul(4))
 }
 
-/// Receive-window auto-tuning of one scope (a stream's receiving part, or
-/// the session):
-/// the window is the arrival rate (the
-/// largest of the last 4 intervals of max(RTT, 1 ms)) times max(K x
-/// `RTT_min`, B), and never shrinks.
 #[derive(Debug, Default)]
 pub(super) struct Tuner {
-    /// The arrival rate over intervals of max(RTT, 1 ms).
     rate: IntervalRate,
-    /// Multipath: per interval, the largest `pipe_min_rtt` (us) of the pipes
-    /// the scope's data arrived on, biased by one to preserve zero.
-    seen: [Option<NonZeroU32>; 4],
-    generation: u64,
-    // A newer crossing invalidates outstanding host approvals even on
-    // the same clock tick. Count interval advances independently of wrap.
-    evidence: u64,
-    interval: u64,
-    /// Per interval, the smallest blocked credit-loop sample in rounded-up
-    /// microseconds, biased by one so an observed zero fits in the slot.
-    loops: [Option<NonZeroU32>; 4],
-    /// Updates whose credit-loop sample is pending.
-    pending: VecDeque<Loop>,
-    space: Option<crate::proto::memory::Reservation>,
-    fresh: Option<(usize, Duration)>,
-    // Count and oldest exhaustion watermark per interval. Only crossings
-    // turn a sent limit into evidence.
-    exhausted: [(u64, u64); 4],
-    high: u64,
+    seen: [Option<Duration>; 4],
+    path: u64,
     last: Option<Instant>,
-    window: u64,
-    measure: Option<(Instant, u64)>,
-    reference: Option<u64>,
-    best: u64,
-    trial: Option<u64>,
-    proposed: bool,
-    suppressed: bool,
-    base: Option<Duration>,
+    delivery: Delivery,
 }
 
-/// Auto-tuning state allocated on the first data or credit update.
 #[derive(Debug, Default)]
 pub(super) struct LazyTuner(Option<Box<Tuner>>);
 
 impl LazyTuner {
     pub(super) fn pressure(&mut self) {
         if let Some(t) = &mut self.0 {
-            // Exhaustion evidence never crosses a pressure episode.
-            t.invalidate();
-            t.pending = VecDeque::new();
-            t.space = None;
+            t.delivery.reset();
         }
     }
-
-    pub(super) fn evidence(&self) -> (u64, u64) {
-        self.0
-            .as_deref()
-            .map_or((0, 0), |t| (t.evidence, t.interval))
-    }
-
-    pub(super) fn class_generation(&mut self, generation: u64) {
-        let t = self.0.get_or_insert_with(Box::default);
-        if t.generation != generation {
-            t.generation = generation;
+    pub(super) fn refresh(&mut self, path: u64) {
+        if let Some(t) = &mut self.0
+            && t.path != path
+        {
+            t.path = path;
+            t.rate = IntervalRate::default();
             t.seen.fill(None);
-            t.loops.fill(None);
-            t.invalidate();
-            t.reference = None;
-            t.trial = None;
-            t.measure = None;
+            t.delivery.reset();
         }
     }
-    pub(super) fn current_class(&self, generation: u64) -> Option<Duration> {
-        self.0
-            .as_deref()
-            .filter(|t| t.generation == generation)?
-            .rtt_seen()
+    pub(super) fn current_class(&self, path: u64) -> Option<Duration> {
+        self.0.as_ref().filter(|t| t.path == path)?.rtt_seen()
     }
     #[cfg(test)]
-    pub(super) fn loop_rtt(&self) -> Option<Duration> {
-        self.0.as_ref()?.loop_rtt()
+    pub(super) fn rtt_seen(&self) -> Option<Duration> {
+        self.0.as_ref()?.rtt_seen()
     }
-    pub(super) fn observe_pipe(&mut self, rtt: Duration, now: Instant) {
-        let t = self.0.get_or_insert_with(Box::default);
-        if t.last.is_none_or(|last| last <= now) {
-            t.last = Some(now);
-            t.observe_pipe(rtt);
-        }
-    }
-
     #[cfg(test)]
     pub(super) fn rate(&self) -> Option<u64> {
-        self.0.as_ref()?.rate()
+        self.0.as_ref()?.rate.get()
+    }
+    #[cfg(test)]
+    pub(super) fn blocked(&self) -> bool {
+        self.0.as_ref().is_some_and(|t| t.delivery.blocked())
+    }
+    pub(super) fn validating(&self) -> bool {
+        self.0.as_ref().is_some_and(|t| t.delivery.validating())
     }
 
-    /// Whether the stream has none yet.
+    #[cfg(test)]
+    pub(super) fn idle(&self) -> bool {
+        self.0.as_ref().is_some_and(|t| t.delivery.idle())
+    }
+
+    #[cfg(test)]
+    pub(super) fn prepare_trial(&mut self, w: u64, now: Instant) {
+        let d = &mut self.0.get_or_insert_with(Box::default).delivery;
+        d.data(now, 1, 1, w);
+        for i in 1..=2 {
+            d.out_of_credit(i * w);
+            d.data(now + Duration::from_millis(i * 100), 1 + i * w, w, w);
+        }
+    }
+
     pub(super) fn is_empty(&self) -> bool {
         self.0.is_none()
     }
-
-    /// Takes `t` (a cleared tuner of a discarded stream) when it has none.
     pub(super) fn install(&mut self, t: Box<Tuner>) {
         self.0.get_or_insert(t);
     }
-
-    /// The tuner, cleared, for reuse by another stream.
     pub(super) fn take(&mut self) -> Option<Box<Tuner>> {
         let mut t = self.0.take()?;
         *t = Tuner::default();
         Some(t)
     }
-
-    #[cfg(test)]
-    pub(super) fn rtt_seen(&self) -> Option<Duration> {
-        self.0.as_ref()?.rtt_seen()
-    }
-
-    pub(super) fn window(&mut self, w: u64, limit: u64, now: Instant) {
-        if let Some(t) = self.0.as_deref_mut() {
-            t.window(w, limit, now);
-        }
-    }
-
-    pub(super) fn on_data(
-        &mut self,
-        off: u64,
-        now: Instant,
-        interval_rtt: Option<Duration>,
-        pipe_rtt: Option<Duration>,
-    ) -> Option<Duration> {
-        self.0
-            .get_or_insert_with(Box::default)
-            .on_data(off, now, interval_rtt, pipe_rtt)
-    }
-
-    pub(super) fn proposal(
-        &mut self,
-        rtt: Option<Duration>,
-        b: Duration,
-        w: u64,
-        paused: bool,
-    ) -> Option<u64> {
-        self.0.as_deref_mut()?.proposal(rtt, b, w, paused)
-    }
-
-    pub(super) fn sent(
-        &mut self,
-        old_limit: u64,
-        highest: u64,
-        blocked_seen: Option<u64>,
-        now: Instant,
-        domain: Option<&std::sync::Arc<crate::proto::memory::Ledger>>,
-    ) {
-        let t = self.0.get_or_insert_with(Box::default);
-        if t.pending.len() == t.pending.capacity()
-            && let Some(domain) = domain
-            && !domain.grow_observations::<Loop>(&mut t.space, t.pending.capacity(), |n| {
-                t.pending.reserve_exact(n);
-            })
-        {
-            // A missing newer crossing must not renew earlier evidence.
-            t.invalidate();
-            return;
-        }
-        t.sent(old_limit, highest, blocked_seen, now);
-    }
-
-    #[cfg(feature = "test-hooks")]
-    pub(super) fn pending_bytes(&self) -> usize {
-        self.0
-            .as_ref()
-            .map_or(0, |t| t.pending.capacity() * size_of::<Loop>())
-    }
-
-    /// Heap bytes held.
     pub(super) fn memory(&self) -> usize {
-        self.0.as_ref().map_or(0, |t| {
-            size_of::<Tuner>() + t.pending.capacity() * size_of::<Loop>()
-        })
+        self.0.as_deref().map_or(0, size_of_val)
+    }
+
+    pub(super) fn on_data(&mut self, sample: Arrival, off: u64, w: u64, base: Option<Duration>) {
+        if let Some(t) = &mut self.0 {
+            t.on_data(sample, off, w, base);
+        }
+    }
+    pub(super) fn out_of_credit(&mut self, limit: u64) {
+        if let Some(t) = &mut self.0 {
+            t.delivery.out_of_credit(limit);
+        }
+    }
+    pub(super) fn sent(&mut self, old: u64, limit: u64, exhausted: bool) {
+        if let Some(t) = &mut self.0 {
+            t.delivery.sent(old, limit, exhausted);
+        }
+    }
+    pub(super) fn grew(&mut self, from: u64, w: u64, trial: bool) {
+        if let Some(t) = &mut self.0 {
+            t.delivery.grew(from, w, trial);
+        }
+    }
+    pub(super) fn revert(&mut self, released: u64, w: u64) -> u64 {
+        self.0
+            .as_mut()
+            .map_or(w, |t| t.delivery.revert(released, w))
+    }
+    pub(super) fn ready(&self, span: Duration) -> bool {
+        self.0.as_ref().is_some_and(|t| t.delivery.ready(span))
+    }
+    pub(super) fn proposal(&self, span: Duration, w: u64, cap: u64) -> Option<(u64, bool)> {
+        self.0.as_ref()?.proposal(span, w, cap)
     }
 }
 
+#[derive(Clone, Copy)]
+pub(super) struct Arrival {
+    pub now: Instant,
+    pub bytes: u64,
+    pub advances: bool,
+    pub pipe_rtt: Option<Duration>,
+}
+
 impl Tuner {
-    /// The arrival rate R in bytes per second, `None` before the first
-    /// interval ended.
-    pub(super) fn rate(&self) -> Option<u64> {
-        self.rate.get()
+    fn rtt_seen(&self) -> Option<Duration> {
+        self.seen.iter().copied().max().flatten()
     }
 
-    /// Multipath `RTT_max`: the largest `pipe_min_rtt` over the current and the
-    /// last 3 intervals; `None` before data arrived on a pipe with an RTT.
-    pub(super) fn rtt_seen(&self) -> Option<Duration> {
-        let sample = self.seen.iter().flatten().max()?;
-        Some(Duration::from_micros(u64::from(sample.get() - 1)))
-    }
-
-    /// The smallest blocked credit-loop sample of the current and the last
-    /// 3 intervals; `None` without one.
-    pub(super) fn loop_rtt(&self) -> Option<Duration> {
-        let sample = self.loops.iter().flatten().min()?;
-        Some(Duration::from_micros(u64::from(sample.get() - 1)))
-    }
-
-    /// A pipe delivered new bytes in the current rate interval.
-    fn observe_pipe(&mut self, r: Duration) {
-        let us = u32::try_from(r.as_micros().max(u128::from(!r.is_zero()))).unwrap_or(u32::MAX);
-        let observed = NonZeroU32::MIN.saturating_add(us);
-        let slot = &mut self.seen[self.rate.slot()];
-        *slot = (*slot).max(Some(observed));
-    }
-
-    fn invalidate(&mut self) {
-        self.evidence = self.evidence.wrapping_add(1);
-        self.pending.clear();
-        self.fresh = None;
-        self.exhausted = [(0, 0); 4];
-        self.proposed = false;
-    }
-
-    pub(super) fn window(&mut self, w: u64, limit: u64, now: Instant) {
-        if self.window == w {
+    fn on_data(&mut self, sample: Arrival, off: u64, w: u64, base: Option<Duration>) {
+        let Arrival {
+            now,
+            bytes,
+            advances,
+            pipe_rtt,
+        } = sample;
+        if bytes == 0 || self.last.is_some_and(|t| now < t) {
             return;
         }
-        if self.window != 0 {
-            if self.proposed && w > self.window {
-                self.trial = self.reference;
-            }
-            self.reference = None;
-            self.measure = Some((now, limit.max(self.high)));
-            self.invalidate();
-        }
-        self.window = w;
-    }
-
-    fn delivered(&mut self, off: u64, now: Instant) {
-        self.high = off;
-        let (start, base) = *self.measure.get_or_insert((now, off));
-        let bytes = off.saturating_sub(base);
-        if self.window == 0 || bytes < self.window {
-            return;
-        }
-        let span = now.saturating_duration_since(start);
-        self.measure = Some((now, off));
-        if span.is_zero() {
-            return;
-        }
-        let rate = u64_sat(f64_of(bytes) / span.as_secs_f64());
-        if let Some(before) = self.trial.take() {
-            let threshold = before.max(self.best);
-            self.best = threshold.max(rate);
-            self.suppressed = rate <= threshold;
-            if self.suppressed {
-                self.invalidate();
-            }
-        } else if self.suppressed && rate > self.best {
-            self.suppressed = false;
-            self.best = rate;
-        }
-        self.reference = Some(rate);
-    }
-
-    pub(super) fn proposal(
-        &mut self,
-        rtt: Option<Duration>,
-        b: Duration,
-        w: u64,
-        paused: bool,
-    ) -> Option<u64> {
-        self.proposed = false;
-        if paused {
-            self.invalidate();
-            return None;
-        }
-        if self.base != rtt {
-            if self.base.is_some() {
-                self.invalidate();
-                self.best = 0;
-                self.trial = None;
-                self.suppressed = false;
-            }
-            self.base = rtt;
-        }
-        let observation = self.fresh.take();
-        let base = self.target(rtt, b)?;
-        let mut goal = base;
-        if let Some((_, delay)) = observation
-            && let Some(min) = self.loop_rtt()
-            && self.reference.is_some()
-            && self.trial.is_none()
-            && !self.suppressed
+        let interval = base.unwrap_or_default().max(RATE_INTERVAL_FLOOR);
+        if self
+            .last
+            .is_some_and(|t| now - t >= interval.saturating_mul(4))
         {
-            let l = delay.min(min);
-            if l > rtt.unwrap_or_default() {
-                let threshold = w - regular_delta(w);
-                let rate = f64_of(self.rate()?);
-                if rate * l.as_secs_f64() >= f64_of(threshold) {
-                    goal = goal.max(u64_sat(rate * l.as_secs_f64() * f64_of(u64::from(K))));
-                } else {
-                    let count: u64 = self.exhausted.iter().map(|e| e.0).sum();
-                    let first = self.exhausted.iter().filter(|e| e.0 > 0).map(|e| e.1).min();
-                    if count >= 2
-                        && first.is_some_and(|off| self.high.saturating_sub(off) >= threshold)
-                    {
-                        goal = goal.max(w.saturating_add(regular_delta(w)));
-                    }
-                }
-            }
-        }
-        self.proposed = goal.min(w.saturating_mul(2)) > base.max(w);
-        Some(goal)
-    }
-
-    /// New data up to offset `off` arrived at `now` (on a pipe whose
-    /// `pipe_min_rtt` is `pipe_rtt`, multipath). `interval_rtt` is the RTT of
-    /// the scope, which sets the rate interval. Returns a credit-loop
-    /// sample when the first byte beyond a limit the peer was blocked at
-    /// arrived.
-    pub(super) fn on_data(
-        &mut self,
-        off: u64,
-        now: Instant,
-        interval_rtt: Option<Duration>,
-        pipe_rtt: Option<Duration>,
-    ) -> Option<Duration> {
-        if self.last.is_some_and(|t| now < t) {
-            return None;
-        }
-        if self.pending.is_empty()
-            && self.last.is_some_and(|t| {
-                now.duration_since(t)
-                    >= interval_rtt
-                        .unwrap_or_default()
-                        .max(Duration::from_millis(1))
-                        .saturating_mul(4)
-            })
-        {
-            self.invalidate();
-            self.loops = [None; 4];
-            self.seen = [None; 4];
             self.rate = IntervalRate::default();
-            self.measure = None;
+            self.seen.fill(None);
         }
         self.last = Some(now);
-        self.delivered(off, now);
-        if let Some(r) = pipe_rtt {
-            self.observe_pipe(r);
+        let slot = &mut self.seen[self.rate.slot()];
+        *slot = (*slot).max(pipe_rtt);
+        if !advances {
+            return;
         }
-        let mut sample = None;
-        while let Some(p) = self.pending.front() {
-            if off <= p.old_limit {
-                break;
-            }
-            self.evidence = self.evidence.wrapping_add(1);
-            self.fresh = None;
-            if p.blocked
-                && let Some(elapsed) = now.checked_duration_since(p.sent_at)
-            {
-                sample = Some(elapsed);
-                self.fresh = Some((self.rate.slot(), elapsed));
-                if p.exhausted {
-                    let e = &mut self.exhausted[p.slot];
-                    if e.0 == 0 {
-                        e.1 = p.old_limit;
-                    }
-                    e.0 += 1;
-                }
-                let us = u32::try_from(elapsed.as_nanos().div_ceil(1000)).unwrap_or(u32::MAX);
-                let observed = NonZeroU32::MIN.saturating_add(us);
-                let slot = &mut self.loops[self.rate.slot()];
-                *slot = Some(slot.map_or(observed, |old| old.min(observed)));
-            }
-            self.pending.pop_front();
-        }
-        if self.rate.update(now, off, interval_rtt) {
-            self.interval = self.interval.wrapping_add(1);
-            // The oldest slot is reused.
+        self.delivery.data(now, off, bytes, w);
+        if self.rate.update(now, off, self.rtt_seen().or(base)) {
             self.seen[self.rate.slot()] = None;
-            let slot = self.rate.slot();
-            self.loops[slot] = None;
-            self.exhausted[slot] = (0, 0);
-            if self.fresh.is_some_and(|f| f.0 == slot) {
-                self.fresh = None;
-            }
-            while self.pending.front().is_some_and(|p| p.slot == slot) {
-                self.pending.pop_front();
-            }
         }
-        sample
     }
-
-    /// The window growth of auto-tuning: the target for `rtt` (the scope's
-    /// `RTT_min`, `None` before a sample) and the latency budget `b`.
-    pub(super) fn target(&self, rtt: Option<Duration>, b: Duration) -> Option<u64> {
-        let rate = self.rate()?;
-        let span = rtt.map_or(b, |r| r.saturating_mul(K).max(b));
-        Some(u64_sat(f64_of(rate) * span.as_secs_f64()))
-    }
-
-    /// An update raised the advertised limit from `old_limit`.
-    pub(super) fn sent(
-        &mut self,
-        old_limit: u64,
-        highest: u64,
-        blocked_seen: Option<u64>,
-        now: Instant,
-    ) {
-        self.pending.push_back(Loop {
-            old_limit,
-            sent_at: now,
-            slot: self.rate.slot(),
-            exhausted: highest == old_limit,
-            blocked: highest == old_limit || blocked_seen == Some(old_limit),
-        });
+    fn proposal(&self, span: Duration, w: u64, cap: u64) -> Option<(u64, bool)> {
+        let ceiling = w.saturating_mul(2).min(cap);
+        if ceiling <= w {
+            return None;
+        }
+        let target = self.rate.maximum() * nanos(span) / 1e9;
+        if target >= f64_of(ceiling) {
+            return Some((ceiling, false));
+        }
+        if self.delivery.ready(span) {
+            return Some((ceiling, true));
+        }
+        let goal = u64_sat(target);
+        (goal > w).then_some((goal, false))
     }
 }
 
 #[cfg(test)]
 mod tests {
+    use super::super::{Config, Role, SessionCore};
     use super::*;
 
     const B: Duration = Duration::from_micros(100);
+    const MS: Duration = Duration::from_millis(1);
 
-    #[test]
-    fn pending_crossings_are_paid_at_capacity_and_reset_on_reuse() {
-        let budget = crate::MemoryBudget::new(None);
-        let ledger = budget.0.session();
-        let mut tuner = LazyTuner::default();
-        let now = Instant::now();
-        for old in 1..=4 {
-            tuner.sent(old, old, None, now, Some(&ledger));
+    fn arrival(now: Instant, bytes: u64) -> Arrival {
+        Arrival {
+            now,
+            bytes,
+            advances: true,
+            pipe_rtt: None,
         }
-        let first = 4 * size_of::<Loop>() as u64;
-        assert_eq!(budget.used(), first);
-        // The replacement must fit alongside the original.
-        budget.set_limit(Some(2 * first));
-        tuner.sent(5, 5, None, now, Some(&ledger));
-        assert!(tuner.0.as_ref().unwrap().pending.is_empty());
-        assert_eq!(budget.used(), first);
-        budget.set_limit(None);
-        for old in 6..=10 {
-            tuner.sent(old, old, None, now, Some(&ledger));
-        }
-        assert_eq!(budget.used(), 2 * first);
-        let spare = tuner.take().unwrap();
-        assert_eq!(budget.used(), 0);
-        assert_eq!(spare.pending.capacity(), 0);
     }
 
     #[test]
-    fn a_single_arrival_needs_no_heap_and_still_starts_the_interval() {
-        use super::super::{Config, Dir, Role, SessionCore};
-
-        let now = Instant::now();
-        let mut core = SessionCore::new(Config::default(), Role::Client, None, now).unwrap();
-        let key = core.open(Dir::Bidi).unwrap();
-        core.autotune_data(key, 1, now);
-        assert_eq!(core.streams.recv(key).unwrap().tuner.memory(), 0);
-        core.autotune_data(key, 1001, now + Duration::from_millis(2));
-        assert_eq!(core.streams.recv(key).unwrap().tuner.rate(), Some(500_000));
-    }
-
-    #[test]
-    fn rate_times_k_rtt_or_budget() {
-        let t0 = Instant::now();
-        let ms = Duration::from_millis;
-        let mut t = Tuner::default();
-        assert_eq!(
-            t.target(Some(ms(10)), B),
-            None,
-            "no rate before an interval"
-        );
-        t.on_data(0, t0, Some(ms(10)), None);
-        // 1 MB in 10 ms: 100 MB/s.
-        t.on_data(1_000_000, t0 + ms(10), Some(ms(10)), None);
-        assert_eq!(t.rate(), Some(100_000_000));
-        // W = R x 4 x RTT_min = 4 MB; without an RTT, R x B = 10 kB.
-        assert_eq!(t.target(Some(ms(10)), B), Some(4_000_000));
-        assert_eq!(t.target(None, B), Some(10_000));
-        // Below B / 4 the budget wins.
-        assert_eq!(t.target(Some(Duration::from_micros(10)), B), Some(10_000));
-        // The maximum of the last 4 intervals: a slow interval does not
-        // lower it.
-        t.on_data(1_100_000, t0 + ms(20), Some(ms(10)), None);
-        assert_eq!(t.rate(), Some(100_000_000));
-    }
-
-    /// The carrier still reports the old 0.6 ms minimum. Advance offsets by
-    /// one window per RTT in a single tick, without allocating the payload.
-    #[test]
-    fn stale_minimum_rtt_gives_way_to_the_blocked_loop() {
-        for ms in [200, 400] {
-            check_recovery(Duration::from_millis(ms), 25_000 * ms);
-        }
-        check_recovery(Duration::from_millis(600), 75_000_000); // 1 Gbit/s
-        check_recovery(Duration::from_secs(5), 62_500_000); // 100 Mbit/s
-        check_recovery(Duration::from_secs(5), 6_250_000_000); // 10 Gbit/s
-        check_recovery(Duration::from_millis(1), 100_000_000); // 800 Gbit/s
-        check_recovery(Duration::from_millis(100), 5_000_000_000); // 400 Gbit/s
-    }
-
-    fn check_recovery(rtt: Duration, bdp: u64) {
-        let stale = Duration::from_micros(600);
-        let mut t = Tuner::default();
-        let mut now = Instant::now();
-        let mut window: u64 = 1 << 20;
-        let mut off = window;
-        let scope_rtt = Some(stale);
-        t.window(window, 0, now);
-        t.on_data(off, now, scope_rtt, None);
-        for _ in 0..20 {
-            if window >= bdp {
-                break;
-            }
-            t.window(window, off, now);
-            t.sent(off, off, None, now);
-            now += rtt;
-            off += window;
-            t.on_data(off, now, scope_rtt, None);
-            window = window.max(
-                t.proposal(scope_rtt, B, window, false)
-                    .unwrap_or(0)
-                    .min(window * 2),
-            );
-        }
-        assert!(window >= bdp, "window {window} below the path BDP {bdp}");
-    }
-
-    #[test]
-    fn unblocked_window_target_is_independent_of_frame_boundaries() {
-        let start = Instant::now();
-        let us = Duration::from_micros;
-        let base = Some(us(4));
-        for split in [false, true] {
+    fn stale_minimum_recovers_in_forty_round_trips() {
+        let base = Some(Duration::from_micros(600));
+        for (millis, bdp) in [
+            (200, 5_000_000),
+            (400, 10_000_000),
+            (600, 75_000_000),
+            (5000, 62_500_000),
+            (5000, 6_250_000_000),
+            (1, 100_000_000),
+            (100, 5_000_000_000),
+        ] {
             let mut t = Tuner::default();
-            t.on_data(0, start, base, None);
-            // 5 GB/s. The update leaves with 500 kB of old credit unused.
-            let sent = start + us(1000);
-            t.on_data(5_000_000, sent, base, None);
-            t.sent(5_500_000, 5_000_000, None, sent);
-            let arrival = sent + B;
-            if split {
-                assert_eq!(t.on_data(5_500_000, arrival, base, None), None);
+            let mut w = 1 << 20;
+            let mut off = w;
+            let mut now = Instant::now();
+            t.on_data(arrival(now, w), off, w, base);
+            for _ in 0..40 {
+                if w >= bdp {
+                    break;
+                }
+                w = t.delivery.revert(off, w);
+                if let Some((next, trial)) = t.proposal(horizon(base, B), w, u64::MAX) {
+                    t.delivery.grew(w, next, trial);
+                    w = next;
+                }
+                t.delivery.sent(off, off + w, true);
+                now += Duration::from_millis(millis);
+                t.on_data(arrival(now, 1), off + 1, w, base);
+                off += w;
+                t.on_data(arrival(now, w - 1), off, w, base);
             }
-            assert_eq!(t.on_data(5_500_001, arrival, base, None), None);
-            assert_eq!(t.loop_rtt(), None);
-            assert_eq!(t.target(base.max(t.loop_rtt()), B), Some(500_000));
+            assert!(w >= bdp, "{millis} ms: {w} < {bdp}");
         }
     }
 
     #[test]
-    fn same_tick_credit_loop_is_observed_until_its_rate_slot_expires() {
-        let t0 = Instant::now();
-        let ms = Duration::from_millis;
+    fn stalled_sender_keeps_window() {
         let mut t = Tuner::default();
-        let base = Some(Duration::from_micros(50));
-        assert_eq!(t.loop_rtt(), None);
-        t.sent(10, 10, None, t0);
-        assert_eq!(t.on_data(11, t0, None, None), Some(Duration::ZERO));
-        assert_eq!(t.loop_rtt(), Some(Duration::ZERO));
-        t.sent(20, 20, None, t0);
-        assert_eq!(t.on_data(21, t0 + ms(2), None, None), Some(ms(2)));
-        assert_eq!(t.loop_rtt(), Some(Duration::ZERO));
-        assert_eq!(base.max(t.loop_rtt()), base);
-        for i in 3..5 {
-            t.on_data(20 + i, t0 + ms(i), None, None);
-            assert_eq!(t.loop_rtt(), Some(Duration::ZERO));
+        let start = Instant::now();
+        let base = Some(10 * MS);
+        let w = 8 << 20;
+        t.on_data(arrival(start, 1), 1, w, base);
+        let mut now = start + 100 * MS;
+        t.on_data(arrival(now, (10 << 20) - 1), 10 << 20, w, base);
+        for off in [10 << 20, 20 << 20] {
+            t.delivery.out_of_credit(off);
+            now += Duration::from_secs(30);
+            t.on_data(arrival(now, 10 << 20), off + (10 << 20), w, base);
         }
-        t.on_data(25, t0 + ms(5), None, None);
-        assert_eq!(t.loop_rtt(), None);
-        t.sent(30, 30, None, t0 + ms(5));
-        assert_eq!(t.on_data(31, t0 + ms(7), None, None), Some(ms(2)));
-        assert_eq!(base.max(t.loop_rtt()), Some(ms(2)));
-
-        t.sent(40, 40, None, t0 + ms(7));
-        assert_eq!(t.on_data(41, t0 + ms(7), None, None), Some(Duration::ZERO));
-        assert_eq!(t.loop_rtt(), Some(Duration::ZERO));
+        assert_eq!(t.proposal(horizon(base, B), w, u64::MAX), None);
     }
 
     #[test]
-    fn sub_microsecond_credit_loop_remains_positive() {
-        let t0 = Instant::now();
-        let sample = Duration::from_nanos(500);
+    fn out_of_order_data_and_gaps() {
         let mut t = Tuner::default();
-        t.sent(10, 10, None, t0);
-        assert_eq!(t.on_data(11, t0 + sample, None, None), Some(sample));
-        assert_eq!(t.loop_rtt(), Some(Duration::from_micros(1)));
-    }
-
-    #[test]
-    fn autotune_distinguishes_same_tick_credit_from_an_unknown_rtt() {
-        use super::super::{Config, Dir, Role, SessionCore};
-
-        let t0 = Instant::now();
-        let mut core = SessionCore::new(Config::default(), Role::Client, None, t0).unwrap();
-        let key = core.open(Dir::Bidi).unwrap();
-        assert_eq!(core.autotune_rtt(Some(key)), None);
-        let tuner = &mut core.streams.recv_mut(key).unwrap().tuner;
-        tuner.sent(10, 10, None, t0, None);
-        tuner.on_data(11, t0, None, None);
-        assert_eq!(core.autotune_rtt(Some(key)), None);
-    }
-
-    #[test]
-    fn backwards_credit_loop_does_not_pollute_the_single_pipe_minimum() {
-        use super::super::{Config, Dir, Role, SessionCore};
-
-        let t0 = Instant::now();
-        let ms = Duration::from_millis;
-        let mut core = SessionCore::new(Config::default(), Role::Client, None, t0).unwrap();
-        let key = core.open(Dir::Bidi).unwrap();
-        let tuner = &mut core.streams.recv_mut(key).unwrap().tuner;
-        tuner.sent(10, 10, None, t0 + ms(1), None);
-        core.autotune_data(key, 10, t0);
-        core.autotune_data(key, 11, t0);
-        core.autotune_data(key, 12, t0 + ms(2));
-        assert_eq!(core.session_rtt_min(), None);
-
-        let tuner = &mut core.streams.recv_mut(key).unwrap().tuner;
-        tuner.sent(20, 20, None, t0 + ms(2), None);
-        core.autotune_data(key, 20, t0 + ms(1));
-        assert_eq!(core.session_rtt_min(), None);
-        core.autotune_data(key, 21, t0 + ms(4));
-        assert_eq!(core.session_rtt_min(), Some(ms(2)));
-        let tuner = &mut core.streams.recv_mut(key).unwrap().tuner;
-        tuner.sent(30, 30, None, t0 + ms(6), None);
-        core.autotune_data(key, 31, t0 + ms(5));
-        assert_eq!(core.session_rtt_min(), Some(ms(2)));
-        assert_eq!(core.autotune_rtt(Some(key)), None);
-    }
-
-    #[test]
-    fn multipath_rtt_is_the_largest_seen_in_four_intervals() {
-        let t0 = Instant::now();
-        let ms = Duration::from_millis;
+        let start = Instant::now();
+        let mut off = 0;
+        for (ms, end) in [(0, 1024), (150, 65536), (300, 32768), (450, 98304)] {
+            let mut sample = arrival(start + ms * MS, 1);
+            sample.advances = end > off;
+            off = off.max(end);
+            t.on_data(sample, off, 1024, Some(100 * MS));
+            assert!(t.rate.maximum() <= 1e6);
+        }
         let mut t = Tuner::default();
-        assert_eq!(t.rtt_seen(), None);
-        t.on_data(0, t0, None, Some(Duration::ZERO));
-        assert_eq!(t.rtt_seen(), Some(Duration::ZERO));
-        t.on_data(10, t0 + ms(1), None, Some(ms(50)));
-        assert_eq!(t.rtt_seen(), Some(ms(50)));
-        for i in 2..7 {
-            t.on_data(10 * i, t0 + ms(i * 60), None, Some(ms(5)));
-        }
-        assert_eq!(t.rtt_seen(), Some(ms(5)), "the 50 ms pipe aged out");
+        t.on_data(arrival(start, 16), 40, 64, None);
+        t.delivery.out_of_credit(40);
+        let mut gap = arrival(start + 3 * MS, 8);
+        gap.advances = false;
+        t.on_data(gap, 40, 64, None);
+        t.on_data(arrival(start + 3 * MS, 0), 40, 64, None);
+        assert_eq!(t.rate.slot(), 0);
+        t.on_data(arrival(start + 3 * MS, 1), 41, 64, None);
+        assert_eq!(t.rate.slot(), 1);
+        t.on_data(arrival(start + 3 * MS, 55), 96, 64, None);
+        assert!(t.delivery.blocked());
     }
 
     #[test]
-    fn repeated_exhaustion_needs_a_full_window_and_a_service_gain() {
+    fn rate_target_and_cap() {
+        let start = Instant::now();
         let mut t = Tuner::default();
-        let mut now = Instant::now();
-        let ms = Duration::from_millis;
-        t.window(1000, 0, now);
-        t.on_data(0, now, None, None);
-        now += ms(20);
-        t.on_data(1000, now, None, None);
-        for high in [1000, 1500] {
-            t.sent(high, high, None, now + ms(9));
-            now += ms(10);
-            t.on_data(high + 500, now, None, None);
-            let goal = t.proposal(None, B, 1000, false).unwrap();
-            if high == 1000 {
-                assert!(goal < 1000);
-            } else {
-                assert_eq!(goal, 1250);
-            }
-        }
-        assert!(t.fresh.is_none());
-        t.window(1250, 2000, now);
-        for high in [2000, 3250, 4500] {
-            t.sent(high, high, None, now);
-            now += ms(25);
-            t.on_data(high + 1250, now, None, None);
-            assert!(t.proposal(None, B, 1250, false).unwrap() <= 1250);
-        }
-        assert!(t.suppressed);
+        let base = Some(10 * MS);
+        t.on_data(arrival(start, 1), 1, 1000, base);
+        t.on_data(arrival(start + 10 * MS, 1_000_000), 1_000_001, 1000, base);
+        assert_eq!(
+            t.proposal(horizon(base, B), 2_000_000, u64::MAX),
+            Some((4_000_000, false))
+        );
+        assert_eq!(
+            t.proposal(horizon(None, B), 6000, 11000),
+            Some((10000, false))
+        );
+        assert_eq!(
+            t.proposal(horizon(Some(B / 10), B), 6000, 9000),
+            Some((9000, false))
+        );
+    }
+
+    #[test]
+    fn delayed_growth_measures_only_beyond_the_first_new_limit() {
+        let mut cfg = Config::default();
+        cfg.hooks.allow_connection_window_increase =
+            Some(super::super::WindowIncrease::new(|_| true));
+        let start = Instant::now();
+        let mut s = SessionCore::new(cfg, Role::Client, None, start).unwrap();
+        let w = s.streams.recv_flow().window;
+        s.streams.session_tuner().prepare_trial(w, start);
+        s.grow_session_window(2 * w, Some(super::super::credit::TrialOwner::Session));
+        let (token, _) = s.take_window_increase().unwrap();
+        s.tick(start + 500 * MS);
+        s.answer_window_increase(token, true);
+        let now = s.now;
+        let t = s.streams.session_tuner();
+        assert!(t.validating());
+        t.on_data(arrival(now + 40 * MS, w), w, 2 * w, None);
+        t.sent(w, 3 * w, false);
+        t.on_data(arrival(now + 50 * MS, 2 * w), 3 * w, 2 * w, None);
+        t.on_data(arrival(now + 100 * MS, 1), 3 * w + 1, 2 * w, None);
+        t.on_data(arrival(now + 200 * MS, 2 * w), 5 * w + 1, 2 * w, None);
+        assert!(!t.validating());
+        assert_eq!(u64_sat(t.0.as_ref().unwrap().delivery.last()), 20 * w);
+    }
+
+    #[test]
+    fn interrupted_trial_reverts_even_after_pressure_clears_between_ticks() {
+        let budget = crate::MemoryBudget::new(None);
+        let cfg = Config {
+            memory_budget: Some(budget.clone()),
+            ..Config::default()
+        };
+        let start = Instant::now();
+        let mut s = SessionCore::new(cfg, Role::Client, None, start).unwrap();
+        let w = s.streams.recv_flow().window;
+        s.streams.session_tuner().prepare_trial(w, start);
+        s.grow_session_window(2 * w, Some(super::super::credit::TrialOwner::Session));
+        assert!(s.streams.recv_flow().tuner.validating());
+        budget.set_limit(Some(budget.used()));
+        budget.set_limit(None);
+        s.tick(start + MS);
+        assert!(!s.streams.recv_flow().tuner.validating());
+        assert_eq!(s.session_credit_value(s.now), 2 * w);
+        s.streams.count_received(w);
+        s.credit_received(0, 0, w);
+        assert_eq!(s.session_credit_value(s.now), 2 * w);
+        assert_eq!(s.window_growth(), 0);
+    }
+
+    #[test]
+    fn independent_minimum_and_reported_zero() {
+        let now = Instant::now();
+        let mut s = SessionCore::new(Config::default(), Role::Client, None, now).unwrap();
+        assert_eq!(s.session_rtt_min(), None);
+        s.independent_sample(now, 5 * MS);
+        assert_eq!(s.autotune_rtt(None), Some(5 * MS));
+        s.set_carrier_rtt(Some(Duration::ZERO));
+        assert_eq!(s.autotune_rtt(None), Some(Duration::ZERO));
     }
 }
