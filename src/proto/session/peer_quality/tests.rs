@@ -247,10 +247,41 @@ fn download_reports_ride_the_data_records_end_to_end() {
     assert_eq!(quality.last_accepted_batch_sequence, reports as u64);
 }
 
-/// Bulk data that fills its records leaves room for the report that is due.
+/// Bulk data that fills its records leaves room for the report that is due, unless a shaper
+/// plans the records.
 #[test]
 fn full_records_leave_room_for_a_report() {
+    use crate::shaping::{Caps, Factory, ShapedPipe, Shaper};
+
+    /// Plans every record and asks for nothing.
+    struct Planning;
+
+    impl Shaper for Planning {
+        fn capabilities(&self) -> Caps {
+            Caps::PLAN
+        }
+    }
+
+    let install = |core: &mut SessionCore, shaped: bool| {
+        let factory: Arc<dyn Factory> =
+            Arc::new(move |_: &ShapedPipe| shaped.then(|| Box::new(Planning) as Box<dyn Shaper>));
+        core.set_shaper(Some(factory)).unwrap();
+    };
+    full_record(|_| {}, true);
+    full_record(|core| install(core, false), true);
+    full_record(|core| install(core, true), false);
+    full_record(
+        |core| {
+            install(core, true);
+            core.set_shaper(None).unwrap();
+        },
+        true,
+    );
+}
+
+fn full_record(shape: impl Fn(&mut SessionCore), reports: bool) {
     let mut pair = Download::new();
+    shape(&mut pair.local);
     let key = pair.local.open(crate::proto::frame::Dir::Uni).unwrap();
     let interval = Duration::from_millis(50);
     let sample = AckDelivery {
@@ -269,8 +300,8 @@ fn full_records_leave_room_for_a_report() {
     pair.pump();
     let records = &pair.local_records;
     assert!(records.len() > 1, "{records:?}");
-    assert!(records[0].stream && records[0].quality, "{records:?}");
-    assert_eq!(Download::count(records, |r| r.quality), 1, "{records:?}");
+    assert!(records[0].stream, "{records:?}");
+    assert_eq!(records[0].quality, reports, "{records:?}");
 }
 
 #[test]
