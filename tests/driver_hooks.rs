@@ -369,13 +369,13 @@ impl zmux::Tracer for Traces {
 }
 
 /// A window answer that has not come does not hold the session's trace delivery back, and
-/// fresh approvals still grow the window after the path changes.
+/// the approval still grows the window, whichever question is open by then: the join or a
+/// larger increase can replace the first.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_pending_window_answer_does_not_hold_the_tracer_back() {
-    use tokio::sync::{mpsc, oneshot};
+    use tokio::sync::{mpsc, watch};
     let (asked_tx, mut asked) = mpsc::unbounded_channel();
-    let (answer_tx, answer_rx) = oneshot::channel::<bool>();
-    let answer_rx = Arc::new(Mutex::new(Some(answer_rx)));
+    let (answer_tx, answer) = watch::channel(false);
     let (trace_tx, mut traces) = mpsc::unbounded_channel();
     let tcp = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let addr = tcp.local_addr().unwrap();
@@ -383,15 +383,8 @@ async fn a_pending_window_answer_does_not_hold_the_tracer_back() {
     config.hooks.tracer = Some(Arc::new(Traces(trace_tx)));
     config.hooks.allow_connection_window_increase = Some(WindowIncrease::new_async(move |_| {
         let _ = asked_tx.send(());
-        let held = answer_rx.lock().unwrap().take();
-        async move {
-            match held {
-                Some(held) => held.await.unwrap_or(false),
-                // The join or elapsed RTTs can invalidate the held evidence.
-                // Approve subsequent proposals against their fresh samples.
-                None => true,
-            }
-        }
+        let mut answer = answer.clone();
+        async move { answer.wait_for(|&approved| approved).await.is_ok() }
     }));
     config.test_hooks().rtt = Some(Duration::from_millis(5));
     let listener = Listener::new(mp_config(), ListenerConfig::default()).unwrap();
@@ -449,7 +442,7 @@ async fn a_pending_window_answer_does_not_hold_the_tracer_back() {
         }
     }
     // The answer comes: the window grows.
-    answer_tx.send(true).unwrap();
+    answer_tx.send_replace(true);
     let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
     while receiver.adapter().window_growth() == 0 {
         assert!(

@@ -716,9 +716,9 @@ pub(super) const DEFAULT_INITIAL_STREAM_RECEIVE_WINDOW: u64 = 256 * 1024;
 /// it is shown the proposed increase of the session receive window and
 /// answers whether to allow it. It runs outside every zmux lock on the
 /// session's hook context, never on a
-/// driver thread; a panic counts as a refusal. A later answer holds the
-/// proposal (no other is made meanwhile) and the session's tracer behind it
-/// until it completes or the session ends.
+/// driver thread; a panic counts as a refusal. Until a later answer comes the
+/// window does not grow. A newer proposal replaces one still being answered,
+/// whose future is then dropped, as it is when the session ends.
 #[derive(Clone)]
 pub struct WindowIncrease(Arc<dyn Fn(u64) -> Decision<bool> + Send + Sync>);
 
@@ -1944,7 +1944,7 @@ impl Default for DatagramConfig {
 pub struct HooksConfig {
     /// `allow_connection_window_increase`: when set,
     /// the session receive window grows only by increases the predicate
-    /// approves. The core keeps at most one proposal outstanding; the
+    /// approves. At most one proposal is open, the newest; the
     /// driver runs the predicate outside every lock.
     pub allow_connection_window_increase: Option<WindowIncrease>,
     /// `before_active_timeout` (default

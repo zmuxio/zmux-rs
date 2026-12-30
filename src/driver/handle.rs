@@ -2072,7 +2072,7 @@ enum HookWork {
 }
 
 /// A proposal's answer in progress: its generation and the predicate's
-/// future (one per proposal, which the core keeps at most one of).
+/// future. A newer proposal replaces it.
 type Answering = (u64, Pin<Box<dyn Future<Output = bool> + Send>>);
 
 /// The session's hook context (a task or a thread): runs
