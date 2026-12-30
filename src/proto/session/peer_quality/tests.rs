@@ -247,6 +247,32 @@ fn download_reports_ride_the_data_records_end_to_end() {
     assert_eq!(quality.last_accepted_batch_sequence, reports as u64);
 }
 
+/// Bulk data that fills its records leaves room for the report that is due.
+#[test]
+fn full_records_leave_room_for_a_report() {
+    let mut pair = Download::new();
+    let key = pair.local.open(crate::proto::frame::Dir::Uni).unwrap();
+    let interval = Duration::from_millis(50);
+    let sample = AckDelivery {
+        start: pair.now.checked_sub(interval).unwrap(),
+        end: pair.now,
+        interval,
+        // An entry longer than what the largest frame header leaves over.
+        delivered: 1 << 40,
+        bytes_per_second: 1 << 44,
+        load: DeliveryLoad::Backlogged,
+        valid_for: DEFAULT_REPORT_AGE,
+    };
+    pair.local.observe_delivery(0, sample, false);
+    pair.local.write(key, &vec![7; 400_000]).unwrap();
+    pair.local_records.clear();
+    pair.pump();
+    let records = &pair.local_records;
+    assert!(records.len() > 1, "{records:?}");
+    assert!(records[0].stream && records[0].quality, "{records:?}");
+    assert_eq!(Download::count(records, |r| r.quality), 1, "{records:?}");
+}
+
 #[test]
 fn idle_endpoints_send_no_ack_or_report_for_five_seconds() {
     let mut pair = Download::new();

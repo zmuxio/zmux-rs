@@ -741,12 +741,12 @@ impl StartKind {
 }
 
 /// A blocked start counted on a key: its demand identity and slot, and the
-/// opportunity (epoch, start count) it was counted in.
+/// epoch of the opportunity it was counted in.
 #[derive(Debug, Clone, Default)]
 struct CountedStart {
     identity: std::sync::Weak<()>,
     slot: u64,
-    mark: (u64, u64),
+    epoch: u64,
 }
 
 impl Entry {
@@ -775,22 +775,27 @@ impl Entry {
         }
         if let Some(o) = opportunity {
             self.counted.retain(|c| c.identity.strong_count() > 0);
-            let mark = (o.epoch, o.started);
             match self
                 .counted
                 .iter_mut()
                 .find(|c| c.slot == o.slot && c.identity.ptr_eq(&o.identity))
             {
-                Some(c) if c.mark == mark => return,
-                Some(c) => c.mark = mark,
+                Some(c) if c.epoch == o.epoch => return,
+                Some(c) => c.epoch = o.epoch,
                 None => self.counted.push(CountedStart {
                     identity: o.identity.clone(),
                     slot: o.slot,
-                    mark,
+                    epoch: o.epoch,
                 }),
             }
         }
         self.metrics.suppress(reason);
+    }
+
+    /// The demand's opportunity on this key ended: its next blocked start
+    /// counts again.
+    fn end_opportunity(&mut self, identity: &std::sync::Weak<()>) {
+        self.counted.retain(|c| !c.identity.ptr_eq(identity));
     }
 
     fn has_snapshot_data(&self) -> bool {
@@ -1940,6 +1945,19 @@ impl CarrierCache {
         }
     }
 
+    /// Ends the opportunity of `starts` on `key`, whose recovery demand was
+    /// withdrawn: a later one is new.
+    pub(super) fn end_opportunity(
+        &self,
+        key: &Key,
+        starts: &super::controller::domain::StartOpportunities,
+    ) {
+        let identity = starts.identity();
+        if let Some(entry) = self.entries().get_mut(key) {
+            entry.end_opportunity(&identity);
+        }
+    }
+
     pub(super) fn begin<D: Driver>(
         &self,
         key: &str,
@@ -2273,7 +2291,7 @@ impl AttemptStart {
             return Err(reason);
         }
         if let Some(opportunities) = &self.opportunity {
-            opportunities.started(&self.ticket.key);
+            entry.end_opportunity(&opportunities.identity());
         }
         self.ticket.started.store(true, Ordering::Relaxed);
         entry.metrics.attempted_starts = entry.metrics.attempted_starts.saturating_add(1);

@@ -1122,7 +1122,7 @@ fn a_blocked_start_counts_once_per_opportunity_at_the_key() {
     assert_eq!(counted(), 1, "one opportunity");
     report(&owner, 1);
     assert_eq!(counted(), 2, "another slot");
-    owner.started(&key);
+    cache.end_opportunity(&key, &owner);
     report(&owner, 0);
     assert_eq!(counted(), 3, "after the key's start");
     // A successor keeping the target inherits the opportunity.
@@ -1130,6 +1130,10 @@ fn a_blocked_start_counts_once_per_opportunity_at_the_key() {
     kept.inherit(&owner);
     report(&kept, 0);
     assert_eq!(counted(), 3, "takeover keeping the target");
+    // What the predecessor ends afterwards is its own.
+    cache.end_opportunity(&key, &owner);
+    report(&kept, 0);
+    assert_eq!(counted(), 3, "the predecessor's withdrawal");
     // A successor changing the target starts its own.
     let changed = StartOpportunities::default();
     changed.prepare(1);

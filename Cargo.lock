@@ -975,9 +975,9 @@ dependencies = [
 
 [[package]]
 name = "hyper-util"
-version = "0.1.22"
+version = "0.1.23"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "94af64f0498600fb68aac31ebe9a148489f3f12b989fc22072be2b82368e268a"
+checksum = "3ed6bc133d1596e01ed1c7cffec4c4e3cf6de9ff0e22bd3e805c89977614a2a7"
 dependencies = [
  "bytes",
  "http",
@@ -2839,7 +2839,7 @@ checksum = "29666d0abbfad1e3dc4dcf6144730dd3a3ab225bbbdac83319345b1b44ccfc1b"
 
 [[package]]
 name = "zmux"
-version = "1.4.13"
+version = "1.4.14"
 dependencies = [
  "aes-gcm",
  "atomic-waker",
@@ -2882,7 +2882,7 @@ dependencies = [
 
 [[package]]
 name = "zmux-h3"
-version = "1.4.13"
+version = "1.4.14"
 dependencies = [
  "bytes",
  "h3",
@@ -2898,7 +2898,7 @@ dependencies = [
 
 [[package]]
 name = "zmux-http"
-version = "1.4.13"
+version = "1.4.14"
 dependencies = [
  "atomic-waker",
  "base64",
@@ -2921,7 +2921,7 @@ dependencies = [
 
 [[package]]
 name = "zmux-http-head"
-version = "1.4.13"
+version = "1.4.14"
 dependencies = [
  "http",
  "zmux",
@@ -2929,7 +2929,7 @@ dependencies = [
 
 [[package]]
 name = "zmux-quinn"
-version = "1.4.13"
+version = "1.4.14"
 dependencies = [
  "bytes",
  "quinn",
@@ -2942,7 +2942,7 @@ dependencies = [
 
 [[package]]
 name = "zmux-rustls"
-version = "1.4.13"
+version = "1.4.14"
 dependencies = [
  "rustls",
  "tokio",
@@ -2953,7 +2953,7 @@ dependencies = [
 
 [[package]]
 name = "zmux-seal"
-version = "1.4.13"
+version = "1.4.14"
 dependencies = [
  "serde_json",
  "tokio",
@@ -2965,7 +2965,7 @@ dependencies = [
 
 [[package]]
 name = "zmux-seal-proto"
-version = "1.4.13"
+version = "1.4.14"
 dependencies = [
  "libcrux-ml-dsa",
  "libcrux-sha3",
@@ -2976,7 +2976,7 @@ dependencies = [
 
 [[package]]
 name = "zmux-shaping"
-version = "1.4.13"
+version = "1.4.14"
 dependencies = [
  "getrandom 0.4.4",
  "rand_chacha 0.10.1",
@@ -3023,7 +3023,7 @@ dependencies = [
 
 [[package]]
 name = "zmux-websocket"
-version = "1.4.13"
+version = "1.4.14"
 dependencies = [
  "futures-util",
  "httparse",
@@ -3045,7 +3045,7 @@ dependencies = [
 
 [[package]]
 name = "zmux-webtransport"
-version = "1.4.13"
+version = "1.4.14"
 dependencies = [
  "bytes",
  "futures-util",

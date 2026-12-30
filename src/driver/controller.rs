@@ -1863,19 +1863,22 @@ impl RecoveryDemand {
             self.starts.hold_recovery(key, true);
         }
         for key in self.held.difference(&wanted) {
-            self.cache.recovery_demand(key, false);
-            // The recovery demand ended: a later one is a new opportunity.
-            self.starts.hold_recovery(key, false);
+            self.withdraw(key);
         }
         self.held = wanted;
+    }
+
+    fn withdraw(&self, key: &super::cache::Key) {
+        self.cache.recovery_demand(key, false);
+        self.starts.hold_recovery(key, false);
+        self.cache.end_opportunity(key, &self.starts);
     }
 }
 
 impl Drop for RecoveryDemand {
     fn drop(&mut self) {
         for key in &self.held {
-            self.cache.recovery_demand(key, false);
-            self.starts.hold_recovery(key, false);
+            self.withdraw(key);
         }
     }
 }

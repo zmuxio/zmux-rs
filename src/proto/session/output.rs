@@ -38,6 +38,10 @@ const MAX_STREAM_HEADER: usize = 1 + 8 + 8 + 8;
 /// Data smaller than this does not start a STREAM frame at the end of a
 /// nearly full record when it could go whole into the next one.
 const MIN_FRAGMENT: usize = 1024;
+
+/// What stream data leaves in a record for a quality report that is due.
+const REPORT_ROOM: usize = 256;
+
 /// [`MIN_FRAGMENT`] in the units of the deficit counter.
 #[allow(clippy::cast_possible_wrap, reason = "a small constant")]
 const MIN_FRAGMENT_DEFICIT: i64 = MIN_FRAGMENT as i64;
@@ -3335,6 +3339,18 @@ impl<'a> Records<'a> {
         true
     }
 
+    /// What a STREAM frame leaves in its record for the offered report. Bulk
+    /// data that fills every record would otherwise keep the reports back for
+    /// good. The room holds the entries of several pipes; what does not fit
+    /// stays due. A preamble goes whole, ahead of it. A shaped pipe leaves
+    /// none, its reports take the place of padding.
+    fn report_room(&self, preamble: usize, room: usize) -> usize {
+        if self.offered_quality.is_none() || self.shape.is_some() {
+            return 0;
+        }
+        REPORT_ROOM.min(room.saturating_sub(MAX_STREAM_HEADER + preamble) / 4)
+    }
+
     /// Data room for a STREAM frame, keeping an indivisible preamble whole.
     /// Rate debt can come only from that preamble. The ordinary fragment
     /// preference yields when a gate has already opened on a smaller quantum.
@@ -3371,6 +3387,7 @@ impl<'a> Records<'a> {
                 .saturating_sub(self.out.record_len())
                 .min(self.out.room())
                 .min(gate);
+            let left = left - self.report_room(preamble, left);
             if left >= MAX_STREAM_HEADER + preferred {
                 self.start_frame();
                 return Some((left - MAX_STREAM_HEADER, least));
@@ -3381,6 +3398,7 @@ impl<'a> Records<'a> {
             }
         }
         let physical = self.out.room().saturating_sub(self.size_width()).min(cap);
+        let physical = physical - self.report_room(preamble, physical);
         let (_, least, _) = limits(self, cap);
         if physical < MAX_STREAM_HEADER + least
             || self.blocked()
