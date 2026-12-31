@@ -1688,7 +1688,7 @@ checksum = "29666d0abbfad1e3dc4dcf6144730dd3a3ab225bbbdac83319345b1b44ccfc1b"
 
 [[package]]
 name = "zmux"
-version = "1.4.14"
+version = "1.4.15"
 dependencies = [
  "aes-gcm",
  "atomic-waker",
@@ -1709,7 +1709,7 @@ dependencies = [
 
 [[package]]
 name = "zmux-http-head"
-version = "1.4.14"
+version = "1.4.15"
 dependencies = [
  "http",
  "zmux",
@@ -1735,7 +1735,7 @@ dependencies = [
 
 [[package]]
 name = "zmux-quinn"
-version = "1.4.14"
+version = "1.4.15"
 dependencies = [
  "bytes",
  "quinn",
@@ -1746,7 +1746,7 @@ dependencies = [
 
 [[package]]
 name = "zmux-rustls"
-version = "1.4.14"
+version = "1.4.15"
 dependencies = [
  "tokio",
  "tokio-rustls",
@@ -1755,7 +1755,7 @@ dependencies = [
 
 [[package]]
 name = "zmux-seal"
-version = "1.4.14"
+version = "1.4.15"
 dependencies = [
  "tokio",
  "zmux",
@@ -1764,7 +1764,7 @@ dependencies = [
 
 [[package]]
 name = "zmux-seal-proto"
-version = "1.4.14"
+version = "1.4.15"
 dependencies = [
  "libcrux-ml-dsa",
  "zmux",
@@ -1780,7 +1780,7 @@ dependencies = [
 
 [[package]]
 name = "zmux-websocket"
-version = "1.4.14"
+version = "1.4.15"
 dependencies = [
  "futures-util",
  "httparse",
