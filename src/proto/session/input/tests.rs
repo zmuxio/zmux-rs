@@ -464,7 +464,6 @@ fn retired_read_buffers_stay_within_twice_the_referenced_bytes() {
     let (mut a, mut b, now) = pair();
     let s = a.open(Dir::Uni).unwrap();
     let mut out = TransmitBuf::default();
-    let mut next = 1000;
     let mut now = now;
     // What A writes arrives in one fresh read buffer of 128 KiB.
     let mut deliver = |a: &mut SessionCore, b: &mut SessionCore, data: &[u8]| {
@@ -480,11 +479,7 @@ fn retired_read_buffers_stay_within_twice_the_referenced_bytes() {
             a.pipe_written(PipeId(0), out.stream_len(), now);
             out.copy_to_vec(&mut wire);
         }
-        next += 1;
-        let backing = Backing {
-            id: next,
-            size: 128 * 1024,
-        };
+        let backing = Backing::new(128 * 1024);
         let used = b.receive_buffer(PipeId(0), &Bytes::from(wire), backing, now);
         assert!(used > 0);
         while b.poll_event().is_some() {}
@@ -659,7 +654,7 @@ fn sparse_retired_buffers_are_not_compacted_without_pressure() {
     let s = a.open(Dir::Uni).unwrap();
     let mut out = TransmitBuf::default();
     let mut now = now;
-    for next in 0..20 {
+    for _ in 0..20 {
         now += Duration::from_millis(10);
         a.handle_timeout(now);
         a.write(s, &[1; 500]).unwrap();
@@ -672,10 +667,7 @@ fn sparse_retired_buffers_are_not_compacted_without_pressure() {
             a.pipe_written(PipeId(0), out.stream_len(), now);
             out.copy_to_vec(&mut wire);
         }
-        let backing = Backing {
-            id: 5000 + next,
-            size: 128 * 1024,
-        };
+        let backing = Backing::new(128 * 1024);
         assert!(b.receive_buffer(PipeId(0), &Bytes::from(wire), backing, now) > 0);
         while b.poll_event().is_some() {}
     }
@@ -709,7 +701,7 @@ fn consumption_rechecks_the_read_buffer_bound() {
     let (ones, twos) = (vec![1; 50 * 1024], vec![2; 50 * 1024]);
     let mut now = now;
     // 50 KiB of each stream arrive in one fresh read buffer of 128 KiB.
-    for next in 0..8 {
+    for round in 0..8 {
         now += Duration::from_millis(10);
         a.handle_timeout(now);
         a.write(s1, &ones).unwrap();
@@ -723,10 +715,7 @@ fn consumption_rechecks_the_read_buffer_bound() {
             a.pipe_written(PipeId(0), out.stream_len(), now);
             out.copy_to_vec(&mut wire);
         }
-        let backing = Backing {
-            id: 2000 + next,
-            size: 128 * 1024,
-        };
+        let backing = Backing::new(128 * 1024);
         b.receive_buffer(PipeId(0), &Bytes::from(wire), backing, now);
         while b.poll_event().is_some() {}
         let mut back = Vec::new();
@@ -739,7 +728,7 @@ fn consumption_rechecks_the_read_buffer_bound() {
             out.copy_to_vec(&mut back);
         }
         a.receive(PipeId(0), &back, now);
-        if next == 0 {
+        if round == 0 {
             exhaust_budget(&mut b);
         }
     }
