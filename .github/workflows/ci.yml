@@ -133,7 +133,7 @@ jobs:
         run: cargo check --locked -p zmux --no-default-features --features blocking --lib
       # The protocol core is the same as above; its tests need no second run.
       - name: Std driver unit tests
-        run: cargo test --locked -p zmux --no-default-features --features blocking --lib -- --skip proto::
+        run: 'cargo test --locked -p zmux --no-default-features --features blocking --lib -- --skip proto::'
       - name: Other adapters
         run: cargo test --locked -p zmux-websocket -p zmux-http -p zmux-h3 -p zmux-webtransport
 
