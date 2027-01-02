@@ -46,13 +46,22 @@ impl Shown {
         }
     }
 
-    /// How long the acknowledgement of `n` bytes may take. Until the pipe has
-    /// proven a rate, that of more than a packet may take as long as the
-    /// `initial` estimate allows.
-    pub(super) fn confirmation(self, pto: Duration, initial: Duration, n: u64) -> Duration {
+    /// How long the acknowledgement of `n` bytes may take with `under_way`
+    /// bytes not acknowledged. Until the pipe has proven a rate, that of more
+    /// than a packet may wait for all of them: for each packet as long as the
+    /// PTO allows one, and in all as long as the `initial` estimate.
+    pub(super) fn confirmation(
+        self,
+        pto: Duration,
+        initial: Duration,
+        n: u64,
+        under_way: u64,
+    ) -> Duration {
         let time = pto.saturating_add(self.time(n));
         if n > PACKET && (self.at_most || self.rate <= 0.0) {
-            time.max(initial)
+            let wait = pto.as_nanos() * u128::from(n.max(under_way)) / u128::from(PACKET);
+            let wait = u64::try_from(wait).map_or(Duration::MAX, Duration::from_nanos);
+            time.max(wait.min(initial))
         } else {
             time
         }
@@ -145,19 +154,22 @@ mod tests {
     fn a_stall_is_judged_by_the_least_shown_or_else_the_most() {
         let (pto, initial) = (MS * 50, MS * 900);
         let none = f64::INFINITY;
-        for (low, high, n, time, allowed) in [
-            (64_000.0, none, 0, 0, 50),
-            (64_000.0, none, 8000, 125, 175),
+        for (low, high, n, under_way, time, allowed) in [
+            (64_000.0, none, 0, 0, 0, 50),
+            (64_000.0, none, 8000, 8000, 125, 175),
             // However many bytes: the rate is proven.
-            (64_000.0, none, 128_000, 2000, 2050),
-            (0.0, none, PACKET, 0, 50),
-            (0.0, none, PACKET + 1, 0, 900),
-            (0.0, 64_000.0, 16_000, 250, 900),
-            (0.0, 64_000.0, 64_000, 1000, 1050),
+            (64_000.0, none, 128_000, 128_000, 2000, 2050),
+            (0.0, none, PACKET, 100 * PACKET, 0, 50),
+            // Just over a packet waits little longer than one.
+            (0.0, none, 1224, 1224, 0, 51),
+            (0.0, none, 1224, 2 * PACKET, 0, 100),
+            (0.0, none, 1224, 100 * PACKET, 0, 900),
+            (0.0, 64_000.0, 16_000, 24_000, 250, 900),
+            (0.0, 64_000.0, 64_000, 64_000, 1000, 1050),
         ] {
             let shown = Shown::new(&reading(low, high));
             assert_eq!(shown.time(n), MS * time, "{low} {high} {n}");
-            let confirmation = shown.confirmation(pto, initial, n);
+            let confirmation = shown.confirmation(pto, initial, n, under_way);
             assert_eq!(confirmation, MS * allowed, "{low} {high} {n}");
             assert_eq!(shown.covers(n), n <= PACKET || low > 0.0 || high < none);
         }

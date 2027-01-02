@@ -151,6 +151,11 @@ debug = 1
 [profile.release.package.zmux]
 codegen-units = 1
 
+# The path tests simulate minutes of traffic, which takes minutes unoptimised.
+# Assertions and overflow checks stay on.
+[profile.test.package.zmux]
+opt-level = 1
+
 # ML-KEM is slow unoptimised; its vectors run thousands of operations.
 [profile.dev.package.libcrux-ml-kem]
 opt-level = 3

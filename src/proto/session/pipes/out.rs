@@ -3561,7 +3561,12 @@ impl OutPipe {
         now: Instant,
     ) -> Duration {
         let (pto, shown) = self.ack_basis(peer_mad, now);
-        shown.confirmation(pto, initial_pto(peer_mad), self.next_ack_bytes())
+        shown.confirmation(
+            pto,
+            initial_pto(peer_mad),
+            self.next_ack_bytes(),
+            self.in_flight(),
+        )
     }
 
     /// [`Self::stall_cost`] with only the transmission time the pipe has
@@ -3596,7 +3601,12 @@ impl OutPipe {
         now: Instant,
     ) -> Duration {
         let shown = self.shown(|mp| &mp.write_term, start, now);
-        shown.confirmation(self.est.pto(peer_mad), initial_pto(peer_mad), bytes)
+        shown.confirmation(
+            self.est.pto(peer_mad),
+            initial_pto(peer_mad),
+            bytes,
+            self.in_flight(),
+        )
     }
 
     /// When the last acknowledgement that advanced the position left the peer.
