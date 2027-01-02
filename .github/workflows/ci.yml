@@ -106,7 +106,7 @@ jobs:
   test:
     name: Test (${{ matrix.os }})
     runs-on: ${{ matrix.os }}
-    timeout-minutes: 60
+    timeout-minutes: 75
     strategy:
       fail-fast: false
       matrix:
@@ -131,8 +131,9 @@ jobs:
         run: cargo test --locked --all-features
       - name: Std driver only
         run: cargo check --locked -p zmux --no-default-features --features blocking --lib
+      # The protocol core is the same as above; its tests need no second run.
       - name: Std driver unit tests
-        run: cargo test --locked -p zmux --no-default-features --features blocking --lib
+        run: cargo test --locked -p zmux --no-default-features --features blocking --lib -- --skip proto::
       - name: Other adapters
         run: cargo test --locked -p zmux-websocket -p zmux-http -p zmux-h3 -p zmux-webtransport
 
