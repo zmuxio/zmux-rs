@@ -1,6 +1,6 @@
 [package]
 name = "zmux-h3"
-version = "1.5.0"
+version = "1.5.1"
 edition = "2024"
 rust-version = "1.89"
 license = "Apache-2.0"
@@ -28,9 +28,9 @@ h3-quinn = "0.0.12"
 http = "1.6.0"
 quinn = { version = "0.11.12", default-features = false, features = ["runtime-tokio"] }
 tokio = { version = "1.54.2", default-features = false, features = ["rt", "sync"] }
-zmux = { version = "1.5.0", path = "../.." }
-zmux-http-head = { version = "1.5.0", path = "../http-head" }
-zmux-quinn = { version = "1.5.0", path = "../quinn", default-features = false }
+zmux = { version = "1.5.1", path = "../.." }
+zmux-http-head = { version = "1.5.1", path = "../http-head" }
+zmux-quinn = { version = "1.5.1", path = "../quinn", default-features = false }
 
 [dev-dependencies]
 zmux = { path = "../..", features = ["test-hooks"] }

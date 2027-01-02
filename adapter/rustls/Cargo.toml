@@ -1,6 +1,6 @@
 [package]
 name = "zmux-rustls"
-version = "1.5.0"
+version = "1.5.1"
 edition = "2024"
 rust-version = "1.89"
 license = "Apache-2.0"
@@ -15,7 +15,7 @@ categories = ["network-programming"]
 # brings its own.
 tokio-rustls = { version = "0.26.6", default-features = false }
 tokio = { version = "1.54.2", default-features = false, features = ["net"] }
-zmux = { version = "1.5.0", path = "../.." }
+zmux = { version = "1.5.1", path = "../.." }
 
 [features]
 # TLS carriers of zmux's blocking sessions (the module `blocking`).
