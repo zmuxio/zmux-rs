@@ -3938,6 +3938,7 @@ impl Records<'_> {
 }
 
 #[cfg(all(test, zmux_dev_checkout))]
+#[rustfmt::skip]
 mod lane_tests;
 
 #[cfg(test)]

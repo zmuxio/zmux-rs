@@ -132,6 +132,7 @@ mod shape_accounts;
 mod shape_gate;
 pub mod shaping;
 #[cfg(all(test, zmux_dev_checkout))]
+#[rustfmt::skip]
 mod shaping_fixture;
 mod share;
 mod snapshot;
